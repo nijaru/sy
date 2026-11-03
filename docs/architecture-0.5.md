@@ -220,7 +220,7 @@ Use native evidence only within its qualified identity domain. A device/inode pa
 
 ### Cross-host protection evidence
 
-SSH must install the same exclusion contract, not infer independence from different hostnames. Before effects, the original SOURCE owner seals a complete, run-bound protection report. PULL exports the server-owned report; PUSH installs the client's original-SOURCE assertion on the destination server. Bind the report to the negotiated session, root role and current destination run. Receiving a report grants no source-reading, following, completion or removal authority. An incomplete, stale, cross-run or corrupt report cannot admit an effect.
+SSH must install the same exclusion contract, not infer independence from different hostnames. Before effects, the original SOURCE owner seals a complete, run-bound protection report. PULL exports the server-owned report; PUSH installs the client's original-SOURCE assertion on the destination server. Bind the report to the negotiated session, root role and current destination run. The destination namespace owner issues a fresh run nonce at Begin (locally for PULL); acquisition preserves it, and old nonces cannot install reports or grants in a later run. Receiving a report grants no source-reading, following, completion or removal authority. An incomplete, stale, cross-run or corrupt report cannot admit an effect.
 
 Keep native storage identity, object identity, binding/name equivalence and physical ancestry separate. The initial native storage domains are ext-family/XFS filesystem UUIDs, Btrfs live filesystem FSIDs, and qualified physical APFS volume UUIDs. Same live storage must yield the same canonical domain through every supported view. Unequal qualified domains prove separation; equal identifiers, including cloned UUIDs, establish only potential overlap. Host-local device/mount identifiers, SSH aliases, mount paths and `statfs` filesystem IDs are not cross-host independence certificates. Network filesystems, translated views and unsupported native queries remain unqualified rather than borrowing an enclosing native mount's evidence. Qualify storage membership separately from canonical object coordinates and ancestry: an unsupported object/view proof must not erase an independently qualified closed storage-domain proof. Unequal qualified storage domains can establish separation without a comparable file ID or parent walk; equal/unknown domains cannot.
 
@@ -553,13 +553,17 @@ spelling is an alias, not permission to overwrite an unselected kept name. This
 read-only proof runs before sealing and is repeated at native backup admission
 and publication; an explicitly spelled existing backup slot retains its normal
 overwrite policy.
-Begin releases its opener's frame permits and drains previous handlers before
-binding a new run owner. Qualify and Seal use that owner even while the root is
+Begin releases its opener's frame permits before binding a new run owner.
+Previous producer phases, prepared transactions and accounting grants must be
+completed or explicitly aborted and drained first. Reject overlapping Begin
+rather than waiting for future peer messages needed to finish those phases;
+already admitted native workers still retain ownership through their join. Qualify and Seal use that owner even while the root is
 pending; acquisition does not replace it. Seal follows completed collision proof
 and successful scan drain, not merely exhaustion of a declaration stream.
 
-`NamespaceResult` (44, `FINAL|ACK_REQUIRED`) is `0=Begun`, `1=Qualified` plus
-`namespace_semantics:u8`, `2=Sealed`, or `3=BackupAddressValidated`, then an empty
+`NamespaceResult` (44, `FINAL|ACK_REQUIRED`) is `0=Begun` plus the fresh
+`destination_run:[u8;32]`, `1=Qualified` plus `namespace_semantics:u8`, `2=Sealed`,
+or `3=BackupAddressValidated`, then an empty
 unflagged Ack on the same stream. The profile encodes case and normalization axes separately; wrong-phase,
 truncated, trailing, reserved-axis and noncanonical values fail. Returned profile
 bytes are collision-preflight inputs, never substitute native original authority
