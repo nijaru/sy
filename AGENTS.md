@@ -1,60 +1,34 @@
 # sy — Fast File Sync
 
-Build fast file synchronization with rsync-like ergonomics, not rsync wire compatibility.
-Development on `main` tracks the unfinished 0.5 architecture; `README.md` owns delivered
-usage and release status. Do not infer target contracts from historical 0.4 internals.
+Build a modern rsync-like utility, not rsync wire compatibility or a general
+filesystem transaction system.
 
-## Contract owners
+## Owners and boundaries
 
-- `docs/architecture-0.5.md` owns the target architecture, safety contracts, non-goals,
-  and release gates. Read the affected sections before changing filesystem effects,
-  source authority, preservation, deletion, transfer, or remote behavior. Keep those
-  contracts there rather than copying simplified invariants into this file.
-- Current source establishes implementation, not completion of the target design.
-  Reconcile a demonstrated design problem at its owner; do not silently weaken a
-  contract or preserve obsolete internals merely because they exist.
-- Private knowledge retains prior intent, decisions, and research. Consult the
-  relevant record when reconsidering a consequential choice, not as a startup ritual.
-- Use `rust-reference` for Rust work and `rust-cli` when changing the CLI. Keep the
-  existing `usage-rs` facade and generated help, manpage, and completions; do not add
-  a parallel parser or hand-maintained command definition.
-- Use the declared Rust edition and stable toolchain. An edition migration is a
-  separate deliberate change, not part of routine architectural cleanup.
+- `docs/architecture-0.5.md` owns the 0.5 target, practical safety contract,
+  implementation cut and release gates. Read affected sections before changing
+  synchronization behavior. Earlier architecture drafts are not requirements.
+- `README.md` owns delivered usage and release status. Source or green tests do
+  not establish that the target design is complete.
+- Keep synchronization policy in one engine. Local/remote adapters implement
+  source and destination operations; byte strategies do not publish.
+- Use `rust-reference` for Rust work and `rust-cli` for CLI changes. Keep the
+  usage-rs facade and generated help, manpage and completions.
+- Keep the declared edition and stable toolchain; an edition migration is a
+  separate change. Consult relevant private sy constraints when revisiting
+  consequential ownership, delivery or product decisions.
 
-## Source navigation
+## Navigation and checks
 
-- `src/engine/` owns reconciliation, planning, budgets, and shared work lifecycle.
-- `src/endpoint/` and `src/rooted_fs/` own endpoint contracts and native filesystem
-  authority/effects; byte-transfer strategies do not own publication policy.
-- `src/transfer/` owns byte strategies; `src/protocol/` owns bounded wire contracts.
-- `src/remote/` and `src/ssh/` own remote execution and external OpenSSH integration.
-  The remote peer is the same `sy` binary's private `__serve` entry point.
-- `src/cli/` owns command definitions; `src/bin/man-gen.rs` generates `man/sy.1`.
+- `src/cli/`: command definitions; `src/bin/man-gen.rs`: manpage generation.
+- `src/engine/`: reconciliation, policy and bounded work.
+- `src/endpoint/`, `src/rooted_fs/`: filesystem operations and staging.
+- `src/transfer/`: byte algorithms; `src/protocol/`: bounded wire messages.
+- `src/remote/`, `src/ssh/`: remote sessions and external OpenSSH.
+  The private agent is the same binary's `__serve` entry point.
 
-## Verification
-
-`.github/workflows/ci.yml` owns the required platform, feature, security, generated
-artifact, and static-musl checks. For implementation changes, use the affected
-contract's regression checks and the repository gates:
-
-```sh
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --locked
-cargo test --locked --all-features
-cargo deny check
-```
-
-For command/help changes, regenerate and check the manpage with the matching
-`usage-cli` version from CI:
-
-```sh
-cargo run --bin man-gen
-git diff --exit-code man/sy.1
-```
-
-Linux and macOS require semantic tests; Windows compilation alone does not qualify
-filesystem synchronization. Release qualification includes static-musl verification
-and the safety/resource/fault gates in `docs/architecture-0.5.md#05-release-gates`.
-Run Miri over relevant unsafe/path/reflink changes where practical before release.
-Issue #26 concerns standalone binaries; do not respond to it unless the user asks.
+`CONTRIBUTING.md#verification` lists local gates; `.github/workflows/ci.yml`
+owns required platforms, features, security, generated artifacts and static-musl
+checks. Linux and macOS require semantic tests; Windows compilation alone does
+not qualify synchronization. Run relevant unsafe/path code under Miri where
+practical. Do not respond to issue #26 unless asked.

@@ -1,78 +1,53 @@
 # Contributing to sy
 
-## Development Setup
+Development on `main` targets the breaking 0.5 rewrite. Read
+[the architecture](docs/architecture-0.5.md) for its scope and contracts;
+[README.md](README.md) describes delivered usage.
 
-**System Dependencies (optional):**
+## Build
 
-For ACL support on Linux:
-```bash
-# Debian/Ubuntu
-sudo apt install libacl1-dev
+Use stable Rust and the edition declared in `Cargo.toml`.
 
-# Fedora/RHEL
-sudo dnf install libacl-devel
-
-# Arch Linux
-sudo pacman -S acl
-```
-
-**Build:**
-```bash
-git clone https://github.com/nijaru/sy.git
-cd sy
-
-# Build and test (no optional features)
+```sh
 cargo build
-cargo test
-
-# Or with optional features
-cargo build --features acl         # ACL preservation
-cargo build --features s3          # S3 support
-cargo build --all-features         # All features
-
-# Run locally
-cargo run -- /source /dest --dry-run
+cargo run -- /source /destination --dry-run
+cargo build --features acl
 ```
+
+The optional ACL feature needs system libraries on Linux: `libacl1-dev` on
+Debian/Ubuntu, `libacl-devel` on Fedora, or `acl` on Arch. Static musl
+artifacts omit ACL support. Object-store features are not implemented.
 
 ## Verification
 
-Run all checks before opening a PR:
+Run the affected regression tests and repository gates:
 
-```bash
-cargo fmt --check                  # Format
-cargo clippy -- -D warnings        # Lint (zero warnings)
-cargo test                         # Tests (all pass)
+```sh
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --locked
+cargo test --locked --all-features
+cargo deny check
 ```
 
-## Testing
+[CI](.github/workflows/ci.yml) owns the platform matrix, security checks and
+static-musl verification. Test filesystem behavior on Linux and macOS; a
+cross-compile is not a semantic test.
 
-```bash
-# Run all tests
-cargo test
+For CLI/help changes, install the matching `usage-cli` version from CI, then:
 
-# Run specific test
-cargo test test_basic_sync
-
-# Run benchmarks
-cargo bench
+```sh
+cargo run --bin man-gen
+git diff --exit-code man/sy.1
 ```
 
-## Pull Request Process
+Use `cargo bench` for microbenchmarks. Release comparisons also need real CLI
+and SSH workloads, verified output, and recorded CPU/memory/I/O conditions.
+A microbenchmark alone does not establish that sy is faster than rsync.
 
-1. Fork and create a feature branch
-2. Write tests for new functionality
-3. Run `cargo fmt --check && cargo clippy -- -D warnings && cargo test`
-4. Open PR with clear description
-5. Wait for CI to pass
+## Changes
 
-## Coding Standards
-
-- Follow Rust conventions (`cargo fmt`)
-- No clippy warnings
-- Add tests for new features
-- Update README if adding user-facing features
-- Commit format: `type(scope): description` (feat, fix, docs, refactor, test, chore)
-
-## Questions?
-
-Open an issue: https://github.com/nijaru/sy/issues
+Add observable-contract tests for behavior changes. Keep old destinations intact
+on failed regular-file preparation and test cancellation/peer failure through
+the real entry point where helpers miss lifecycle behavior. Update usage docs
+when delivered behavior changes. Use `type(scope): description` commit subjects.
