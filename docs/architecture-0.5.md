@@ -115,6 +115,8 @@ Capability assertions are contracts and require conformance tests. A backend mus
 
 The endpoint contract has one semantic capability vocabulary. Wire capability bits map into it at negotiation; protocol and direction adapters must not independently decide preservation or transaction semantics. Local and SSH implementations use the same transaction lifecycle, while retaining backend-native byte strategies. Extend the existing endpoint/staged-writer boundary rather than adding a parallel transaction framework.
 
+Session capabilities advertise available mechanisms, not uniform filesystem guarantees. The endpoint qualifies each planned operation through its actual original parents and filesystem domains during complete preflight, then revalidates at native admission. File replacement, directory exchange and cross-directory hardlink creation are distinct guarantees; an atomic-file-replacement bit cannot authorize a directory transition, and hardlink support cannot authorize linking across filesystems. Pending parents use only qualified creation predictions. Refuse unsupported guarantees before mutation rather than discovering a known domain mismatch after publishing earlier work.
+
 Capabilities include, as applicable:
 
 - atomic replacement
@@ -154,7 +156,7 @@ Additional metadata is requested only when policy requires it:
 - sparse extents only when a chosen transfer strategy needs them
 - content hashes only for checksum comparison or integrity work
 
-Do not eagerly compute sparse layout, xattrs, ACLs, block signatures, or whole-file hashes for every scan entry.
+SOURCE entries additionally carry their run-bound original observation reference; destination entries carry an expected-state observation when required. These are separately typed roles, not two hashes behind one interchangeable identity field. Do not eagerly compute sparse layout, xattrs, ACLs, block signatures, or whole-file hashes for every scan entry.
 
 ## Original SOURCE authority
 
@@ -174,13 +176,67 @@ Following adds a resolution transcript and effective data observation; it never 
 
 Before omission, required data/metadata reads, completion, and eventual unlink, validate the applicable original records. Reopening is permitted to validate recorded provenance, not to adopt a fresh parent, link, or leaf as the original. Byte readers validate the original opened object before and after work; requested preservation belongs to that same observation. Fail with a typed source-change error; retries, if offered, start a new bounded observation attempt rather than repairing old authority.
 
-Catalogue records and derived references have bounded lengths, exact membership/exhaustion, and authentication anchored in trusted run-owned state. Scratch corruption, replacement, truncation, and worker failure are terminal; recomputing a checksum over a changed scratch file does not restore authority. Bound traversal stacks, sort/index buffers, descriptors, and readers. Disk use may scale with names; resident memory and held descriptors must not. Do not retain one FD per source entry or build a whole-tree inode map.
+Separate native object identity, original version evidence and the running I/O window. For regular data and link objects, retain the original strict version, including ctime and link count, as well as byte/preservation fields. Ignoring ctime globally is unsafe: rewriting equal-length bytes and restoring mtime before a read must not establish a new accepted baseline. A before/after window started after that rewrite does not repair the missing original-version check. Directory binding identity is distinct from directory child timestamps; validate requested directory preservation against its own captured observation rather than treating child changes as object replacement.
+
+An exclusion check proves that a declared effect cannot change protected SOURCE data, preservation or bindings. It is not an unrelated whole-catalogue content rescan and cannot certify changed SOURCE bytes for later transfer or removal. Ordinary retirement of a distinct destination hardlink may change inode accounting, but only through the explicit continuation contract below; it never authorizes byte or preservation setters on a protected SOURCE object.
+
+Catalogue records and derived references have bounded lengths, exact membership/exhaustion, and authentication anchored in trusted run-owned state. Scratch corruption, replacement, truncation, and worker failure are terminal; recomputing a checksum over a changed scratch file does not restore authority. Bound traversal stacks, sort/index buffers, descriptors, and readers. Disk use may scale with names; resident memory and held descriptors must not. Do not retain one FD per source entry or a whole-tree resident inode map. Any disk lookup for original object membership is an authenticated derived index of this catalogue, not a new observation or a filesystem recensus.
+
+### Strict versions and own accounting
+
+The SOURCE owner retains both immutable original observations and authenticated accepted continuations. A continuation begins at the original strict version and changes only through a registered, confirmed own native operation. It persists in bounded-memory disk-backed state between reads; an active-reader registry that forgets inactive objects is insufficient. Repeated original data observations of one qualified native object must agree on its initial version; do not silently select the newest disagreeing observation.
+
+Separate ordinary data epochs from accounting epochs in the SOURCE run:
+
+```text
+Data(epoch; accepted versions stable)
+  -> Quiescing(exact accounting batch; no new preparation admission)
+  -> Accounting(predecessors validated; readers and bulk phases drained)
+  -> Data(next epoch; confirmed original-anchored successors)
+     or Closed/Uncertain (no further ordinary work in this attempt)
+```
+
+Use one accounting batch at a time, not competing per-object writers. Admit a scheduler-bounded preparation phase before opening any bulk stream. Its permit covers the remaining sequential source/default/backup read and production stages through verified payload capture, including lazy readers not yet started. Quiescing closes new preparation admission, not continuation of already admitted phases. The client controller drains those phases, their actual workers/readers and their producer streams before requesting the grant; counting only currently open read windows would deadlock a lazy reader needed to finish an admitted stream. Prepared entries retain only the active working set, not the entire plan's creator FDs. Every preparation phase ends before any publication/accounting wait. If backup publication must precede the main read, backup preparation is its own phase; admit main preparation only after that publication/accounting resolves. Complete required source/default/backup reads before the accounting they precede. Later planned reads may run in the next data epoch against the explicit accepted successor; quiescence does not require preparing the entire run in advance. Quiescence drains active read/bulk work, not whole logical subtree/group operations or their public completion barriers; unfinished private preparation resumes in the next data epoch. Accounting must not reacquire leaf-concurrency slots retained by prepared work: use its admitted native-stage capacity, with phase-control overhead reserved before filling the data epoch.
+
+A grant may cover a sealed bounded-memory batch of exact native steps, including a large admitted directory retirement. Pending membership and progress live in authenticated disk-backed state; a large batch must not retain one FD, task or resident lease per member. Native execution uses the grant's exact predecessor and confirmed step cursor without a callback per child. After worker drain, return each object's exact known prefix and a terminal assertion for every admitted step (unexecuted, confirmed or uncertain). The SOURCE owner validates and folds the complete outcome before reopening data admission.
+
+Normal destination accounting permits only the native link-count/ctime bookkeeping of otherwise admitted distinct-name retirement/exchange, never creation of new SOURCE hardlinks. Destination hardlink groups populate a fresh destination inode; they do not borrow a SOURCE inode as their private anchor. Bind its grant to SOURCE run/object references, prepared input references/proofs, destination run, exact effect identity, original destination binding and expected predecessor. Revalidate applicable original inputs before granting; a prepared input may differ from the SOURCE object aliased by OLD. Validate that predecessor against accepted SOURCE state before admitting the operation. A fresh destination stat, a matching preserved-field subset or a destination retirement ledger cannot establish it. The native executor must confirm each permitted step and its unchanged byte/preservation fields; SOURCE also validates its applicable original binding and resulting observation before accepting the successor. These owner-internal native binding/stat checks are not new byte/preservation preparation and grant no byte-reading authority. Confirmed no-effect returns to the unchanged predecessor only after queued/running executors are joined or disarmed so none can subsequently use the grant. Known partial outcomes account only their confirmed prefix; an unobserved outcome or missing receipt cannot be repaired by reading current stat.
+
+Start actual SOURCE byte/metadata readers only under an admitted preparation permit in its data epoch or that epoch's quiescing continuation, with the original binding and accepted strict version. Keep that version throughout actual work and verify it afterward. Readers and their producer streams finish before publication/accounting waits; source groups retain original membership authority, not a live read window or bulk inbox through public member publication. Retaining a file descriptor does not retain a read window. Do not rebase a live reader on a newer observation. Quiescence waits asynchronously without holding a catalogue mutex or native worker reservation; cancellation cannot release a running worker's read ownership or manufacture a confirmed no-effect outcome.
+
+Local native effects resolve grants directly with the same SOURCE owner. For SSH, the client-driven executor obtains a single-use SOURCE grant before the native effect and returns its exact native outcome afterward; neither a bulk-transfer ACK nor destination completion substitutes for that exchange. PULL uses the server SOURCE owner; PUSH uses the client SOURCE owner. Complete begin/grant/outcome/resolution on the same admitted coordination stream, or the already admitted staged-publication stream in PUSH; resolution must not require acquiring another stream slot. Do not admit another batch or restart bulk producers before resolution. A backend unable to perform the exchange refuses the affected accounting effect before mutation; it does not ignore ctime.
+
+This phase boundary is the progress proof. Reserved frame capacity or control-message priority alone cannot bypass bulk frames already ahead of a response on one byte stream. Grant requests may not retain a live bulk inbox, and SOURCE peers must check producer-phase quiescence before granting. New preparation cannot refill it after quiescing begins; admitted preparation continuations must be allowed to finish before accounting starts. Normal mutations proved independent of all captured SOURCE versions need no accounting epoch or per-effect SOURCE RPC.
+
+Only the final SOURCE-removal phase may authorize SOURCE namespace deletion. Its confirmed own-unlink continuation uses the same original-anchored ownership rules after all reads and eligibility checks have drained. Operational cutoff, immutable exclusion evidence and already-admitted native grants have separate lifetimes: closing ordinary SOURCE work must not abandon admitted accounting outcomes or manufacture success from cancellation.
 
 ### SOURCE exclusion from destination effects
 
 Completed preflight admits the full destination effect set against original SOURCE observations, including omitted entries. This covers replacement/discard roots and descendants, ordinary deletes, backup publication/retirement, directory metadata, and inode-changing metadata—not just transferred matched files. Names protected by a pruned source directory cannot become discard work. Namespace/binding effects and shared-inode effects require their respective proofs; equal bytes are irrelevant to either.
 
+Derive role-classed lookup indexes from authenticated originals: named/effective data objects; TREE directory/subtree anchors; selected parent/name bindings; resolution/operator links; and necessary lookup-policy ancestors. These roles are not interchangeable: a selected file's parent can be a neutral namespace anchor without granting permission to change its lookup policy. Direct inode setters exclude captured protected objects even after relocation. Complete physical ancestry excludes protected directory anchors, not just the current source root. Keep ordinary single-link restrictions and exact owned-group topology checks: an uncaptured file beneath a pruned directory can have an outside hardlink, so index nonmembership alone cannot authorize its setter. New external ancestors of a relocated source directory do not become original policy authority; protect ancestors required by the supported original/held-root lookup, not arbitrary future path spellings.
+
 Use native evidence only within its qualified identity domain. A device/inode pair local to one host is not a cross-host disjointness certificate; a qualified filesystem UUID/file ID may establish object equivalence without establishing parent/name independence. Mount aliases and APFS logical/physical parent differences must not be hidden behind a path-prefix check. Where a potentially overlapping effect cannot be qualified safely, refuse that effect before mutation. Unknown evidence is neither permission nor a blanket refusal of unrelated SSH work already proved safe. Do not introduce a universal filesystem-provider or path-projection framework.
+
+### Cross-host protection evidence
+
+SSH must install the same exclusion contract, not infer independence from different hostnames. Before effects, the original SOURCE owner seals a complete, run-bound protection report. PULL exports the server-owned report; PUSH installs the client's original-SOURCE assertion on the destination server. Bind the report to the negotiated session, root role and current destination run. Receiving a report grants no source-reading, following, completion or removal authority. An incomplete, stale, cross-run or corrupt report cannot admit an effect.
+
+Keep native storage identity, object identity, binding/name equivalence and physical ancestry separate. The initial native storage domains are ext-family/XFS filesystem UUIDs, Btrfs live filesystem FSIDs, and qualified physical APFS volume UUIDs. Same live storage must yield the same canonical domain through every supported view. Unequal qualified domains prove separation; equal identifiers, including cloned UUIDs, establish only potential overlap. Host-local device/mount identifiers, SSH aliases, mount paths and `statfs` filesystem IDs are not cross-host independence certificates. Network filesystems, translated views and unsupported native queries remain unqualified rather than borrowing an enclosing native mount's evidence. Qualify storage membership separately from canonical object coordinates and ancestry: an unsupported object/view proof must not erase an independently qualified closed storage-domain proof. Unequal qualified storage domains can establish separation without a comparable file ID or parent walk; equal/unknown domains cannot.
+
+Report the original classed objects, bindings, protected directory anchors and necessary operator/resolution/policy evidence, including omitted names and followed objects. Preserve captured original object identities even after relocation. Pruned directories protect their qualified current physical subtrees without enumerating descendants; this is observational exclusion, not a snapshot of every uncaptured historical descendant. Sealing must not forget an original domain because its former pathname now resolves elsewhere. Qualify the complete native mount/translation frontier of protected views, including opaque anchors: an unenumerated file bind mount from storage B beneath an anchor on A prevents an A-only separation certificate. View/topology qualification assumes no concurrent changes to that frontier, including renames that move mount-containing directories into protected scope. Such changes are not an atomic-snapshot-supported case; observed invalidation fails the attempt rather than rebasing its authority. Records and indexes may spill to authenticated scratch; neither a complete report nor its membership index may require resident storage or descriptors proportional to the tree.
+
+For potentially shared storage, canonical inode identity alone is insufficient. Namespace effects need complete qualified physical ancestry or exact selected-parent/name exclusion under native name-equivalence rules. An ancestry walk must reach a qualified native filesystem/subvolume root; escaping through a bind mount or chroot boundary is not successful termination. Btrfs object keys include the subvolume/root ID, but unequal subvolume IDs do not prove independence: nested subvolumes need not be mount-frontier entries. Initially qualify same-subvolume ancestry and refuse unqualified crossings. APFS requires the same physical FILEID/parent coordinate system on both sides; retain logical/physical view checks rather than replacing them with UUID equality.
+
+Admit the complete lowered effect set during preflight and requalify each actual destination FD/parent at native admission, including pending-root acquisition, backup effects and cleanup. Qualification failure is effect-specific and occurs before that effect; it must not disable unrelated work already proved independent. The unequal-storage proof is stable under ordinary rename and hardlink operations and needs no per-effect SOURCE RPC. Same-storage subtree proofs remain observational and retain original-source validation at their consumers. Potentially shared captured inodes additionally require the SOURCE accounting exchange above; storage/object equivalence does not grant mutation or version-continuation authority. Unregistered cross-process changes conservatively invalidate SOURCE, even when they appear to be link bookkeeping. Local leases are not cross-host locks. Neither case permits relaxing read evidence or adopting a fresh SOURCE observation.
+
+### Source references and authority boundaries
+
+A source-entry reference identifies an immutable record in one SOURCE run; it is not an opaque host-local stat hash. Encode the fresh `source_run:[u8;32]` and `observation_ordinal:u64`, with exact authenticated catalogue membership. Native-object references used for accounting are a distinct typed reference into that owner's derived object index, not interchangeable entry ordinals. The SOURCE owner resolves that reference to original provenance and its accepted continuation. Reads, comparison, preservation, groups, completion and removal all use that resolution; no caller substitutes a freshly hashed metadata token. Destination observations and their own retirement lineage remain separately typed and cannot be passed as source references.
+
+Imported protection evidence carries qualified native identities and source references only for exclusion/accounting. An accounting grant additionally names its destination run, exact effect/batch, allowed step sequence and strict predecessor image. Its result reports confirmed native steps, final observations and known/uncertain outcome, not merely a digest or item count. Validate reference membership, roles, runs, order, exact exhaustion and bounded lengths before effects. A replay cannot repeat a native operation; any read-only status recovery returns retained known outcomes, never a newly inferred result.
+
+Payload capture, SOURCE read completion, accounting resolution, destination publication/finalization and SOURCE removal are distinct protocol events. In particular, PULL closes the captured/verified source-producer phase before waiting for a grant to mutate an aliased OLD inode; that capture ACK does not assert destination completion. PUSH finishes its actual SOURCE read before supplying a grant for publication. The exact private protocol and every caller migrate together rather than preserving the old stat-token interface alongside source references.
 
 ### Root lifetime
 
@@ -291,7 +347,11 @@ At minimum budget:
 - hashing/compression CPU work
 - network frames/writes
 
-Large files consume more of the byte budget than small files. A few multi-gigabyte transfers must not multiply resident memory by the nominal concurrency value.
+Charge actual maximum resident/in-flight buffers and indexes, not logical file size. A few multi-gigabyte transfers must not multiply resident memory by the nominal concurrency value.
+
+Bounded memory alone does not prove progress. A consumer awaiting another stream must not retain the capacity needed to deliver that stream's response. In particular, remote discovery is captured completely into authenticated disk-backed records before exposing ordered replay to reconciliation. Capture releases router permits continuously; replay never owns a network inbox. Namespace, content-comparison and source-ignore RPCs can therefore pause reconciliation without scan frames starving their replies. Capture failure returns no partial stream. Record lengths, authentication, exact count and extent remain bounded and run-owned; ACK is sent only after successful capture sealing. It proves read-only discovery capture, not semantic preflight, mutation admission or destination completion.
+
+Do not fix a receive-window cycle by enlarging buffers or adding a timeout. Other multiplexed phases must establish the same progress property through phase ordering or explicit receiver admission; delta PULL readiness is one such boundary.
 
 Blocking filesystem/syscall work that is not genuinely asynchronous must stay off Tokio worker threads. CPU parallelism and I/O concurrency are separate controls.
 
@@ -312,6 +372,10 @@ validate source observation and expected destination
 ```
 
 Failure before commit leaves the previous destination intact under the backend's declared guarantee. Staging must be on the required filesystem and remain private even while applying permissive modes/ACLs; use a protected staging namespace or an equivalent proven mechanism.
+
+Private acquisition has explicit evidence classes. Exclusive descriptor-returning allocation supplies a genuine creator FD. `mkdirat` and `symlinkat` return no such receipt: an opened post-create observation must pass ordinary original-object, binding, target/type and SOURCE-exclusion checks before registration or setters, and is not promoted to descriptor-allocation authority. Matching private names, contents or mode `0700` do not establish birth or same-UID exclusivity. Against an undetectable same-target substitution before the first observation, creator-only ownership requires namespace quiescence during acquisition or a stronger native primitive. Native backends must declare their observational guarantee and this limitation, not advertise atomic creator identity they cannot supply.
+
+Cleanup retains a self-contained, authenticated receipt of its admitted operation, acquisition class, exact original object/binding, link topology and qualified complete physical prefix/exclusion certificate. It does not depend on ordinary SOURCE reads remaining healthy. After cancellation or SOURCE operational cutoff, an unchanged qualified prefix and intact receipt can still authorize only the recorded owned cleanup. A changed prefix is never permission: requalify it against the same original immutable protection evidence or retain the artifact. If a required receipt/proof is corrupt, a binding/topology changes, or qualification is unavailable, retain the artifact. A relative parent chain unchanged beneath a relocated destination root is not a complete physical-prefix proof. Creation cleanup never authorizes exchange-parked OLD, source deletion or recursive removal of unknown children; those require their distinct exact admitted retirement/grant.
 
 Xattrs, ACLs and other staging-compatible preservation belong before commit, not in a second visible-path RPC. Remote preservation addresses a session-bound private transaction/stream identity with bounded payloads and validated phase transitions. Assemble metadata as xattrs -> mode/time -> ACL -> explicit-mode proof -> flags. Preserve numeric identities and raw ACL order. Retire private inode anchors before flags; defer flags when they conflict with remaining namespace operations.
 
@@ -526,15 +590,21 @@ in the exact 3.13 contract (introduced in 3.12) and requires no additional capab
 
 ### Original SOURCE references
 
-In the integrated exact contract, server-emitted scan entries carry cheap session-bound references into the server-owned observation catalogue. Validate requested paths/members against those records; peer-supplied stat identities or a second scan cannot replace original provenance. Bind fetch, signature/delta, metadata, hardlink, and removal requests to their original observations. Source group/footer completion validates exact membership and closes readers; it remains read-only until the separately admitted terminal removal phase. Bound declaration, assertion, and replay records before allocation and authenticate disk spills.
+In the integrated exact contract, server-emitted SOURCE scan entries carry the source-entry reference defined above. The entry observation discriminant distinguishes an absent optional destination observation, a destination stat identity, and a SOURCE reference; role validation rejects the wrong variant. Validate requested paths/members against original records; peer-supplied stat identities or a second scan cannot replace original provenance. Bind fetch, signature/delta, metadata, hardlink, and removal requests to their original observations. Source group/footer completion validates exact original membership and closes readers and producer streams before public member publication or accounting waits; retained group references do not keep that phase alive. It remains read-only until the separately admitted terminal removal phase. Bound declaration, assertion, and replay records before allocation and authenticate disk spills.
 
 ### Metadata phase
 
 Exchange cheap ordered metadata first. No block signatures are included in the initial tree walk.
 
-The same merge reconciler consumes the remote metadata stream while it arrives.
+The client first captures the complete remote metadata stream into authenticated bounded-memory scratch, then the same merge reconciler consumes its ordered replay. Do not expose a live scan inbox to a reconciler that can await hash, namespace or source-ignore RPCs on the same transport. `EntryEnd` ACK closes discovery capture after successful sealing; later replay errors still fail preflight and never authorize deletion or publication.
 
 `ScanRequest` carries scan_flags:u8, metadata_flags:u8, max_depth:u32, scope:u8 (0=Tree, 1=Entry). Entry adds byte_len:u32 and bounded native path bytes in the sender's platform encoding. The server validates exactly one relative name before admitting a producer, even for an absent preview root; it inspects that name through the held root FD without sibling enumeration or directory descent. Tree remains a distinct intentional query.
+
+### Staged publication phases
+
+PUSH payload completion and publication are separate. `FileEnd` seals and verifies private staging and returns a payload-capture acknowledgment; it does not commit. The same admitted transaction stream then accepts an independently qualified publication command or its exact accounting grant, and returns the native outcome/qualified completion only after required finalization. During an accounting epoch these control-only staged streams cannot accept more bulk data. Keeping their bounded prepared transactions alive does not keep SOURCE readers alive or require a new stream slot to resolve them.
+
+PULL SOURCE producer streams release their ordinary stream/task slots at verified capture acknowledgment. Retained group membership is referenced session state, not a producer handler waiting for destination publication. A later local publication/accounting or terminal removal uses its own explicit phase and cannot reinterpret that acknowledgment as completion.
 
 ### On-demand signatures
 
@@ -592,16 +662,18 @@ noncanonical, and wrong-phase uploads fail rather than restarting as whole copy.
 
 The SOURCE-only server validates its original scan catalogue when capturing
 `SourceFile` before upload, validates it after upload and around incremental
-matching, and retains it through client completion. Source bytes come only from
-its genuine read-only FD. Wire SOURCE references remain an integration requirement
+matching, and closes the actual read window before emitting the completed
+payload footer. Retaining its FD or original reference afterward does not retain
+that window. Source bytes come only from its genuine read-only FD. Wire SOURCE references remain an integration requirement
 on this same owner; uploaded signatures never establish SOURCE provenance or
 grant remote mutation authority. Fetch admission separately budgets resident
 signature-index bytes and hashing/compression CPU, not just active stream count.
 The response is requested `FileXattrs`/`FileAcls`, bounded `Data`/`DeltaCopy`, then
 `FileEnd` with `FINAL|ACK_REQUIRED` and the normal source BLAKE3 digest. Any peer
 frame during generation, including an early Ack or late signature, fails before
-the footer. An empty unflagged Ack follows successful local commit and remains
-read-only, with no removal meaning.
+the footer. An empty unflagged Ack follows successful local payload capture,
+reconstruction and verification. It closes the producer phase before any aliased
+OLD accounting wait; it is not a commit, finalization or removal receipt.
 
 The client reconstructs COPY ranges only from the FD used to generate signatures,
 checks OLD bounds and source output size, verifies reconstructed and staged bytes,
@@ -609,7 +681,8 @@ and validates the original OLD object, opening parent, and local operator-root
 continuity before native publication. The genuine local destination owner also
 checks configured-root continuity immediately after native publication and around
 required finalization. Losing that address after publication is a committed
-failure: no proof, ACK, or removal authority. These local checks do not make remote
+failure: no qualified destination completion or removal authority; an earlier
+payload-capture ACK cannot change that outcome. These local checks do not make remote
 held-root relocation a failure. Native OLD metadata defaults are copied
 from that FD; explicit SOURCE preservation skips only precisely superseded OLD
 fields. Preservation frames cannot arrive after data or satisfy an unrequested
@@ -619,8 +692,9 @@ COMPRESSED only for smaller actual zstd payloads; COPY and signatures stay raw.
 Ordinary changed regular files with observed OLD size at least 10 MiB select delta
 when the peer supports it and the adaptive index fits the cap. New files, small
 or nonregular bases, unsupported peers, and bases exceeding the cap select whole
-copy before transfer. Sealed hardlink groups retain their existing whole-file
-SOURCE-lease lifecycle. A failed admitted delta never falls back to whole copy.
+copy before transfer. Sealed hardlink groups retain original group/membership authority, but close
+actual readers and producer streams before
+accounting or public member publication. A failed admitted delta never falls back to whole copy.
 
 ### Multiplexing
 
@@ -639,7 +713,7 @@ The scheduler controls fairness and byte budgets. Frame sizes remain moderate so
 
 Compression is negotiated; do not compress copy operations or signatures. `Auto` samples the first file-data chunk and uses the elapsed-time model to decide whether to compress this transfer. `Always` attempts every chunk, including after an incompressible first chunk. Both send raw bytes unless the actual compressed payload is smaller; only smaller zstd payloads carry the `COMPRESSED` frame flag.
 
-Pull `FileFetchRequest` carries size:u64, scanned identity:[u8;32], preservation_flags:u8, compression:u8, then the relative wire path. Compression values are 0=None, 1=Auto, 2=Always; other values are invalid. Preservation retains xattrs/ACLs bits 1/2; the former boolean compression bit 0 is invalid. Compression intent never substitutes for the actual per-frame representation flag.
+Pull `FileFetchRequest` carries size:u64, source_run:[u8;32], observation_ordinal:u64, preservation_flags:u8, compression:u8, then the relative wire path. Compression values are 0=None, 1=Auto, 2=Always; other values are invalid. Preservation retains xattrs/ACLs bits 1/2; the former boolean compression bit 0 is invalid. Compression intent never substitutes for the actual per-frame representation flag.
 
 ## Integrity
 
@@ -750,6 +824,17 @@ Do not add these unless measurement demonstrates a need:
 - rsync wire compatibility
 - multiple custom SSH implementations
 
+## Delivery roadmap
+
+Close the design before integrating implementation. The contracts above supersede draft code and plans; a failed counterexample is evidence to revise their owner, not a reason to layer exceptions around the current implementation. Deliver the remaining architecture in dependency order. A working mechanism is not a completed milestone until its callers, obsolete paths, and corresponding release gates are reconciled. Keep the exact private protocol contract coordinated across both peers; these integration stages do not introduce compatibility shims or independently usable intermediate protocol versions.
+
+1. **Replace superseded SOURCE mechanics.** Implement strict original versions, persistent SOURCE-owned continuations and bounded read/accounting admission; remove lossy semantic-token tolerance and live-baseline rebasing rather than adding shims around them. Retain original binding/follow records and role-classed authenticated exclusion indexes. Close private acquisition/cleanup races and permission-independent namespace retirement before broadening publication. Existing staged/unstaged work is migrated or replaced against these contracts, not treated as an architectural constraint.
+2. **Close discovery and cross-host preflight.** Use authenticated bounded discovery capture so reconciliation never waits on an RPC while retaining that RPC's receive capacity. Seal/export/install run-bound native protection evidence in both SSH directions. Qualify complete physical ancestry and supported storage views; reject ambiguous effects without disabling unrelated qualified work. Exercise the real stdio entry point beyond receive-window capacity.
+3. **Complete transaction integration.** Connect exact discard catalogues and directory retirement to the shared operation executor. Finish both directory type transitions and private subtree publication, then cross-subtree hardlink parking and finalization. Remove superseded per-direction publication paths rather than leaving parallel transaction owners.
+4. **Complete the exact remote contract.** Carry original catalogue references through fetch, metadata, signatures and groups; integrate confined following and the explicit terminal PULL-removal exchange. Keep destination completion, preparation, irreversible unlink admission, and receipts distinct. Migrate every caller and reject replay/role/phase errors before effects.
+5. **Qualify behavior and resources.** Run the same endpoint contracts on local and SSH endpoints on Linux and macOS, including cancellation, process loss, preservation/commit faults, source aliases, scratch corruption and descriptor/memory bounds. Resolve failures at their owning boundary; compilation or a mock-only check cannot establish filesystem semantics.
+6. **Qualify delivery.** Remove replaced architecture, run the repository/security/generated-artifact and static-musl gates, and measure representative workloads with correctness checked outside timing. Release readiness requires every gate below; versioning, publication and deployment remain separate actions.
+
 ## 0.5 release gates
 
 0.5 is ready only when:
@@ -758,11 +843,16 @@ Do not add these unless measurement demonstrates a need:
 - Linux and macOS semantic/integration tests are green;
 - cargo audit/deny are green;
 - protocol decoding has adversarial/property coverage and bounded allocations;
+- real stdio preflight tests exceed the router receive window while issuing namespace, checksum and source-ignore RPCs; discovery replay retains no router capacity, and corrupted/truncated/reordered capture records fail before effects;
 - remote path confinement has dedicated escape/symlink tests;
 - interrupted transfers and injected preservation/commit failures prove old destinations survive pre-commit aborts, with explicit post-commit failure outcomes;
 - one endpoint conformance suite exercises local and SSH transaction/capability semantics;
 - source/destination race tests cover native whole copy, reflink, sparse and streaming paths, including foreign-parent substitution with the same inode and link retargeting between hardlinked targets;
-- original SOURCE exclusion covers omitted/pruned entries and all admitted destination effects, including backups and directory metadata; unqualified overlapping physical aliases refuse before mutation;
+- a same-length SOURCE rewrite with restored mtime before, during and between read windows is rejected against original strict evidence; own accounting accepts only registered exact predecessors, persists between readers, drains affected reads before native mutation and fails closed on missing/uncertain outcomes;
+- local/PUSH/PULL accounting tests cover shared hardlinks, sealed multi-step batches, reader/reservation ordering, cancellation after native admission, lost receipts, replay and saturated bulk capacity without source-coordination deadlock;
+- private acquisition tests distinguish creator-FD evidence from post-create observations; cleanup tests cover whole-root relocation beneath SOURCE, changed prefixes, unknown children and operational SOURCE cutoff without relying on a healthy data reader;
+- original SOURCE exclusion covers omitted/pruned entries and all admitted destination effects, including backups and directory metadata; relocated captured objects and directory anchors remain protected, pruned-source outside hardlinks retain inode-write restrictions, and unqualified overlapping physical aliases refuse before mutation;
+- qualified storage/view tests include opaque file bind mounts, truncated/chroot ancestry, cross-subvolume Btrfs relationships and APFS logical/physical views; a domain transition alone never proves completed ancestry;
 - namespace preflight proves bounded RAM/descriptors on wide/deep trees and refuses collisions before mutation;
 - supported directory transitions have failure/process-crash recovery coverage, exact discard ownership, and no cleanup of newly arrived foreign children;
 - private subtree/cross-subtree hardlink tests prove bounded descriptors, exact membership, one byte population, and all publication/finalization barriers;
