@@ -362,12 +362,12 @@ tests, notes and dependencies as their replacements become usable.
    without weakening the assertions for binding, capture, or cleanup.
 2. **Finish the ownership cut.** The old whole-source census is gone, but local
    effect admission still walks a mount frontier and requires native storage
-   qualification. This has refused ordinary local writes on Linux in a Btrfs
-   container, even with an unprivileged runner. Use held root/parent bindings
-   and operation-specific checks; a copy outside the source must not require
-   unrelated mount views to qualify. Preserve selected-name, nested-root and
-   followed-target protection. Qualify on native Linux and exercise a container
-   too, so the same regression does not go unnoticed.
+   qualification. On Linux, same-mount admission now corroborates the common
+   ancestor of the held source and destination directories without proving the
+   mount root above them. This also permits ordinary local writes inside a
+   Btrfs-backed container. Finish removing unrelated mount-view prerequisites
+   without weakening selected-name, nested-root or followed-target protection.
+   Qualify on native Linux and exercise a container too.
    Hardlink publication checks creator custody, the exact link count, and
    the current destination name without reopening earlier members. Keep
    bounded replay at finalization and source removal. If any binding is
