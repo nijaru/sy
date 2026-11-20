@@ -16,7 +16,8 @@ cargo build --features acl
 
 The optional ACL feature needs system libraries on Linux: `libacl1-dev` on
 Debian/Ubuntu, `libacl-devel` on Fedora, or `acl` on Arch. Static musl
-artifacts omit ACL support. Object-store features are not implemented.
+artifacts omit ACL support. Linux all-feature tests also need `setfacl` (the
+`acl` package). Object-store features are not implemented.
 
 ## Verification
 
