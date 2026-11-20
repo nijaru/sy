@@ -24,6 +24,11 @@ Rex implementation, object stores, bidirectional replication, a persistent sync
 database, automatic remote installation, and full Windows filesystem support
 are not 0.5 requirements. Keep the Windows compile surface honest.
 
+For 0.5, refuse remote SOURCE following and removal, directory-over-leaf
+replacement, and nonempty directory replacement. A leaf may replace an empty
+directory in tree sync only where native exchange is supported. These are
+release limits, not invitations to add a second executor or an unsafe fallback.
+
 The contract is observational file synchronization:
 
 - A scan is not a snapshot. Files that change can be retried on a later run;
@@ -290,9 +295,11 @@ Replace the unreleased v3 application contract with one exact **v4.0** schema;
 public package version and private wire version are independent. Reject a
 mismatch before operand access. No v3 compatibility layer or legacy agent.
 
-Use configured bounded length-delimited frames over generic asynchronous byte
+Use one bounded length-prefixed frame format over generic asynchronous byte
 I/O, compact typed Postcard/Serde control messages, and raw byte chunks for bulk
-payloads. Replace the old codec rather than layering another framing system.
+payloads. Keep the small fixed-header decoder: it checks length, kind, flags
+and reserved bits before allocating a payload, and distinguishes a clean EOF
+from a truncated frame. Do not add a second framing layer.
 Bound fields, collections, nesting, decompressed bytes and aggregate in-flight
 work before allocation; frame length alone is insufficient. Reject trailing,
 unknown-invalid, wrong-role and wrong-phase messages.
@@ -342,6 +349,37 @@ hardlinks and source removal through those same interfaces. Add optimized byte
 strategies without alternative publication paths. Delete superseded code,
 tests, notes and dependencies as their replacements become usable.
 
+## Remaining work, in order
+
+1. **Qualify the shared path.** The common controller, spill-backed discovery,
+   prepared regular files, and v4 adapter are in the tree. Run the CLI and real
+   agent contract suite in both feature modes on Linux and macOS. Fix failures
+   without weakening the assertions for binding, capture, or cleanup.
+2. **Finish the ownership cut.** The old whole-source census is gone, but local
+   effect admission still walks a mount frontier and requires native storage
+   qualification. This has refused ordinary local writes on Linux in a Btrfs
+   container, even with an unprivileged runner. Use held root/parent bindings
+   and operation-specific checks; a copy outside the source must not require
+   unrelated mount views to qualify. Preserve selected-name, nested-root and
+   followed-target protection. Qualify on native Linux and exercise a container
+   too, so the same regression does not go unnoticed.
+   Hardlink member publication also replays earlier members at each step. Keep
+   exact creator ownership and link accounting at each publication, with
+   bounded replay at finalization and source removal rather than after each
+   member. If any binding is uncertain, refuse inode-wide setters or source
+   removal; do not try to repair the group by retargeting another name.
+   Verify this with one large group as well as many small groups.
+3. **Close run and transport gaps.** Test receive capacity and fairness through
+   actual pipes with constrained budgets, not just isolated RPCs. Keep confirmed
+   progress on failure (including completed siblings drained after the first
+   error) and surface discovery activity before full preflight completes. Do not
+   treat an acknowledgement or SSH exit alone as proof of the other.
+4. **Freeze and measure the supported surface.** Keep unsupported destructive
+   transitions and pull options as explicit preflight refusals; do not expand
+   them just to match rsync. Confirm help and README against the contract suite,
+   then run the release gates and comparable desktop benchmarks. Revisit
+   sampled compression and delta thresholds only with measured results.
+
 ## 0.5 release gates
 
 0.5.0 is ready only when the delivered CLI, capability assertions, documentation
@@ -378,7 +416,6 @@ popularity as a proxy for performance:
 - [Tokio blocking-work lifecycle](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)
 - [rustix filesystem APIs](https://docs.rs/rustix/latest/rustix/fs/index.html)
 - [Postcard format and APIs](https://docs.rs/postcard/latest/postcard/)
-- [Length-delimited codec limits](https://docs.rs/tokio-util/latest/tokio_util/codec/length_delimited/struct.Builder.html)
 - [BLAKE3 incremental hashing](https://docs.rs/blake3/latest/blake3/struct.Hasher.html)
 - [zstd bounded bulk decompression](https://docs.rs/zstd/latest/zstd/bulk/struct.Decompressor.html)
 - [ignore configuration](https://docs.rs/ignore/latest/ignore/struct.WalkBuilder.html)
