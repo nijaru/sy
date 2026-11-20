@@ -385,13 +385,16 @@ tests, notes and dependencies as their replacements become usable.
    errors now distinguish additional confirmed transfers that finish during
    drain from the failure itself. `--json` and human `--perf` sample discovery
    during capture and comparison during replay; they do not guess totals.
-   Qualify live OpenSSH shutdown as well: an acknowledgement and SSH exit
-   prove different things.
+   The live OpenSSH suite passes over loopback against an isolated Linux
+   AArch64 agent. Keep that distinct from cross-host qualification and from
+   the process-pipe tests that inject peer loss and late exit failures.
 4. **Freeze and measure the supported surface.** Keep unsupported destructive
    transitions and pull options as explicit preflight refusals; do not expand
    them just to match rsync. Confirm help and README against the contract suite,
-   then run the release gates and comparable desktop benchmarks. Revisit
-   sampled compression and delta thresholds only with measured results.
+   then close the remaining release gates and run comparable desktop
+   benchmarks. The AArch64 musl artifact passed static-link inspection and an
+   unprivileged copy on Btrfs; x86-64 musl and native Linux still need runs.
+   Revisit sampled compression and delta thresholds only with measured results.
 
 ## 0.5 release gates
 
