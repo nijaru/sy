@@ -383,8 +383,10 @@ tests, notes and dependencies as their replacements become usable.
    inbound client queue slots, while competing for two server delta permits.
    These are regression cases, not a general fairness guarantee. Main-work
    errors now distinguish additional confirmed transfers that finish during
-   drain from the failure itself. Surface discovery activity before preflight
-   completes. An acknowledgement and SSH exit prove different things.
+   drain from the failure itself. `--json` and human `--perf` sample discovery
+   during capture and comparison during replay; they do not guess totals.
+   Qualify live OpenSSH shutdown as well: an acknowledgement and SSH exit
+   prove different things.
 4. **Freeze and measure the supported surface.** Keep unsupported destructive
    transitions and pull options as explicit preflight refusals; do not expand
    them just to match rsync. Confirm help and README against the contract suite,
