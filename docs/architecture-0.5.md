@@ -392,8 +392,9 @@ tests, notes and dependencies as their replacements become usable.
    transitions and pull options as explicit preflight refusals; do not expand
    them just to match rsync. Confirm help and README against the contract suite,
    then close the remaining release gates and run comparable desktop
-   benchmarks. The AArch64 musl artifact passed static-link inspection and an
-   unprivileged copy on Btrfs; x86-64 musl and native Linux still need runs.
+   benchmarks. AArch64 and x86-64 musl artifacts passed static-link inspection
+   and unprivileged Btrfs copy checks in containers (x86-64 under emulation,
+   built with Rust's bundled linker). Native Linux still needs qualification.
    Revisit sampled compression and delta thresholds only with measured results.
 
 ## 0.5 release gates
