@@ -7,7 +7,12 @@ unreleased wire protocol are not compatibility requirements.
 
 Build the file-sync equivalent of grep → ripgrep or find → fd: useful everyday
 operations, efficient algorithms, good defaults, and predictable failures.
-Rsync supplies a familiar mental model, not a specification to reproduce.
+Keep familiar rsync behavior when it fits this scope: operand layout and
+trailing slashes, explicit mirror deletion, dry-run previews, quick checks,
+and archive-style preservation. Change defaults or semantics only for a clear
+safety, performance, or usability benefit. Test those behaviors against
+current rsync, and document intentional differences. The private protocol
+and implementation do not need to match.
 
 ## Product and support boundary
 
@@ -363,12 +368,12 @@ tests, notes and dependencies as their replacements become usable.
    unrelated mount views to qualify. Preserve selected-name, nested-root and
    followed-target protection. Qualify on native Linux and exercise a container
    too, so the same regression does not go unnoticed.
-   Hardlink member publication also replays earlier members at each step. Keep
-   exact creator ownership and link accounting at each publication, with
-   bounded replay at finalization and source removal rather than after each
-   member. If any binding is uncertain, refuse inode-wide setters or source
-   removal; do not try to repair the group by retargeting another name.
-   Verify this with one large group as well as many small groups.
+   Hardlink publication checks creator custody, the exact link count, and
+   the current destination name without reopening earlier members. Keep
+   bounded replay at finalization and source removal. If any binding is
+   uncertain, refuse inode-wide setters or source removal; do not try to
+   repair the group by retargeting another name. Qualify this on both
+   platforms with one large group as well as many small groups.
 3. **Close run and transport gaps.** Test receive capacity and fairness through
    actual pipes with constrained budgets, not just isolated RPCs. Keep confirmed
    progress on failure (including completed siblings drained after the first
