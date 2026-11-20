@@ -385,17 +385,28 @@ tests, notes and dependencies as their replacements become usable.
    errors now distinguish additional confirmed transfers that finish during
    drain from the failure itself. `--json` and human `--perf` sample discovery
    during capture and comparison during replay; they do not guess totals.
-   The live OpenSSH suite passes over loopback against an isolated Linux
-   AArch64 agent. Keep that distinct from cross-host qualification and from
-   the process-pipe tests that inject peer loss and late exit failures.
+   The live OpenSSH suite passes both on Linux AArch64 loopback and from macOS
+   to native Fedora x86-64. The process-pipe tests separately cover injected
+   peer loss and late exit failures.
 4. **Freeze and measure the supported surface.** Keep unsupported destructive
    transitions and pull options as explicit preflight refusals; do not expand
    them just to match rsync. Confirm help and README against the contract suite,
    then close the remaining release gates and run comparable desktop
    benchmarks. AArch64 and x86-64 musl artifacts passed static-link inspection
    and unprivileged Btrfs copy checks in containers (x86-64 under emulation,
-   built with Rust's bundled linker). Native Linux still needs qualification.
-   Revisit sampled compression and delta thresholds only with measured results.
+   built with Rust's bundled linker). Native Fedora and macOS qualification
+   covered the all-feature suites; after a Fedora reboot the unfinished tail
+   was rerun with a reduced property-test case count. Revisit sampled
+   compression and delta thresholds only with measured results.
+
+The first desktop comparison (Btrfs, five local archive samples per case,
+verified output) found a release blocker: 1,000 × 1 KiB files took about 10.2 s
+for `sy` vs 70 ms for rsync 3.5.2 on initial copy. The unchanged pass took
+462 ms vs 49 ms. A single 102.4 MB file took 13 ms vs 78 ms on initial copy;
+that does not offset the small-tree cost. Start the next performance pass with
+repeated source catalogue and operator replay in local admission, plus the
+mount-frontier walk. A short user-space profile shows work in each, not a
+complete wall-time attribution or a reason to weaken binding checks.
 
 ## 0.5 release gates
 
