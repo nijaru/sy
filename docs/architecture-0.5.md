@@ -374,11 +374,13 @@ tests, notes and dependencies as their replacements become usable.
    uncertain, refuse inode-wide setters or source removal; do not try to
    repair the group by retargeting another name. Qualify this on both
    platforms with one large group as well as many small groups.
-3. **Close run and transport gaps.** Test receive capacity and fairness through
-   actual pipes with constrained budgets, not just isolated RPCs. Keep confirmed
-   progress on failure (including completed siblings drained after the first
-   error) and surface discovery activity before full preflight completes. Do not
-   treat an acknowledgement or SSH exit alone as proof of the other.
+3. **Close run and transport gaps.** CLI tests send parallel bulk data through
+   real agent pipes in both directions, and interrupt after a partial stage
+   write. They require OLD, SOURCE and mirror candidates to survive the failure
+   while preserving the earlier publication event. Still test receive capacity
+   and fairness under deliberately constrained budgets, and report completed
+   siblings drained after the first failure. Surface discovery activity before
+   preflight completes. An acknowledgement and SSH exit prove different things.
 4. **Freeze and measure the supported surface.** Keep unsupported destructive
    transitions and pull options as explicit preflight refusals; do not expand
    them just to match rsync. Confirm help and README against the contract suite,
