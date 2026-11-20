@@ -377,10 +377,12 @@ tests, notes and dependencies as their replacements become usable.
 3. **Close run and transport gaps.** CLI tests send parallel bulk data through
    real agent pipes in both directions, and interrupt after a partial stage
    write. They require OLD, SOURCE and mirror candidates to survive the failure
-   while preserving the earlier publication event. Still test receive capacity
-   and fairness under deliberately constrained budgets, and report completed
-   siblings drained after the first failure. Surface discovery activity before
-   preflight completes. An acknowledgement and SSH exit prove different things.
+   while preserving the earlier publication event. A one-frame client queue
+   test on real pipes exercises two active PULL streams and a hash request.
+   This is not a fairness guarantee: qualify asymmetric budgets and delta
+   signature upload, and report completed siblings drained after the first
+   failure. Surface discovery activity before preflight completes. An
+   acknowledgement and SSH exit prove different things.
 4. **Freeze and measure the supported surface.** Keep unsupported destructive
    transitions and pull options as explicit preflight refusals; do not expand
    them just to match rsync. Confirm help and README against the contract suite,
