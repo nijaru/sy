@@ -240,7 +240,7 @@ impl RootedNamespaceTransaction {
             self.private_creation,
             local_source_effects::PrivateCreationAdmission::Qualified(_)
         );
-        if !qualified {
+        if !qualified && !self.rooted.verify_destination_address {
             // Without a SOURCE scope, retained private ownership survives parent
             // relocation. The private directory's own named binding is still
             // checked before touching its contents.

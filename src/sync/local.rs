@@ -97,6 +97,27 @@ async fn run_with_authorities(
     scope: SyncScope,
 ) -> Result<SyncStats> {
     use sy::endpoint::Endpoint;
+    #[cfg(unix)]
+    let (pending, new_local_tree) = match pending {
+        Some(authority)
+            if scope == SyncScope::Tree
+                && config.backup.is_none()
+                && !config.delete.is_enabled()
+                && !config.remove_source_files
+                && !config.preserve.hardlinks
+                && config.preserve.symlink_mode != SymlinkMode::Follow =>
+        {
+            match authority
+                .qualify_new_local_tree(&source_authority)
+                .await
+                .map_err(map_io)?
+            {
+                Some(qualified) => (Some(qualified), true),
+                None => (Some(authority), false),
+            }
+        }
+        authority => (authority, false),
+    };
     let destination_endpoint = match pending {
         Some(authority) => destination_endpoint.with_destination_authority(authority),
         None => destination_endpoint,
@@ -296,21 +317,37 @@ async fn run_with_authorities(
         ))
     });
     #[cfg(unix)]
-    let source_effects =
-        sy::rooted_fs::local_source_effects::LocalSourceEffects::seal(&source_authority)
-            .await
-            .map_err(map_io)?;
+    let source_effects = if new_local_tree {
+        None
+    } else {
+        Some(
+            sy::rooted_fs::local_source_effects::LocalSourceEffects::seal(&source_authority)
+                .await
+                .map_err(map_io)?,
+        )
+    };
     #[cfg(unix)]
-    let destination_endpoint = destination_endpoint
-        .with_local_source_effects(source_effects.clone())
-        .await?;
+    let destination_endpoint = match &source_effects {
+        Some(effects) => {
+            destination_endpoint
+                .with_local_source_effects(effects.clone())
+                .await?
+        }
+        None => destination_endpoint,
+    };
 
     #[cfg(unix)]
-    let effect_destination = destination_endpoint
-        .destination_authority()
-        .await
-        .map_err(map_io)?
-        .clone();
+    let effect_destination = if source_effects.is_some() {
+        Some(
+            destination_endpoint
+                .destination_authority()
+                .await
+                .map_err(map_io)?
+                .clone(),
+        )
+    } else {
+        None
+    };
     let executor = SyncExecutor::new(
         sy::endpoint::execution::EndpointPair::Local {
             source: source_authority,
@@ -349,7 +386,7 @@ async fn run_with_authorities(
     .with_reporter(Some(reporter.clone()));
 
     #[cfg(unix)]
-    {
+    if let (Some(source_effects), Some(effect_destination)) = (source_effects, effect_destination) {
         use sy::engine::controller::SyncPlanExecutor;
         plan.validate_local_source_effects(
             &source_effects,

@@ -12,6 +12,36 @@ fn sync(source: &Path, destination: &Path, flags: &[&str]) -> Output {
         .output()
         .unwrap()
 }
+#[test]
+fn direct_tree_copy_creates_a_disjoint_destination_but_not_a_nested_one() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let source = base.join("source");
+    std::fs::create_dir_all(source.join("sub")).unwrap();
+    std::fs::write(source.join("sub/file"), b"source bytes").unwrap();
+    std::os::unix::fs::symlink("sub/file", source.join("link")).unwrap();
+
+    let nested = source.join("nested");
+    assert!(!sync(&source, &nested, &["-a"]).status.success());
+    assert!(!nested.exists());
+
+    let destination = base.join("missing/destination");
+    let output = sync(&source, &destination, &["-a"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read(destination.join("sub/file")).unwrap(),
+        b"source bytes"
+    );
+    assert_eq!(
+        std::fs::read_link(destination.join("link")).unwrap(),
+        Path::new("sub/file")
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn native_name_aliases_cannot_replace_source_or_a_followed_target() {

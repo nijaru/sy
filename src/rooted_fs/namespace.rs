@@ -547,6 +547,9 @@ impl RootedFs {
     /// Check the exact FD used by the effect against original ancestry AND
     /// its own native profile, not just a freshly reopened parent inode.
     pub(super) fn verify_namespace_directory(&self, path: &Path, held: RawFd) -> Result<()> {
+        if self.verify_destination_address {
+            self.verify_root_path_blocking()?;
+        }
         if let Some(owner) = &self.destination_namespace {
             let mut c = owner.lock().map_err(|_| invalid())?;
             if !c.healthy {

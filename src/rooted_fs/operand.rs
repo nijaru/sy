@@ -144,6 +144,50 @@ impl DestinationRoot {
         }
     }
 
+    /// Admit an absent destination tree without per-write source exclusion.
+    /// The source must have an ordinary, direct path and the destination's
+    /// existing ancestor must not be in that tree. No filesystem-wide alias
+    /// proof is implied. The held destination and create-only checks still apply.
+    #[cfg(unix)]
+    pub async fn qualify_new_local_tree(
+        &self,
+        source: &crate::endpoint::source_root::SourceRoot,
+    ) -> Result<Option<Self>> {
+        let Self::Pending(pending) = self else {
+            return Ok(None);
+        };
+        let mut pending = pending.clone();
+        let source = source.rooted();
+        tokio::task::spawn_blocking(move || {
+            use std::os::unix::fs::MetadataExt;
+
+            source.verify_root_path_blocking()?;
+            pending.ancestor.verify_root_path_blocking()?;
+            let source_path = std::fs::canonicalize(source.root_path())?;
+            // A symlink anywhere in the operator address can itself be in
+            // the destination namespace even when the referent is elsewhere.
+            if source_path != std::path::absolute(source.root_path())? {
+                return Ok(None);
+            }
+            let ancestor = std::fs::canonicalize(pending.ancestor.root_path())?;
+            let held = stat_fd(source.root_fd.as_raw_fd())?;
+            #[allow(clippy::unnecessary_cast)] // Unix dev/ino widths differ.
+            let source_id = (held.st_dev as u64, held.st_ino as u64);
+            for directory in ancestor.ancestors() {
+                let observed = std::fs::metadata(directory)?;
+                if (observed.dev(), observed.ino()) == source_id {
+                    return Ok(None);
+                }
+            }
+            source.verify_root_path_blocking()?;
+            pending.ancestor.verify_root_path_blocking()?;
+            pending.ancestor.verify_destination_address = true;
+            Ok(Some(Self::Pending(pending)))
+        })
+        .await
+        .map_err(|error| RootedFsError::Worker(error.to_string()))?
+    }
+
     pub async fn acquire(self) -> Result<RootedFs> {
         self.acquire_with_continuity(false).await
     }
@@ -509,6 +553,49 @@ mod tests {
             Err(RootedFsError::SourceOperatorUncaptured)
         ));
         assert_eq!(std::fs::read(foreign.join("file")).unwrap(), b"foreign");
+    }
+
+    #[tokio::test]
+    async fn new_local_tree_uses_direct_disjoint_source_and_keeps_destination_binding() {
+        use crate::endpoint::source_root::SourceRoot;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let source_path = base.join("source");
+        std::fs::create_dir(&source_path).unwrap();
+        let source = SourceRoot::open(source_path.clone()).await.unwrap();
+        let target = base.join("destination");
+        let boundary = destination_root_blocking(target.clone()).unwrap();
+        let nested = destination_root_blocking(source_path.join("nested")).unwrap();
+        assert!(nested
+            .qualify_new_local_tree(&source)
+            .await
+            .unwrap()
+            .is_none());
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(source_path, &alias).unwrap();
+        let alias = SourceRoot::open(alias).await.unwrap();
+        assert!(boundary
+            .qualify_new_local_tree(&alias)
+            .await
+            .unwrap()
+            .is_none());
+
+        let qualified = boundary
+            .qualify_new_local_tree(&source)
+            .await
+            .unwrap()
+            .unwrap();
+        let rooted = qualified.acquire_local().await.unwrap();
+        std::fs::rename(&target, base.join("moved")).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let leaf = RelativePath::new("file").unwrap();
+        assert!(matches!(
+            rooted.begin_staged_file_with_expectation_blocking(&leaf, ExpectedDestination::Absent),
+            Err(RootedFsError::RootChanged(_))
+        ));
+        assert_eq!(std::fs::read_dir(base.join("moved")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     }
 
     #[tokio::test]

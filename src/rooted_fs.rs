@@ -317,6 +317,8 @@ pub struct RootedFs {
     #[cfg(unix)]
     destination_namespace: Option<namespace::Shared>,
     namespace_qualification_required: bool,
+    #[cfg(unix)]
+    verify_destination_address: bool,
     // Catalogue key of this held root; acquisition retains the original index.
     #[cfg(unix)]
     namespace_prefix: PathBuf,
@@ -2830,6 +2832,7 @@ impl RootedFs {
             mutation_admission: RootedMutationAdmission::Unrestricted,
             run_admission: None,
             local_source_effects: None,
+            verify_destination_address: false,
             source_path_continuity: false,
             source_observations: Arc::new(std::sync::Mutex::new(Default::default())),
             source_activity: Arc::new(source_activity::Activity::default()),
