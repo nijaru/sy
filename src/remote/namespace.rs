@@ -106,7 +106,7 @@ pub(super) async fn reply_and_ack(
             FrameKind::NamespaceResult,
             FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
             id,
-            reply.encode(),
+            reply.encode()?,
         )?)
         .await?;
     let ack = receive(&mut inbox, FrameKind::Ack).await?;
@@ -231,6 +231,7 @@ async fn request(
     sender: &RouterSender,
     request: WireNamespaceRequest,
 ) -> Result<WireNamespaceResult> {
+    let payload = request.encode()?;
     let mut inbox = sender.open_stream()?;
     let id = inbox.stream_id();
     sender
@@ -238,7 +239,7 @@ async fn request(
             FrameKind::NamespaceRequest,
             FrameFlags::FINAL,
             id,
-            request.encode()?,
+            payload,
         )?)
         .await?;
     let frame = receive(&mut inbox, FrameKind::NamespaceResult).await?;

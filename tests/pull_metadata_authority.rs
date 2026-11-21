@@ -8,7 +8,7 @@ use sy::engine::domain::{EntryKind, RelativePath};
 use sy::rooted_fs::RootedFs;
 
 #[tokio::test]
-async fn flags_only_pull_refuses_destination_alias_of_excluded_source() {
+async fn flags_only_pull_isolates_destination_alias_of_excluded_source() {
     let fixture = tempfile::tempdir().unwrap();
     let source = fixture.path().join("source");
     let destination = fixture.path().join("destination");
@@ -60,21 +60,25 @@ async fn flags_only_pull_refuses_destination_alias_of_excluded_source() {
     .await
     .unwrap()
     .unwrap();
-    for path in [source.join("b"), destination.join("a")] {
-        let metadata = std::fs::metadata(path).unwrap();
-        assert_eq!(metadata.ino(), inode);
-        assert_eq!(metadata.st_flags(), 0);
-        assert_eq!(metadata.mode(), source_before.mode());
-        assert_eq!(metadata.mtime(), source_before.mtime());
-        assert_eq!(metadata.ctime(), source_before.ctime());
-        assert_eq!(metadata.ctime_nsec(), source_before.ctime_nsec());
-    }
+    let retained = std::fs::metadata(source.join("b")).unwrap();
+    assert_eq!(retained.ino(), inode);
+    assert_eq!(retained.st_flags(), 0);
+    assert_eq!(retained.mode(), source_before.mode());
+    assert_eq!(retained.mtime(), source_before.mtime());
+    // Only the selected DEST name retires. Its incidental OLD nlink/ctime
+    // change is not a write of SOURCE bytes or preservation metadata.
+    assert_eq!(retained.nlink(), source_before.nlink() - 1);
+    let published = std::fs::metadata(destination.join("a")).unwrap();
+    assert_ne!(published.ino(), inode);
+    assert_eq!(published.st_flags(), libc::UF_NODUMP);
+    assert_eq!(published.mode(), source_before.mode());
+    assert_eq!(published.mtime(), source_before.mtime());
+    assert_eq!(std::fs::read(destination.join("a")).unwrap(), b"same bytes");
     assert_eq!(std::fs::read(source.join("b")).unwrap(), b"same bytes");
     assert_eq!(std::fs::read_dir(destination).unwrap().count(), 1);
     assert!(
-        !output.status.success(),
-        "shared metadata must be explicitly refused"
+        output.status.success(),
+        "metadata isolation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("shared regular file"), "{stderr}");
 }

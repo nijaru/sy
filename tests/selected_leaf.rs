@@ -363,7 +363,7 @@ fn renamed_metadata_backup_and_verified_existing_source_removal() {
 
 #[cfg(unix)]
 #[test]
-fn backup_effect_aliasing_selected_source_is_refused_before_mutation() {
+fn backup_destination_cannot_overwrite_selected_source() {
     let root = tempdir().unwrap();
     let source = root.path().join("renamed.bak");
     let destination = root.path().join("renamed");
@@ -377,11 +377,38 @@ fn backup_effect_aliasing_selected_source_is_refused_before_mutation() {
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&source).unwrap(), b"source content");
     assert_eq!(std::fs::read(&destination).unwrap(), b"old destination");
-    let alias = root.path().join("alias");
-    std::fs::hard_link(&source, &alias).unwrap();
-    let output = run(&source, &alias, &["--ignore-times"]);
-    assert!(!output.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_selected_source_alias_creates_an_independent_destination() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    let destination = root.path().join("alias");
+    std::fs::write(&source, b"source content").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::hard_link(&source, &destination).unwrap();
+    let before = std::fs::metadata(&source).unwrap();
+    success(run(
+        &source,
+        &destination,
+        &["--ignore-times", "--verify=after"],
+    ));
+    let after = std::fs::metadata(&source).unwrap();
+    let published = std::fs::metadata(&destination).unwrap();
     assert_eq!(std::fs::read(&source).unwrap(), b"source content");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"source content");
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert_eq!(after.mode(), before.mode());
+    assert_eq!(
+        (after.mtime(), after.mtime_nsec()),
+        (before.mtime(), before.mtime_nsec())
+    );
+    assert_ne!(
+        (after.dev(), after.ino()),
+        (published.dev(), published.ino())
+    );
 }
 
 #[cfg(unix)]

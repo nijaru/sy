@@ -17,11 +17,10 @@ use std::time::Instant;
 use sy::engine::controller::{
     preflight_sync_scoped_with_content, preview_sync, ControllerError, SyncController, SyncSummary,
 };
+use sy::engine::executor::SyncExecutor;
 use sy::engine::reconcile::OrderedReconciler;
 use sy::engine::scan::ScanRequest;
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
-use sy::protocol::Operation;
-use sy::remote::pull::RemotePullExecutor;
 use sy::remote::router::RouterConfig;
 use sy::remote::runtime::ClientRemoteHandle;
 use sy::remote::ssh::{SshLaunchOptions, SshRemoteSession};
@@ -49,6 +48,13 @@ pub(super) async fn run(
     scan_options: ScanOptions,
     contents: bool,
 ) -> Result<SyncStats> {
+    use sy::endpoint::Endpoint;
+    let intent = session_intent(config);
+    let local = sy::endpoint::local::LocalEndpoint::new(destination_root.to_path_buf());
+    intent
+        .preservation
+        .validate(local.capabilities())
+        .map_err(map_io)?;
     let started = Instant::now();
     // OpenSSH resolves this alias with the user's own ssh_config; only an
     // explicit `user@` from the command line overrides it.
@@ -69,27 +75,26 @@ pub(super) async fn run(
     // The pull session root is the remote SOURCE root. The server refuses to
     // create a missing pull root, which is the data-safe direction: a typo'd
     // source path fails loudly instead of scanning an empty new tree.
-    let session = SshRemoteSession::connect_operand_with_options(
+    let session = SshRemoteSession::connect(
         &target,
-        Operation::Pull,
-        source_root,
-        &sy::remote::operand::RemoteOperand::Source { contents },
+        sy::remote::operand::SessionQuery::Source {
+            path: source_root,
+            contents,
+            intent,
+        },
         router_config,
         launch,
     )
     .await
     .map_err(map_io)?;
     let remote = session.remote().request_handle();
-    let sender = session.remote().sender();
+    let reporter = sync_reporter(config);
     // The display source keeps the host qualifier so output surfaces match
     // what the user typed; the scan itself goes through the session root.
     let mut display_source = std::ffi::OsString::from(format!("{host}:"));
     display_source.push(source_root);
     let display_source = std::path::PathBuf::from(display_source);
     let result = async {
-        use sy::endpoint::Endpoint;
-        let local = sy::endpoint::local::LocalEndpoint::new(destination_root.to_path_buf());
-        admit_remote_preservation(&remote, local.capabilities(), config)?;
         let shape = remote
             .binding()
             .source_shape
@@ -121,26 +126,30 @@ pub(super) async fn run(
             destination,
             scope,
             remote,
-            sender,
             config,
             scan_options,
+            reporter.clone(),
         )
         .await
     }
     .await;
-    let mut stats = match result {
-        Ok(stats) => {
+    let (mut stats, timings) = match result {
+        Ok(completed) => {
             session.finish().await.map_err(map_io)?;
-            stats
+            completed
         }
         Err(error) => {
-            if let Err(cleanup) = session.abort().await {
-                tracing::warn!(%cleanup, "failed to clean up SSH pull");
-            }
-            return Err(error);
+            return Err(match session.abort().await {
+                Ok(()) => error,
+                Err(cleanup) => SyncError::OperationAndCleanup {
+                    operation: Box::new(error),
+                    cleanup,
+                },
+            });
         }
     };
     stats.duration = started.elapsed();
+    finish_report(&reporter, &stats, timings.scan, timings.transfer);
     Ok(stats)
 }
 
@@ -149,7 +158,6 @@ pub(super) async fn execute_with_handle(
     source_root: &Path,
     destination_root: &Path,
     remote: ClientRemoteHandle,
-    sender: sy::remote::router::RouterSender,
     config: &SyncConfig,
     scan_options: ScanOptions,
 ) -> Result<SyncStats> {
@@ -164,11 +172,12 @@ pub(super) async fn execute_with_handle(
         destination,
         sy::engine::domain::SyncScope::Tree,
         remote,
-        sender,
         config,
         scan_options,
+        sync_reporter(config),
     )
     .await
+    .map(|(stats, _)| stats)
 }
 
 async fn execute_bound(
@@ -176,21 +185,18 @@ async fn execute_bound(
     destination: sy::rooted_fs::operand::BoundDestination,
     scope: sy::engine::domain::SyncScope,
     remote: ClientRemoteHandle,
-    sender: sy::remote::router::RouterSender,
     config: &SyncConfig,
     scan_options: ScanOptions,
-) -> Result<SyncStats> {
+    reporter: std::sync::Arc<sy::sync::output::SyncReporter>,
+) -> Result<(SyncStats, sy::sync::output::SyncTimings)> {
     use sy::endpoint::Endpoint;
     let destination_root = destination.root.path().to_path_buf();
     let local = sy::endpoint::local::LocalEndpoint::new(destination_root.clone());
-    admit_remote_preservation(&remote, local.capabilities(), config)?;
+    session_intent(config)
+        .preservation
+        .validate(local.capabilities())
+        .map_err(map_io)?;
     let destination_root = destination_root.as_path();
-    let reporter = std::sync::Arc::new(sy::sync::output::SyncReporter::new(
-        config.itemize_changes,
-        config.json,
-        config.quiet,
-        config.perf,
-    ));
     let scan_started = Instant::now();
     let max_in_flight = NonZeroUsize::new(config.max_concurrent).ok_or_else(|| {
         SyncError::Config("parallel transfer count must be greater than zero".to_string())
@@ -222,17 +228,28 @@ async fn execute_bound(
     } else {
         None
     };
-    let mut executor = RemotePullExecutor::new(
-        destination_root.to_path_buf(),
-        remote.clone(),
-        sender,
+    let mut executor = SyncExecutor::new(
+        sy::endpoint::execution::EndpointPair::Pull {
+            source: remote.clone(),
+            destination: (destination).into(),
+        },
         scheduler,
     )
-    .with_destination_binding(destination)
-    .with_backup_enabled(config.backup.is_some())
-    .with_backup(pull_backup_dir(config, destination_root))
-    .with_backup_suffix(config.suffix.clone())
-    .with_backup_root(backup_namespace.as_ref().and_then(|(_, root)| root.clone()))
+    .with_backup(
+        config
+            .backup
+            .is_some()
+            .then(|| {
+                sy::engine::backup::FileBackup::local(
+                    destination_root,
+                    backup_directory.as_deref(),
+                    config.suffix.clone(),
+                    backup_namespace.as_ref().and_then(|(_, root)| root.clone()),
+                )
+            })
+            .transpose()
+            .map_err(map_io)?,
+    )
     .with_reporter(Some(reporter.clone()))
     .with_compression(compression_policy(config))
     .with_hardlinks(config.preserve.hardlinks)
@@ -256,16 +273,23 @@ async fn execute_bound(
             potential_hardlinks: config.preserve.hardlinks,
         });
     }
-    let source_scan = match &scope {
-        sy::engine::domain::SyncScope::Tree => {
-            remote.scan(source_scan_request(config, scan_options)).await
-        }
-        sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => {
-            remote
-                .scan_entry(source_scan_request(config, scan_options), source.clone())
-                .await
-        }
+    let selected = match &scope {
+        sy::engine::domain::SyncScope::Tree => None,
+        sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => Some(source.clone()),
     };
+    let mut progress = reporter.planning_observer();
+    let source_scan = remote
+        .scan_observed(
+            source_scan_request(config, scan_options),
+            selected,
+            |entry| {
+                progress(
+                    sy::engine::reconcile::PlanningPhase::SourceDiscovery,
+                    entry.path.as_path(),
+                );
+            },
+        )
+        .await;
     let source = match source_scan {
         Ok(source) => source,
         Err(error) => {
@@ -297,7 +321,8 @@ async fn execute_bound(
     // scan, not by the local filesystem at a similarly spelled pathname.
     // Every reply belongs to no-mutation preflight; errors prevent all effects.
     let mut plan = preflight_sync_scoped_with_content(
-        OrderedReconciler::with_scope(source, destination, scope),
+        OrderedReconciler::with_scope(source, destination, scope)
+            .with_progress(reporter.planning_observer()),
         comparison_policy(config),
         delete_policy(&config.delete),
         preflight,
@@ -363,8 +388,11 @@ async fn execute_bound(
         .map_err(map_controller_error)?;
         let mut stats = preview_stats(preview)?;
         stats.duration = scan_started.elapsed();
-        finish_report(&reporter, &stats, stats.duration, std::time::Duration::ZERO);
-        return Ok(stats);
+        let timings = sy::sync::output::SyncTimings {
+            scan: stats.duration,
+            transfer: std::time::Duration::ZERO,
+        };
+        return Ok((stats, timings));
     }
 
     let scan_elapsed = scan_started.elapsed();
@@ -375,9 +403,12 @@ async fn execute_bound(
         .await
         .map_err(map_controller_error)?;
     let mut stats = summary_stats(summary)?;
-    stats.duration = scan_elapsed + transfer_started.elapsed();
-    finish_report(&reporter, &stats, scan_elapsed, transfer_started.elapsed());
-    Ok(stats)
+    let timings = sy::sync::output::SyncTimings {
+        scan: scan_elapsed,
+        transfer: transfer_started.elapsed(),
+    };
+    stats.duration = timings.scan + timings.transfer;
+    Ok((stats, timings))
 }
 
 /// --backup on v3 pull: the destination is local, so backups follow the
@@ -418,6 +449,38 @@ mod delete_tests;
 mod tests {
     use super::*;
 
+    #[cfg(all(unix, any(not(feature = "acl"), not(target_os = "macos"))))]
+    #[tokio::test]
+    async fn local_required_preservation_is_checked_before_ssh_launch() {
+        let fixture = tempfile::tempdir().unwrap();
+        let destination = fixture.path().join("missing-destination");
+        let mut config = SyncConfig::test_default();
+        let expected = if cfg!(feature = "acl") {
+            config.preserve.flags = true;
+            "BSD flags"
+        } else {
+            config.preserve.acls = true;
+            "ACLs"
+        };
+        for preview in [false, true] {
+            config.dry_run = preview;
+            let error = run(
+                Path::new("/not-accessed"),
+                &destination,
+                "invalid\0host",
+                &None,
+                &config,
+                ScanOptions::default(),
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(!error.to_string().contains("spawn"), "{error}");
+            assert!(!destination.exists());
+        }
+    }
+
     #[tokio::test]
     async fn hardlink_pull_repairs_quick_equal_topology() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -429,7 +492,8 @@ mod tests {
             std::fs::write(destination.path().join(name), b"target").unwrap();
             for root in [source.path(), destination.path()] {
                 let path = root.join(name);
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+                let mode = if root == source.path() { 0o640 } else { 0o600 };
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
                 filetime::set_file_mtime(
                     &path,
                     filetime::FileTime::from_unix_time(1_600_000_000, 123),
@@ -445,7 +509,6 @@ mod tests {
             source.path(),
             destination.path(),
             client.request_handle(),
-            client.sender(),
             &config,
             ScanOptions::default(),
         )
@@ -458,6 +521,13 @@ mod tests {
             assert_eq!(
                 std::fs::read(destination.path().join(name)).unwrap(),
                 b"source"
+            );
+            assert_eq!(
+                std::fs::metadata(destination.path().join(name))
+                    .unwrap()
+                    .mode()
+                    & 0o7777,
+                0o640
             );
         }
         assert_eq!(
@@ -538,8 +608,11 @@ mod tests {
         let session = sy::remote::runtime::ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Pull,
-            source_root.path(),
+            sy::remote::operand::SessionQuery::Source {
+                path: source_root.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             Default::default(),
         )
         .await
@@ -549,7 +622,6 @@ mod tests {
             source_root.path(),
             destination_root.path(),
             session.request_handle(),
-            session.sender(),
             &config,
             ScanOptions::default(),
         )
@@ -617,8 +689,11 @@ mod tests {
         let session = sy::remote::runtime::ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Pull,
-            source_root.path(),
+            sy::remote::operand::SessionQuery::Source {
+                path: source_root.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             Default::default(),
         )
         .await
@@ -627,7 +702,6 @@ mod tests {
             source_root.path(),
             destination_root.path(),
             session.request_handle(),
-            session.sender(),
             &supported_config(),
             ScanOptions::default(),
         )
@@ -695,8 +769,11 @@ mod tests {
         let session = sy::remote::runtime::ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Pull,
-            source_root.path(),
+            sy::remote::operand::SessionQuery::Source {
+                path: source_root.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             Default::default(),
         )
         .await
@@ -707,7 +784,6 @@ mod tests {
             source_root.path(),
             destination_root.path(),
             session.request_handle(),
-            session.sender(),
             &config,
             ScanOptions::default(),
         )
@@ -732,85 +808,42 @@ mod tests {
         xattr::set(source_root.path().join("file"), name, b"source-file").unwrap();
         xattr::set(source_root.path().join("dir"), name, b"source-dir").unwrap();
 
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (client_reader, client_writer) = tokio::io::split(client_io);
-        let (server_reader, server_writer) = tokio::io::split(server_io);
-        let server = tokio::spawn(async move {
-            let mut session =
-                ServerRemoteSession::accept(server_reader, server_writer, Default::default())
-                    .await
-                    .unwrap();
-            let scan = session.scan_handler();
-            let rooted = session.scan_handler_rooted().unwrap();
-            let sender = session.sender();
-            let peer = session.client().platform.os;
-            for _ in 0..7 {
-                match session.next_request().await.unwrap().unwrap() {
-                    IncomingRequest::Scan(incoming) => scan.serve(incoming).await.unwrap(),
-                    IncomingRequest::FileFetch(incoming) => {
-                        sy::remote::fetch::serve_incoming_file_fetch(
-                            rooted.clone(),
-                            incoming,
-                            &sender,
-                            peer,
-                        )
-                        .await
-                        .unwrap();
-                    }
-                    IncomingRequest::Metadata(incoming) => {
-                        session
-                            .metadata_handler()
-                            .unwrap()
-                            .serve(incoming)
-                            .await
-                            .unwrap();
-                    }
-                    _other => panic!("unexpected unchanged xattr pull request variant"),
-                }
-            }
-            session // Retain transport until local directory finalization.
-        });
-
-        let session = sy::remote::runtime::ClientRemoteSession::connect(
-            client_reader,
-            client_writer,
-            Operation::Pull,
-            source_root.path(),
-            Default::default(),
-        )
-        .await
-        .unwrap();
+        // Each production PULL run opens a new SOURCE session. Reusing one
+        // captured SOURCE owner would correctly reject the later xattr edit.
+        let (session, server) =
+            super::super::hardlink_tests::remote_session(Operation::Pull, source_root.path()).await;
         let mut config = supported_config();
         config.preserve.xattrs = true;
         execute_with_handle(
             source_root.path(),
             destination_root.path(),
             session.request_handle(),
-            session.sender(),
             &config,
             ScanOptions::default(),
         )
         .await
         .unwrap();
 
+        super::super::hardlink_tests::finish_session(session, server).await;
         let destination_file = destination_root.path().join("file");
         let destination_dir = destination_root.path().join("dir");
         xattr::set(&destination_file, name, b"wrong").unwrap();
         xattr::set(&destination_file, stale, b"remove").unwrap();
         xattr::remove(source_root.path().join("dir"), name).unwrap();
         xattr::set(&destination_dir, name, b"remove-dir").unwrap();
+        let (session, server) =
+            super::super::hardlink_tests::remote_session(Operation::Pull, source_root.path()).await;
         execute_with_handle(
             source_root.path(),
             destination_root.path(),
             session.request_handle(),
-            session.sender(),
             &config,
             ScanOptions::default(),
         )
         .await
         .unwrap();
 
-        server.await.unwrap();
+        super::super::hardlink_tests::finish_session(session, server).await;
         assert_eq!(
             xattr::get(&destination_file, name).unwrap(),
             Some(b"source-file".to_vec())
@@ -875,8 +908,11 @@ mod tests {
         let session = sy::remote::runtime::ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Pull,
-            source_root.path(),
+            sy::remote::operand::SessionQuery::Source {
+                path: source_root.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             Default::default(),
         )
         .await
@@ -887,7 +923,6 @@ mod tests {
             source_root.path(),
             destination_root.path(),
             session.request_handle(),
-            session.sender(),
             &config,
             ScanOptions::default(),
         )
@@ -901,9 +936,8 @@ mod tests {
         assert_eq!(mirrored, source_text);
     }
 
-    /// -F/--preserve-flags over v3 pull: the remote source's flag word is
-    /// read through the pinned root and mirrored onto the local destination
-    /// after the staged commit (macOS only).
+    /// Flags come from the byte-producing capture, without an independent
+    /// metadata request, and are applied after publication (macOS only).
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn bsd_flags_are_read_from_remote_source_and_mirrored_over_pull() {
@@ -932,16 +966,10 @@ mod tests {
             let rooted = session.scan_handler_rooted().unwrap();
             let sender = session.sender();
             let peer = session.client().platform.os;
-            let flags_handler = session.bsd_flags_handler().unwrap();
-            // Remote scan, then the flags read and the whole-file fetch:
-            // exactly three requests, so an extra round-trip regression
-            // cannot hide.
-            for _ in 0..3 {
+            // One scan and one capture; a separate flags request must fail.
+            for _ in 0..2 {
                 match session.next_request().await.unwrap().unwrap() {
                     IncomingRequest::Scan(incoming) => scan.serve(incoming).await.unwrap(),
-                    IncomingRequest::BsdFlags(incoming) => {
-                        flags_handler.serve(incoming).await.unwrap();
-                    }
                     IncomingRequest::FileFetch(incoming) => {
                         sy::remote::fetch::serve_incoming_file_fetch(
                             rooted.clone(),
@@ -960,8 +988,11 @@ mod tests {
         let session = sy::remote::runtime::ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Pull,
-            source_root.path(),
+            sy::remote::operand::SessionQuery::Source {
+                path: source_root.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             Default::default(),
         )
         .await
@@ -972,7 +1003,6 @@ mod tests {
             source_root.path(),
             destination_root.path(),
             session.request_handle(),
-            session.sender(),
             &config,
             ScanOptions::default(),
         )
@@ -1033,8 +1063,11 @@ mod tests {
         let session = sy::remote::runtime::ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Pull,
-            source_root.path(),
+            sy::remote::operand::SessionQuery::Source {
+                path: source_root.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             Default::default(),
         )
         .await
@@ -1045,7 +1078,6 @@ mod tests {
             source_root.path(),
             destination_root.path(),
             session.request_handle(),
-            session.sender(),
             &config,
             ScanOptions::default(),
         )
@@ -1081,7 +1113,6 @@ mod tests {
             source_root.path(),
             destination_root.path(),
             session.request_handle(),
-            session.sender(),
             &config,
             ScanOptions::default(),
         )
@@ -1195,8 +1226,11 @@ mod tests {
         let session = sy::remote::runtime::ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Pull,
-            source_root.path(),
+            sy::remote::operand::SessionQuery::Source {
+                path: source_root.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             Default::default(),
         )
         .await
@@ -1206,7 +1240,6 @@ mod tests {
             source_root.path(),
             destination_root.path(),
             session.request_handle(),
-            session.sender(),
             &config,
             ScanOptions::default(),
         )

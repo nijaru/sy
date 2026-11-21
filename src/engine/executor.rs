@@ -1,0 +1,660 @@
+//! One execution policy for native and connected endpoint placement.
+use crate::endpoint::execution::EndpointPair;
+use crate::endpoint::existing::{self, ExistingDestinationError, FingerprintOptions};
+use crate::endpoint::receipt::PublishedDestinationReceipt;
+use crate::engine::action::{Action, ActionError, WorkLocation, FILE_WORKING_SET};
+use crate::engine::backup::FileBackup;
+use crate::engine::domain::{Entry, RelativePath};
+use crate::engine::file::{FileOptions, FilePlan};
+use crate::engine::planner::ExecutionPolicy;
+use crate::engine::scheduler::{ResourceRequest, Scheduler};
+use crate::engine::work::{WorkItem, WorkResult};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[cfg(test)]
+mod delta_policy_tests;
+mod group;
+#[cfg(test)]
+mod native_tests;
+#[cfg(all(test, unix))]
+mod publication_tests;
+#[cfg(all(test, unix))]
+mod pull_group_tests;
+#[cfg(test)]
+mod pull_link_tests;
+#[cfg(all(test, unix))]
+mod pull_mutation_tests;
+#[cfg(all(test, unix))]
+mod pull_root_tests;
+#[cfg(all(test, unix))]
+mod push_group_tests;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExecutionError {
+    #[error(transparent)]
+    Delete(#[from] crate::engine::delete::DeleteError),
+    #[error(transparent)]
+    File(#[from] crate::engine::file::FileError),
+    #[error(transparent)]
+    GroupOperation(#[from] crate::engine::group::GroupOperationError),
+    #[error("group completed, but SOURCE retirement verification failed: {0}")]
+    GroupRetirement(#[source] Box<ExecutionError>),
+    #[error("destination work completed, but SOURCE retirement failed: {source}")]
+    RetirementAfterCompletion {
+        confirmed: WorkResult,
+        #[source]
+        source: Box<ExecutionError>,
+    },
+    #[error(transparent)]
+    Metadata(#[from] crate::engine::metadata::MetadataError),
+    #[error(transparent)]
+    Link(#[from] crate::engine::link::LinkError),
+    #[error(transparent)]
+    Directory(#[from] crate::engine::directory::DirectoryError),
+    #[error(transparent)]
+    Action(#[from] ActionError),
+    #[error(transparent)]
+    Group(#[from] crate::engine::hardlink_runtime::GroupError),
+    #[error(transparent)]
+    Existing(#[from] ExistingDestinationError),
+    #[error(transparent)]
+    Destination(#[from] crate::endpoint::destination::DestinationError),
+    #[error(transparent)]
+    Scheduler(#[from] crate::engine::scheduler::SchedulerError),
+    #[error(transparent)]
+    Rooted(#[from] crate::rooted_fs::RootedFsError),
+    #[error(transparent)]
+    Endpoint(#[from] crate::error::SyncError),
+    #[error(transparent)]
+    Remote(#[from] crate::remote::runtime::RemoteSessionError),
+    #[error("SOURCE retirement failed for {0}: {1}")]
+    SourceRemoval(PathBuf, #[source] std::io::Error),
+    #[error("SOURCE removal journal failed: {0}")]
+    RemovalJournal(#[source] std::io::Error),
+    #[error("--backup location for {0} is not representable")]
+    InvalidBackupPath(PathBuf),
+    #[error("selected hardlinks require sealed whole-group execution")]
+    UnsealedHardlinks,
+    #[error("{0} requires a native SOURCE")]
+    NativeSourceRequired(&'static str),
+    #[error("operation requires a native destination")]
+    NativeDestinationRequired,
+    #[error("Create address differs from the selected destination: {0}")]
+    DestinationAddressMismatch(RelativePath),
+}
+
+pub type Result<T> = std::result::Result<T, ExecutionError>;
+
+pub struct SyncExecutor {
+    endpoints: EndpointPair,
+    run_admission: Arc<crate::endpoint::publication::PublicationAdmission>,
+    scheduler: Scheduler,
+    backup: Option<FileBackup>,
+    follow_symlinks: bool,
+    rate_limiter: Option<Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+    remove_source_files: bool,
+    hardlinks: bool,
+    source_removals: crate::engine::source_removals::SourceRemovalJournal,
+    xattrs: bool,
+    acls: bool,
+    bsd_flags: bool,
+    verify_on_write: bool,
+    delta_min_size: u64,
+    delta_limits: crate::transfer::delta::BasisIndexLimits,
+    compression: Option<crate::engine::compression::CompressionPolicy>,
+    reporter: Option<Arc<crate::sync::output::SyncReporter>>,
+}
+
+impl SyncExecutor {
+    pub fn new(endpoints: EndpointPair, scheduler: Scheduler) -> Self {
+        let run_admission = Arc::new(crate::endpoint::publication::PublicationAdmission::default());
+        Self {
+            endpoints: endpoints.bind_run(&run_admission),
+            run_admission,
+            scheduler,
+            backup: None,
+            follow_symlinks: false,
+            rate_limiter: None,
+            remove_source_files: false,
+            hardlinks: false,
+            source_removals: Default::default(),
+            xattrs: false,
+            acls: false,
+            bsd_flags: false,
+            verify_on_write: false,
+            delta_min_size: crate::engine::file::DEFAULT_DELTA_MIN_SIZE,
+            delta_limits: Default::default(),
+            compression: None,
+            reporter: None,
+        }
+    }
+
+    pub fn with_backup(mut self, backup: Option<FileBackup>) -> Self {
+        self.backup = backup;
+        self
+    }
+    pub fn with_follow_symlinks(mut self, enabled: bool) -> Result<Self> {
+        if enabled {
+            self.native_source("following SOURCE links")?;
+        }
+        self.follow_symlinks = enabled;
+        Ok(self)
+    }
+    pub fn with_remove_source_files(mut self, enabled: bool) -> Result<Self> {
+        if enabled {
+            self.native_source("SOURCE removal")?;
+        }
+        self.remove_source_files = enabled;
+        Ok(self)
+    }
+    pub fn with_rate_limiter(
+        mut self,
+        limiter: Option<Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+    ) -> Self {
+        self.rate_limiter = limiter;
+        self
+    }
+    pub fn with_reporter(
+        mut self,
+        reporter: Option<Arc<crate::sync::output::SyncReporter>>,
+    ) -> Self {
+        self.reporter = reporter;
+        self
+    }
+    pub const fn with_verify_on_write(mut self, enabled: bool) -> Self {
+        self.verify_on_write = enabled;
+        self
+    }
+    pub const fn with_hardlinks(mut self, enabled: bool) -> Self {
+        self.hardlinks = enabled;
+        self
+    }
+    pub const fn with_xattrs(mut self, enabled: bool) -> Self {
+        self.xattrs = enabled;
+        self
+    }
+    pub const fn with_acls(mut self, enabled: bool) -> Self {
+        self.acls = enabled;
+        self
+    }
+    pub const fn with_bsd_flags(mut self, enabled: bool) -> Self {
+        self.bsd_flags = enabled;
+        self
+    }
+    pub const fn with_delta_min_size(mut self, bytes: u64) -> Self {
+        self.delta_min_size = bytes;
+        self
+    }
+    pub const fn with_delta_limits(
+        mut self,
+        limits: crate::transfer::delta::BasisIndexLimits,
+    ) -> Self {
+        self.delta_limits = limits;
+        self
+    }
+    pub const fn with_compression(
+        mut self,
+        policy: Option<crate::engine::compression::CompressionPolicy>,
+    ) -> Self {
+        self.compression = policy;
+        self
+    }
+
+    fn native_source(
+        &self,
+        operation: &'static str,
+    ) -> Result<&crate::endpoint::source_root::SourceRoot> {
+        self.endpoints
+            .native_source()
+            .ok_or(ExecutionError::NativeSourceRequired(operation))
+    }
+    fn capture(&self) -> crate::endpoint::source_capture::CaptureRequest {
+        crate::endpoint::source_capture::CaptureRequest {
+            preservation: crate::endpoint::io::PreservationRequest {
+                xattrs: self.xattrs,
+                acl: self.acls,
+            },
+            flags: self.bsd_flags,
+        }
+    }
+    fn file_options(&self) -> FileOptions {
+        FileOptions {
+            run_admission: Arc::clone(&self.run_admission),
+            capture: self.capture(),
+            verify: self.verify_on_write || self.endpoints.remote().is_some(),
+            remove_source_files: self.remove_source_files,
+            follow_symlinks: self.follow_symlinks,
+            hardlinks: self.hardlinks,
+            delta_min_size: self.delta_min_size,
+            delta_limits: self.delta_limits,
+            compression: self.compression,
+            rate_limiter: self.rate_limiter.clone(),
+        }
+    }
+    pub async fn acquire_destination_for_create(&self, create: &RelativePath) -> Result<()> {
+        if let Some(native) = self.endpoints.native_destination() {
+            if !native.accepts_create(create) {
+                return Err(ExecutionError::DestinationAddressMismatch(create.clone()));
+            }
+            native.acquire().await?;
+        } else if let EndpointPair::Push { destination, .. } = &self.endpoints {
+            destination.acquire_root_for_create(create).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn destination_entries(
+        &mut self,
+        request: crate::engine::scan::ScanRequest,
+    ) -> Result<(
+        Arc<dyn crate::engine::namespace::NamespaceQualification>,
+        crate::engine::reconcile::EntryStream,
+    )> {
+        let native = self
+            .endpoints
+            .native_destination_mut()
+            .ok_or(ExecutionError::NativeDestinationRequired)?;
+        Ok(native.entries(request).await?)
+    }
+    pub async fn destination_content_hash(&self, entry: Entry) -> Result<[u8; 32]> {
+        let native = self
+            .endpoints
+            .native_destination()
+            .ok_or(ExecutionError::NativeDestinationRequired)?;
+        Ok(native.content_hash(entry).await?)
+    }
+
+    pub async fn execute(&self, item: WorkItem<Action>) -> Result<WorkResult> {
+        let (action, resources) = item.into_parts();
+        action.validate()?;
+        if self.hardlinks
+            && matches!(&action, Action::TransferFile { source, .. } | Action::ApplyMetadata { source, .. }
+            if source.is_file() && source.hardlink_group.is_some())
+        {
+            return Err(ExecutionError::UnsealedHardlinks);
+        }
+        let permit = self.scheduler.acquire(resources).await?;
+        self.endpoints.validate_destination().await?;
+        match action {
+            Action::CreateDirectory {
+                source,
+                destination_path,
+            } => {
+                let identity = crate::engine::directory::prepare_create(
+                    self.endpoints.source(),
+                    self.endpoints.destination(),
+                    &source,
+                    &destination_path,
+                    crate::engine::directory::DirectoryOptions {
+                        admission: Arc::clone(&self.run_admission),
+                        capture: self.capture(),
+                    },
+                )
+                .await?
+                .publish()
+                .await?;
+                if let Some(reporter) = &self.reporter {
+                    reporter.created(
+                        crate::sync::output::ItemizeKind::Directory,
+                        destination_path.as_path(),
+                        0,
+                        0,
+                    );
+                }
+                Ok(WorkResult::DirectoryPrepared(identity))
+            }
+            Action::TransferFile {
+                source,
+                destination_path,
+                destination,
+                metadata,
+            } => {
+                let completed = crate::engine::file::prepare_file(
+                    self.endpoints.source(),
+                    self.endpoints.destination(),
+                    FilePlan {
+                        source: &source,
+                        destination_path: &destination_path,
+                        old: destination.as_ref(),
+                        metadata,
+                    },
+                    self.file_options(),
+                    self.backup.clone(),
+                )
+                .await?
+                .publish()
+                .await?;
+                self.finish_file(completed, &source).await
+            }
+            Action::ReplaceSymlink {
+                source,
+                destination_path,
+                destination,
+                modified,
+            } => {
+                let receipt = crate::engine::link::prepare(
+                    self.endpoints.source(),
+                    self.endpoints.destination(),
+                    crate::engine::link::LinkPlan {
+                        source: &source,
+                        destination_path: &destination_path,
+                        old: destination.as_ref(),
+                        preserve_times: modified.is_some(),
+                    },
+                    Arc::clone(&self.run_admission),
+                    self.backup.clone(),
+                )
+                .await?
+                .publish()
+                .await?;
+                if let Some(reporter) = &self.reporter {
+                    if destination.is_some() {
+                        reporter.updated(
+                            crate::sync::output::ItemizeKind::Symlink,
+                            destination_path.as_path(),
+                            0,
+                            0,
+                            false,
+                        );
+                    } else {
+                        reporter.created(
+                            crate::sync::output::ItemizeKind::Symlink,
+                            destination_path.as_path(),
+                            0,
+                            0,
+                        );
+                    }
+                }
+                self.remove_committed_source(&receipt, &source)
+                    .await
+                    .map_err(|source| ExecutionError::RetirementAfterCompletion {
+                        confirmed: WorkResult::Metadata,
+                        source: Box::new(source),
+                    })?;
+                Ok(WorkResult::Metadata)
+            }
+            Action::ApplyMetadata {
+                source,
+                mut destination,
+                policy,
+            } => {
+                let completed = crate::engine::metadata::prepare(
+                    self.endpoints.source(),
+                    self.endpoints.destination(),
+                    &source,
+                    &destination,
+                    crate::engine::metadata::MetadataOptions {
+                        admission: Arc::clone(&self.run_admission),
+                        capture: self.capture(),
+                        policy,
+                    },
+                )
+                .await?
+                .publish()
+                .await?;
+                destination.identity = Some(completed.identity);
+                if let Some(mode) = completed.unix_mode {
+                    destination.unix_mode = Some(mode);
+                }
+                if let Some(time) = completed.modified {
+                    destination.modified = time;
+                }
+                // Independent parity verification owns a separate file/hash budget.
+                drop(permit);
+                if source.is_file() {
+                    self.remove_unchanged_source(&source, &destination, policy)
+                        .await
+                        .map_err(|source| ExecutionError::RetirementAfterCompletion {
+                            confirmed: WorkResult::Metadata,
+                            source: Box::new(source),
+                        })?;
+                }
+                Ok(WorkResult::Metadata)
+            }
+        }
+    }
+
+    async fn finish_file(
+        &self,
+        completed: crate::engine::file::CompletedFile,
+        source: &Entry,
+    ) -> Result<WorkResult> {
+        // Publication is a fact even if later eligibility bookkeeping fails.
+        completed.report(self.reporter.as_deref());
+        self.remove_committed_source(&completed.receipt, source)
+            .await
+            .map_err(|source| ExecutionError::RetirementAfterCompletion {
+                confirmed: WorkResult::Transfer(completed.summary),
+                source: Box::new(source),
+            })?;
+        Ok(WorkResult::Transfer(completed.summary))
+    }
+
+    async fn remove_committed_source(
+        &self,
+        receipt: &PublishedDestinationReceipt,
+        source: &Entry,
+    ) -> Result<()> {
+        if !self.remove_source_files {
+            return Ok(());
+        }
+        let native = self.native_source("SOURCE removal")?;
+        let path = native.path().join(source.path.as_path());
+        receipt.validate_source_removal(source).map_err(|error| {
+            ExecutionError::SourceRemoval(path.clone(), std::io::Error::other(error))
+        })?;
+        self.endpoints.revalidate_publication(receipt).await?;
+        native.validate().await?;
+        self.source_removals
+            .append_published(source, receipt)
+            .await
+            .map_err(|error| ExecutionError::SourceRemoval(path, std::io::Error::other(error)))
+    }
+
+    pub async fn remove_unchanged_source(
+        &self,
+        source: &Entry,
+        destination: &Entry,
+        policy: ExecutionPolicy,
+    ) -> Result<()> {
+        if !self.remove_source_files {
+            return Ok(());
+        }
+        let native = self.native_source("SOURCE removal")?;
+        let options = self.fingerprint_options(policy);
+        let _permit = self
+            .scheduler
+            .acquire(ResourceRequest {
+                active_files: 1,
+                buffered_bytes: options.buffered_bytes(),
+                metadata_ops: 1,
+                cpu_tasks: 1,
+                network_writes: self.endpoints.network_writes(),
+            })
+            .await?;
+        let source_fingerprint =
+            existing::fingerprint(native.rooted(), source.clone(), options).await?;
+        let destination_fingerprint = self
+            .endpoints
+            .fingerprint_destination(destination, options)
+            .await?;
+        let receipt = existing::receipt(
+            source,
+            destination,
+            source_fingerprint,
+            destination_fingerprint,
+        )?;
+        self.endpoints
+            .revalidate_existing(destination, receipt.destination_identity())
+            .await?;
+        self.source_removals
+            .append_existing(source, &receipt)
+            .await
+            .map_err(|error| {
+                ExecutionError::SourceRemoval(
+                    native.path().join(source.path.as_path()),
+                    std::io::Error::other(error),
+                )
+            })
+    }
+
+    fn fingerprint_options(&self, policy: ExecutionPolicy) -> FingerprintOptions {
+        FingerprintOptions {
+            permissions: policy.preserve_permissions,
+            times: policy.preserve_times,
+            xattrs: self.xattrs,
+            acls: self.acls,
+            bsd_flags: self.bsd_flags,
+        }
+    }
+
+    async fn finish_deferred_source_removals(&self) -> Result<()> {
+        self.endpoints.validate_completion().await?;
+        if !self.remove_source_files {
+            return Ok(());
+        }
+        let source = self.native_source("SOURCE removal")?;
+        let removal = source
+            .for_removal(self.endpoints.destination_admission())
+            .with_run_admission(Arc::clone(&self.run_admission));
+        self.source_removals
+            .replay(removal, |proof| {
+                self.endpoints.revalidate_removal(source, proof)
+            })
+            .await
+            .map_err(|error| {
+                ExecutionError::SourceRemoval(
+                    source.path().to_path_buf(),
+                    std::io::Error::other(error),
+                )
+            })?;
+        Ok(())
+    }
+
+    pub async fn execute_delete(
+        &self,
+        action: crate::engine::delete_plan::DeleteAction,
+    ) -> Result<crate::engine::domain::RemovalOutcome> {
+        self.endpoints.validate_destination().await?;
+        Ok(crate::engine::delete::execute_delete(
+            self.endpoints.destination(),
+            &action,
+            self.backup.as_ref(),
+            &self.run_admission,
+            &self.scheduler,
+            self.reporter.as_deref(),
+        )
+        .await?)
+    }
+    pub async fn execute_finalize(
+        &self,
+        metadata: crate::engine::finalize_journal::FinalizeMetadata,
+    ) -> Result<()> {
+        let _permit = self
+            .scheduler
+            .acquire(ResourceRequest {
+                metadata_ops: 1,
+                network_writes: self.endpoints.network_writes(),
+                buffered_bytes: if metadata.preserve_source && (self.xattrs || self.acls) {
+                    4 * crate::protocol::MAX_FRAME_PAYLOAD as u64
+                } else {
+                    0
+                },
+                ..Default::default()
+            })
+            .await?;
+        self.endpoints.validate_destination().await?;
+        crate::engine::directory::prepare_finalize(
+            self.endpoints.source(),
+            self.endpoints.destination(),
+            metadata,
+            crate::engine::directory::DirectoryOptions {
+                admission: Arc::clone(&self.run_admission),
+                capture: self.capture(),
+            },
+        )
+        .await?
+        .publish()
+        .await?;
+        Ok(())
+    }
+}
+
+impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
+    type Action = Action;
+    type Error = ExecutionError;
+    fn lower(
+        &self,
+        op: crate::engine::domain::SyncOp,
+        policy: ExecutionPolicy,
+    ) -> Result<Option<WorkItem<Action>>> {
+        let location = if self.endpoints.remote().is_some() {
+            WorkLocation::Connected
+        } else {
+            WorkLocation::Native
+        };
+        Ok(location.lower(op, policy, self.xattrs || self.acls || self.bsd_flags)?)
+    }
+    fn supports_whole_hardlink_groups(&self) -> bool {
+        self.hardlinks
+    }
+    fn is_directory_action(&self, action: &Action) -> bool {
+        matches!(action, Action::CreateDirectory { .. })
+    }
+    async fn prepare_destination_for_create(&self, create: &RelativePath) -> Result<()> {
+        self.acquire_destination_for_create(create).await
+    }
+    async fn execute(&self, item: WorkItem<Action>) -> Result<WorkResult> {
+        Self::execute(self, item).await
+    }
+    async fn execute_delete(
+        &self,
+        action: crate::engine::delete_plan::DeleteAction,
+    ) -> Result<crate::engine::domain::RemovalOutcome> {
+        Self::execute_delete(self, action).await
+    }
+    async fn execute_finalize(
+        &self,
+        metadata: crate::engine::finalize_journal::FinalizeMetadata,
+    ) -> Result<()> {
+        Self::execute_finalize(self, metadata).await
+    }
+    async fn execute_hardlink_group(
+        &self,
+        group: &mut crate::engine::hardlink_runtime::HardlinkGroupPlan<'_>,
+        policy: ExecutionPolicy,
+    ) -> Result<Option<()>> {
+        self.execute_whole_group(group, policy).await?;
+        Ok(Some(()))
+    }
+    async fn finish_deferred_source_removals(&self) -> Result<()> {
+        Self::finish_deferred_source_removals(self).await
+    }
+    async fn close_source_removals(&self) -> Result<u64> {
+        self.source_removals
+            .close()
+            .await
+            .map_err(|error| ExecutionError::RemovalJournal(std::io::Error::other(error)))
+    }
+    async fn remove_unchanged_source(
+        &self,
+        source: &Entry,
+        destination: &Entry,
+        policy: ExecutionPolicy,
+    ) -> Result<()> {
+        Self::remove_unchanged_source(self, source, destination, policy).await
+    }
+    fn close_mutation_admission(&self) {
+        self.run_admission.close();
+    }
+    fn cancel_mutations(&self) {
+        self.run_admission.close();
+        self.endpoints.destination_admission().close();
+        if let Some(remote) = self.endpoints.remote() {
+            remote
+                .sender()
+                .fail(Arc::new(crate::remote::router::RouterError::ShuttingDown));
+        }
+    }
+}

@@ -5,12 +5,12 @@ use futures::StreamExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
+use sy::engine::action::WorkLocation;
 use sy::engine::domain::{Entry, EntryKind, SyncOp};
+use sy::engine::executor::{ExecutionError, SyncExecutor};
 use sy::engine::planner::ExecutionPolicy;
 use sy::engine::scan::ScanRequest;
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
-use sy::remote::pull::{RemotePullError, RemotePullExecutor};
-use sy::remote::pull_lower::lower_pull_op;
 use sy::remote::runtime::ClientRemoteSession;
 use sy::rooted_fs::RootedFs;
 use tokio::process::{Child, Command};
@@ -49,8 +49,11 @@ impl Pull {
         let client = ClientRemoteSession::connect(
             child.stdout.take().unwrap(),
             child.stdin.take().unwrap(),
-            sy::protocol::Operation::Pull,
-            source_root.path(),
+            sy::remote::operand::SessionQuery::Source {
+                path: source_root.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             Default::default(),
         )
         .await
@@ -112,7 +115,7 @@ impl Pull {
         &self,
         backup_dir: Option<PathBuf>,
         suffix: &str,
-    ) -> Result<(), RemotePullError> {
+    ) -> Result<(), ExecutionError> {
         let backup_root = if let Some(directory) = &backup_dir {
             use sy::engine::namespace::NamespaceQualification;
             let root = sy::rooted_fs::backup::BackupRoot::capture(directory.clone()).await;
@@ -144,26 +147,33 @@ impl Pull {
         } else {
             None
         };
-        let executor = RemotePullExecutor::new(
-            self.destination_root.path().to_path_buf(),
-            self.client.request_handle(),
-            self.client.sender(),
+        let executor = SyncExecutor::new(
+            sy::endpoint::execution::EndpointPair::Pull {
+                source: self.client.request_handle(),
+                destination: (self.destination_binding.clone()).into(),
+            },
             Scheduler::new(ResourceBudget::default()).unwrap(),
         )
-        .with_destination_binding(self.destination_binding.clone())
-        .with_backup_enabled(true)
-        .with_backup_root(backup_root)
-        .with_backup(backup_dir)
-        .with_backup_suffix(suffix.into());
-        let work = lower_pull_op(
-            SyncOp::Update {
-                source: self.source.clone(),
-                destination: self.destination.clone(),
-            },
-            ExecutionPolicy::default(),
-        )
-        .unwrap()
-        .unwrap();
+        .with_backup(Some(
+            sy::engine::backup::FileBackup::local(
+                self.destination_root.path(),
+                backup_dir.as_deref(),
+                suffix.into(),
+                backup_root,
+            )
+            .unwrap(),
+        ));
+        let work = WorkLocation::Connected
+            .lower(
+                SyncOp::Update {
+                    source: self.source.clone(),
+                    destination: self.destination.clone(),
+                },
+                ExecutionPolicy::default(),
+                false,
+            )
+            .unwrap()
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(10), executor.execute(work))
             .await
             .expect("pull replacement stalled")
@@ -231,7 +241,9 @@ async fn pull_fetch_failure_after_backup_keeps_original_destination() {
     std::fs::remove_file(pull.source_root.path().join(FILE)).unwrap();
     assert!(matches!(
         pull.replace(None, "~").await,
-        Err(RemotePullError::Transfer(_))
+        Err(ExecutionError::File(sy::engine::file::FileError::Transfer(
+            _
+        )))
     ));
     assert_eq!(
         std::fs::read(pull.destination_root.path().join("nested/file~")).unwrap(),
@@ -262,10 +274,14 @@ async fn pull_raced_destination_refuses_to_replace_existing_backup() {
         } else {
             std::fs::write(&file, b"concurrent replacement").unwrap();
         }
-        assert!(matches!(
-            pull.replace(None, "~").await,
-            Err(RemotePullError::Rooted(_))
-        ));
+        let result = pull.replace(None, "~").await;
+        assert!(
+            matches!(
+                &result,
+                Err(ExecutionError::File(sy::engine::file::FileError::Rooted(_)))
+            ),
+            "{result:?}"
+        );
         assert_eq!(std::fs::read(&backup).unwrap(), b"previous backup");
         if symlink {
             assert_eq!(
@@ -285,10 +301,14 @@ async fn pull_backup_publication_failure_aborts_replacement() {
     let backup = pull.destination_root.path().join("nested/file~");
     std::fs::create_dir(&backup).unwrap();
     std::fs::write(backup.join("child"), b"existing backup child").unwrap();
-    assert!(matches!(
-        pull.replace(None, "~").await,
-        Err(RemotePullError::Rooted(_))
-    ));
+    let result = pull.replace(None, "~").await;
+    assert!(
+        matches!(
+            &result,
+            Err(ExecutionError::File(sy::engine::file::FileError::Rooted(_)))
+        ),
+        "{result:?}"
+    );
     pull.assert_original_intact().await;
     assert_eq!(
         std::fs::read(backup.join("child")).unwrap(),

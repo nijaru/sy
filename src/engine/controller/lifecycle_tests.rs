@@ -1,8 +1,8 @@
 use super::*;
 use crate::endpoint::local::LocalEndpoint;
 use crate::endpoint::source_root::SourceRoot;
+use crate::engine::executor::SyncExecutor;
 use crate::engine::scheduler::{ResourceBudget, Scheduler};
-use crate::remote::local_executor::LocalSyncExecutor;
 use crate::rooted_fs::{PublicationPause, PublicationPausePoint};
 use std::path::Path;
 use std::time::Duration;
@@ -34,13 +34,16 @@ async fn local_plan(source: &SourceRoot, destination: &LocalEndpoint) -> SyncPla
     .unwrap()
 }
 
-fn executor(source: SourceRoot, destination: LocalEndpoint) -> LocalSyncExecutor {
-    LocalSyncExecutor::new(
-        source,
-        destination,
+fn executor(source: SourceRoot, destination: LocalEndpoint) -> SyncExecutor {
+    SyncExecutor::new(
+        crate::endpoint::execution::EndpointPair::Local {
+            source,
+            destination: (destination).into(),
+        },
         Scheduler::new(ResourceBudget::default()).unwrap(),
     )
     .with_remove_source_files(true)
+    .unwrap()
 }
 
 // Protects both execution lanes: directory work is inline in the async phase,
@@ -148,6 +151,91 @@ async fn cancelled_local_phase_retains_and_joins_native_work() {
     }
 }
 
+// Unlike a publication barrier, this holds the actual SOURCE acquisition job.
+// Cancelling its controller waiter must retain the opening await and its error,
+// not merely leave a worker-held capture permit behind.
+#[tokio::test]
+async fn cancelled_local_source_capture_is_joined_before_close_returns() {
+    for changed in [false, true] {
+        let source_dir = tempfile::tempdir().unwrap();
+        let destination_dir = tempfile::tempdir().unwrap();
+        std::fs::write(source_dir.path().join("entry"), b"new source").unwrap();
+        std::fs::write(destination_dir.path().join("entry"), b"old").unwrap();
+        let source = SourceRoot::open(source_dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let destination = LocalEndpoint::new(destination_dir.path().to_path_buf());
+        let plan = local_plan(&source, &destination).await;
+        let (reached, waiting) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        source.rooted().pause_mutation_at(
+            0,
+            PublicationPause {
+                point: PublicationPausePoint::AfterSourceBinding,
+                reached,
+                resume: resumed,
+            },
+        );
+        let controller =
+            SyncController::new(executor(source, destination), NonZeroUsize::new(1).unwrap());
+        {
+            let execution = controller.execute(plan);
+            tokio::pin!(execution);
+            tokio::select! {
+                result = &mut execution => panic!("execution ended before SOURCE acquisition barrier: {result:?}"),
+                reached = waiting => reached.unwrap(),
+            }
+        }
+        let mut close = Box::pin(controller.close());
+        let premature = tokio::time::timeout(Duration::from_millis(20), &mut close).await;
+        // Release native work before asserting, including on a broken drain.
+        if changed {
+            xattr::set(
+                source_dir.path().join("entry"),
+                "user.sy-cancel",
+                b"foreign",
+            )
+            .unwrap();
+        }
+        resume.send(()).unwrap();
+        let result = match premature {
+            Ok(result) => {
+                drop(close);
+                panic!("close returned before SOURCE acquisition joined: {result:?}");
+            }
+            Err(_) => tokio::time::timeout(Duration::from_secs(5), close)
+                .await
+                .unwrap(),
+        };
+        let error = result.unwrap_err();
+        let ControllerError::OwnedDrain { operation, source } = error else {
+            panic!("the cancelled run lost its operation failure: {error:?}");
+        };
+        assert!(matches!(*operation, ControllerError::Cancelled { .. }));
+        if changed {
+            assert!(
+                matches!(source.downcast_ref::<ControllerError>(), Some(ControllerError::Backend { source, .. })
+                if matches!(source.downcast_ref::<crate::engine::executor::ExecutionError>(),
+                    Some(crate::engine::executor::ExecutionError::File(error)) if error.is_source_change())),
+                "the joined SOURCE failure must not become cancellation alone"
+            );
+        }
+        assert_eq!(
+            std::fs::read(source_dir.path().join("entry")).unwrap(),
+            b"new source"
+        );
+        assert_eq!(
+            std::fs::read(destination_dir.path().join("entry")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            std::fs::read_dir(destination_dir.path()).unwrap().count(),
+            1
+        );
+        assert!(controller.close().await.unwrap().is_none());
+    }
+}
+
 // The routed PULL destination uses router admission, but must retain exactly
 // the same controller/native lifecycle as LOCAL. This exercises the interrupt
 // entrypoint rather than aborting a worker or fabricating a writer receipt.
@@ -195,19 +283,22 @@ async fn routed_pull_interrupt_retains_native_publication_until_joined() {
         let client = ClientRemoteSession::connect(
             reader,
             writer,
-            crate::protocol::Operation::Pull,
-            source.path(),
+            crate::remote::operand::SessionQuery::Source {
+                path: source.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             Default::default(),
         )
         .await
         .unwrap();
-        let mut executor = crate::remote::pull::RemotePullExecutor::new(
-            destination.path().to_path_buf(),
-            client.request_handle(),
-            client.sender(),
+        let mut executor = crate::engine::executor::SyncExecutor::new(
+            crate::endpoint::execution::EndpointPair::Pull {
+                source: client.request_handle(),
+                destination: (binding).into(),
+            },
             Scheduler::new(ResourceBudget::default()).unwrap(),
-        )
-        .with_destination_binding(binding);
+        );
         let request = ScanRequest {
             metadata: EntryMetadataRequest {
                 unix_mode: true,
@@ -288,6 +379,100 @@ async fn routed_pull_interrupt_retains_native_publication_until_joined() {
             "{result_server:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn partial_group_publication_retains_group_and_previously_completed_source() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let destination_dir = tempfile::tempdir().unwrap();
+    for name in ["0", "a"] {
+        std::fs::write(source_dir.path().join(name), b"new source bytes").unwrap();
+    }
+    std::fs::hard_link(source_dir.path().join("a"), source_dir.path().join("b")).unwrap();
+    for name in ["0", "a", "b"] {
+        std::fs::write(destination_dir.path().join(name), b"old").unwrap();
+    }
+    let source = SourceRoot::open(source_dir.path().to_path_buf())
+        .await
+        .unwrap();
+    let destination = LocalEndpoint::new(destination_dir.path().to_path_buf());
+    let rooted = destination.rooted_fs(false).await.unwrap();
+    let request = crate::engine::scan::ScanRequest {
+        metadata: crate::engine::scan::EntryMetadataRequest {
+            unix_mode: true,
+            hardlink_group: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut plan = preflight_sync(
+        source.entries(request),
+        rooted.entry_stream(request),
+        ComparisonPolicy::default(),
+        None,
+        crate::engine::namespace::NamespacePreflight::new(&TEST_NAMESPACE),
+        |_| true,
+    )
+    .await
+    .unwrap();
+    plan.seal_hardlink_membership().await.unwrap();
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    // The ordinary first file queues a real copied-input removal record before
+    // the first group name publishes. Change only the second OLD member at
+    // that publication: the group cannot finish or yield eligible completion.
+    rooted.pause_mutation_at(
+        1,
+        PublicationPause {
+            point: PublicationPausePoint::AfterPublication,
+            reached: reached_tx,
+            resume: resume_rx,
+        },
+    );
+    let controller = SyncController::new(
+        executor(source, destination).with_hardlinks(true),
+        NonZeroUsize::new(1).unwrap(),
+    );
+    let error = {
+        let execution = controller.execute(plan);
+        tokio::pin!(execution);
+        tokio::select! {
+            result = &mut execution => panic!("missing partial group publication barrier: {result:?}"),
+            reached = reached_rx => reached.unwrap(),
+        }
+        assert_eq!(
+            std::fs::read(destination_dir.path().join("0")).unwrap(),
+            b"new source bytes"
+        );
+        std::fs::write(destination_dir.path().join("b"), b"foreign destination").unwrap();
+        resume_tx.send(()).unwrap();
+        execution.await.unwrap_err()
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("group failed after 1 confirmed publications"),
+        "{error:?}"
+    );
+    assert_eq!(
+        std::fs::read(destination_dir.path().join("a")).unwrap(),
+        b"new source bytes"
+    );
+    assert_eq!(
+        std::fs::read(destination_dir.path().join("b")).unwrap(),
+        b"foreign destination"
+    );
+    for name in ["0", "a", "b"] {
+        assert_eq!(
+            std::fs::read(source_dir.path().join(name)).unwrap(),
+            b"new source bytes"
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(destination_dir.path()).unwrap().count(),
+        3
+    );
+    assert!(controller.close().await.unwrap().is_none());
 }
 
 #[tokio::test]

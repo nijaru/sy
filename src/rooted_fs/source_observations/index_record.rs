@@ -1,5 +1,5 @@
 //! One canonical entry owns its observation locator and optional original state.
-//! Original ordinals are authenticated here, never by the candidate-key tape.
+//! Canonical records bind original ordinals; candidate-key tape entries do not.
 use super::{invalid, inventory::OriginalState, Result};
 
 pub(super) const RECORD_BYTES: usize = 66;
@@ -13,8 +13,9 @@ pub(super) struct Entry {
 #[derive(Clone, Copy)]
 pub(super) enum IndexRecord {
     Entry(Entry),
+    ObjectVersion([u8; 32]),
     Epoch(u64),
-    EmptyStamp([u8; 32]),
+    InitialVersion([u8; 32]),
 }
 
 impl IndexRecord {
@@ -28,13 +29,17 @@ impl IndexRecord {
                     bytes[49..].copy_from_slice(&original.encode());
                 }
             }
+            Self::ObjectVersion(version) => {
+                bytes[0] = 2;
+                bytes[1..33].copy_from_slice(&version);
+            }
+            Self::InitialVersion(version) => {
+                bytes[0] = 4;
+                bytes[1..33].copy_from_slice(&version);
+            }
             Self::Epoch(epoch) => {
                 bytes[0] = 3;
                 bytes[1..9].copy_from_slice(&epoch.to_le_bytes());
-            }
-            Self::EmptyStamp(stamp) => {
-                bytes[0] = 4;
-                bytes[1..33].copy_from_slice(&stamp);
             }
         }
         bytes
@@ -55,6 +60,10 @@ impl IndexRecord {
                 }),
                 if tag == 1 { RECORD_BYTES } else { 49 },
             ),
+            2 => (
+                Self::ObjectVersion(bytes[1..33].try_into().map_err(|_| invalid())?),
+                33,
+            ),
             3 => (
                 Self::Epoch(u64::from_le_bytes(
                     bytes[1..9].try_into().map_err(|_| invalid())?,
@@ -62,7 +71,7 @@ impl IndexRecord {
                 9,
             ),
             4 => (
-                Self::EmptyStamp(bytes[1..33].try_into().map_err(|_| invalid())?),
+                Self::InitialVersion(bytes[1..33].try_into().map_err(|_| invalid())?),
                 33,
             ),
             _ => return Err(invalid().into()),
@@ -84,7 +93,6 @@ mod tests {
         for (disposition, expected) in [
             (SourceDirectoryDisposition::Opaque, 0),
             (SourceDirectoryDisposition::Traversed, 1),
-            (SourceDirectoryDisposition::Protected, 2),
         ] {
             let original = OriginalState {
                 ordinal: 0x0123_4567_89ab_cdef,
@@ -125,7 +133,8 @@ mod tests {
                 49,
             ),
             (IndexRecord::Epoch(0x0807_0605_0403_0201), 3, 9),
-            (IndexRecord::EmptyStamp([9; 32]), 4, 33),
+            (IndexRecord::ObjectVersion([0x17; 32]), 2, 33),
+            (IndexRecord::InitialVersion([0x39; 32]), 4, 33),
         ];
         for (record, tag, used) in records {
             let bytes = record.encode();
@@ -136,7 +145,11 @@ mod tests {
                     assert!(entry.original.is_none());
                 }
                 IndexRecord::Epoch(epoch) => assert_eq!(epoch, 0x0807_0605_0403_0201),
-                IndexRecord::EmptyStamp(stamp) => assert_eq!(stamp, [9; 32]),
+                IndexRecord::ObjectVersion(version) => {
+                    assert_eq!(version, [0x17; 32]);
+                    assert_eq!(&bytes[1..33], &[0x17; 32]);
+                }
+                IndexRecord::InitialVersion(version) => assert_eq!(version, [0x39; 32]),
             }
             assert!(bytes[used..].iter().all(|byte| *byte == 0));
             for position in used..RECORD_BYTES {
@@ -149,12 +162,13 @@ mod tests {
             }
         }
         let mut bytes = [0; RECORD_BYTES];
-        for tag in std::iter::once(2).chain(5..=255) {
+        for tag in 5..=255 {
             bytes[0] = tag;
             assert!(IndexRecord::decode(bytes).is_err(), "tag {tag}");
         }
+        bytes[1] = 0;
         bytes[0] = 1;
-        for disposition in 3..=255 {
+        for disposition in 2..=255 {
             bytes[65] = disposition;
             assert!(
                 IndexRecord::decode(bytes).is_err(),

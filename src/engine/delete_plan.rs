@@ -2,6 +2,9 @@ use super::delete_journal::{DeleteJournal, DeleteJournalReader, DeleteKind};
 use super::domain::{Entry, EntryIdentity, EntryKind, InvalidRelativePath, RelativePath};
 use std::io;
 
+mod backup_retention;
+pub(crate) use backup_retention::BackupRetention;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteLimit {
     Unlimited,
@@ -175,18 +178,20 @@ impl DeleteTracker {
     }
 
     pub async fn finish(self) -> Result<DeletePlan> {
-        enforce_delete_policy(
-            self.policy,
-            self.eligible_destination_entries,
-            self.delete_candidates,
-        )?;
+        let plan = self.finish_for_preflight().await?;
+        plan.enforce_policy()?;
+        Ok(plan)
+    }
 
+    pub(crate) async fn finish_for_preflight(self) -> Result<DeletePlan> {
         Ok(DeletePlan {
+            policy: self.policy,
             eligible_destination_entries: self.eligible_destination_entries,
             delete_candidates: self.delete_candidates,
             replay: DeleteReplay {
                 journal: self.journal.seal().await?,
                 protected_directories: Vec::new(),
+                backups: BackupRetention::default(),
             },
         })
     }
@@ -252,12 +257,40 @@ impl DeleteTracker {
 }
 
 pub struct DeletePlan {
+    policy: DeletePolicy,
     eligible_destination_entries: u64,
     delete_candidates: u64,
     replay: DeleteReplay,
 }
 
 impl DeletePlan {
+    pub(crate) fn enforce_policy(&self) -> Result<()> {
+        enforce_delete_policy(
+            self.policy,
+            self.eligible_destination_entries,
+            self.delete_candidates,
+        )
+    }
+
+    pub(crate) async fn retain_backups(&mut self, mut backups: BackupRetention) -> Result<()> {
+        if backups.is_empty() {
+            return Ok(());
+        }
+        let mut retained = 0;
+        while let Some(action) = self.replay.next_action().await? {
+            if backups.retains(&action).await? {
+                retained = checked_add(retained, 1, "retained backup")?;
+            }
+        }
+        self.replay.journal.rewind().await?;
+        self.replay.protected_directories.clear();
+        // Transition-owned descendant cleanup also counts toward the limit but
+        // is absent from this journal. Subtract only actually retained actions.
+        self.delete_candidates = checked_sub(self.delete_candidates, retained, "delete candidate")?;
+        self.replay.backups = backups;
+        Ok(())
+    }
+
     pub const fn eligible_destination_entries(&self) -> u64 {
         self.eligible_destination_entries
     }
@@ -305,6 +338,7 @@ impl DeletePlan {
 pub struct DeleteReplay {
     journal: DeleteJournalReader,
     protected_directories: Vec<RelativePath>,
+    backups: BackupRetention,
 }
 
 impl DeleteReplay {
@@ -328,11 +362,14 @@ impl DeleteReplay {
                             continue;
                         }
                     }
-                    return Ok(Some(DeleteAction {
+                    let action = DeleteAction {
                         path,
                         kind,
                         identity: record.identity,
-                    }));
+                    };
+                    if !self.backups.retains(&action).await? {
+                        return Ok(Some(action));
+                    }
                 }
             }
         }
@@ -598,6 +635,35 @@ mod tests {
             .unwrap();
         assert!(matches!(
             tracker.finish().await,
+            Err(DeletePlanError::CountExceeded {
+                delete_candidates: 2,
+                limit: 1,
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn backup_retention_preserves_transition_owned_cleanup_counts() {
+        let mut tracker = DeleteTracker::new(DeletePolicy {
+            limit: DeleteLimit::Count(1),
+            force: false,
+        })
+        .await
+        .unwrap();
+        tracker
+            .observe_destination_only(&file("ordinary"), true)
+            .await
+            .unwrap();
+        tracker
+            .observe_replaced_directory_descendant(&file("transition/child"))
+            .await
+            .unwrap();
+        let mut plan = tracker.finish_for_preflight().await.unwrap();
+        let mut backups = BackupRetention::default();
+        backups.record(path("unrelated/backup~")).await.unwrap();
+        plan.retain_backups(backups).await.unwrap();
+        assert!(matches!(
+            plan.enforce_policy(),
             Err(DeletePlanError::CountExceeded {
                 delete_candidates: 2,
                 limit: 1,

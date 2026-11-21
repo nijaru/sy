@@ -96,7 +96,7 @@ impl HardlinkCatalogue {
     }
 
     /// One bounded group cursor, sharing the catalogue's existing scratch FDs.
-    /// Operations must still be read through the plan's append-time manifest.
+    /// Operations must still be checked against their stored plan positions.
     pub(crate) async fn members(&self, group: [u8; 32]) -> Result<MemberCursor<'_>> {
         let baseline = self
             .with_disk(move |disk| {

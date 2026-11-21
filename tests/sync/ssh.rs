@@ -1,1009 +1,1016 @@
-//! SSH sync tests — remote operations via CLI.
+//! Real OpenSSH CLI tests against a Linux peer with coreutils and a current sy.
 //!
-//! Tests the full SyncSession → StreamingSync pipeline.
-//! Requires SSH agent with fedora host configured.
-//!
-//! Run: cargo test --test sync_ssh -- --ignored
+//! Set SY_TEST_SSH_HOST, SY_TEST_SSH_ROOT (an owned remote scratch directory),
+//! and SY_TEST_SSH_SHA256 (the expected remote PATH binary's SHA-256).
+//! Run: cargo test --test sync_ssh test_ssh_ -- --ignored --test-threads=1
+//! No alias, installation, SSH configuration or existing remote directory is changed.
 
-use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
+use serde_json::Value;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::process::{Command, Output};
 use tempfile::TempDir;
 
-fn sy_bin() -> String {
-    env!("CARGO_BIN_EXE_sy").to_string()
+fn nul_names(bytes: &[u8]) -> Vec<String> {
+    let mut names: Vec<_> = bytes
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8(name.to_vec()).unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
-fn setup_test_dir(_name: &str) -> (TempDir, TempDir) {
-    let source = TempDir::new().unwrap();
-    let dest = TempDir::new().unwrap();
-
-    // Create git repo in source for .gitignore support
-    Command::new("git")
-        .args(["init"])
-        .current_dir(source.path())
-        .output()
-        .unwrap();
-
-    (source, dest)
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn fedora_path(test_name: &str) -> String {
-    format!("/tmp/sy-ssh-test-{}-{}", test_name, std::process::id())
+struct Peer {
+    host: String,
+    base: String,
+    sha256: String,
 }
 
-fn cleanup_fedora(path: &str) {
-    let _ = Command::new("ssh")
-        .args(["fedora", &format!("rm -rf {}", path)])
-        .output();
-}
-
-/// Sync single file to remote
-#[test]
-#[ignore]
-fn test_ssh_push_single_file() {
-    let (source, _dest) = setup_test_dir("ssh_push_single");
-    let remote = fedora_path("push_single");
-    cleanup_fedora(&remote);
-
-    std::fs::write(source.path().join("file.txt"), "hello world").unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify file exists on remote
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/file.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "hello world");
-
-    cleanup_fedora(&remote);
-}
-
-/// Sync directory structure to remote
-#[test]
-#[ignore]
-fn test_ssh_push_directory() {
-    let (source, _dest) = setup_test_dir("ssh_push_dir");
-    let remote = fedora_path("push_dir");
-    cleanup_fedora(&remote);
-
-    std::fs::create_dir_all(source.path().join("subdir")).unwrap();
-    std::fs::write(source.path().join("file1.txt"), "file1").unwrap();
-    std::fs::write(source.path().join("subdir/file2.txt"), "file2").unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify files exist on remote
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/file1.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "file1");
-
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/subdir/file2.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "file2");
-
-    cleanup_fedora(&remote);
-}
-
-/// Pull from remote to local
-#[test]
-#[ignore]
-fn test_ssh_pull() {
-    let (_source, dest) = setup_test_dir("ssh_pull");
-    let remote = fedora_path("pull");
-    cleanup_fedora(&remote);
-
-    // Create files on remote
-    let _ = Command::new("ssh")
-        .args(["fedora", &format!("mkdir -p {}", remote)])
-        .output();
-    let _ = Command::new("ssh")
-        .args([
-            "fedora",
-            &format!("echo 'remote file' > {}/file.txt", remote),
-        ])
-        .output();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("fedora:{}/", remote),
-            &format!("{}/", dest.path().display()),
-            "--exclude-vcs",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify file exists locally
-    let content = std::fs::read_to_string(dest.path().join("file.txt")).unwrap();
-    assert_eq!(content.trim(), "remote file");
-
-    cleanup_fedora(&remote);
-}
-
-/// Incremental sync — only changed files transferred
-#[test]
-#[ignore]
-fn test_ssh_incremental() {
-    let (source, _dest) = setup_test_dir("ssh_incremental");
-    let remote = fedora_path("incremental");
-    cleanup_fedora(&remote);
-
-    // Initial sync
-    std::fs::write(source.path().join("file1.txt"), "original").unwrap();
-    std::fs::write(source.path().join("file2.txt"), "unchanged").unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-    assert!(output.status.success());
-
-    // Sleep to ensure mtime changes (protocol truncates to seconds)
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-
-    // Modify only file1
-    std::fs::write(source.path().join("file1.txt"), "modified").unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-    assert!(output.status.success());
-
-    // Verify file1 was updated
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/file1.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "modified");
-
-    // Verify file2 unchanged
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/file2.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "unchanged");
-
-    cleanup_fedora(&remote);
-}
-
-/// Delta sync — large file with small change
-#[test]
-#[ignore]
-fn test_ssh_delta_sync() {
-    let (source, _dest) = setup_test_dir("ssh_delta");
-    let remote = fedora_path("delta");
-    cleanup_fedora(&remote);
-
-    // Create 1MB file
-    let data = vec![0u8; 1024 * 1024];
-    std::fs::write(source.path().join("large.bin"), &data).unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-    assert!(output.status.success());
-
-    // Sleep to ensure mtime changes (protocol truncates to seconds)
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-
-    // Modify small portion
-    let mut modified = data;
-    modified[0] = 1;
-    modified[1000] = 2;
-    std::fs::write(source.path().join("large.bin"), &modified).unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-    assert!(output.status.success());
-
-    // Verify file was updated correctly
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("md5sum {}/large.bin", remote)])
-        .output()
-        .unwrap();
-    let remote_md5 = String::from_utf8_lossy(&check.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_string();
-
-    let local_md5 = {
-        let output = Command::new("md5")
-            .arg("-q")
-            .arg(source.path().join("large.bin"))
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-
-    assert_eq!(
-        local_md5, remote_md5,
-        "File content mismatch after delta sync"
-    );
-
-    cleanup_fedora(&remote);
-}
-
-/// Delete mode — remove files from dest that don't exist in source
-#[test]
-#[ignore]
-fn test_ssh_delete() {
-    let (source, _dest) = setup_test_dir("ssh_delete");
-    let remote = fedora_path("delete");
-    cleanup_fedora(&remote);
-
-    // Create initial files
-    std::fs::write(source.path().join("keep.txt"), "keep").unwrap();
-    std::fs::write(source.path().join("remove.txt"), "remove").unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--delete",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-    assert!(output.status.success());
-
-    // Remove file from source
-    std::fs::remove_file(source.path().join("remove.txt")).unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--delete",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-    assert!(output.status.success());
-
-    // Verify file was deleted from remote
-    let check = Command::new("ssh")
-        .args([
-            "fedora",
-            &format!("test -f {}/remove.txt && echo exists || echo gone", remote),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "gone");
-
-    // Verify kept file still exists
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/keep.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "keep");
-
-    cleanup_fedora(&remote);
-}
-
-/// Dry run — no changes made
-#[test]
-#[ignore]
-fn test_ssh_dry_run() {
-    let (source, _dest) = setup_test_dir("ssh_dry_run");
-    let remote = fedora_path("dry_run");
-    cleanup_fedora(&remote);
-
-    std::fs::write(source.path().join("file.txt"), "content").unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--dry-run",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(output.status.success());
-
-    // Verify no files were created on remote
-    let check = Command::new("ssh")
-        .args([
-            "fedora",
-            &format!(
-                "test -d {} && echo DIR_EXISTS || echo DIR_NOT_FOUND",
-                remote
-            ),
-        ])
-        .output()
-        .unwrap();
-    let dir_status = String::from_utf8_lossy(&check.stdout).trim().to_string();
-
-    if dir_status == "DIR_EXISTS" {
-        // Directory exists, check if it's empty
-        let check = Command::new("ssh")
-            .args(["fedora", &format!("ls -A {}", remote)])
-            .output()
-            .unwrap();
-        let contents = String::from_utf8_lossy(&check.stdout).trim().to_string();
-        assert!(
-            contents.is_empty(),
-            "Dry run should not create files, found: '{}'",
-            contents
-        );
+impl Peer {
+    fn validate(host: String, base: String, sha256: String) -> Result<Self, &'static str> {
+        if host.is_empty()
+            || host.starts_with('-')
+            || host
+                .rsplit('@')
+                .next()
+                .is_none_or(|host| host.is_empty() || host.starts_with('-'))
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_@".contains(&b))
+            || host.matches('@').count() > 1
+            || host
+                .split_once('@')
+                .is_some_and(|(user, _)| user.is_empty())
+        {
+            return Err("SY_TEST_SSH_HOST must be an SSH alias, optionally user@alias");
+        }
+        let base = base.trim_end_matches('/').to_owned();
+        if !Path::new(&base).is_absolute()
+            || !Path::new(&base)
+                .components()
+                .any(|part| matches!(part, std::path::Component::Normal(_)))
+            || base.chars().any(char::is_control)
+            || Path::new(&base)
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err("SY_TEST_SSH_ROOT must name an absolute owned scratch directory, not /");
+        }
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("SY_TEST_SSH_SHA256 must identify the intended remote candidate binary");
+        }
+        Ok(Self {
+            host,
+            base,
+            sha256: sha256.to_ascii_lowercase(),
+        })
     }
-    // If directory doesn't exist, that's fine too
 
-    cleanup_fedora(&remote);
-}
-
-/// Symlink sync
-#[test]
-#[ignore]
-fn test_ssh_symlink() {
-    let (source, _dest) = setup_test_dir("ssh_symlink");
-    let remote = fedora_path("symlink");
-    cleanup_fedora(&remote);
-
-    std::fs::write(source.path().join("target.txt"), "target content").unwrap();
-    std::os::unix::fs::symlink("target.txt", source.path().join("link.txt")).unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify symlink exists and points to correct target
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("readlink {}/link.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "target.txt");
-
-    // Verify symlink resolves
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/link.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&check.stdout).trim(),
-        "target content"
-    );
-
-    cleanup_fedora(&remote);
-}
-
-/// Compress mode (-z)
-#[test]
-#[ignore]
-fn test_ssh_compress() {
-    let (source, _dest) = setup_test_dir("ssh_compress");
-    let remote = fedora_path("compress");
-    cleanup_fedora(&remote);
-
-    // Create compressible data
-    let data = "hello world ".repeat(10000);
-    std::fs::write(source.path().join("compressible.txt"), &data).unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "-z",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify content matches
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/compressible.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout), data);
-
-    cleanup_fedora(&remote);
-}
-
-/// Max delete threshold
-/// Note: Deletion threshold is not yet enforced in SSH streaming mode.
-/// This test verifies the sync completes but documents the limitation.
-#[test]
-#[ignore]
-fn test_ssh_max_delete() {
-    let (source, _dest) = setup_test_dir("ssh_max_delete");
-    let remote = fedora_path("max_delete");
-    cleanup_fedora(&remote);
-
-    // Create 10 files
-    for i in 0..10 {
-        std::fs::write(
-            source.path().join(format!("file{}.txt", i)),
-            format!("content{}", i),
+    fn configured() -> Self {
+        let required = |key| {
+            std::env::var(key).unwrap_or_else(|_| panic!("set {key} before running real SSH tests"))
+        };
+        Self::validate(
+            required("SY_TEST_SSH_HOST"),
+            required("SY_TEST_SSH_ROOT"),
+            required("SY_TEST_SSH_SHA256"),
         )
-        .unwrap();
+        .expect("invalid SSH qualification configuration")
     }
 
-    // Initial sync
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--delete",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-    assert!(output.status.success());
-
-    // Remove 9 files (90% deletion)
-    for i in 1..10 {
-        std::fs::remove_file(source.path().join(format!("file{}.txt", i))).unwrap();
+    fn login_command(&self, script: &str) -> Command {
+        let mut command = Command::new("ssh");
+        command.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=2",
+            "--",
+            &self.host,
+            script,
+        ]);
+        command
     }
 
-    // With max-delete=50%, should fail because 90% deletion exceeds threshold
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--delete",
-            "--max-delete=50%",
-        ])
-        .output()
-        .expect("Failed to run sy");
+    fn command(&self, script: &str) -> Command {
+        self.login_command(&format!("/bin/sh -c {}", quote(script)))
+    }
 
-    // Should fail — threshold exceeded
-    assert!(
-        !output.status.success(),
-        "SSH sync should fail when max-delete threshold exceeded, got success. stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("threshold") || stderr.contains("max-delete"),
-        "Error should mention threshold"
-    );
-
-    // With --force-delete, should succeed despite threshold
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--delete",
-            "--max-delete=50%",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-    assert!(
-        output.status.success(),
-        "SSH sync should succeed with --force-delete"
-    );
-
-    cleanup_fedora(&remote);
-}
-
-/// Exclude filter
-#[test]
-#[ignore]
-fn test_ssh_exclude() {
-    let (source, _dest) = setup_test_dir("ssh_exclude");
-    let remote = fedora_path("exclude");
-    cleanup_fedora(&remote);
-
-    std::fs::write(source.path().join("keep.txt"), "keep").unwrap();
-    std::fs::write(source.path().join("skip.log"), "skip").unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--exclude=*.log",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify keep.txt exists
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/keep.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "keep");
-
-    // Verify skip.log does NOT exist
-    let check = Command::new("ssh")
-        .args([
-            "fedora",
-            &format!("test -f {}/skip.log && echo exists || echo gone", remote),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "gone");
-
-    cleanup_fedora(&remote);
-}
-
-/// Special characters in filenames
-#[test]
-#[ignore]
-fn test_ssh_special_chars() {
-    let (source, _dest) = setup_test_dir("ssh_special");
-    let remote = fedora_path("special");
-    cleanup_fedora(&remote);
-
-    std::fs::write(source.path().join("file with spaces.txt"), "spaces").unwrap();
-    std::fs::write(source.path().join("file-with-dashes.txt"), "dashes").unwrap();
-    std::fs::write(source.path().join("file.with.dots.txt"), "dots").unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify all files exist
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat '{}/file with spaces.txt'", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "spaces");
-
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/file-with-dashes.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "dashes");
-
-    cleanup_fedora(&remote);
-}
-
-/// Empty file sync
-#[test]
-#[ignore]
-fn test_ssh_empty_file() {
-    let (source, _dest) = setup_test_dir("ssh_empty");
-    let remote = fedora_path("empty");
-    cleanup_fedora(&remote);
-
-    std::fs::write(source.path().join("empty.txt"), "").unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify empty file exists on remote
-    let check = Command::new("ssh")
-        .args([
-            "fedora",
-            &format!("test -f {}/empty.txt && echo exists || echo gone", remote),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "exists");
-
-    // Verify file is actually empty
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("wc -c < {}/empty.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "0");
-
-    cleanup_fedora(&remote);
-}
-
-/// Idempotent sync — running twice produces same result
-#[test]
-#[ignore]
-fn test_ssh_idempotent() {
-    let (source, _dest) = setup_test_dir("ssh_idempotent");
-    let remote = fedora_path("idempotent");
-    cleanup_fedora(&remote);
-
-    std::fs::write(source.path().join("file.txt"), "content").unwrap();
-
-    // First sync
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-    assert!(output.status.success());
-
-    // Second sync — should be no-op
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-    assert!(output.status.success());
-
-    // Verify file still correct
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/file.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "content");
-
-    cleanup_fedora(&remote);
-}
-
-#[test]
-#[ignore]
-fn test_ssh_preserve_permissions() {
-    let (source, _dest) = setup_test_dir("ssh_perms");
-    let remote = fedora_path("perms");
-    cleanup_fedora(&remote);
-
-    // Create files with specific permissions
-    std::fs::write(source.path().join("script.sh"), "#!/bin/bash\necho hello").unwrap();
-    std::fs::set_permissions(
-        source.path().join("script.sh"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-
-    let output = Command::new(sy_bin())
-        .args([
-            "--preserve-permissions",
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify permissions were propagated
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("stat -c %a {}/script.sh", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "755");
-
-    cleanup_fedora(&remote);
-}
-
-#[test]
-#[ignore]
-fn test_ssh_nanosecond_mtime() {
-    let (source, _dest) = setup_test_dir("ssh_mtime");
-    let remote = fedora_path("mtime");
-    cleanup_fedora(&remote);
-
-    // Create file with specific mtime including nanoseconds
-    std::fs::write(source.path().join("file.txt"), "content").unwrap();
-
-    #[cfg(unix)]
-    {
-        use std::time::{Duration, UNIX_EPOCH};
-
-        // Set mtime with nanosecond precision: 1234567890.123456789
-        let mtime = UNIX_EPOCH + Duration::new(1234567890, 123456789);
-        let atime = filetime::FileTime::from_system_time(UNIX_EPOCH);
-        let mtime_ft = filetime::FileTime::from_system_time(mtime);
-        filetime::set_file_times(source.path().join("file.txt"), atime, mtime_ft).unwrap();
-
-        // Verify source mtime has nanosecond precision
-        let src_meta = std::fs::metadata(source.path().join("file.txt")).unwrap();
-        let src_mtime = src_meta.modified().unwrap();
-        let src_nanos = src_mtime.duration_since(UNIX_EPOCH).unwrap().subsec_nanos();
-        assert!(
-            src_nanos > 0,
-            "Source mtime nanos should be non-zero, got {}",
-            src_nanos
-        );
-
-        // Sync to remote
-        let output = Command::new(sy_bin())
-            .args([
-                &format!("{}/", source.path().display()),
-                &format!("fedora:{}/", remote),
-                "--exclude-vcs",
-                "--force-delete",
-            ])
-            .output()
-            .expect("Failed to run sy");
+    fn checked(&self, script: &str) -> Vec<u8> {
+        let output = self.command(script).output().expect("launch real OpenSSH");
         assert!(
             output.status.success(),
-            "sy failed: {}",
+            "SSH command failed: {script}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        output.stdout
+    }
 
-        // Verify remote mtime preserves nanosecond precision
-        // Use stat with nanoseconds: %y gives mtime with nanos
-        let check = Command::new("ssh")
-            .args(["fedora", &format!("stat -c %y {}/file.txt", remote)])
+    fn verify_binary(&self) {
+        // Resolve through the same account shell as `sy __serve`, not a sh
+        // subprocess with potentially different PATH or function definitions.
+        let output = self
+            .login_command("type sy | head -n1; command -v sy")
+            .output()
+            .expect("inspect remote account-shell resolution");
+        assert!(
+            output.status.success(),
+            "remote account-shell resolution failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let program = account_binary(&output.stdout)
+            .expect("remote sy must resolve directly to an external PATH binary");
+        let version = self
+            .login_command("sy --version")
+            .output()
+            .expect("check remote sy version");
+        assert!(
+            version.status.success(),
+            "remote version probe failed ({}): {}",
+            version.status,
+            String::from_utf8_lossy(&version.stderr)
+        );
+        assert_eq!(
+            std::str::from_utf8(&version.stdout).expect("remote version is UTF-8"),
+            concat!("sy ", env!("CARGO_PKG_VERSION"), "\n"),
+            "remote PATH must contain this sy version before any fixture is created"
+        );
+        let output = self.checked(&format!("sha256sum -- {}", quote(program)));
+        let text = std::str::from_utf8(&output).expect("remote binary identity is UTF-8");
+        let mut lines = text.lines();
+        assert_eq!(
+            lines
+                .next()
+                .and_then(|line| line.split_ascii_whitespace().next()),
+            Some(self.sha256.as_str()),
+            "remote PATH sy is not the intended candidate"
+        );
+        assert!(
+            lines.next().is_none(),
+            "unexpected remote binary identity output"
+        );
+    }
+}
+
+fn account_binary(output: &[u8]) -> Result<&str, &'static str> {
+    let text = std::str::from_utf8(output).map_err(|_| "non-UTF-8 account-shell output")?;
+    let mut lines = text.lines();
+    let kind = lines.next().ok_or("missing executable kind")?;
+    let path = lines.next().ok_or("missing executable path")?;
+    if lines.next().is_some()
+        || !Path::new(path).is_absolute()
+        || path.chars().any(char::is_control)
+        || kind != format!("sy is {path}")
+    {
+        return Err("unexpected account-shell function, alias or executable path");
+    }
+    Ok(path)
+}
+
+fn created_root(base: &str, output: &[u8]) -> Result<String, &'static str> {
+    let text = std::str::from_utf8(output).map_err(|_| "non-UTF-8 mktemp output")?;
+    let root = text.strip_suffix('\n').ok_or("missing mktemp terminator")?;
+    let prefix = format!("{base}/sy-ssh-");
+    let suffix = root
+        .strip_prefix(&prefix)
+        .ok_or("mktemp escaped the selected scratch directory")?;
+    if suffix.len() != 12 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err("unexpected mktemp directory name");
+    }
+    Ok(root.to_owned())
+}
+
+struct Remote {
+    peer: Peer,
+    root: String,
+}
+
+impl Remote {
+    fn create() -> Self {
+        let peer = Peer::configured();
+        peer.verify_binary();
+        let output = peer.checked(&format!(
+            "mktemp -d -- {}",
+            quote(&format!("{}/sy-ssh-XXXXXXXXXXXX", peer.base))
+        ));
+        let root =
+            created_root(&peer.base, &output).expect("validate newly created remote directory");
+        eprintln!("owned SSH fixture: {}:{root}", peer.host);
+        Self { peer, root }
+    }
+
+    fn path(&self, name: &str) -> String {
+        assert!(Path::new(name)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_))));
+        if name.is_empty() {
+            format!("{}/destination", self.root)
+        } else {
+            format!("{}/destination/{name}", self.root)
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}:{}/", self.peer.host, self.path(""))
+    }
+
+    fn read(&self, name: &str) -> Vec<u8> {
+        self.peer
+            .checked(&format!("cat -- {}", quote(&self.path(name))))
+    }
+
+    fn names(&self) -> Vec<String> {
+        let bytes = self.peer.checked(&format!(
+            "find {} -mindepth 1 -maxdepth 1 -printf '%f\\0'",
+            quote(&self.path(""))
+        ));
+        nul_names(&bytes)
+    }
+
+    fn descendants(&self) -> Vec<String> {
+        nul_names(&self.peer.checked(&format!(
+            "find {} -mindepth 1 -printf '%P\\0'",
+            quote(&self.root)
+        )))
+    }
+
+    fn assert_regular(&self, name: &str) {
+        assert_eq!(
+            self.peer.checked(&format!(
+                "LC_ALL=C stat -c '%F' -- {}",
+                quote(&self.path(name))
+            )),
+            b"regular file\n"
+        );
+    }
+
+    fn file_stamp(&self, name: &str) -> Vec<u8> {
+        self.peer.checked(&format!(
+            "LC_ALL=C stat -c '%d:%i:%h:%f:%s:%y:%z' -- {}",
+            quote(&self.path(name))
+        ))
+    }
+
+    fn finish(self) -> Result<(), String> {
+        let output = self
+            .peer
+            .command(&format!("rm -rf -- {}", quote(&self.root)))
+            .output()
+            .map_err(|error| format!("cleanup {}:{}: {error}", self.peer.host, self.root))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "cleanup {}:{} failed: {}",
+                self.peer.host,
+                self.root,
+                String::from_utf8_lossy(&output.stderr)
+            ))
+        }
+    }
+}
+
+// Cleanup is explicit and joined, including on assertion failure. No SSH work
+// runs in Drop and no guessed PID path is ever pruned before fixture creation.
+fn with_remote(test: impl FnOnce(&Remote)) {
+    let remote = Remote::create();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&remote)));
+    let cleanup = remote.finish();
+    match result {
+        Ok(()) => cleanup.expect("remove the owned SSH fixture"),
+        Err(panic) => {
+            if let Err(error) = cleanup {
+                eprintln!("{error}");
+            }
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+fn sy(source: &str, destination: &str, options: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_sy"))
+        .args(["--json", "--contimeout", "10", source, destination])
+        .args(options)
+        .output()
+        .expect("run real sy CLI")
+}
+
+fn summary(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "sy failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let record: Value = serde_json::from_slice(
+        output
+            .stdout
+            .split(|b| *b == b'\n')
+            .rfind(|line| !line.is_empty())
+            .expect("CLI summary"),
+    )
+    .unwrap();
+    assert_eq!(record["type"], "summary");
+    record
+}
+
+fn local_source() -> TempDir {
+    TempDir::new().unwrap()
+}
+
+fn push(source: &Path, remote: &Remote, options: &[&str]) -> Value {
+    summary(sy(
+        &format!("{}/", source.display()),
+        &remote.endpoint(),
+        options,
+    ))
+}
+
+fn change_mtime(path: &Path) {
+    let metadata = std::fs::metadata(path).unwrap();
+    let old = filetime::FileTime::from_last_modification_time(&metadata);
+    filetime::set_file_mtime(
+        path,
+        filetime::FileTime::from_unix_time(old.unix_seconds() + 2, old.nanoseconds()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn ssh_fixture_configuration_and_created_names_fail_closed() {
+    let digest = "a".repeat(64);
+    assert!(Peer::validate(
+        "user@desktop".into(),
+        "/tmp/owned path/".into(),
+        digest.clone()
+    )
+    .is_ok());
+    for host in [
+        "",
+        "-F",
+        "@desktop",
+        "user@-F",
+        "a@b@c",
+        "a b",
+        "host;echo",
+        "host\n",
+    ] {
+        assert!(Peer::validate(host.into(), "/tmp/owned".into(), digest.clone()).is_err());
+    }
+    for root in [
+        "",
+        "/",
+        "/.",
+        "/././",
+        "relative",
+        "/tmp/../elsewhere",
+        "/tmp/owned\n",
+    ] {
+        assert!(Peer::validate("desktop".into(), root.into(), digest.clone()).is_err());
+    }
+    for hash in ["", "abc", &"g".repeat(64)] {
+        assert!(Peer::validate("desktop".into(), "/tmp/owned".into(), hash.into()).is_err());
+    }
+    assert_eq!(
+        created_root("/tmp/owned path", b"/tmp/owned path/sy-ssh-A1b2C3d4E5f6\n").unwrap(),
+        "/tmp/owned path/sy-ssh-A1b2C3d4E5f6"
+    );
+    for output in [
+        b"/tmp/elsewhere/sy-ssh-A1b2C3d4E5f6\n".as_slice(),
+        b"/tmp/owned path/sy-ssh-old\n",
+        b"/tmp/owned path/sy-ssh-A1b2C3d4E5f6/child\n",
+        b"/tmp/owned path/sy-ssh-A1b2C3d4E5f6\nextra\n",
+    ] {
+        assert!(created_root("/tmp/owned path", output).is_err());
+    }
+}
+
+#[test]
+fn ssh_fixture_account_shell_must_select_the_hashed_executable() {
+    assert_eq!(
+        account_binary(b"sy is /opt/sy\n/opt/sy\n").unwrap(),
+        "/opt/sy"
+    );
+    for output in [
+        b"sy is a function with definition\n/opt/sy\n".as_slice(),
+        b"sy is an alias for other\n/opt/sy\n",
+        b"sy is /other\n/opt/sy\n",
+        b"sy is bin/sy\nbin/sy\n",
+        b"banner\nsy is /opt/sy\n/opt/sy\n",
+    ] {
+        assert!(account_binary(output).is_err());
+    }
+}
+
+#[test]
+fn ssh_fixture_shell_arguments_are_literal() {
+    for value in ["", "plain", "a b", "quote'and\"double", "$(exit 19);*\\\n"] {
+        let output = Command::new("/bin/sh")
+            .args(["-c", &format!("printf %s {}", quote(value))])
             .output()
             .unwrap();
-        let remote_mtime = String::from_utf8_lossy(&check.stdout).trim().to_string();
-
-        // stat -c %y format: "2009-02-13 23:31:30.123456789 +0000"
-        // The nanoseconds should NOT be .000000000 (truncated to seconds)
-        assert!(
-            !remote_mtime.ends_with(".000000000"),
-            "Remote mtime should have nanosecond precision, got: {}",
-            remote_mtime
-        );
-        // Should contain our specific nanoseconds
-        assert!(
-            remote_mtime.contains(".123456789"),
-            "Remote mtime should preserve .123456789 nanoseconds, got: {}",
-            remote_mtime
-        );
+        assert!(output.status.success());
+        assert_eq!(output.stdout, value.as_bytes());
     }
+}
 
-    cleanup_fedora(&remote);
+fn local_file_stamp(path: &Path) -> (u64, u64, u64, u32, u64, i64, i64, i64, i64) {
+    let stat = std::fs::symlink_metadata(path).unwrap();
+    (
+        stat.dev(),
+        stat.ino(),
+        stat.nlink(),
+        stat.mode(),
+        stat.size(),
+        stat.mtime(),
+        stat.mtime_nsec(),
+        stat.ctime(),
+        stat.ctime_nsec(),
+    )
 }
 
 #[test]
-#[ignore]
-fn test_ssh_large_file() {
-    let (source, _dest) = setup_test_dir("ssh_large");
-    let remote = fedora_path("large");
-    cleanup_fedora(&remote);
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_remove_source_hardlinks_keeps_unselected_alias() {
+    with_remote(|remote| {
+        let source = local_source();
+        let outside = TempDir::new().unwrap();
+        let retained = outside.path().join("unselected");
+        std::fs::write(source.path().join("a"), b"SOURCE").unwrap();
+        std::fs::hard_link(source.path().join("a"), source.path().join("b")).unwrap();
+        std::fs::hard_link(source.path().join("a"), &retained).unwrap();
+        let before = std::fs::metadata(&retained).unwrap();
+        assert_eq!(before.nlink(), 3);
 
-    // Create 100MB file
-    let large_content = vec![0xAB_u8; 100 * 1024 * 1024];
-    std::fs::write(source.path().join("large.bin"), &large_content).unwrap();
+        push(source.path(), remote, &["-aH", "--remove-source-files"]);
 
-    let output = Command::new(sy_bin())
-        .args([
+        assert!(source.path().is_dir());
+        assert_eq!(std::fs::read_dir(source.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&retained).unwrap(), b"SOURCE");
+        let after = std::fs::metadata(&retained).unwrap();
+        assert_eq!(after.nlink(), 1);
+        assert_eq!(
+            (
+                after.dev(),
+                after.ino(),
+                after.mode(),
+                after.len(),
+                after.mtime(),
+                after.mtime_nsec()
+            ),
+            (
+                before.dev(),
+                before.ino(),
+                before.mode(),
+                before.len(),
+                before.mtime(),
+                before.mtime_nsec()
+            )
+        );
+        remote.assert_regular("a");
+        remote.assert_regular("b");
+        assert_eq!(remote.read("a"), b"SOURCE");
+        assert_eq!(remote.read("b"), b"SOURCE");
+        let identities = remote.peer.checked(&format!(
+            "stat -c '%d:%i:%h' -- {} {}",
+            quote(&remote.path("a")),
+            quote(&remote.path("b"))
+        ));
+        let text = std::str::from_utf8(&identities).unwrap();
+        let records: Vec<_> = text.lines().collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0], records[1]);
+        assert!(records[0].ends_with(":2"));
+        assert_eq!(
+            remote.descendants(),
+            ["destination", "destination/a", "destination/b"]
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_preflight_refusal_retains_all_source_aliases() {
+    with_remote(|remote| {
+        let source = local_source();
+        std::fs::write(source.path().join("a"), b"SOURCE").unwrap();
+        std::fs::hard_link(source.path().join("a"), source.path().join("b")).unwrap();
+        let before = local_file_stamp(&source.path().join("a"));
+        remote.peer.checked(&format!(
+            "mkdir -p -- {} && printf %s keeper > {}",
+            quote(&remote.path("b")),
+            quote(&remote.path("b/keeper"))
+        ));
+        let keeper = remote.file_stamp("b/keeper");
+
+        let output = sy(
             &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
+            &remote.endpoint(),
+            &["-aH", "--remove-source-files"],
+        );
 
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Check size on remote
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("stat -c %s {}/large.bin", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&check.stdout).trim(),
-        (100 * 1024 * 1024).to_string()
-    );
-
-    cleanup_fedora(&remote);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("non-empty directory") && error.contains("--delete"),
+            "{error}"
+        );
+        for name in ["a", "b"] {
+            assert_eq!(local_file_stamp(&source.path().join(name)), before);
+            assert_eq!(std::fs::read(source.path().join(name)).unwrap(), b"SOURCE");
+        }
+        assert_eq!(remote.file_stamp("b/keeper"), keeper);
+        assert_eq!(remote.read("b/keeper"), b"keeper");
+        let descendants = remote.descendants();
+        let mut expected = vec!["destination", "destination/b", "destination/b/keeper"];
+        if descendants.iter().any(|name| name == "destination/a") {
+            remote.assert_regular("a");
+            assert_eq!(remote.read("a"), b"SOURCE");
+            expected.push("destination/a");
+            expected.sort();
+        }
+        assert_eq!(descendants, expected);
+    });
 }
 
 #[test]
-#[ignore]
-fn test_ssh_many_files() {
-    let (source, _dest) = setup_test_dir("ssh_many");
-    let remote = fedora_path("many");
-    cleanup_fedora(&remote);
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_followed_removal_retires_selected_link_not_referent() {
+    with_remote(|remote| {
+        let source = local_source();
+        let referent = source.path().join("referent");
+        let selected = source.path().join("selected");
+        std::fs::write(&referent, b"actual SOURCE input").unwrap();
+        std::os::unix::fs::symlink("referent", &selected).unwrap();
+        let before = local_file_stamp(&referent);
+        remote
+            .peer
+            .checked(&format!("mkdir -- {}", quote(&remote.path(""))));
 
-    // Create 1000 files
-    for i in 0..1000 {
-        std::fs::write(
-            source.path().join(format!("file_{:04}.txt", i)),
-            format!("content_{}", i),
+        summary(sy(
+            selected.to_str().unwrap(),
+            &format!("{}:{}", remote.peer.host, remote.path("copy")),
+            &["-a", "--copy-links", "--remove-source-files"],
+        ));
+
+        assert_eq!(
+            std::fs::symlink_metadata(&selected).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(local_file_stamp(&referent), before);
+        assert_eq!(std::fs::read(&referent).unwrap(), b"actual SOURCE input");
+        remote.assert_regular("copy");
+        assert_eq!(remote.read("copy"), b"actual SOURCE input");
+        assert_eq!(remote.descendants(), ["destination", "destination/copy"]);
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_checksum_verified_existing_file_can_be_removed_without_transfer() {
+    with_remote(|remote| {
+        let source = local_source();
+        let file = source.path().join("file");
+        std::fs::write(&file, b"SOURCE").unwrap();
+        push(source.path(), remote, &["-a"]);
+        remote.assert_regular("file");
+        let before = remote.file_stamp("file");
+
+        // Quick equality alone is not removal eligibility.
+        let result = push(
+            source.path(),
+            remote,
+            &["-a", "--checksum", "--remove-source-files"],
+        );
+
+        assert_eq!(result["bytes_transferred"], 0);
+        assert_eq!(
+            std::fs::symlink_metadata(&file).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(source.path().is_dir());
+        assert_eq!(remote.file_stamp("file"), before);
+        assert_eq!(remote.read("file"), b"SOURCE");
+        assert_eq!(remote.descendants(), ["destination", "destination/file"]);
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_quick_equal_unequal_bytes_do_not_authorize_source_removal() {
+    with_remote(|remote| {
+        let source = local_source();
+        let file = source.path().join("file");
+        std::fs::write(&file, b"SOURCE").unwrap();
+        let metadata = std::fs::metadata(&file).unwrap();
+        let mode = metadata.mode() & 0o7777;
+        let timestamp = format!("{}.{:09}", metadata.mtime(), metadata.mtime_nsec());
+        let actual = remote.peer.checked(&format!(
+            "mkdir -- {} && printf %s OLDOLD > {} && chmod -- {mode:o} {} && touch -m -d {} -- {} && stat -c '%s %a' -- {} && date -r {} '+%s.%N'",
+            quote(&remote.path("")), quote(&remote.path("file")), quote(&remote.path("file")),
+            quote(&format!("@{timestamp}")), quote(&remote.path("file")), quote(&remote.path("file")), quote(&remote.path("file"))
+        ));
+        assert_eq!(actual, format!("6 {mode:o}\n{timestamp}\n").as_bytes());
+        let source_before = local_file_stamp(&file);
+        remote.assert_regular("file");
+        let old_before = remote.file_stamp("file");
+
+        // This is unverified quick equality, not a removal-verifier mismatch.
+        let result = push(source.path(), remote, &["-a", "--remove-source-files"]);
+
+        assert_eq!(result["bytes_transferred"], 0);
+        assert_eq!(local_file_stamp(&file), source_before);
+        assert_eq!(std::fs::read(&file).unwrap(), b"SOURCE");
+        assert_eq!(remote.file_stamp("file"), old_before);
+        assert_eq!(remote.read("file"), b"OLDOLD");
+        assert_eq!(remote.descendants(), ["destination", "destination/file"]);
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_push_single_file() {
+    with_remote(|remote| {
+        let source = local_source();
+        std::fs::write(source.path().join("file.txt"), b"hello world").unwrap();
+        push(source.path(), remote, &["-a"]);
+        assert_eq!(remote.read("file.txt"), b"hello world");
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_push_directory() {
+    with_remote(|remote| {
+        let source = local_source();
+        std::fs::create_dir(source.path().join("subdir")).unwrap();
+        std::fs::write(source.path().join("file1.txt"), b"file1").unwrap();
+        std::fs::write(source.path().join("subdir/file2.txt"), b"file2").unwrap();
+        push(source.path(), remote, &["-a"]);
+        assert_eq!(remote.read("file1.txt"), b"file1");
+        assert_eq!(remote.read("subdir/file2.txt"), b"file2");
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_pull() {
+    with_remote(|remote| {
+        remote.peer.checked(&format!(
+            "mkdir -- {} && printf %s 'remote file' > {}",
+            quote(&remote.path("")),
+            quote(&remote.path("file.txt"))
+        ));
+        let destination = TempDir::new().unwrap();
+        summary(sy(
+            &remote.endpoint(),
+            &format!("{}/", destination.path().display()),
+            &["-a"],
+        ));
+        assert_eq!(
+            std::fs::read(destination.path().join("file.txt")).unwrap(),
+            b"remote file"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_incremental() {
+    with_remote(|remote| {
+        let source = local_source();
+        std::fs::write(source.path().join("file1.txt"), b"original").unwrap();
+        std::fs::write(source.path().join("file2.txt"), b"unchanged").unwrap();
+        push(source.path(), remote, &["-a"]);
+        std::fs::write(source.path().join("file1.txt"), b"modified").unwrap();
+        change_mtime(&source.path().join("file1.txt"));
+        let result = push(source.path(), remote, &["-a"]);
+        assert_eq!(result["files_updated"], 1);
+        assert_eq!(result["files_created"], 0);
+        assert_eq!(remote.read("file1.txt"), b"modified");
+        assert_eq!(remote.read("file2.txt"), b"unchanged");
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_changed_file() {
+    with_remote(|remote| {
+        let source = local_source();
+        let mut data = vec![7; 1024 * 1024];
+        let path = source.path().join("large.bin");
+        std::fs::write(&path, &data).unwrap();
+        push(source.path(), remote, &["-a"]);
+        data[0] = 1;
+        data[1000] = 2;
+        std::fs::write(&path, &data).unwrap();
+        change_mtime(&path);
+        push(source.path(), remote, &["-a"]);
+        assert_eq!(remote.read("large.bin"), data);
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_delete() {
+    with_remote(|remote| {
+        let source = local_source();
+        std::fs::write(source.path().join("keep.txt"), b"keep").unwrap();
+        std::fs::write(source.path().join("remove.txt"), b"remove").unwrap();
+        push(source.path(), remote, &["-a", "--delete"]);
+        std::fs::remove_file(source.path().join("remove.txt")).unwrap();
+        push(source.path(), remote, &["-a", "--delete", "--max-delete=1"]);
+        assert_eq!(remote.names(), ["keep.txt"]);
+        assert_eq!(remote.read("keep.txt"), b"keep");
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_dry_run() {
+    with_remote(|remote| {
+        let source = local_source();
+        std::fs::write(source.path().join("file.txt"), b"content").unwrap();
+        push(source.path(), remote, &["-a", "--dry-run"]);
+        remote
+            .peer
+            .checked(&format!("test ! -e {}", quote(&remote.path(""))));
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_symlink() {
+    with_remote(|remote| {
+        let source = local_source();
+        std::fs::write(source.path().join("target.txt"), b"target content").unwrap();
+        std::os::unix::fs::symlink("target.txt", source.path().join("link.txt")).unwrap();
+        push(source.path(), remote, &["-a"]);
+        assert_eq!(
+            remote
+                .peer
+                .checked(&format!("readlink -- {}", quote(&remote.path("link.txt")))),
+            b"target.txt\n"
+        );
+        assert_eq!(remote.read("link.txt"), b"target content");
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_compress() {
+    with_remote(|remote| {
+        let source = local_source();
+        let data = "hello world ".repeat(10000);
+        std::fs::write(source.path().join("compressible.txt"), &data).unwrap();
+        push(source.path(), remote, &["-a", "-z"]);
+        assert_eq!(remote.read("compressible.txt"), data.as_bytes());
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_max_delete() {
+    with_remote(|remote| {
+        let source = local_source();
+        for i in 0..10 {
+            std::fs::write(
+                source.path().join(format!("file{i}.txt")),
+                format!("content{i}"),
+            )
+            .unwrap();
+        }
+        push(source.path(), remote, &["-a", "--delete"]);
+        let original: Vec<_> = (0..10).map(|i| format!("file{i}.txt")).collect();
+        assert_eq!(remote.names(), original);
+        for i in 1..10 {
+            std::fs::remove_file(source.path().join(format!("file{i}.txt"))).unwrap();
+        }
+        let output = sy(
+            &format!("{}/", source.path().display()),
+            &remote.endpoint(),
+            &["-a", "--delete", "--max-delete=50%"],
+        );
+        assert!(
+            !output.status.success(),
+            "deletion limit must refuse the entire candidate set"
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("threshold") || error.contains("max-delete"),
+            "{error}"
+        );
+        assert_eq!(
+            remote.names(),
+            original,
+            "refused deletion cannot partially remove candidates"
+        );
+        push(
+            source.path(),
+            remote,
+            &["-a", "--delete", "--max-delete=50%", "--force-delete"],
+        );
+        assert_eq!(remote.names(), ["file0.txt"]);
+        assert_eq!(remote.read("file0.txt"), b"content0");
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_exclude() {
+    with_remote(|remote| {
+        let source = local_source();
+        std::fs::write(source.path().join("keep.txt"), b"keep").unwrap();
+        std::fs::write(source.path().join("skip.log"), b"skip").unwrap();
+        push(source.path(), remote, &["-a", "--exclude=*.log"]);
+        assert_eq!(remote.names(), ["keep.txt"]);
+        assert_eq!(remote.read("keep.txt"), b"keep");
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_special_chars() {
+    with_remote(|remote| {
+        let source = local_source();
+        for (name, data) in [
+            ("file with spaces.txt", "spaces"),
+            ("file-with-dashes.txt", "dashes"),
+            ("file.with.dots.txt", "dots"),
+        ] {
+            std::fs::write(source.path().join(name), data).unwrap();
+        }
+        push(source.path(), remote, &["-a"]);
+        for (name, data) in [
+            ("file with spaces.txt", "spaces"),
+            ("file-with-dashes.txt", "dashes"),
+            ("file.with.dots.txt", "dots"),
+        ] {
+            assert_eq!(remote.read(name), data.as_bytes());
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_empty_file() {
+    with_remote(|remote| {
+        let source = local_source();
+        std::fs::write(source.path().join("empty.txt"), b"").unwrap();
+        push(source.path(), remote, &["-a"]);
+        assert_eq!(remote.names(), ["empty.txt"]);
+        assert!(remote.read("empty.txt").is_empty());
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_idempotent() {
+    with_remote(|remote| {
+        let source = local_source();
+        std::fs::write(source.path().join("file.txt"), b"content").unwrap();
+        push(source.path(), remote, &["-a"]);
+        let identity = remote.peer.checked(&format!(
+            "stat -c '%d %i' -- {}",
+            quote(&remote.path("file.txt"))
+        ));
+        let result = push(source.path(), remote, &["-a"]);
+        for field in ["files_created", "files_updated", "bytes_transferred"] {
+            assert_eq!(result[field], 0, "{field}");
+        }
+        assert_eq!(
+            remote.peer.checked(&format!(
+                "stat -c '%d %i' -- {}",
+                quote(&remote.path("file.txt"))
+            )),
+            identity
+        );
+        assert_eq!(remote.read("file.txt"), b"content");
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_preserve_permissions() {
+    with_remote(|remote| {
+        let source = local_source();
+        std::fs::write(source.path().join("script.sh"), b"#!/bin/sh\necho hello").unwrap();
+        std::fs::set_permissions(
+            source.path().join("script.sh"),
+            std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();
-    }
-
-    let output = Command::new(sy_bin())
-        .args([
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify count on remote
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("ls {} | wc -l", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "1000");
-
-    // Spot check a few files
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/file_0000.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "content_0");
-
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("cat {}/file_0999.txt", remote)])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "content_999");
-
-    cleanup_fedora(&remote);
+        push(source.path(), remote, &["--preserve-permissions"]);
+        assert_eq!(
+            remote.peer.checked(&format!(
+                "stat -c %a -- {}",
+                quote(&remote.path("script.sh"))
+            )),
+            b"755\n"
+        );
+    });
 }
 
 #[test]
-#[ignore]
-fn test_ssh_include_filter() {
-    let (source, _dest) = setup_test_dir("ssh_include");
-    let remote = fedora_path("include");
-    cleanup_fedora(&remote);
-
-    // Create mixed files
-    std::fs::write(source.path().join("include.rs"), "fn main() {}").unwrap();
-    std::fs::write(source.path().join("include.txt"), "text").unwrap();
-    std::fs::write(source.path().join("exclude.log"), "log data").unwrap();
-    std::fs::write(source.path().join("exclude.tmp"), "temp").unwrap();
-
-    // Sync with include filter (only .rs and .txt files)
-    let output = Command::new(sy_bin())
-        .args([
-            "--include",
-            "*.rs",
-            "--include",
-            "*.txt",
-            "--exclude",
-            "*",
-            &format!("{}/", source.path().display()),
-            &format!("fedora:{}/", remote),
-            "--exclude-vcs",
-            "--force-delete",
-        ])
-        .output()
-        .expect("Failed to run sy");
-
-    assert!(
-        output.status.success(),
-        "sy failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Should have .rs and .txt
-    let check = Command::new("ssh")
-        .args(["fedora", &format!("ls {}", remote)])
-        .output()
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_nanosecond_mtime() {
+    with_remote(|remote| {
+        let source = local_source();
+        let path = source.path().join("file.txt");
+        std::fs::write(&path, b"content").unwrap();
+        filetime::set_file_mtime(
+            &path,
+            filetime::FileTime::from_unix_time(1234567890, 123456789),
+        )
         .unwrap();
-    let listing = String::from_utf8_lossy(&check.stdout);
-    assert!(listing.contains("include.rs"));
-    assert!(listing.contains("include.txt"));
+        push(source.path(), remote, &["--preserve-times"]);
+        let output = remote.peer.checked(&format!(
+            "stat -c '%Y %y' -- {}",
+            quote(&remote.path("file.txt"))
+        ));
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.starts_with("1234567890 ") && text.contains(".123456789 "),
+            "{text}"
+        );
+    });
+}
 
-    // Should NOT have .log or .tmp
-    assert!(!listing.contains("exclude.log"));
-    assert!(!listing.contains("exclude.tmp"));
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_large_file() {
+    with_remote(|remote| {
+        let source = local_source();
+        let data = vec![0xAB; 100 * 1024 * 1024];
+        std::fs::write(source.path().join("large.bin"), &data).unwrap();
+        push(source.path(), remote, &["-a"]);
+        assert_eq!(remote.read("large.bin"), data);
+    });
+}
 
-    cleanup_fedora(&remote);
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_many_files() {
+    with_remote(|remote| {
+        let source = local_source();
+        for i in 0..1000 {
+            std::fs::write(
+                source.path().join(format!("file_{i:04}.txt")),
+                format!("content_{i}"),
+            )
+            .unwrap();
+        }
+        push(source.path(), remote, &["-a"]);
+        let expected_names: Vec<_> = (0..1000).map(|i| format!("file_{i:04}.txt")).collect();
+        assert_eq!(remote.names(), expected_names);
+        let bytes = remote.peer.checked(&format!("cd {} && for file in ./file_*.txt; do printf '%s\\0' \"$file\"; cat -- \"$file\" || exit; printf '\\0'; done", quote(&remote.path(""))));
+        let mut expected = Vec::new();
+        for i in 0..1000 {
+            expected.extend_from_slice(format!("./file_{i:04}.txt\0content_{i}\0").as_bytes());
+        }
+        assert_eq!(bytes, expected);
+    });
+}
+
+#[test]
+#[ignore = "requires explicit SSH host, owned scratch root and candidate SHA-256"]
+fn test_ssh_include_filter() {
+    with_remote(|remote| {
+        let source = local_source();
+        for (name, data) in [
+            ("include.rs", "fn main() {}"),
+            ("include.txt", "text"),
+            ("exclude.log", "log data"),
+            ("exclude.tmp", "temp"),
+        ] {
+            std::fs::write(source.path().join(name), data).unwrap();
+        }
+        push(
+            source.path(),
+            remote,
+            &[
+                "-a",
+                "--include",
+                "*.rs",
+                "--include",
+                "*.txt",
+                "--exclude",
+                "*",
+            ],
+        );
+        assert_eq!(remote.names(), ["include.rs", "include.txt"]);
+        assert_eq!(remote.read("include.rs"), b"fn main() {}");
+        assert_eq!(remote.read("include.txt"), b"text");
+    });
 }

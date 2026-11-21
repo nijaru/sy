@@ -5,15 +5,15 @@
 //! staged streaming. Local updates may use a reflink clone + patch when that
 //! reduces physical writes; non-COW local files use a normal whole-file copy.
 
+use super::native_source::NativeSource;
 use crate::endpoint::io::{
-    copy_file_streaming_from_reader, ExpectedDestination, Preservation, PreservationRequest,
-    StreamCopyPolicy, VerificationStatus,
+    copy_file_streaming_from_reader, ExpectedDestination, PreparedFile, Preservation,
+    PreservationRequest, StreamCopyPolicy, VerificationStatus,
 };
 use crate::endpoint::receipt::PublishedDestinationReceipt;
 use crate::endpoint::{Endpoint, FileMetadata};
 use crate::error::{Result, SyncError};
-use std::future::Future;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use sy::engine::domain::{EntryIdentity, RelativePath, Timestamp};
@@ -40,7 +40,7 @@ pub struct TransferOptions {
     /// pacing requires bytes to flow through this process where the token
     /// bucket can meter them.
     pub rate_limiter: Option<std::sync::Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
-    /// Scan-time identity expectations validated at transfer start and commit.
+    /// Identity expectations checked while capturing SOURCE and at publication of DESTINATION.
     pub identity: TransferIdentity,
     /// Preservation payload read from the validated source; applied to staging
     /// before commit so a failure aborts instead of committing bare content.
@@ -48,118 +48,112 @@ pub struct TransferOptions {
     /// Attributes to capture from the same opened source file that supplies
     /// bytes. Requested fields replace the corresponding payload values.
     pub preservation_request: PreservationRequest,
-    /// Rename-incompatible flags applied on the owner's held published inode.
-    pub final_flags: Option<u32>,
-    /// Requested mode and mtime to apply to staging instead of source metadata.
-    pub metadata: Option<TransferMetadata>,
+    /// Capture flags from the actual byte handle; rename-incompatible values
+    /// are applied on the owner's held published inode.
+    pub preserve_flags: bool,
+    /// Policy resolved against the captured input, never discovery scalars.
+    pub metadata: MetadataIntent,
 }
 
-/// Policy-selected mode and timestamp for a staged transfer.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TransferMetadata {
+/// Mode selection is policy; SOURCE values are read only from the captured input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModeIntent {
+    #[default]
+    Source,
+    Exact(u32),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetadataIntent {
+    pub mode: ModeIntent,
+    pub preserve_times: bool,
+}
+
+/// Concrete metadata after resolving intent against the actual captured input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResolvedMetadata {
     pub unix_mode: Option<u32>,
     pub modified: Option<Timestamp>,
 }
 
-pub(crate) fn timestamp_to_system_time(timestamp: Timestamp) -> Option<std::time::SystemTime> {
-    let nanos = u64::from(timestamp.nanoseconds());
-    if timestamp.seconds() >= 0 {
-        std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(
-            u64::try_from(timestamp.seconds()).ok()?,
-            timestamp.nanoseconds(),
-        ))
-    } else {
-        // Timestamps use a non-negative nanosecond field even before the epoch:
-        // (-1, 999_999_999) is one nanosecond before it.
-        let delta = std::time::Duration::from_secs(timestamp.seconds().unsigned_abs())
-            .checked_sub(std::time::Duration::from_nanos(nanos))?;
-        std::time::UNIX_EPOCH.checked_sub(delta)
-    }
-}
-
-fn requested_staged_metadata(
-    metadata: &FileMetadata,
-    requested: Option<TransferMetadata>,
-    source_path: &Path,
-) -> Result<super::io::StagedMetadata> {
-    let mut staged = super::io::StagedMetadata::from(metadata);
-    if let Some(transfer_metadata) = requested {
-        staged.modified = None;
-        if let Some(modified) = transfer_metadata.modified {
-            staged.modified = Some(timestamp_to_system_time(modified).ok_or_else(|| {
-                SyncError::Config(format!(
-                    "requested timestamp for {} is outside the supported range",
-                    source_path.display()
-                ))
-            })?);
-        }
+impl MetadataIntent {
+    pub fn resolve(self, captured: &FileMetadata) -> Result<ResolvedMetadata> {
         #[cfg(unix)]
-        if let Some(mode) = transfer_metadata.unix_mode {
-            staged.unix_mode = Some(mode);
-        }
+        let unix_mode = Some(match self.mode {
+            ModeIntent::Source => captured.mode & 0o7777,
+            ModeIntent::Exact(mode) => mode,
+        });
         #[cfg(not(unix))]
-        if transfer_metadata.unix_mode.is_some() {
-            return Err(SyncError::Config(
-                "Unix mode preservation is not supported on this platform".to_string(),
-            ));
-        }
+        let unix_mode = match self.mode {
+            ModeIntent::Source => None,
+            ModeIntent::Exact(_) => {
+                return Err(SyncError::Config(
+                    "Unix mode preservation is not supported on this platform".into(),
+                ))
+            }
+        };
+        let modified = if self.preserve_times {
+            Some(
+                Timestamp::from_system_time(captured.modified).ok_or_else(|| {
+                    SyncError::Config(
+                        "captured SOURCE timestamp is outside the supported range".into(),
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
+        Ok(ResolvedMetadata {
+            unix_mode,
+            modified,
+        })
     }
-    Ok(staged)
 }
 
-async fn generic_source_metadata(
-    source: &dyn Endpoint,
-    source_path: &Path,
-    follow_symlinks: bool,
-) -> Result<FileMetadata> {
-    let mut metadata = source.metadata(source_path).await?;
-    if follow_symlinks && metadata.is_symlink {
-        // The scan reported the target; preserve its metadata as well as its
-        // bytes when --copy-links is active.
-        metadata = source.metadata_following(source_path).await?;
+impl ResolvedMetadata {
+    pub fn staged(self) -> Result<super::io::StagedMetadata> {
+        Ok(super::io::StagedMetadata {
+            modified: self
+                .modified
+                .map(|time| {
+                    time.to_system_time().ok_or_else(|| {
+                        SyncError::Config(
+                            "requested timestamp is outside the supported range".into(),
+                        )
+                    })
+                })
+                .transpose()?,
+            unix_mode: self.unix_mode,
+        })
     }
-    if metadata.is_dir || metadata.is_symlink {
-        return Err(SyncError::Config(format!(
-            "file transfer requested for non-regular source {}",
-            source_path.display()
-        )));
-    }
-    Ok(metadata)
-}
-
-fn file_metadata_from_open_file(file: &std::fs::File) -> Result<FileMetadata> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(SyncError::Config(
-            "native transfer source is not a regular file".to_string(),
-        ));
-    }
-    Ok(FileMetadata {
-        size: metadata.len(),
-        modified: metadata.modified()?,
-        is_dir: false,
-        is_symlink: false,
-        #[cfg(unix)]
-        mode: metadata.mode(),
-    })
 }
 
 fn verify_open_source_identity(
     file: &std::fs::File,
     expected: Option<EntryIdentity>,
-    path: &Path,
+    path: &RelativePath,
+    rooted: Option<&crate::rooted_fs::RootedFs>,
 ) -> Result<()> {
     let Some(expected) = expected else {
         return Ok(());
     };
-    let metadata = file.metadata()?;
-    let actual = crate::endpoint::local_identity::metadata_identity(
-        &metadata,
-        sy::engine::domain::EntryKind::File,
-    );
+    let actual = match rooted {
+        Some(rooted) => rooted
+            .source_file_identity_blocking(file)
+            .map_err(super::local::map_source_rooted_fs_error)?,
+        None => crate::endpoint::local_identity::metadata_identity(
+            &file.metadata()?,
+            sy::engine::domain::EntryKind::File,
+        ),
+    };
     if actual != Some(expected) {
-        return Err(SyncError::SourceChanged {
-            path: path.to_path_buf(),
+        return Err(match rooted {
+            Some(rooted) => {
+                super::local::map_source_rooted_fs_error(rooted.changed_source_read(path))
+            }
+            None => SyncError::SourceChanged {
+                path: path.as_path().to_path_buf(),
+            },
         });
     }
     Ok(())
@@ -204,8 +198,69 @@ pub struct TransferResult {
 #[derive(Debug)]
 struct NativeTransferResult {
     bytes_written: u64,
-    verification: VerificationStatus,
-    publication: sy::rooted_fs::PublishedFileProof,
+    prepared: PreparedFile,
+    closed: super::source_input::ClosedInput,
+    source_digest: Option<[u8; 32]>,
+}
+
+enum NativeCopyAttempt {
+    Prepared(NativeTransferResult),
+    Unsupported(NativeSource),
+}
+
+/// Completed byte and metadata preparation, with no retained SOURCE input.
+#[derive(Debug)]
+#[must_use = "prepared transfers must be published or aborted"]
+pub struct PreparedTransfer {
+    copy: NativeTransferResult,
+    strategy: TransferStrategy,
+    source: RelativePath,
+    destination: RelativePath,
+    source_identity: Option<EntryIdentity>,
+    file_size: u64,
+}
+
+impl PreparedTransfer {
+    pub(crate) fn into_prepared(
+        self,
+    ) -> (
+        PreparedFile,
+        crate::engine::work::TransferSummary,
+        Option<super::source_input::CopiedInput>,
+    ) {
+        (
+            self.copy.prepared,
+            crate::engine::work::TransferSummary {
+                file_size: self.file_size,
+                digest: self.copy.source_digest.unwrap_or([0; 32]),
+                literal_bytes: self.copy.bytes_written,
+                reused_bytes: 0,
+            },
+            self.copy.closed.with_integrity(self.copy.source_digest),
+        )
+    }
+
+    pub async fn publish(self) -> Result<TransferResult> {
+        let (verification, publication) = self.copy.prepared.publish().await?;
+        let receipt = PublishedDestinationReceipt::for_file(
+            self.source,
+            self.destination,
+            self.source_identity,
+            &verification,
+            publication,
+            self.copy.closed.with_integrity(self.copy.source_digest),
+        );
+        Ok(TransferResult {
+            bytes_written: self.copy.bytes_written,
+            strategy: self.strategy,
+            verification,
+            receipt,
+        })
+    }
+
+    pub async fn abort(self) -> Result<()> {
+        self.copy.prepared.abort().await
+    }
 }
 
 struct NativeStagedCopyPolicy {
@@ -213,7 +268,7 @@ struct NativeStagedCopyPolicy {
     staged_metadata: super::io::StagedMetadata,
     expected_destination: ExpectedDestination,
     verify: bool,
-    checks: CommitChecks,
+    checks: SourceCaptureChecks,
     preservation: Preservation,
     final_flags: Option<u32>,
 }
@@ -224,18 +279,18 @@ struct NativeReflinkPatchPolicy {
     staged_metadata: super::io::StagedMetadata,
     expected_destination: ExpectedDestination,
     verify: bool,
-    checks: CommitChecks,
+    checks: SourceCaptureChecks,
     preservation: Preservation,
     final_flags: Option<u32>,
 }
 
-/// What the transfer must prove about the source before committing bytes.
+/// Expected SOURCE identity while capturing a file.
 #[derive(Debug, Clone, Copy)]
 pub enum SourceExpectation {
-    /// Scan-time identity: validated at transfer start and again at commit.
+    /// Scan-time identity: validated at capture start and completion.
     Scanned(EntryIdentity),
     /// No scan observation exists (single-file copy): capture an identity at
-    /// transfer start and validate it at commit to detect mid-transfer edits.
+    /// capture start and validate it at completion to detect mid-capture edits.
     SnapshotAtOpen,
     /// No observation is available; source race checks are skipped and the
     /// weaker guarantee is the caller's documented limitation.
@@ -294,8 +349,8 @@ struct SourceCheck {
     identity: EntryIdentity,
 }
 
-/// Deterministic race-injection point: runs immediately before the commit
-/// checks, inside the scan/commit race window. Production callers pass `None`;
+/// Deterministic race injection before capture completion checks.
+/// Production callers pass `None`;
 /// unit tests inject filesystem mutations here to exercise abort paths.
 type RaceHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
@@ -304,17 +359,17 @@ type RaceHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 enum CheckPoint {
     /// Right after expectation resolution, before any staging work.
     Open,
-    /// Immediately before the visible commit.
-    Commit,
+    /// After SOURCE bytes finish, before returning prepared work.
+    Captured,
 }
 
-/// Commit-time race expectations for one transfer.
+/// SOURCE checks that must finish before prepared work escapes.
 ///
-/// Source checks retain the opened observation. Destination expectations are
+/// Destination expectations are
 /// passed unchanged to the endpoint transaction, which owns rooted validation
 /// before staging and publication; a lexical destination stat is not authority.
 #[derive(Clone)]
-struct CommitChecks {
+struct SourceCaptureChecks {
     source: Option<SourceCheck>,
     source_rooted: Option<crate::rooted_fs::RootedFs>,
     source_relative: RelativePath,
@@ -329,7 +384,7 @@ fn require_native(path: Option<&Path>, role: &str) -> Result<PathBuf> {
     })
 }
 
-impl CommitChecks {
+impl SourceCaptureChecks {
     fn resolve(
         identity: TransferIdentity,
         source_rooted: Option<crate::rooted_fs::RootedFs>,
@@ -352,13 +407,21 @@ impl CommitChecks {
                 let observation = if follow_symlinks {
                     match source_rooted.as_ref() {
                         Some(rooted) => rooted
-                            .source_following_identity_blocking(&source_relative)
+                            .source_input_identity_blocking(&source_relative)
                             .map_err(super::local::map_source_rooted_fs_error)?
                             .map_or(Observation::Unidentified, Observation::Identified),
                         None => observe(&path, true)?,
                     }
                 } else {
-                    observe(&path, false)?
+                    match source_rooted.as_ref() {
+                        Some(rooted) => rooted
+                            .path_identity_blocking(&source_relative)
+                            .map_err(super::local::map_source_rooted_fs_error)?
+                            .map_or(Observation::Missing, |(_, identity)| {
+                                Observation::Identified(identity)
+                            }),
+                        None => observe(&path, false)?,
+                    }
                 };
                 match observation {
                     Observation::Identified(identity) => Some(SourceCheck {
@@ -382,10 +445,10 @@ impl CommitChecks {
         })
     }
 
-    /// Prove the source observation still holds. The test hook runs at the
-    /// final check so destination mutations are caught by the staged writer.
+    /// Check SOURCE before accepting its capture. Destination checks remain
+    /// independent and run again when the prepared file is published.
     fn verify_source(&self, checkpoint: CheckPoint) -> Result<()> {
-        if checkpoint == CheckPoint::Commit {
+        if checkpoint == CheckPoint::Captured {
             if let Some(hook) = &self.test_hook {
                 hook();
             }
@@ -393,7 +456,7 @@ impl CommitChecks {
         if let Some(rooted) = &self.source_rooted {
             rooted
                 .verify_root_path_blocking()
-                .and_then(|()| rooted.validate_source_observation_blocking(&self.source_relative))
+                .and_then(|()| rooted.validate_source_input_binding_blocking(&self.source_relative))
                 .map_err(|error| {
                     if matches!(
                         error,
@@ -414,7 +477,7 @@ impl CommitChecks {
             let matches = if let Some(rooted) = self.source_rooted.as_ref() {
                 if expected.follow_symlinks {
                     rooted
-                        .source_following_identity_blocking(&self.source_relative)
+                        .source_input_identity_blocking(&self.source_relative)
                         .map_err(super::local::map_source_rooted_fs_error)?
                         == Some(expected.identity)
                 } else {
@@ -428,8 +491,13 @@ impl CommitChecks {
                     == Observation::Identified(expected.identity)
             };
             if !matches {
-                return Err(SyncError::SourceChanged {
-                    path: expected.path.clone(),
+                return Err(match &self.source_rooted {
+                    Some(rooted) => super::local::map_source_rooted_fs_error(
+                        rooted.changed_source_read(&self.source_relative),
+                    ),
+                    None => SyncError::SourceChanged {
+                        path: expected.path.clone(),
+                    },
                 });
             }
         }
@@ -441,52 +509,30 @@ impl CommitChecks {
     }
 }
 
-/// Transfer a file using endpoint capabilities rather than endpoint-specific
-/// policy in the caller.
-pub async fn transfer_file(
+#[cfg(test)]
+pub(crate) async fn transfer_file(
     source: &dyn Endpoint,
     source_path: &Path,
     dest: &dyn Endpoint,
     dest_path: &Path,
     options: TransferOptions,
 ) -> Result<TransferResult> {
-    transfer_file_inner(
-        source,
-        source_path,
-        dest,
-        dest_path,
-        options,
-        None,
-        || async { Ok(()) },
-    )
-    .await
+    prepare_file(source, source_path, dest, dest_path, options)
+        .await?
+        .publish()
+        .await
 }
 
-/// Transfer after asynchronously preparing any caller-owned destination
-/// side effects, once source preservation has been captured and before staging
-/// begins.
-pub(crate) async fn transfer_file_with_before_stage<F, Fut>(
+/// Capture bytes and requested metadata into a private destination file.
+/// Publication is explicit and does not access SOURCE again.
+pub async fn prepare_file(
     source: &dyn Endpoint,
     source_path: &Path,
     dest: &dyn Endpoint,
     dest_path: &Path,
     options: TransferOptions,
-    before_stage: F,
-) -> Result<TransferResult>
-where
-    F: FnOnce() -> Fut + Send,
-    Fut: Future<Output = Result<()>> + Send,
-{
-    transfer_file_inner(
-        source,
-        source_path,
-        dest,
-        dest_path,
-        options,
-        None,
-        before_stage,
-    )
-    .await
+) -> Result<PreparedTransfer> {
+    prepare_file_inner(source, source_path, dest, dest_path, options, None, None).await
 }
 
 /// Transfer with a deterministic race hook for unit tests.
@@ -499,31 +545,49 @@ pub(crate) async fn transfer_file_with_hook(
     options: TransferOptions,
     test_hook: RaceHook,
 ) -> Result<TransferResult> {
-    transfer_file_inner(
+    prepare_file_inner(
         source,
         source_path,
         dest,
         dest_path,
         options,
         Some(test_hook),
-        || async { Ok(()) },
+        None,
+    )
+    .await?
+    .publish()
+    .await
+}
+
+pub(crate) async fn prepare_captured_file(
+    source: &dyn Endpoint,
+    source_path: &Path,
+    dest: &dyn Endpoint,
+    dest_path: &Path,
+    options: TransferOptions,
+    capture: super::source_capture::SourceCapture,
+) -> Result<PreparedTransfer> {
+    prepare_file_inner(
+        source,
+        source_path,
+        dest,
+        dest_path,
+        options,
+        None,
+        Some(capture),
     )
     .await
 }
 
-async fn transfer_file_inner<F, Fut>(
+async fn prepare_file_inner(
     source: &dyn Endpoint,
     source_path: &Path,
     dest: &dyn Endpoint,
     dest_path: &Path,
     options: TransferOptions,
     test_hook: Option<RaceHook>,
-    before_stage: F,
-) -> Result<TransferResult>
-where
-    F: FnOnce() -> Fut + Send,
-    Fut: Future<Output = Result<()>> + Send,
-{
+    capture: Option<super::source_capture::SourceCapture>,
+) -> Result<PreparedTransfer> {
     let source_caps = source.capabilities();
     let dest_caps = dest.capabilities();
 
@@ -550,7 +614,7 @@ where
     let source_for_checks = source_relative.clone();
     let source_native_checks = source_native.clone();
     let checks = tokio::task::spawn_blocking(move || {
-        let checks = CommitChecks::resolve(
+        let checks = SourceCaptureChecks::resolve(
             options.identity,
             source_rooted,
             source_for_checks,
@@ -564,180 +628,150 @@ where
     .await
     .map_err(|error| SyncError::Io(std::io::Error::other(error)))??;
     let expected_destination = options.identity.destination;
-    let mut before_stage = Some(before_stage);
     let dest_relative = RelativePath::new(dest_path.to_path_buf())
         .map_err(|error| SyncError::Config(error.to_string()))?;
-    let final_flags = options.final_flags;
 
     let native_strategy = options.rate_limiter.is_none()
         && source_native.is_some()
         && dest_native.is_some()
         && dest_caps.atomic_rename
         && !options.follow_symlinks;
-    let preservation_requested =
-        options.preservation_request.xattrs || options.preservation_request.acl;
-    // Bind bytes and metadata to one opened observation even when bandwidth
-    // pacing or destination capabilities select streaming rather than native
-    // copy. Path checks alone miss an ancestor swap restored after reader open.
-    let mut source_file = if options.follow_symlinks {
-        source.open_native_file_following(source_path).await?
-    } else {
-        source.open_native_file(source_path).await?
-    };
-    let metadata = if let Some(file) = source_file.as_ref() {
-        verify_open_source_identity(file, checks.expected_source_identity(), source_path)?;
-        file_metadata_from_open_file(file)?
-    } else {
-        if source_native.is_some() || checks.expected_source_identity().is_some() {
-            return Err(SyncError::Config(format!(
-                "{:?} endpoint cannot bind source identity to the file supplying transfer bytes",
-                source.endpoint_type()
-            )));
+    let capture = match capture {
+        Some(capture) => capture,
+        None => {
+            source
+                .capture_file(
+                    source_path,
+                    options.follow_symlinks,
+                    super::source_capture::CaptureRequest {
+                        preservation: options.preservation_request,
+                        flags: options.preserve_flags,
+                    },
+                )
+                .await?
         }
-        // Generic endpoints may stream under the caller's explicit Unverified
-        // contract; never downgrade a requested native identity guarantee.
-        generic_source_metadata(source, source_path, options.follow_symlinks).await?
     };
-    let staged_metadata = requested_staged_metadata(&metadata, options.metadata, source_path)?;
+    let (mut source_file, captured, final_flags) = capture.into_native_parts();
+    verify_open_source_identity(
+        source_file.file(),
+        checks.expected_source_identity(),
+        &source_relative,
+        checks.source_rooted.as_ref(),
+    )?;
+    let metadata = source_file.metadata().clone();
+    let staged_metadata = options.metadata.resolve(&metadata)?.staged()?;
     let mut preservation = options.preservation;
-    if preservation_requested {
-        let Some(file) = source_file.as_ref() else {
-            return Err(SyncError::Config(format!(
-                "{:?} endpoint cannot capture requested preservation from the file supplying transfer bytes",
-                source.endpoint_type()
-            )));
-        };
-        let expected_source = checks.expected_source_identity();
-        verify_open_source_identity(file, expected_source, source_path)?;
-        verify_open_source_size(file, metadata.size, source_path)?;
-        let captured = source
-            .read_open_file_preservation(source_path, file, options.preservation_request)
-            .await?;
-        if options.preservation_request.xattrs {
-            preservation.xattrs = captured.xattrs;
-        }
-        if options.preservation_request.acl {
-            preservation.acl = captured.acl;
-        }
+    if options.preservation_request.xattrs {
+        preservation.xattrs = captured.xattrs;
+    }
+    if options.preservation_request.acl {
+        preservation.acl = captured.acl;
     }
 
     let expected_source = checks.expected_source_identity();
-    let make_receipt = move |verification: &VerificationStatus, publication| {
-        PublishedDestinationReceipt::for_file(
-            source_relative.clone(),
-            dest_relative.clone(),
-            expected_source,
-            verification,
-            publication,
-        )
+    let file_size = metadata.size;
+    let prepared_transfer = move |copy, strategy| PreparedTransfer {
+        copy,
+        strategy,
+        source: source_relative.clone(),
+        destination: dest_relative.clone(),
+        source_identity: expected_source,
+        file_size,
     };
 
     if native_strategy {
-        if let Some(mut source_file) = source_file.take() {
-            if let Some(before_stage) = before_stage.take() {
-                before_stage().await?;
-            }
-
-            let sparse_candidate = if source_caps.sparse && dest_caps.sparse {
-                match native_file_is_sparse(&source_file) {
-                    Ok(true) => source.native_file_has_sparse_holes(&source_file).await?,
-                    Ok(false) => false,
-                    Err(error) => {
-                        tracing::debug!("native sparse candidate check failed: {error}");
-                        false
-                    }
+        let sparse_candidate = if source_caps.sparse && dest_caps.sparse {
+            match native_file_is_sparse(source_file.file()) {
+                Ok(true) => {
+                    source
+                        .native_file_has_sparse_holes(source_file.file())
+                        .await?
                 }
-            } else {
-                false
-            };
-            if sparse_candidate {
-                let (returned_source, result) = native_sparse_staged_copy(
-                    source_file,
-                    source_path,
-                    dest,
-                    dest_path,
-                    NativeStagedCopyPolicy {
-                        metadata: metadata.clone(),
-                        staged_metadata,
-                        expected_destination,
-                        verify: options.verify,
-                        checks: checks.clone(),
-                        preservation: preservation.clone(),
-                        final_flags,
-                    },
-                )
-                .await?;
-                source_file = returned_source;
-                if let Some(result) = result {
-                    let receipt = make_receipt(&result.verification, result.publication);
-                    return Ok(TransferResult {
-                        bytes_written: result.bytes_written,
-                        strategy: TransferStrategy::NativeSparseCopy,
-                        verification: result.verification,
-                        receipt,
-                    });
+                Ok(false) => false,
+                Err(error) => {
+                    tracing::debug!("native sparse candidate check failed: {error}");
+                    false
                 }
             }
-
-            #[cfg(target_os = "linux")]
-            if options.update
-                && metadata.size >= 16 * 1024 * 1024
-                && source_caps.random_read
-                && dest_caps.random_write
-                && dest_caps.reflink
-            {
-                let (returned_source, result) = reflink_patch(
-                    source_file,
-                    dest,
-                    dest_path,
-                    NativeReflinkPatchPolicy {
-                        source_path: source_path.to_path_buf(),
-                        metadata: metadata.clone(),
-                        staged_metadata,
-                        expected_destination,
-                        verify: options.verify,
-                        checks: checks.clone(),
-                        preservation: preservation.clone(),
-                        final_flags,
-                    },
-                )
-                .await?;
-                source_file = returned_source;
-                if let Some(result) = result {
-                    let receipt = make_receipt(&result.verification, result.publication);
-                    return Ok(TransferResult {
-                        bytes_written: result.bytes_written,
-                        strategy: TransferStrategy::ReflinkPatch,
-                        verification: result.verification,
-                        receipt,
-                    });
-                }
-            }
-
-            let result = native_whole_staged_copy(
+        } else {
+            false
+        };
+        if sparse_candidate {
+            let attempt = native_sparse_staged_copy(
                 source_file,
                 source_path,
                 dest,
                 dest_path,
                 NativeStagedCopyPolicy {
-                    metadata,
+                    metadata: metadata.clone(),
                     staged_metadata,
                     expected_destination,
                     verify: options.verify,
-                    checks,
-                    preservation,
+                    checks: checks.clone(),
+                    preservation: preservation.clone(),
                     final_flags,
                 },
             )
             .await?;
-            let receipt = make_receipt(&result.verification, result.publication);
-            return Ok(TransferResult {
-                bytes_written: result.bytes_written,
-                strategy: TransferStrategy::NativeWholeCopy,
-                verification: result.verification,
-                receipt,
-            });
+            source_file = match attempt {
+                NativeCopyAttempt::Prepared(result) => {
+                    return Ok(prepared_transfer(
+                        result,
+                        TransferStrategy::NativeSparseCopy,
+                    ));
+                }
+                NativeCopyAttempt::Unsupported(file) => file,
+            };
         }
+
+        #[cfg(target_os = "linux")]
+        if options.update
+            && metadata.size >= 16 * 1024 * 1024
+            && source_caps.random_read
+            && dest_caps.random_write
+            && dest_caps.reflink
+        {
+            let attempt = reflink_patch(
+                source_file,
+                dest,
+                dest_path,
+                NativeReflinkPatchPolicy {
+                    source_path: source_path.to_path_buf(),
+                    metadata: metadata.clone(),
+                    staged_metadata,
+                    expected_destination,
+                    verify: options.verify,
+                    checks: checks.clone(),
+                    preservation: preservation.clone(),
+                    final_flags,
+                },
+            )
+            .await?;
+            source_file = match attempt {
+                NativeCopyAttempt::Prepared(result) => {
+                    return Ok(prepared_transfer(result, TransferStrategy::ReflinkPatch));
+                }
+                NativeCopyAttempt::Unsupported(file) => file,
+            };
+        }
+
+        let result = native_whole_staged_copy(
+            source_file,
+            source_path,
+            dest,
+            dest_path,
+            NativeStagedCopyPolicy {
+                metadata,
+                staged_metadata,
+                expected_destination,
+                verify: options.verify,
+                checks,
+                preservation,
+                final_flags,
+            },
+        )
+        .await?;
+        return Ok(prepared_transfer(result, TransferStrategy::NativeWholeCopy));
     }
 
     if source_caps.streaming_read && dest_caps.staged_write {
@@ -748,27 +782,11 @@ where
             )));
         }
 
-        let mut identity_file = None;
-        let reader = if let Some(file) = source_file.take() {
-            identity_file = Some(file.try_clone()?);
-            Box::pin(tokio::fs::File::from_std(file)) as crate::endpoint::BoxReader
-        } else {
-            source.open_reader(source_path).await?
-        };
+        let mut reader = super::source_reader::SourceReader::new(source_file);
         let expected_identity = checks.expected_source_identity();
         let expected_size = metadata.size;
-        let pre_commit = source_pre_commit(
-            checks,
-            identity_file,
-            expected_identity,
-            expected_size,
-            source_path.to_path_buf(),
-        );
-        if let Some(before_stage) = before_stage.take() {
-            before_stage().await?;
-        }
         let result = copy_file_streaming_from_reader(
-            reader,
+            &mut reader,
             source_path,
             dest,
             dest_path,
@@ -779,18 +797,36 @@ where
                 expected_destination,
                 rate_limiter: options.rate_limiter.as_ref(),
                 preservation: &preservation,
-                pre_commit: Some(pre_commit),
                 flags: final_flags,
             },
         )
         .await?;
-        let receipt = make_receipt(&result.verification, result.publication);
-        return Ok(TransferResult {
-            bytes_written: result.bytes_written,
-            strategy: TransferStrategy::Streaming,
-            verification: result.verification,
-            receipt,
-        });
+        let closed = match reader.into_closed() {
+            Ok(closed) => closed,
+            Err(error) => {
+                let operation = SyncError::Io(error);
+                result.prepared.abort_for(&operation).await?;
+                return Err(operation);
+            }
+        };
+        let (prepared, _) = finish_source_capture(
+            result.prepared,
+            checks,
+            None,
+            expected_identity,
+            expected_size,
+            source_path.to_path_buf(),
+        )
+        .await?;
+        return Ok(prepared_transfer(
+            NativeTransferResult {
+                bytes_written: result.bytes_written,
+                prepared,
+                closed,
+                source_digest: result.source_digest,
+            },
+            TransferStrategy::Streaming,
+        ));
     }
 
     Err(SyncError::Config(format!(
@@ -801,19 +837,18 @@ where
 }
 
 async fn native_whole_staged_copy(
-    mut source_file: std::fs::File,
+    mut source_file: NativeSource,
     source_path: &Path,
     dest: &dyn Endpoint,
     dest_path: &Path,
     policy: NativeStagedCopyPolicy,
 ) -> Result<NativeTransferResult> {
     let expected_hash = if policy.verify {
-        let (source, hash) = tokio::task::spawn_blocking(move || {
-            let hash = hash_native_open_file(&mut source_file)?;
-            Ok::<_, SyncError>((source_file, hash))
-        })
-        .await
-        .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))??;
+        let native_source = source_file;
+        let (source, hash) =
+            tokio::task::spawn_blocking(move || native_source.read(hash_native_open_file))
+                .await
+                .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))??;
         source_file = source;
         Some(hash)
     } else {
@@ -837,52 +872,54 @@ async fn native_whole_staged_copy(
         return Err(operation);
     }
 
+    let prepared = crate::endpoint::io::prepare_staged_file(
+        writer,
+        &policy.staged_metadata,
+        &policy.preservation,
+        expected_hash,
+        policy.final_flags,
+    )
+    .await?
+    .into_prepared()?;
     let expected_source = policy.checks.expected_source_identity();
-    let pre_commit = source_pre_commit(
+    let (prepared, closed) = finish_source_capture(
+        prepared,
         policy.checks,
         Some(source_file),
         expected_source,
         policy.metadata.size,
         source_path.to_path_buf(),
-    );
-    let (verification, publication) = crate::endpoint::io::finalize_staged_writer(
-        writer,
-        &policy.staged_metadata,
-        &policy.preservation,
-        expected_hash,
-        Some(pre_commit),
-        policy.final_flags,
     )
-    .await?
-    .into_publication()?;
+    .await?;
 
     Ok(NativeTransferResult {
         bytes_written,
-        verification,
-        publication,
+        prepared,
+        closed: closed.expect("native preparation closes its held input"),
+        source_digest: expected_hash.map(|hash| *hash.as_bytes()),
     })
 }
 
 #[cfg(target_os = "linux")]
 fn native_file_supports_reflink(file: &std::fs::File) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: file's descriptor is live; stat is writable for one statfs.
     if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: successful fstatfs initialized the output structure.
+    // SAFETY: reserved fields were zeroed; fstatfs initialized the result fields.
     let stat = unsafe { stat.assume_init() };
     Ok(matches!(stat.f_type, 0x9123683E | 0x58465342)) // Btrfs or XFS.
 }
 
 #[cfg(target_os = "linux")]
 async fn reflink_patch(
-    source_file: std::fs::File,
+    source_file: NativeSource,
     dest: &dyn Endpoint,
     dest_path: &Path,
     policy: NativeReflinkPatchPolicy,
-) -> Result<(std::fs::File, Option<NativeTransferResult>)> {
+) -> Result<NativeCopyAttempt> {
     let NativeReflinkPatchPolicy {
         source_path,
         metadata,
@@ -894,9 +931,9 @@ async fn reflink_patch(
         final_flags,
     } = policy;
     let ExpectedDestination::Unchanged(expected_destination_identity) = expected_destination else {
-        return Ok((source_file, None));
+        return Ok(NativeCopyAttempt::Unsupported(source_file));
     };
-    let Some(destination_basis) = (match dest.open_native_file(dest_path).await {
+    let Some(destination_basis) = (match dest.open_native_basis(dest_path).await {
         Ok(file) => file,
         Err(SyncError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(SyncError::DestinationChanged {
@@ -905,17 +942,17 @@ async fn reflink_patch(
         }
         Err(error) => {
             tracing::debug!("could not open reflink basis, falling back to whole copy: {error}");
-            return Ok((source_file, None));
+            return Ok(NativeCopyAttempt::Unsupported(source_file));
         }
     }) else {
-        return Ok((source_file, None));
+        return Ok(NativeCopyAttempt::Unsupported(source_file));
     };
     let destination_path = dest_path.to_path_buf();
 
     // Reflink patching trades an extra destination read for fewer physical
     // writes. Keep it conservative until the benchmark suite tunes this.
+    let native_source = source_file;
     let (source_file, destination_basis, ratio) = tokio::task::spawn_blocking(move || {
-        let mut source_file = source_file;
         let mut destination_basis = destination_basis;
         verify_open_destination_identity(
             &destination_basis,
@@ -924,30 +961,35 @@ async fn reflink_patch(
         )?;
         // Qualify the actual held basis, including submounts, not its former
         // lexical name (which may now designate an unrelated filesystem).
-        let ratio = if destination_basis.metadata()?.nlink() > 1
-            || !native_file_supports_reflink(&destination_basis)?
-        {
-            Ok(None)
-        } else {
-            sy::transfer::ratio::estimate_change_ratio_files(
-                &mut source_file,
-                &mut destination_basis,
-                TRANSFER_BUFFER_SIZE,
-                Some(16),
-                Some(0.25),
-            )
-            .map(Some)
-        };
+        let (source_file, ratio) = native_source.read(|source_file| {
+            let ratio = if destination_basis.metadata()?.nlink() > 1
+                || !native_file_supports_reflink(&destination_basis)?
+            {
+                Ok(None)
+            } else {
+                sy::transfer::ratio::estimate_change_ratio_files(
+                    source_file,
+                    &mut destination_basis,
+                    TRANSFER_BUFFER_SIZE,
+                    Some(16),
+                    Some(0.25),
+                )
+                .map(Some)
+            };
+            // Sampling IO errors may choose whole copy. A failed strict SOURCE
+            // window is different: propagate it instead of falling back.
+            Ok(ratio)
+        })?;
         Ok::<_, SyncError>((source_file, destination_basis, ratio))
     })
     .await
     .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))??;
     let ratio = match ratio {
         Ok(Some(ratio)) if ratio.use_delta => ratio,
-        Ok(_) => return Ok((source_file, None)),
+        Ok(_) => return Ok(NativeCopyAttempt::Unsupported(source_file)),
         Err(error) => {
             tracing::debug!("reflink change sampling failed: {error}");
-            return Ok((source_file, None));
+            return Ok(NativeCopyAttempt::Unsupported(source_file));
         }
     };
     tracing::debug!(
@@ -956,20 +998,20 @@ async fn reflink_patch(
     );
 
     let (source_file, expected_hash) = if verify {
+        let native_source = source_file;
         tokio::task::spawn_blocking(move || {
-            let mut source_file = source_file;
-            let hash = hash_native_open_file(&mut source_file)?;
-            Ok::<_, std::io::Error>((source_file, Some(hash)))
+            native_source
+                .read(hash_native_open_file)
+                .map(|(file, hash)| (file, Some(hash)))
         })
         .await
-        .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))?
-        .map_err(SyncError::Io)?
+        .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))??
     } else {
         (source_file, None)
     };
 
     let mut writer = dest.begin_write(dest_path, expected_destination).await?;
-    let (source_file, _destination_basis, bytes_written) = match writer
+    let (source_file, destination_basis, bytes_written) = match writer
         .reflink_patch_from_native_files(source_file, destination_basis, metadata.size)
         .await
     {
@@ -986,38 +1028,52 @@ async fn reflink_patch(
             return Err(operation);
         }
     };
+    let basis_path = dest_path.to_path_buf();
+    let basis_validated = tokio::task::spawn_blocking(move || {
+        verify_open_destination_identity(
+            &destination_basis,
+            expected_destination_identity,
+            &basis_path,
+        )
+    })
+    .await
+    .map_err(|error| SyncError::Io(std::io::Error::other(error)))
+    .and_then(|result| result);
+    if let Err(operation) = basis_validated {
+        crate::endpoint::io::abort_staged_writer(writer, &operation).await?;
+        return Err(operation);
+    }
     let Some(bytes_written) = bytes_written else {
         writer.abort().await?;
-        return Ok((source_file, None));
+        return Ok(NativeCopyAttempt::Unsupported(source_file));
     };
 
-    let expected_source = checks.expected_source_identity();
-    let pre_commit = source_pre_commit(
-        checks,
-        Some(source_file.try_clone()?),
-        expected_source,
-        metadata.size,
-        source_path,
-    );
-    let (verification, publication) = crate::endpoint::io::finalize_staged_writer(
+    let prepared = crate::endpoint::io::prepare_staged_file(
         writer,
         &staged_metadata,
         &preservation,
         expected_hash,
-        Some(pre_commit),
         final_flags,
     )
     .await?
-    .into_publication()?;
+    .into_prepared()?;
+    let expected_source = checks.expected_source_identity();
+    let (prepared, closed) = finish_source_capture(
+        prepared,
+        checks,
+        Some(source_file),
+        expected_source,
+        metadata.size,
+        source_path,
+    )
+    .await?;
 
-    Ok((
-        source_file,
-        Some(NativeTransferResult {
-            bytes_written,
-            verification,
-            publication,
-        }),
-    ))
+    Ok(NativeCopyAttempt::Prepared(NativeTransferResult {
+        bytes_written,
+        prepared,
+        closed: closed.expect("native preparation closes its held input"),
+        source_digest: expected_hash.map(|hash| *hash.as_bytes()),
+    }))
 }
 
 #[cfg(unix)]
@@ -1034,19 +1090,18 @@ fn native_file_is_sparse(_file: &std::fs::File) -> std::io::Result<bool> {
 }
 
 async fn native_sparse_staged_copy(
-    mut source_file: std::fs::File,
+    mut source_file: NativeSource,
     source_path: &Path,
     dest: &dyn Endpoint,
     dest_path: &Path,
     policy: NativeStagedCopyPolicy,
-) -> Result<(std::fs::File, Option<NativeTransferResult>)> {
+) -> Result<NativeCopyAttempt> {
     let expected_hash = if policy.verify {
-        let (source, hash) = tokio::task::spawn_blocking(move || {
-            let hash = hash_native_open_file(&mut source_file)?;
-            Ok::<_, SyncError>((source_file, hash))
-        })
-        .await
-        .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))??;
+        let native_source = source_file;
+        let (source, hash) =
+            tokio::task::spawn_blocking(move || native_source.read(hash_native_open_file))
+                .await
+                .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))??;
         source_file = source;
         Some(hash)
     } else {
@@ -1073,10 +1128,10 @@ async fn native_sparse_staged_copy(
     };
     let Some(bytes_written) = bytes_written else {
         writer.abort().await?;
-        return Ok((source_file, None));
+        return Ok(NativeCopyAttempt::Unsupported(source_file));
     };
 
-    let source_size = match source_file.metadata() {
+    let source_size = match source_file.file().metadata() {
         Ok(metadata) => metadata.len(),
         Err(error) => {
             let operation = SyncError::Io(error);
@@ -1091,76 +1146,68 @@ async fn native_sparse_staged_copy(
         crate::endpoint::io::abort_staged_writer(writer, &operation).await?;
         return Err(operation);
     }
-    let expected_source = policy.checks.expected_source_identity();
-    let pre_commit = source_pre_commit(
-        policy.checks,
-        Some(source_file.try_clone()?),
-        expected_source,
-        policy.metadata.size,
-        source_path.to_path_buf(),
-    );
-    let (verification, publication) = crate::endpoint::io::finalize_staged_writer(
+    let prepared = crate::endpoint::io::prepare_staged_file(
         writer,
         &policy.staged_metadata,
         &policy.preservation,
         expected_hash,
-        Some(pre_commit),
         policy.final_flags,
     )
     .await?
-    .into_publication()?;
+    .into_prepared()?;
+    let expected_source = policy.checks.expected_source_identity();
+    let (prepared, closed) = finish_source_capture(
+        prepared,
+        policy.checks,
+        Some(source_file),
+        expected_source,
+        policy.metadata.size,
+        source_path.to_path_buf(),
+    )
+    .await?;
 
-    Ok((
-        source_file,
-        Some(NativeTransferResult {
-            bytes_written,
-            verification,
-            publication,
-        }),
-    ))
+    Ok(NativeCopyAttempt::Prepared(NativeTransferResult {
+        bytes_written,
+        prepared,
+        closed: closed.expect("native preparation closes its held input"),
+        source_digest: expected_hash.map(|hash| *hash.as_bytes()),
+    }))
 }
 
-fn source_pre_commit(
-    checks: CommitChecks,
-    file: Option<std::fs::File>,
+async fn finish_source_capture(
+    prepared: PreparedFile,
+    checks: SourceCaptureChecks,
+    file: Option<NativeSource>,
     expected: Option<EntryIdentity>,
     size: u64,
     path: PathBuf,
-) -> crate::endpoint::io::PreCommit {
-    std::sync::Arc::new(move || {
-        checks.verify_source(CheckPoint::Commit)?;
+) -> Result<(PreparedFile, Option<super::source_input::ClosedInput>)> {
+    let captured = tokio::task::spawn_blocking(move || {
+        checks.verify_source(CheckPoint::Captured)?;
         if let Some(file) = &file {
-            verify_open_source_identity(file, expected, &path)?;
-            verify_open_source_size(file, size, &path)?;
+            verify_open_source_identity(
+                file.file(),
+                expected,
+                &checks.source_relative,
+                checks.source_rooted.as_ref(),
+            )?;
+            verify_open_source_size(file.file(), size, &path)?;
         }
-        Ok(())
+        file.map(NativeSource::finish).transpose()
     })
-}
-
-fn verify_native_staging(
-    source: &Path,
-    staged: &mut std::fs::File,
-    verify: bool,
-) -> std::io::Result<VerificationStatus> {
-    if !verify {
-        return Ok(VerificationStatus::NotRequested);
-    }
-
-    let expected = hash_native_file(source)?;
-    let actual = hash_native_open_file(staged)?;
-    if expected == actual {
-        Ok(VerificationStatus::Verified)
-    } else {
-        Ok(VerificationStatus::Failed { expected, actual })
+    .await
+    .map_err(|error| SyncError::Io(std::io::Error::other(error)))
+    .and_then(|result| result);
+    match captured {
+        Ok(closed) => Ok((prepared, closed)),
+        Err(operation) => {
+            prepared.abort_for(&operation).await?;
+            Err(operation)
+        }
     }
 }
 
-fn hash_native_file(path: &Path) -> std::io::Result<blake3::Hash> {
-    let mut file = std::fs::File::open(path)?;
-    hash_native_open_file(&mut file)
-}
-
-fn hash_native_open_file(file: &mut std::fs::File) -> std::io::Result<blake3::Hash> {
+fn hash_native_open_file(mut file: &std::fs::File) -> std::io::Result<blake3::Hash> {
     use std::io::{Read, Seek, SeekFrom};
 
     file.seek(SeekFrom::Start(0))?;
@@ -1179,47 +1226,6 @@ fn hash_native_open_file(file: &mut std::fs::File) -> std::io::Result<blake3::Ha
     Ok(hasher.finalize())
 }
 
-fn apply_metadata(path: &Path, metadata: &FileMetadata) -> std::io::Result<()> {
-    filetime::set_file_mtime(
-        path,
-        filetime::FileTime::from_system_time(metadata.modified),
-    )?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(metadata.mode))?;
-    }
-
-    Ok(())
-}
-
-#[cfg(unix)]
-fn strip_xattrs(path: &Path) -> std::io::Result<()> {
-    let attributes = match xattr::list(path) {
-        Ok(attributes) => attributes,
-        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
-        Err(error) => return Err(error),
-    };
-
-    for attribute in attributes {
-        match xattr::remove(path, &attribute) {
-            Ok(()) => {}
-            Err(error)
-                if error.kind() == std::io::ErrorKind::PermissionDenied
-                    || error.raw_os_error() == Some(libc::EPERM)
-                    || error.raw_os_error() == Some(libc::EACCES) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn strip_xattrs(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1229,11 +1235,39 @@ mod tests {
     use std::sync::Arc;
     use sy::engine::domain::EntryKind;
 
+    #[test]
+    fn incompatible_open_input_identity_cuts_off_its_source_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        std::fs::write(&path, b"original").unwrap();
+        let rooted =
+            crate::rooted_fs::RootedFs::open_blocking_for_worker(directory.path().into()).unwrap();
+        crate::rooted_fs::test_source::scan_blocking(&rooted);
+        let relative = RelativePath::new("file").unwrap();
+        let (_, expected) = rooted.path_identity_blocking(&relative).unwrap().unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        std::fs::write(&path, b"changed and longer").unwrap();
+        assert!(matches!(
+            verify_open_source_identity(&file, Some(expected), &relative, Some(&rooted)),
+            Err(SyncError::SourceChanged { .. })
+        ));
+        assert!(matches!(
+            rooted.validate_catalogued_source_blocking(&relative),
+            Err(crate::rooted_fs::RootedFsError::SourceRaceCutoff)
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), b"changed and longer");
+    }
+
     const NAME: &str = "file";
 
     fn identity_of(path: &Path) -> EntryIdentity {
         let metadata = std::fs::symlink_metadata(path).unwrap();
         metadata_identity(&metadata, EntryKind::File).unwrap()
+    }
+
+    fn source_identity_of(path: &Path) -> EntryIdentity {
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        crate::endpoint::source_identity::metadata_identity(&metadata, EntryKind::File).unwrap()
     }
 
     struct Fixture {
@@ -1267,27 +1301,33 @@ mod tests {
             self.inner.native_path(path)
         }
 
-        async fn open_native_file(&self, path: &Path) -> Result<Option<std::fs::File>> {
+        async fn open_native_file(&self, path: &Path) -> Result<Option<NativeSource>> {
             self.inner.open_native_file(path).await
         }
 
-        async fn read_open_file_preservation(
+        async fn capture_file(
             &self,
             path: &Path,
-            file: &std::fs::File,
-            request: PreservationRequest,
-        ) -> Result<Preservation> {
+            follow_symlinks: bool,
+            request: super::super::source_capture::CaptureRequest,
+        ) -> Result<super::super::source_capture::SourceCapture> {
+            assert!(!follow_symlinks);
+            let input = self.inner.open_native_file(path).await?.unwrap();
             let visible = self.root.join(path);
             let displaced = self.root.join("held-source");
             std::fs::rename(&visible, &displaced)?;
             std::fs::write(&visible, b"replacement bytes")?;
             xattr::set(&visible, "user.sy-transfer", b"replacement")?;
-            if request.acl {
-                self.inner.write_acl(path, &self.replacement_acl).await?;
+            if request.preservation.acl {
+                LocalEndpoint::new(self.root.clone())
+                    .write_acl(path, &self.replacement_acl)
+                    .await?;
             }
-            self.inner
-                .read_open_file_preservation(path, file, request)
-                .await
+            tokio::task::spawn_blocking(move || {
+                super::super::source_capture::SourceCapture::capture_blocking(input, request)
+            })
+            .await
+            .unwrap()
         }
 
         async fn exists(&self, path: &Path) -> Result<bool> {
@@ -1323,15 +1363,14 @@ mod tests {
         }
     }
 
-    /// Model a streaming-only endpoint, with or without a locally observable
-    /// path. A path alone cannot bind the reader to a scanned identity.
-    struct ReaderOnlyEndpoint {
+    /// Metadata and an optional local path cannot replace actual capture.
+    struct MetadataOnlyEndpoint {
         inner: LocalEndpoint,
         expose_native_path: bool,
     }
 
     #[async_trait::async_trait]
-    impl Endpoint for ReaderOnlyEndpoint {
+    impl Endpoint for MetadataOnlyEndpoint {
         fn endpoint_type(&self) -> crate::endpoint::EndpointType {
             self.inner.endpoint_type()
         }
@@ -1349,8 +1388,8 @@ mod tests {
                 .then(|| self.inner.root().join(path))
         }
 
-        async fn open_reader(&self, path: &Path) -> Result<crate::endpoint::BoxReader> {
-            self.inner.open_reader(path).await
+        async fn source_rooted_authority(&self) -> Result<Option<crate::rooted_fs::RootedFs>> {
+            self.inner.source_rooted_authority().await
         }
 
         async fn exists(&self, path: &Path) -> Result<bool> {
@@ -1386,16 +1425,32 @@ mod tests {
         }
     }
 
-    /// Replace a real ancestor only while opening the byte source. Restoring
-    /// the directory leaves the original file's identity untouched, so path
-    /// checks before and after the transfer cannot detect the wrong reader.
-    struct SwapAncestorAtOpen {
-        inner: LocalEndpoint,
+    enum OpenRace {
+        SwapAncestor,
+        RewriteAfterCapture,
     }
 
-    impl SwapAncestorAtOpen {
-        async fn open_swapped_file(&self, path: &Path) -> Result<std::fs::File> {
+    struct RacedNativeOpen {
+        inner: LocalEndpoint,
+        race: OpenRace,
+    }
+
+    impl RacedNativeOpen {
+        async fn open_raced_file(&self, path: &Path) -> Result<NativeSource> {
             let root = self.inner.root();
+            if matches!(self.race, OpenRace::RewriteAfterCapture) {
+                let opened = self.inner.open_native_file(path).await?;
+                let visible = root.join(path);
+                let modified =
+                    filetime::FileTime::from_last_modification_time(&std::fs::metadata(&visible)?);
+                std::fs::write(&visible, b"modified")?;
+                filetime::set_file_mtime(&visible, modified)?;
+                return opened.ok_or_else(|| {
+                    SyncError::Config("test requires native source handles".into())
+                });
+            }
+            // Restore the original ancestor after opening a foreign file.
+            // Path checks before and after opening cannot detect that reader.
             let visible = root.join("nested");
             let held = root.join("held");
             let replacement = root.join("replacement");
@@ -1409,7 +1464,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl Endpoint for SwapAncestorAtOpen {
+    impl Endpoint for RacedNativeOpen {
         fn endpoint_type(&self) -> crate::endpoint::EndpointType {
             self.inner.endpoint_type()
         }
@@ -1426,13 +1481,8 @@ mod tests {
             self.inner.native_path(path)
         }
 
-        async fn open_native_file(&self, path: &Path) -> Result<Option<std::fs::File>> {
-            self.open_swapped_file(path).await.map(Some)
-        }
-
-        async fn open_reader(&self, path: &Path) -> Result<crate::endpoint::BoxReader> {
-            let file = self.open_swapped_file(path).await?;
-            Ok(Box::pin(tokio::fs::File::from_std(file)))
+        async fn open_native_file(&self, path: &Path) -> Result<Option<NativeSource>> {
+            self.open_raced_file(path).await.map(Some)
         }
 
         async fn exists(&self, path: &Path) -> Result<bool> {
@@ -1485,7 +1535,12 @@ mod tests {
         }
 
         fn source_endpoint(&self) -> LocalEndpoint {
-            LocalEndpoint::new(self.source_root.path().to_path_buf())
+            let source = crate::endpoint::source_root::SourceRoot::open_blocking(
+                self.source_root.path().to_path_buf(),
+            )
+            .unwrap();
+            crate::rooted_fs::test_source::scan_blocking(&source.rooted());
+            source.endpoint()
         }
 
         fn dest_endpoint(&self) -> LocalEndpoint {
@@ -1501,14 +1556,14 @@ mod tests {
 
     fn update_identity(fixture: &Fixture) -> TransferIdentity {
         TransferIdentity {
-            source: SourceExpectation::Scanned(identity_of(&fixture.source_file())),
+            source: SourceExpectation::Scanned(source_identity_of(&fixture.source_file())),
             destination: ExpectedDestination::Unchanged(identity_of(&fixture.dest_file())),
         }
     }
 
     fn create_identity(fixture: &Fixture) -> TransferIdentity {
         TransferIdentity {
-            source: SourceExpectation::Scanned(identity_of(&fixture.source_file())),
+            source: SourceExpectation::Scanned(source_identity_of(&fixture.source_file())),
             destination: ExpectedDestination::Absent,
         }
     }
@@ -1521,9 +1576,12 @@ mod tests {
             rate_limiter: None,
             preservation: Preservation::default(),
             preservation_request: PreservationRequest::default(),
-            final_flags: None,
+            preserve_flags: false,
             identity,
-            metadata: None,
+            metadata: MetadataIntent {
+                preserve_times: true,
+                ..Default::default()
+            },
         }
     }
 
@@ -1538,6 +1596,51 @@ mod tests {
 
     fn hook(mutate: impl Fn() + Send + Sync + 'static) -> RaceHook {
         Arc::new(mutate)
+    }
+
+    #[tokio::test]
+    async fn native_acquisition_version_is_not_reset_before_preparation() {
+        for streaming in [false, true] {
+            let fixture = Fixture::new();
+            std::fs::write(fixture.source_file(), b"original").unwrap();
+            std::fs::write(fixture.dest_file(), b"OLD!").unwrap();
+            let destination_identity = identity_of(&fixture.dest_file());
+            let identity = TransferIdentity {
+                source: SourceExpectation::Unverified,
+                destination: ExpectedDestination::Unchanged(destination_identity),
+            };
+            let source = RacedNativeOpen {
+                inner: fixture.source_endpoint(),
+                race: OpenRace::RewriteAfterCapture,
+            };
+            let options = if streaming {
+                streaming_options(identity, true)
+            } else {
+                options(identity, true)
+            };
+            let error = transfer_file(
+                &source,
+                Path::new(NAME),
+                &fixture.dest_endpoint(),
+                Path::new(NAME),
+                options,
+            )
+            .await
+            .unwrap_err();
+            // AsyncRead carries the same typed failure inside io::Error.
+            let cause = match &error {
+                SyncError::Io(error) => error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<SyncError>()),
+                error => Some(error),
+            };
+            assert!(
+                matches!(cause, Some(SyncError::SourceChanged { .. })),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(fixture.dest_file()).unwrap(), b"OLD!");
+            assert_eq!(identity_of(&fixture.dest_file()), destination_identity);
+        }
     }
 
     #[cfg(unix)]
@@ -1636,18 +1739,9 @@ mod tests {
     async fn requested_xattrs_are_captured_from_the_byte_source() {
         let fixture = Fixture::new();
         std::fs::write(fixture.source_file(), b"NEW!").unwrap();
+        xattr::set(fixture.source_file(), "user.sy-transfer", b"bound").unwrap();
         let source = fixture.source_endpoint();
         let destination = fixture.dest_endpoint();
-        source
-            .write_xattrs(
-                Path::new(NAME),
-                &[(
-                    std::ffi::OsString::from("user.sy-transfer"),
-                    b"bound".to_vec(),
-                )],
-            )
-            .await
-            .unwrap();
         let mut transfer_options = options(create_identity(&fixture), false);
         transfer_options.preservation_request.xattrs = true;
 
@@ -1676,18 +1770,9 @@ mod tests {
     async fn streaming_requested_xattrs_stay_bound_to_the_open_source_file() {
         let fixture = Fixture::new();
         std::fs::write(fixture.source_file(), b"NEW!").unwrap();
+        xattr::set(fixture.source_file(), "user.sy-stream", b"bound").unwrap();
         let source = fixture.source_endpoint();
         let destination = fixture.dest_endpoint();
-        source
-            .write_xattrs(
-                Path::new(NAME),
-                &[(
-                    std::ffi::OsString::from("user.sy-stream"),
-                    b"bound".to_vec(),
-                )],
-            )
-            .await
-            .unwrap();
         let mut transfer_options = streaming_options(create_identity(&fixture), false);
         transfer_options.preservation_request.xattrs = true;
 
@@ -1713,24 +1798,13 @@ mod tests {
     }
 
     #[cfg(feature = "acl")]
-    async fn assert_held_preservation_after_source_path_replacement(rate_limited: bool) {
+    async fn assert_preservation_rejects_lost_source_binding(rate_limited: bool) {
         let fixture = Fixture::new();
         std::fs::write(fixture.source_file(), b"original bytes").unwrap();
-        let source_endpoint = fixture.source_endpoint();
-        source_endpoint
-            .write_xattrs(
-                Path::new(NAME),
-                &[(
-                    std::ffi::OsString::from("user.sy-transfer"),
-                    b"original".to_vec(),
-                )],
-            )
-            .await
-            .unwrap();
-
+        xattr::set(fixture.source_file(), "user.sy-transfer", b"original").unwrap();
         let base_acl = exacl::getfacl(fixture.source_file(), None).unwrap();
         let base_acl_text = exacl::to_string(&base_acl).unwrap();
-        // SAFETY: `getuid` has no pointer arguments or other preconditions.
+        // SAFETY: getuid has no pointer arguments or other preconditions.
         let uid = unsafe { libc::getuid() };
         let mut original_acl = base_acl;
         original_acl.push(exacl::AclEntry::allow_user(
@@ -1739,20 +1813,13 @@ mod tests {
             exacl::Flag::empty(),
         ));
         exacl::setfacl(&[&fixture.source_file()], &original_acl, None).unwrap();
-        let original_acl_text = source_endpoint
-            .read_acl(Path::new(NAME))
-            .await
-            .unwrap()
-            .unwrap()
-            .trim()
-            .to_string();
-
+        let original_acl_text =
+            exacl::to_string(&exacl::getfacl(fixture.source_file(), None).unwrap()).unwrap();
         let source = ReplacePathDuringCapture {
-            inner: source_endpoint,
+            inner: fixture.source_endpoint(),
             root: fixture.source_root.path().to_path_buf(),
             replacement_acl: base_acl_text,
         };
-        let destination = fixture.dest_endpoint();
         let identity = TransferIdentity {
             source: SourceExpectation::Unverified,
             destination: ExpectedDestination::Absent,
@@ -1766,65 +1833,41 @@ mod tests {
             xattrs: true,
             acl: true,
         };
-
-        let source_during_staging = fixture.source_file();
-        let result = transfer_file_with_before_stage(
+        let error = transfer_file(
             &source,
             Path::new(NAME),
-            &destination,
+            &fixture.dest_endpoint(),
             Path::new(NAME),
             transfer_options,
-            move || async move {
-                assert_eq!(
-                    std::fs::read(source_during_staging).unwrap(),
-                    b"replacement bytes"
-                );
-                Ok(())
-            },
         )
         .await
-        .unwrap();
-
+        .unwrap_err();
+        // A retained FD is not permission to read preservation after losing
+        // its original SOURCE binding, even with legacy unverified byte checks.
+        assert!(matches!(error, SyncError::SourceChanged { .. }), "{error}");
+        assert!(!fixture.dest_file().exists());
+        assert_eq!(fixture.dest_entries(), 0);
+        let held = fixture.source_root.path().join("held-source");
+        assert_eq!(std::fs::read(&held).unwrap(), b"original bytes");
         assert_eq!(
-            std::fs::read(fixture.dest_file()).unwrap(),
-            b"original bytes"
+            std::fs::read(fixture.source_file()).unwrap(),
+            b"replacement bytes"
         );
-        assert!(destination
-            .read_xattrs(Path::new(NAME))
-            .await
-            .unwrap()
-            .contains(&(
-                std::ffi::OsString::from("user.sy-transfer"),
-                b"original".to_vec()
-            )));
         assert_eq!(
-            destination
-                .read_acl(Path::new(NAME))
-                .await
-                .unwrap()
-                .unwrap()
-                .trim(),
+            xattr::get(&held, "user.sy-transfer").unwrap(),
+            Some(b"original".to_vec())
+        );
+        assert_eq!(
+            exacl::to_string(&exacl::getfacl(&held, None).unwrap()).unwrap(),
             original_acl_text
         );
-        if rate_limited {
-            assert_eq!(result.strategy, TransferStrategy::Streaming);
-        } else {
-            assert_eq!(result.strategy, TransferStrategy::NativeWholeCopy);
-        }
-
-        std::fs::remove_file(fixture.source_file()).unwrap();
-        std::fs::rename(
-            fixture.source_root.path().join("held-source"),
-            fixture.source_file(),
-        )
-        .unwrap();
     }
 
     #[cfg(feature = "acl")]
     #[tokio::test]
-    async fn native_and_streaming_preservation_stays_with_held_byte_source() {
-        assert_held_preservation_after_source_path_replacement(false).await;
-        assert_held_preservation_after_source_path_replacement(true).await;
+    async fn native_and_streaming_preservation_rejects_lost_source_binding() {
+        assert_preservation_rejects_lost_source_binding(false).await;
+        assert_preservation_rejects_lost_source_binding(true).await;
     }
 
     #[tokio::test]
@@ -1834,7 +1877,7 @@ mod tests {
             let destination = fixture.dest_root.path().join(destination_name);
             std::fs::write(fixture.source_file(), b"NEW!").unwrap();
             std::fs::write(&destination, b"OLD!").unwrap();
-            let source_identity = identity_of(&fixture.source_file());
+            let source_identity = source_identity_of(&fixture.source_file());
             let identity = TransferIdentity {
                 source: SourceExpectation::Scanned(source_identity),
                 destination: ExpectedDestination::Unchanged(identity_of(&destination)),
@@ -1845,7 +1888,10 @@ mod tests {
                 Path::new(NAME),
                 &fixture.dest_endpoint(),
                 Path::new(destination_name),
-                options(identity, true),
+                TransferOptions {
+                    verify: true,
+                    ..options(identity, true)
+                },
             )
             .await
             .unwrap();
@@ -1877,7 +1923,7 @@ mod tests {
         std::fs::write(source_parent.join(NAME), b"NEW!").unwrap();
         std::fs::write(dest_parent.join(NAME), b"OLD!").unwrap();
         let identity = TransferIdentity {
-            source: SourceExpectation::Scanned(identity_of(&source_parent.join(NAME))),
+            source: SourceExpectation::Scanned(source_identity_of(&source_parent.join(NAME))),
             destination: ExpectedDestination::Unchanged(identity_of(&dest_parent.join(NAME))),
         };
         let racing_parent = dest_parent.clone();
@@ -1919,7 +1965,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, fixture.source_file()).unwrap();
         xattr::set(&target, "user.sy-copy-links", b"preserved").unwrap();
         let identity = TransferIdentity {
-            source: SourceExpectation::Scanned(identity_of(&target)),
+            source: SourceExpectation::Scanned(source_identity_of(&target)),
             destination: ExpectedDestination::Absent,
         };
         let mut options = options(identity, false);
@@ -1939,6 +1985,8 @@ mod tests {
             exacl::setfacl(&[&target], &acl, None).unwrap();
             exacl::to_string(&exacl::getfacl(&target, None).unwrap()).unwrap()
         };
+        // POSIX ACL masks are reflected in the source's group mode bits.
+        let expected_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
 
         let bound = crate::rooted_fs::operand::BoundSource::open_local_following(
             fixture.source_file(),
@@ -1977,7 +2025,7 @@ mod tests {
         assert_eq!(result.strategy, TransferStrategy::Streaming);
         assert_eq!(std::fs::read(fixture.dest_file()).unwrap(), b"target bytes");
         let metadata = std::fs::metadata(fixture.dest_file()).unwrap();
-        assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(metadata.permissions().mode() & 0o7777, expected_mode);
         assert_eq!(metadata.modified().unwrap(), target_time.into());
         assert_eq!(
             xattr::get(fixture.dest_file(), "user.sy-copy-links").unwrap(),
@@ -1988,6 +2036,74 @@ mod tests {
             exacl::to_string(&exacl::getfacl(fixture.dest_file(), None).unwrap()).unwrap(),
             expected_acl
         );
+    }
+
+    #[tokio::test]
+    async fn prepared_transfer_publishes_capture_without_reopening_source() {
+        for streaming in [false, true] {
+            let fixture = Fixture::new();
+            std::fs::write(fixture.source_file(), b"NEW!").unwrap();
+            std::fs::write(fixture.dest_file(), b"OLD!").unwrap();
+            let identity = update_identity(&fixture);
+            let mut policy = if streaming {
+                streaming_options(identity, true)
+            } else {
+                options(identity, true)
+            };
+            policy.verify = true;
+            let prepared = prepare_file(
+                &fixture.source_endpoint(),
+                Path::new(NAME),
+                &fixture.dest_endpoint(),
+                Path::new(NAME),
+                policy,
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(fixture.dest_file()).unwrap(), b"OLD!");
+            std::fs::remove_file(fixture.source_file()).unwrap();
+            let result = prepared.publish().await.unwrap();
+            assert_eq!(result.bytes_written, 4);
+            assert_eq!(result.verification, VerificationStatus::Verified);
+            assert_eq!(
+                result.strategy,
+                if streaming {
+                    TransferStrategy::Streaming
+                } else {
+                    TransferStrategy::NativeWholeCopy
+                },
+            );
+            assert_eq!(std::fs::read(fixture.dest_file()).unwrap(), b"NEW!");
+            assert_eq!(fixture.dest_entries(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_transfer_rechecks_destination_before_publication() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.source_file(), b"NEW!").unwrap();
+        std::fs::write(fixture.dest_file(), b"OLD!").unwrap();
+        let prepared = prepare_file(
+            &fixture.source_endpoint(),
+            Path::new(NAME),
+            &fixture.dest_endpoint(),
+            Path::new(NAME),
+            options(update_identity(&fixture), true),
+        )
+        .await
+        .unwrap();
+        std::fs::rename(fixture.dest_file(), fixture.dest_root.path().join("saved")).unwrap();
+        std::fs::write(fixture.dest_file(), b"LATE").unwrap();
+        assert!(matches!(
+            prepared.publish().await,
+            Err(SyncError::DestinationChanged { .. })
+        ));
+        assert_eq!(std::fs::read(fixture.dest_file()).unwrap(), b"LATE");
+        assert_eq!(
+            std::fs::read(fixture.dest_root.path().join("saved")).unwrap(),
+            b"OLD!"
+        );
+        assert_eq!(fixture.dest_entries(), 2);
     }
 
     #[tokio::test]
@@ -2012,11 +2128,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reader_only_endpoints_do_not_silently_downgrade_identity_guarantees() {
+    async fn metadata_only_endpoints_cannot_replace_capture_even_when_unverified() {
         let fixture = Fixture::new();
         std::fs::write(fixture.source_file(), b"NEW!").unwrap();
         std::fs::write(fixture.dest_file(), b"OLD!").unwrap();
-        let mut source = ReaderOnlyEndpoint {
+        let mut source = MetadataOnlyEndpoint {
             inner: fixture.source_endpoint(),
             expose_native_path: true,
         };
@@ -2046,9 +2162,10 @@ mod tests {
             streaming_options(identity, true),
         )
         .await
-        .unwrap();
-        assert_eq!(result.strategy, TransferStrategy::Streaming);
-        assert_eq!(std::fs::read(fixture.dest_file()).unwrap(), b"NEW!");
+        .unwrap_err();
+        assert!(matches!(result, SyncError::Config(_)));
+        assert_eq!(std::fs::read(fixture.dest_file()).unwrap(), b"OLD!");
+        assert_eq!(fixture.dest_entries(), 1);
         assert_eq!(std::fs::read(fixture.source_file()).unwrap(), b"NEW!");
     }
 
@@ -2062,13 +2179,14 @@ mod tests {
         std::fs::write(source_parent.join(NAME), b"NEW!").unwrap();
         std::fs::write(replacement_parent.join(NAME), b"FAKE").unwrap();
         std::fs::write(fixture.dest_file(), b"OLD!").unwrap();
-        let scanned_source = identity_of(&source_parent.join(NAME));
+        let scanned_source = source_identity_of(&source_parent.join(NAME));
         let identity = TransferIdentity {
             source: SourceExpectation::Scanned(scanned_source),
             destination: ExpectedDestination::Unchanged(identity_of(&fixture.dest_file())),
         };
-        let source = SwapAncestorAtOpen {
+        let source = RacedNativeOpen {
             inner: fixture.source_endpoint(),
+            race: OpenRace::SwapAncestor,
         };
         // No xattrs/ACLs or verification: only --bwlimit forces streaming.
         let error = transfer_file(
@@ -2082,7 +2200,10 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, SyncError::SourceChanged { .. }));
-        assert_eq!(identity_of(&source_parent.join(NAME)), scanned_source);
+        assert_eq!(
+            source_identity_of(&source_parent.join(NAME)),
+            scanned_source
+        );
         assert_eq!(std::fs::read(source_parent.join(NAME)).unwrap(), b"NEW!");
         assert_eq!(
             std::fs::read(replacement_parent.join(NAME)).unwrap(),
@@ -2111,9 +2232,16 @@ mod tests {
         std::fs::set_permissions(fixture.dest_file(), std::fs::Permissions::from_mode(0o600))
             .unwrap();
 
-        let old_time = timestamp_to_system_time(Timestamp::new(50, 0).unwrap()).unwrap();
-        let requested_time =
-            timestamp_to_system_time(Timestamp::new(123, 456_789_000).unwrap()).unwrap();
+        let old_time = Timestamp::new(50, 0).unwrap().to_system_time().unwrap();
+        let requested_time = Timestamp::new(123, 456_789_000)
+            .unwrap()
+            .to_system_time()
+            .unwrap();
+        filetime::set_file_mtime(
+            fixture.source_file(),
+            filetime::FileTime::from_system_time(requested_time),
+        )
+        .unwrap();
         filetime::set_file_mtime(
             fixture.dest_file(),
             filetime::FileTime::from_system_time(old_time),
@@ -2129,10 +2257,10 @@ mod tests {
         });
         let mut transfer_options = options(identity, true);
         transfer_options.verify = true;
-        transfer_options.metadata = Some(TransferMetadata {
-            unix_mode: Some(0o200),
-            modified: Some(Timestamp::new(123, 456_789_000).unwrap()),
-        });
+        transfer_options.metadata = MetadataIntent {
+            mode: ModeIntent::Exact(0o200),
+            preserve_times: true,
+        };
 
         transfer_file_with_hook(
             &fixture.source_endpoint(),
@@ -2153,17 +2281,6 @@ mod tests {
         assert_eq!(std::fs::read(fixture.dest_file()).unwrap(), b"NEW!");
     }
 
-    #[test]
-    fn timestamp_conversion_handles_pre_epoch_values() {
-        let one_nanosecond_before_epoch = std::time::UNIX_EPOCH
-            .checked_sub(std::time::Duration::from_nanos(1))
-            .unwrap();
-        assert_eq!(
-            timestamp_to_system_time(Timestamp::new(-1, 999_999_999).unwrap()),
-            Some(one_nanosecond_before_epoch)
-        );
-    }
-
     #[tokio::test]
     async fn scan_to_open_race_detected_without_hook() {
         let fixture = Fixture::new();
@@ -2175,7 +2292,7 @@ mod tests {
         // The scanned identity belongs to another entry: the source changed
         // between scan and transfer start.
         let identity = TransferIdentity {
-            source: SourceExpectation::Scanned(identity_of(&decoy)),
+            source: SourceExpectation::Scanned(source_identity_of(&decoy)),
             destination: ExpectedDestination::Unchanged(identity_of(&fixture.dest_file())),
         };
 
@@ -2307,6 +2424,7 @@ mod tests {
         let identity = update_identity(&fixture);
         let old_root = fixture.source_root.path().to_path_buf();
         let moved_root = old_root.with_extension("moved");
+        let cleanup_root = moved_root.clone();
         let racing = hook(move || std::fs::rename(&old_root, &moved_root).unwrap());
 
         let error = transfer_file_with_hook(
@@ -2328,6 +2446,7 @@ mod tests {
             Some(crate::rooted_fs::RootedFsError::RootChanged(path)) if path == fixture.source_root.path())
         );
         assert_eq!(std::fs::read(fixture.dest_file()).unwrap(), b"OLD!");
+        std::fs::remove_dir_all(cleanup_root).unwrap();
     }
 
     #[tokio::test]
@@ -2520,9 +2639,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let expects_sparse = native_file_is_sparse(&source_handle).unwrap()
+        let expects_sparse = native_file_is_sparse(source_handle.file()).unwrap()
             && source_endpoint
-                .native_file_has_sparse_holes(&source_handle)
+                .native_file_has_sparse_holes(source_handle.file())
                 .await
                 .unwrap();
 

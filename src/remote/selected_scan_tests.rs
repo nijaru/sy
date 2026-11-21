@@ -1,5 +1,5 @@
 use super::*;
-use crate::endpoint::local_identity::metadata_identity;
+use crate::endpoint::source_identity::metadata_identity;
 use crate::engine::domain::SyncScope;
 use crate::engine::reconcile::{EngineError, OrderedReconciler};
 use crate::protocol::Operation;
@@ -24,7 +24,7 @@ fn selected_scan_codec_preserves_non_utf8_unix_names_without_native_creation() {
         FrameKind::ScanRequest,
         FrameFlags::empty(),
         StreamId::new(1),
-        wire.encode(),
+        wire.encode().unwrap(),
     )
     .unwrap();
     let (_, selection) = decode_scan_request(&frame, Platform::current().os).unwrap();
@@ -54,7 +54,27 @@ async fn sessions(root: &Path, operation: Operation) -> (ClientRemoteSession, Se
     };
     let (client, server) = tokio::time::timeout(DEADLINE, async {
         tokio::join!(
-            ClientRemoteSession::connect(client_reader, client_writer, operation, root, config),
+            ClientRemoteSession::connect(
+                client_reader,
+                client_writer,
+                match operation {
+                    crate::protocol::Operation::Pull =>
+                        crate::remote::operand::SessionQuery::Source {
+                            path: root,
+                            contents: true,
+                            intent: Default::default()
+                        },
+                    operation => crate::remote::operand::SessionQuery::Destination {
+                        path: root,
+                        source: crate::rooted_fs::operand::SourceShape::Directory {
+                            basename: None
+                        },
+                        preview: operation == crate::protocol::Operation::PreviewPush,
+                        intent: Default::default()
+                    },
+                },
+                config
+            ),
             ServerRemoteSession::accept(server_reader, server_writer, config),
         )
     })
@@ -80,24 +100,20 @@ async fn selected(
     request: ScanRequest,
 ) -> Vec<Entry> {
     tokio::time::timeout(DEADLINE, async {
-        let mut entries = client
-            .request_handle()
-            .scan_entry(request, RelativePath::new(path).unwrap())
-            .await
-            .unwrap();
-        let Some(IncomingRequest::Scan(incoming)) = server.next_request().await.unwrap() else {
-            panic!("expected routed scan");
+        let remote = client.request_handle();
+        let capture = remote.scan_entry(request, RelativePath::new(path).unwrap());
+        let serve = async {
+            let Some(IncomingRequest::Scan(incoming)) = server.next_request().await.unwrap() else {
+                panic!("expected routed scan");
+            };
+            server.scan_handler().serve(incoming).await
         };
-        let handler = server.scan_handler();
-        let receive = async {
-            let mut observed = Vec::new();
-            while let Some(entry) = entries.next().await {
-                observed.push(entry.map_err(RemoteScanError::LocalScan)?);
-            }
-            entries.close().await.map_err(RemoteScanError::LocalScan)?;
-            Ok::<_, RemoteScanError>(observed)
-        };
-        let (observed, ()) = tokio::try_join!(receive, handler.serve(incoming)).unwrap();
+        let (mut entries, ()) = tokio::try_join!(capture, serve).unwrap();
+        let mut observed = Vec::new();
+        while let Some(entry) = entries.next().await {
+            observed.push(entry.unwrap());
+        }
+        entries.close().await.unwrap();
         observed
     })
     .await
@@ -358,10 +374,12 @@ async fn selected_scan_rejects_native_paths_before_absent_or_present_producers()
                 WireScanScope::Entry(WirePath::new(name.to_vec()).unwrap()),
             )
             .unwrap();
-            let result =
-                tokio::time::timeout(DEADLINE, raw_request(&client, &mut server, wire.encode()))
-                    .await
-                    .unwrap();
+            let result = tokio::time::timeout(
+                DEADLINE,
+                raw_request(&client, &mut server, wire.encode().unwrap()),
+            )
+            .await
+            .unwrap();
             assert!(
                 matches!(
                     result,
@@ -370,13 +388,13 @@ async fn selected_scan_rejects_native_paths_before_absent_or_present_producers()
                 "path {name:?}: {result:?}"
             );
         }
-        // Unknown selection, oversized claimed length, truncated Entry payload,
-        // and unknown scan flags must not be successful empty observations.
+        // Typed selection, borrowed path bounds, truncation and strict booleans
+        // must be rejected before even an absent-preview producer succeeds.
         for payload in [
-            vec![0, 0, 0, 0, 0, 0, 2],
-            vec![0, 0, 0, 0, 0, 0, 1, 255, 255, 255, 255],
-            vec![0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, b'a'],
-            vec![128, 0, 0, 0, 0, 0, 0],
+            vec![2],
+            postcard::to_allocvec(&(1_u8, u64::MAX)).unwrap(),
+            vec![1, 2, b'a'],
+            postcard::to_allocvec(&(0_u8, 2_u8, false, false, None::<u32>, [false; 4])).unwrap(),
         ] {
             assert!(matches!(
                 tokio::time::timeout(DEADLINE, raw_request(&client, &mut server, payload.into()))
@@ -414,15 +432,14 @@ async fn selected_scan_retains_typed_policy_and_native_failures() {
         ),
         ("socket", ScanRequest::default()),
     ] {
-        let mut entries = client
-            .request_handle()
-            .scan_entry(request, RelativePath::new(name).unwrap())
-            .await
-            .unwrap();
-        let Some(IncomingRequest::Scan(incoming)) = server.next_request().await.unwrap() else {
-            panic!("expected scan");
-        };
-        let result = tokio::time::timeout(DEADLINE, server.scan_handler().serve(incoming))
+        let payload = scan_request_to_wire(
+            request,
+            WireScanScope::Entry(encode_native_path(Path::new(name)).unwrap()),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let result = tokio::time::timeout(DEADLINE, raw_request(&client, &mut server, payload))
             .await
             .unwrap();
         if request.follow_symlinks {
@@ -436,38 +453,35 @@ async fn selected_scan_retains_typed_policy_and_native_failures() {
                 "expected typed native refusal, got {result:?}"
             );
         }
-        entries.close().await.unwrap();
     }
     shutdown(client, server).await;
 }
 
 #[tokio::test]
-async fn selected_scan_ack_allows_server_first_owned_finish() {
+async fn selected_scan_capture_allows_server_first_finish_before_replay() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("leaf"), b"leaf").unwrap();
     let (mut client, mut server) = sessions(root.path(), Operation::Pull).await;
     tokio::time::timeout(DEADLINE, async {
+        let serving = tokio::spawn(async move {
+            let Some(IncomingRequest::Scan(incoming)) = server.next_request().await.unwrap() else {
+                panic!("expected scan");
+            };
+            server.scan_handler().serve(incoming).await.unwrap();
+            // Capture ACK permits agent shutdown; local replay owns its records.
+            server.finish().await.unwrap();
+        });
         let mut entries = client
             .request_handle()
             .scan_entry(ScanRequest::default(), RelativePath::new("leaf").unwrap())
             .await
             .unwrap();
-        let Some(IncomingRequest::Scan(incoming)) = server.next_request().await.unwrap() else {
-            panic!("expected scan");
-        };
-        let handler = server.scan_handler();
-        let serving = tokio::spawn(async move {
-            handler.serve(incoming).await.unwrap();
-            // The agent finishes first as soon as the acknowledged stream ends.
-            server.finish().await.unwrap();
-        });
-        let entry = entries.next().await.unwrap().unwrap();
-        assert_eq!(entry.path.as_path(), Path::new("leaf"));
-        assert!(!serving.is_finished());
-        assert!(entries.next().await.is_none());
-        entries.close().await.unwrap();
         client.finish().await.unwrap();
         serving.await.unwrap();
+        let entry = entries.next().await.unwrap().unwrap();
+        assert_eq!(entry.path.as_path(), Path::new("leaf"));
+        assert!(entries.next().await.is_none());
+        entries.close().await.unwrap();
     })
     .await
     .unwrap();
@@ -479,9 +493,27 @@ async fn selected_scan_disconnect_drains_handler_and_both_router_owners() {
     std::fs::write(root.path().join("leaf"), b"leaf").unwrap();
     let (mut client, mut server) = sessions(root.path(), Operation::Pull).await;
     tokio::time::timeout(DEADLINE, async {
-        let mut entries = client
-            .request_handle()
-            .scan_entry(ScanRequest::default(), RelativePath::new("leaf").unwrap())
+        // Interrupt raw ingress before capture's EntryEnd ACK. Once capture
+        // succeeds, closing local replay is no longer a transport disconnect.
+        let sender = client.sender();
+        let mut inbox = sender.open_stream().unwrap();
+        let payload = scan_request_to_wire(
+            ScanRequest::default(),
+            WireScanScope::Entry(encode_native_path(Path::new("leaf")).unwrap()),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        sender
+            .send(
+                Frame::new(
+                    FrameKind::ScanRequest,
+                    FrameFlags::empty(),
+                    inbox.stream_id(),
+                    payload,
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         let Some(IncomingRequest::Scan(incoming)) = server.next_request().await.unwrap() else {
@@ -489,10 +521,10 @@ async fn selected_scan_disconnect_drains_handler_and_both_router_owners() {
         };
         let handler = server.scan_handler();
         let serving = tokio::spawn(async move { handler.serve(incoming).await });
-        assert!(entries.next().await.unwrap().is_ok());
-        // Disconnect before acknowledging EntryEnd. The server must join its
-        // admitted metadata worker and fail rather than report scan success.
-        entries.close().await.unwrap();
+        let routed = inbox.recv().await.unwrap().unwrap();
+        assert_eq!(routed.frame().kind(), FrameKind::Entry);
+        drop(routed);
+        drop(inbox);
         client.shutdown().await.unwrap();
         assert!(serving.await.unwrap().is_err());
         server.shutdown().await.unwrap();

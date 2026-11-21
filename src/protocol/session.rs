@@ -1,61 +1,51 @@
-use super::codec::SliceReader;
-use super::operand::{get_path, put_path};
-use super::{CapabilitySet, ProtocolError, Result, WirePath};
+use super::codec::{decode_control, encode_control};
+use super::{CapabilitySet, ProtocolError, Result, WirePath, MAX_WIRE_PATH_BYTES};
 use super::{OperandRequest, ResolvedOperand, SourceShape};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
+// Ready dominates the budget: two bounded paths (three-byte length prefixes),
+// two u64 varints and five tags. Open has four operand tags and five intent
+// booleans, so its maximum is smaller even with both paths present.
+const MAX_SESSION_BYTES: usize = 2 * (MAX_WIRE_PATH_BYTES + 3) + 25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
-    Push = 1,
-    Pull = 2,
+    Push,
+    Pull,
     /// Read-only destination inspection, including an observed absent root.
-    PreviewPush = 3,
+    PreviewPush,
 }
 
-impl TryFrom<u8> for Operation {
-    type Error = ProtocolError;
+/// Mandatory preservation support, even when synchronization has no work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreservationRequest {
+    pub xattrs: bool,
+    pub acls: bool,
+    pub hardlinks: bool,
+    pub flags: bool,
+}
 
-    fn try_from(value: u8) -> Result<Self> {
-        match value {
-            1 => Ok(Self::Push),
-            2 => Ok(Self::Pull),
-            3 => Ok(Self::PreviewPush),
-            _ => Err(ProtocolError::InvalidField {
-                field: "operation",
-                reason: "unknown operation value",
-            }),
-        }
-    }
+/// Requirements accepted by one session, not permissions for individual RPCs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIntent {
+    pub preservation: PreservationRequest,
+    pub follow_source_symlinks: bool,
 }
 
 /// Opens the remote endpoint after protocol/platform negotiation.
 ///
 /// The operand path is encoded for the server platform announced in
 /// `ServerHello`. Its role and source shape determine the actual held root.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionOpen {
     pub operation: Operation,
     pub path: WirePath,
     pub operand: OperandRequest,
+    pub intent: SessionIntent,
 }
 
 impl SessionOpen {
-    /// Explicit directory-root API used by low-level endpoint callers.
-    pub fn new(operation: Operation, path: WirePath) -> Self {
-        let operand = match operation {
-            Operation::Pull => OperandRequest::Source { contents: true },
-            Operation::Push | Operation::PreviewPush => OperandRequest::Destination {
-                source: SourceShape::Directory { basename: None },
-            },
-        };
-        Self {
-            operation,
-            path,
-            operand,
-        }
-    }
-
     fn validate(&self) -> Result<()> {
         if matches!(
             (&self.operation, &self.operand),
@@ -75,84 +65,19 @@ impl SessionOpen {
 
     pub fn encode(&self) -> Result<Bytes> {
         self.validate()?;
-        let mut out = BytesMut::new();
-        out.put_u8(self.operation as u8);
-        self.operand.put(&mut out)?;
-        put_path(&mut out, &self.path)?;
-        Ok(out.freeze())
+        encode_control(self, MAX_SESSION_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let operation = Operation::try_from(reader.u8()?)?;
-        let operand = OperandRequest::get(&mut reader)?;
-        let path = get_path(&mut reader)?;
-        reader.finish()?;
-        let open = Self {
-            operation,
-            path,
-            operand,
-        };
+        let open: Self = decode_control(payload, MAX_SESSION_BYTES)?;
         open.validate()?;
         Ok(open)
     }
 }
 
-/// Wire form of one name-comparison axis reported for the opened root.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum NameFolding {
-    /// Names alias only when byte-identical.
-    Exact = 0,
-    /// The axis folds distinct byte names together.
-    Folded = 1,
-    /// The server could not determine this axis.
-    Unspecified = 2,
-}
-
-impl NameFolding {
-    fn decode(value: u8) -> Result<Self> {
-        match value {
-            0 => Ok(Self::Exact),
-            1 => Ok(Self::Folded),
-            2 => Ok(Self::Unspecified),
-            _ => Err(ProtocolError::InvalidField {
-                field: "name_folding",
-                reason: "unknown folding value",
-            }),
-        }
-    }
-}
-
-/// Name-comparison axes returned by one parent qualification, not a tree profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WireNamespaceSemantics {
-    pub case: NameFolding,
-    pub normalization: NameFolding,
-}
-
-impl WireNamespaceSemantics {
-    pub(super) fn encode(self) -> u8 {
-        (self.case as u8) | ((self.normalization as u8) << 2)
-    }
-
-    pub(super) fn decode(value: u8) -> Result<Self> {
-        if value & 0xF0 != 0 {
-            return Err(ProtocolError::InvalidField {
-                field: "namespace_semantics",
-                reason: "reserved bits are set",
-            });
-        }
-        Ok(Self {
-            case: NameFolding::decode(value & 0x03)?,
-            normalization: NameFolding::decode((value >> 2) & 0x03)?,
-        })
-    }
-}
-
 /// Reports the resolved physical query and its held or pending root authority.
 /// Name rules are qualified separately for each containing destination parent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionReady {
     pub capabilities: CapabilitySet,
     /// Timestamp comparison resolution for this endpoint. Zero means unknown.
@@ -211,48 +136,11 @@ impl SessionReady {
     }
 
     pub fn encode(&self) -> Result<Bytes> {
-        let mut out = BytesMut::new();
-        out.put_u64(self.capabilities.bits());
-        out.put_u64(self.modtime_precision_ns);
-        self.resolved.put(&mut out)?;
-        match &self.source_shape {
-            None => out.put_u8(0),
-            Some(shape) => {
-                out.put_u8(1);
-                shape.put(&mut out)?;
-            }
-        }
-        out.put_u8(u8::from(self.pending));
-        Ok(out.freeze())
+        encode_control(self, MAX_SESSION_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let capabilities = CapabilitySet::from_bits_retain(reader.u64()?);
-        let modtime_precision_ns = reader.u64()?;
-        let resolved = ResolvedOperand::get(&mut reader)?;
-        let source_shape = match reader.u8()? {
-            0 => None,
-            1 => Some(SourceShape::get(&mut reader)?),
-            _ => {
-                return Err(ProtocolError::InvalidMessage(
-                    "unknown source shape presence",
-                ))
-            }
-        };
-        let pending = match reader.u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(ProtocolError::InvalidMessage("unknown pending root flag")),
-        };
-        reader.finish()?;
-        Ok(Self {
-            capabilities,
-            modtime_precision_ns,
-            resolved,
-            source_shape,
-            pending,
-        })
+        decode_control(payload, MAX_SESSION_BYTES)
     }
 }
 
@@ -264,10 +152,19 @@ mod tests {
     #[test]
     fn session_open_round_trip_preserves_target_native_root() {
         for operation in [Operation::Push, Operation::Pull, Operation::PreviewPush] {
-            let open = SessionOpen::new(
+            let open = SessionOpen {
                 operation,
-                WirePath::new(Bytes::from_static(&[b'C', 0, b':', 0, b'\\', 0])).unwrap(),
-            );
+                path: WirePath::new(Bytes::from_static(&[b'C', 0, b':', 0, b'\\', 0])).unwrap(),
+                operand: match operation {
+                    crate::protocol::Operation::Pull => {
+                        crate::protocol::OperandRequest::Source { contents: true }
+                    }
+                    _ => crate::protocol::OperandRequest::Destination {
+                        source: crate::protocol::SourceShape::Directory { basename: None },
+                    },
+                },
+                intent: Default::default(),
+            };
             let decoded = SessionOpen::decode(&open.encode().unwrap()).unwrap();
             assert_eq!(decoded, open);
         }
@@ -275,10 +172,14 @@ mod tests {
 
     #[test]
     fn session_open_rejects_truncation_and_trailing_data() {
-        let open = SessionOpen::new(
-            Operation::Push,
-            WirePath::new(Bytes::from_static(b"/srv/data")).unwrap(),
-        );
+        let open = SessionOpen {
+            operation: Operation::Push,
+            path: WirePath::new(Bytes::from_static(b"/srv/data")).unwrap(),
+            operand: crate::protocol::OperandRequest::Destination {
+                source: crate::protocol::SourceShape::Directory { basename: None },
+            },
+            intent: Default::default(),
+        };
         let encoded = open.encode().unwrap();
         for len in 0..encoded.len() {
             assert!(SessionOpen::decode(&encoded[..len]).is_err());
@@ -296,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn operand_layout_rejects_invalid_tags_lengths_and_truncation() {
+    fn session_fields_reject_invalid_tags_lengths_roles_and_truncation() {
         let name = WirePath::new(b"name\xff".to_vec()).unwrap();
         let open = SessionOpen {
             operation: Operation::Push,
@@ -304,32 +205,38 @@ mod tests {
             operand: OperandRequest::Destination {
                 source: SourceShape::Leaf { name: name.clone() },
             },
+            intent: Default::default(),
         };
         let encoded = open.encode().unwrap();
         assert_eq!(SessionOpen::decode(&encoded).unwrap(), open);
         for len in 0..encoded.len() {
             assert!(SessionOpen::decode(&encoded[..len]).is_err());
         }
-        for offset in [0, 1, 2] {
-            let mut invalid = encoded.to_vec();
-            invalid[offset] = 255;
+        let root = b"/target".as_slice();
+        let leaf = name.as_bytes();
+        let oversized = vec![b'x'; MAX_WIRE_PATH_BYTES + 1];
+        for invalid in [
+            postcard::to_allocvec(&(3_u8, root, 1_u8, 1_u8, leaf)).unwrap(),
+            postcard::to_allocvec(&(0_u8, root, 2_u8)).unwrap(),
+            postcard::to_allocvec(&(0_u8, root, 1_u8, 2_u8)).unwrap(),
+            postcard::to_allocvec(&(1_u8, root, 0_u8, 2_u8)).unwrap(),
+            postcard::to_allocvec(&(1_u8, root, 1_u8, 1_u8, leaf)).unwrap(),
+            postcard::to_allocvec(&(0_u8, root, 0_u8, true)).unwrap(),
+            postcard::to_allocvec(&(2_u8, root, 0_u8, false)).unwrap(),
+            postcard::to_allocvec(&(0_u8, oversized.as_slice(), 1_u8, 0_u8, 0_u8)).unwrap(),
+            postcard::to_allocvec(&(0_u8, root, 1_u8, 1_u8, oversized.as_slice())).unwrap(),
+            postcard::to_allocvec(&(0_u8, root, 1_u8, 0_u8, 1_u8, oversized.as_slice())).unwrap(),
+        ] {
+            let mut invalid = invalid;
+            invalid.extend_from_slice(&[0; 5]);
             assert!(SessionOpen::decode(&invalid).is_err());
         }
-        let mut oversized = encoded.to_vec();
-        oversized[3..7].copy_from_slice(&((MAX_WIRE_PATH_BYTES + 1) as u32).to_be_bytes());
-        assert!(matches!(
-            SessionOpen::decode(&oversized),
-            Err(ProtocolError::PathTooLong { .. })
-        ));
-        // Pull uses a distinct source request and a strictly boolean contents
-        // tag; destination shapes cannot be smuggled into that role.
-        let source = SessionOpen::new(Operation::Pull, WirePath::new(b"/source".to_vec()).unwrap());
-        let mut invalid = source.encode().unwrap().to_vec();
-        invalid[2] = 2;
-        assert!(SessionOpen::decode(&invalid).is_err());
-        let mut invalid = encoded.to_vec();
-        invalid[0] = Operation::Pull as u8;
-        assert!(SessionOpen::decode(&invalid).is_err());
+        let mut huge_root = vec![0];
+        huge_root.extend(postcard::to_allocvec(&u64::MAX).unwrap());
+        assert!(SessionOpen::decode(&huge_root).is_err());
+        let mut invalid = open.clone();
+        invalid.operation = Operation::Pull;
+        assert!(invalid.encode().is_err());
         let mut ready = SessionReady::new(CapabilitySet::BLAKE3, 0);
         ready.resolved = ResolvedOperand::Entry { name: name.clone() };
         ready.source_shape = Some(SourceShape::Leaf { name });
@@ -338,46 +245,166 @@ mod tests {
         for len in 0..encoded.len() {
             assert!(SessionReady::decode(&encoded[..len]).is_err());
         }
-        for offset in [16, 26, 27, encoded.len() - 1] {
-            let mut invalid = encoded.to_vec();
-            invalid[offset] = 255;
+        let mut trailing = encoded.to_vec();
+        trailing.push(0);
+        assert!(SessionReady::decode(&trailing).is_err());
+        for invalid in [
+            postcard::to_allocvec(&(0_u64, 0_u64, 2_u8)).unwrap(),
+            postcard::to_allocvec(&(0_u64, 0_u64, 0_u8, 2_u8, false)).unwrap(),
+            postcard::to_allocvec(&(0_u64, 0_u64, 0_u8, 1_u8, 2_u8, false)).unwrap(),
+            postcard::to_allocvec(&(0_u64, 0_u64, 0_u8, 1_u8, 0_u8, 2_u8, false)).unwrap(),
+            postcard::to_allocvec(&(0_u64, 0_u64, 0_u8, 0_u8, 2_u8)).unwrap(),
+            postcard::to_allocvec(&(0_u64, 0_u64, 1_u8, oversized.as_slice(), 0_u8, false))
+                .unwrap(),
+            postcard::to_allocvec(&(0_u64, 0_u64, 0_u8, 1_u8, 1_u8, oversized.as_slice(), false))
+                .unwrap(),
+            postcard::to_allocvec(&(
+                0_u64,
+                0_u64,
+                0_u8,
+                1_u8,
+                0_u8,
+                1_u8,
+                oversized.as_slice(),
+                false,
+            ))
+            .unwrap(),
+        ] {
             assert!(SessionReady::decode(&invalid).is_err());
         }
-        let mut oversized = encoded.to_vec();
-        oversized[17..21].copy_from_slice(&((MAX_WIRE_PATH_BYTES + 1) as u32).to_be_bytes());
-        assert!(matches!(
-            SessionReady::decode(&oversized),
-            Err(ProtocolError::PathTooLong { .. })
-        ));
+        let mut huge_name = vec![0, 0, 1];
+        huge_name.extend(postcard::to_allocvec(&u64::MAX).unwrap());
+        assert!(SessionReady::decode(&huge_name).is_err());
     }
 
     #[test]
-    fn wire_namespace_semantics_reject_invalid_values() {
-        // Reserved high bits.
-        assert!(WireNamespaceSemantics::decode(0x10).is_err());
-        // Field value 3 is undefined on both axes.
-        assert!(WireNamespaceSemantics::decode(0x03).is_err());
-        assert!(WireNamespaceSemantics::decode(0x0C).is_err());
-        // All defined combinations round trip.
-        for case in [
-            NameFolding::Exact,
-            NameFolding::Folded,
-            NameFolding::Unspecified,
-        ] {
-            for normalization in [
-                NameFolding::Exact,
-                NameFolding::Folded,
-                NameFolding::Unspecified,
-            ] {
-                let semantics = WireNamespaceSemantics {
-                    case,
-                    normalization,
-                };
-                assert_eq!(
-                    WireNamespaceSemantics::decode(semantics.encode()).unwrap(),
-                    semantics
-                );
+    fn session_intent_preserves_each_requirement_and_rejects_invalid_booleans() {
+        for bits in 0_u8..32 {
+            let intent = SessionIntent {
+                preservation: PreservationRequest {
+                    xattrs: bits & 1 != 0,
+                    acls: bits & 2 != 0,
+                    hardlinks: bits & 4 != 0,
+                    flags: bits & 8 != 0,
+                },
+                follow_source_symlinks: bits & 16 != 0,
+            };
+            let open = SessionOpen {
+                operation: Operation::Pull,
+                path: WirePath::new(b"/source".to_vec()).unwrap(),
+                operand: OperandRequest::Source { contents: false },
+                intent,
+            };
+            let payload = postcard::to_allocvec(&(
+                1_u8,
+                b"/source".as_slice(),
+                0_u8,
+                false,
+                bits & 1 != 0,
+                bits & 2 != 0,
+                bits & 4 != 0,
+                bits & 8 != 0,
+                bits & 16 != 0,
+            ))
+            .unwrap();
+            assert_eq!(open.encode().unwrap().as_ref(), payload);
+            assert_eq!(SessionOpen::decode(&payload).unwrap(), open);
+            for field in payload.len() - 5..payload.len() {
+                let mut invalid = payload.clone();
+                invalid[field] = 2;
+                assert!(SessionOpen::decode(&invalid).is_err());
             }
         }
+    }
+
+    #[test]
+    fn session_controls_use_typed_postcard_fields() {
+        let name = b"name\xff".as_slice();
+        let open = SessionOpen {
+            operation: Operation::Push,
+            path: WirePath::new(b"/target".to_vec()).unwrap(),
+            operand: OperandRequest::Destination {
+                source: SourceShape::Leaf {
+                    name: WirePath::new(name.to_vec()).unwrap(),
+                },
+            },
+            intent: Default::default(),
+        };
+        let payload = postcard::to_allocvec(&(
+            0_u8,
+            b"/target".as_slice(),
+            1_u8,
+            1_u8,
+            name,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(open.encode().unwrap().as_ref(), payload);
+        assert_eq!(SessionOpen::decode(&payload).unwrap(), open);
+        let mut ready = SessionReady::new(CapabilitySet::from_bits_retain(1_u64 << 63), u64::MAX);
+        ready.resolved = ResolvedOperand::Entry {
+            name: WirePath::new(name.to_vec()).unwrap(),
+        };
+        ready.source_shape = Some(SourceShape::Leaf {
+            name: WirePath::new(name.to_vec()).unwrap(),
+        });
+        let payload = postcard::to_allocvec(&(
+            ready.capabilities.bits(),
+            u64::MAX,
+            1_u8,
+            name,
+            1_u8,
+            1_u8,
+            name,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(ready.encode().unwrap().as_ref(), payload);
+        assert_eq!(SessionReady::decode(&payload).unwrap(), ready);
+    }
+
+    #[test]
+    fn session_payload_bound_precedes_field_decoding() {
+        let maximum = 2 * MAX_WIRE_PATH_BYTES + 31;
+        let payload = vec![0; maximum + 1];
+        assert!(
+            matches!(SessionOpen::decode(&payload), Err(ProtocolError::PayloadTooLarge { len, max }) if len == payload.len() && max == maximum)
+        );
+        assert!(
+            matches!(SessionReady::decode(&payload), Err(ProtocolError::PayloadTooLarge { len, max }) if len == payload.len() && max == maximum)
+        );
+    }
+
+    #[test]
+    fn maximum_session_fields_fit_the_derived_budget() {
+        let name = WirePath::new(vec![0xff; MAX_WIRE_PATH_BYTES]).unwrap();
+        let open = SessionOpen {
+            operation: Operation::PreviewPush,
+            path: name.clone(),
+            operand: OperandRequest::Destination {
+                source: SourceShape::Directory {
+                    basename: Some(name.clone()),
+                },
+            },
+            intent: Default::default(),
+        };
+        let payload = open.encode().unwrap();
+        assert_eq!(payload.len(), 2 * MAX_WIRE_PATH_BYTES + 15);
+        assert_eq!(SessionOpen::decode(&payload).unwrap(), open);
+        // Exercise the encoding budget independently of the request-specific
+        // shape checks performed before accepting a Ready in a real session.
+        let mut ready = SessionReady::new(CapabilitySet::from_bits_retain(u64::MAX), u64::MAX);
+        ready.resolved = ResolvedOperand::Entry { name: name.clone() };
+        ready.source_shape = Some(SourceShape::Directory {
+            basename: Some(name),
+        });
+        ready.pending = true;
+        let payload = ready.encode().unwrap();
+        assert_eq!(payload.len(), 2 * MAX_WIRE_PATH_BYTES + 31);
+        assert_eq!(SessionReady::decode(&payload).unwrap(), ready);
     }
 }

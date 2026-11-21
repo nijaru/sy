@@ -1,7 +1,5 @@
 use super::*;
-use crate::protocol::{
-    Frame, Platform, RelativeWirePath, WireFetchCompression, WireFileEnd, WireXattr,
-};
+use crate::protocol::{Frame, FrameFlags, Platform, RelativeWirePath, WireXattr};
 use crate::remote::group::declarations::add_to_seal;
 use crate::remote::router::{FrameRouter, RouterConfig, RouterRole};
 use bytes::Bytes;
@@ -10,22 +8,17 @@ use std::path::Path;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
-const CANONICAL: &[u8] = b"canonical";
 fn path(name: &str) -> RelativeWirePath {
     crate::remote::path::encode_relative_path(Path::new(name)).unwrap()
 }
-fn open(source_bytes: bool, retain_metadata: bool, mode: u32) -> WireGroupOpen {
+fn open(mode: Option<u32>) -> WireGroupOpen {
     WireGroupOpen {
         role: WireGroupRole::Destination,
-        source_bytes,
-        retain_metadata,
         xattrs: false,
         acls: false,
         source_flags: false,
-        verify_bytes: false,
-        compression: WireFetchCompression::None,
-        file: WireFileBegin::whole(path("first"), CANONICAL.len() as u64)
-            .with_metadata(Some(mode), None)
+        file: WireFileBegin::whole(path("first"), 999)
+            .with_metadata(mode, None)
             .unwrap(),
     }
 }
@@ -41,47 +34,41 @@ fn old_group() -> TempDir {
     std::fs::hard_link(root.path().join("first"), root.path().join("outside")).unwrap();
     root
 }
-
 struct Session {
     root: TempDir,
-    _client: FrameRouter,
-    _peer: FrameRouter,
+    client: FrameRouter,
+    peer: FrameRouter,
     sender: RouterSender,
     inbox: StreamInbox,
     server: JoinHandle<Result<()>>,
     seal: WireGroupSeal,
-    open: WireGroupOpen,
 }
 impl Session {
-    async fn start(
-        root: TempDir,
-        mut open: WireGroupOpen,
-        names: &[&str],
-        copy_basis: bool,
-    ) -> Self {
+    async fn start(root: TempDir, open: WireGroupOpen) -> Self {
         let rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
         let worker_root = rooted.clone();
-        let names: Vec<_> = names.iter().map(|name| path(name)).collect();
         let members = tokio::task::spawn_blocking(move || {
-            names
+            ["first", "second"]
                 .into_iter()
                 .enumerate()
-                .map(|(ordinal, path)| {
+                .map(|(ordinal, name)| {
                     let relative =
-                        decode_relative_path(path.clone(), Platform::current().os).unwrap();
+                        decode_relative_path(path(name), Platform::current().os).unwrap();
                     let observation = worker_root.path_identity_blocking(&relative).unwrap().map(
                         |(kind, identity)| {
-                            let kind = match kind {
-                                EntryKind::File => WireEntryKind::File,
-                                EntryKind::Directory => WireEntryKind::Directory,
-                                EntryKind::Symlink => WireEntryKind::Symlink,
-                            };
-                            (kind, *identity.as_bytes())
+                            (
+                                match kind {
+                                    EntryKind::File => WireEntryKind::File,
+                                    EntryKind::Directory => WireEntryKind::Directory,
+                                    EntryKind::Symlink => WireEntryKind::Symlink,
+                                },
+                                *identity.as_bytes(),
+                            )
                         },
                     );
                     WireGroupMember {
                         ordinal: ordinal as u64,
-                        path,
+                        path: path(name),
                         observation,
                     }
                 })
@@ -89,30 +76,23 @@ impl Session {
         })
         .await
         .unwrap();
-        if copy_basis {
-            open.file = WireFileBegin::delta(
-                path("first"),
-                CANONICAL.len() as u64,
-                WireFileBasis::new(3, members[0].observation.unwrap().1),
-            )
-            .with_metadata(open.file.unix_mode(), open.file.modified())
-            .unwrap();
-        }
         let mut digest = blake3::Hasher::new();
         for member in &members {
             add_to_seal(&mut digest, member).unwrap();
         }
         let seal = WireGroupSeal {
-            count: members.len() as u64,
+            count: 2,
             digest: *digest.finalize().as_bytes(),
         };
         let (client_io, server_io) = tokio::io::duplex(4096);
         let (cr, cw) = tokio::io::split(client_io);
         let (sr, sw) = tokio::io::split(server_io);
-        let client =
-            FrameRouter::start(cr, cw, RouterRole::Client, RouterConfig::default()).unwrap();
-        let mut peer =
-            FrameRouter::start(sr, sw, RouterRole::Server, RouterConfig::default()).unwrap();
+        let config = RouterConfig {
+            max_active_streams: 1,
+            ..Default::default()
+        };
+        let client = FrameRouter::start(cr, cw, RouterRole::Client, config).unwrap();
+        let mut peer = FrameRouter::start(sr, sw, RouterRole::Server, config).unwrap();
         let sender = client.sender();
         let inbox = sender.open_stream().unwrap();
         sender
@@ -121,7 +101,7 @@ impl Session {
                     FrameKind::GroupOpen,
                     FrameFlags::empty(),
                     inbox.stream_id(),
-                    open.encode(),
+                    open.encode().unwrap(),
                 )
                 .unwrap(),
             )
@@ -129,10 +109,8 @@ impl Session {
             .unwrap();
         let incoming = peer.incoming().recv().await.unwrap().unwrap();
         let peer_sender = peer.sender();
-        // Keep the session transport alive beyond the handler: send queues a
-        // terminal reply, so dropping its router here can discard that receipt.
         let server = tokio::spawn(async move {
-            crate::remote::group::serve_destination(
+            super::serve(
                 rooted,
                 incoming,
                 &peer_sender,
@@ -143,67 +121,55 @@ impl Session {
         });
         let mut session = Self {
             root,
-            _client: client,
-            _peer: peer,
+            client,
+            peer,
             sender,
             inbox,
             server,
             seal,
-            open,
         };
         for member in members {
-            session.send(FrameKind::GroupMember, member.encode()).await;
+            session
+                .send(FrameKind::GroupMember, member.encode().unwrap())
+                .await;
         }
         session
-            .send(FrameKind::GroupMembersEnd, seal.encode())
+            .send(FrameKind::GroupMembersEnd, seal.encode().unwrap())
             .await;
         assert_eq!(session.reply().await, WireGroupResult::Declarations(seal));
         session
     }
     async fn send(&self, kind: FrameKind, payload: Bytes) {
-        self.send_flags(kind, FrameFlags::empty(), payload).await;
-    }
-    async fn send_flags(&self, kind: FrameKind, flags: FrameFlags, payload: Bytes) {
         self.sender
-            .send(Frame::new(kind, flags, self.inbox.stream_id(), payload).unwrap())
+            .send(Frame::new(kind, FrameFlags::empty(), self.inbox.stream_id(), payload).unwrap())
             .await
             .unwrap();
     }
     async fn step(&self, step: WireGroupStep) {
-        self.send(FrameKind::GroupStep, step.encode()).await;
+        self.send(FrameKind::GroupStep, step.encode().unwrap())
+            .await;
     }
     async fn reply(&mut self) -> WireGroupResult {
-        let received = tokio::time::timeout(std::time::Duration::from_secs(10), self.inbox.recv())
+        let routed = tokio::time::timeout(std::time::Duration::from_secs(5), self.inbox.recv())
             .await
             .unwrap()
-            .unwrap();
-        let routed = match received {
-            Some(routed) => routed,
-            None => panic!("group ended before reply: {:?}", (&mut self.server).await),
-        };
+            .unwrap()
+            .expect("missing group reply");
         assert_eq!(routed.frame().kind(), FrameKind::GroupResult);
+        assert!(routed.frame().flags().is_empty());
         WireGroupResult::decode(routed.frame().payload()).unwrap()
     }
     async fn prepare(&mut self) -> WireGroupResult {
         self.step(WireGroupStep::Prepare).await;
-        if self.open.source_bytes {
-            self.send(FrameKind::FileBegin, self.open.file.encode())
-                .await;
-            self.send(FrameKind::Data, Bytes::from_static(CANONICAL))
-                .await;
-            self.send_flags(
-                FrameKind::FileEnd,
-                FrameFlags::ACK_REQUIRED,
-                WireFileEnd::new(CANONICAL.len() as u64, *blake3::hash(CANONICAL).as_bytes())
-                    .encode(),
-            )
-            .await;
-        }
         self.reply().await
     }
     async fn publish(&mut self, ordinal: u64) {
         self.step(WireGroupStep::Publish(ordinal)).await;
         assert_eq!(self.reply().await, WireGroupResult::Published(ordinal));
+    }
+    async fn stop(&mut self) {
+        self.client.shutdown().await.unwrap();
+        self.peer.shutdown().await.unwrap();
     }
     async fn complete(&mut self) -> EntryIdentity {
         self.step(WireGroupStep::Finish(self.seal)).await;
@@ -211,223 +177,81 @@ impl Session {
             panic!("missing final proof")
         };
         assert_eq!(seal, self.seal);
-        (&mut self.server).await.unwrap().unwrap();
-        EntryIdentity::from_bytes(identity)
-    }
-    async fn failure(self) -> GroupError {
-        tokio::time::timeout(std::time::Duration::from_secs(10), self.server)
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.server)
             .await
             .unwrap()
             .unwrap()
-            .unwrap_err()
+            .unwrap();
+        self.stop().await;
+        EntryIdentity::from_bytes(identity)
+    }
+    async fn failure(&mut self) -> GroupError {
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        self.stop().await;
+        error
     }
 }
-
-#[tokio::test]
-async fn canonical_group_publishes_sequentially_before_exact_final_proof() {
-    let mut session = Session::start(
-        old_group(),
-        open(true, true, 0o600),
-        &["first", "second"],
-        false,
-    )
-    .await;
-    assert_eq!(
-        session.prepare().await,
-        WireGroupResult::DestinationReady {
-            publish: true,
-            size: 9,
-            digest: Some(*blake3::hash(CANONICAL).as_bytes()),
-            literal_bytes: 9,
-            reused_bytes: 0,
-        }
-    );
-    assert_eq!(
-        std::fs::read(session.root.path().join("first")).unwrap(),
-        b"OLD"
-    );
-    session.publish(0).await;
-    assert_eq!(
-        std::fs::read(session.root.path().join("first")).unwrap(),
-        CANONICAL
-    );
-    assert_eq!(
-        std::fs::read(session.root.path().join("second")).unwrap(),
-        b"OLD"
-    );
-    assert!(!session.server.is_finished());
-    session.publish(1).await;
-    let first = std::fs::metadata(session.root.path().join("first")).unwrap();
-    let second = std::fs::metadata(session.root.path().join("second")).unwrap();
-    assert_eq!(first.ino(), second.ino());
-    assert_eq!(first.permissions().mode() & 0o7777, 0o600);
-    assert_eq!(
-        std::fs::metadata(session.root.path().join("outside"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777,
-        0o640
-    );
-    assert_eq!(
-        std::fs::read(session.root.path().join("outside")).unwrap(),
-        b"OLD"
-    );
-    let identity = session.complete().await;
-    let final_metadata = std::fs::metadata(session.root.path().join("first")).unwrap();
-    assert_eq!(final_metadata.nlink(), 2);
-    assert_eq!(
-        Some(identity),
-        crate::endpoint::local_identity::metadata_identity(&final_metadata, EntryKind::File)
-    );
-}
-
 #[tokio::test]
 async fn retained_bytes_metadata_effect_isolates_outside_alias_and_reports_actual_size() {
     let root = old_group();
     let outside = std::fs::metadata(root.path().join("outside")).unwrap();
-    let mut session =
-        Session::start(root, open(false, true, 0o600), &["first", "second"], false).await;
+    let mut session = Session::start(root, open(Some(0o600))).await;
     assert_eq!(
         session.prepare().await,
         WireGroupResult::DestinationReady {
             publish: true,
             size: 3,
-            digest: Some(*blake3::hash(b"OLD").as_bytes()),
+            digest: None,
             literal_bytes: 0,
-            reused_bytes: 3,
+            reused_bytes: 3
         }
     );
-    session.publish(0).await;
-    session.publish(1).await;
     assert_eq!(
         std::fs::read(session.root.path().join("first")).unwrap(),
         b"OLD"
     );
-    let first = std::fs::metadata(session.root.path().join("first")).unwrap();
-    let outside_after = std::fs::metadata(session.root.path().join("outside")).unwrap();
-    assert_ne!(first.ino(), outside.ino());
-    assert_eq!(
-        outside_after.permissions().mode(),
-        outside.permissions().mode()
-    );
-    assert_eq!(outside_after.mtime(), outside.mtime());
-    assert_eq!(outside_after.mtime_nsec(), outside.mtime_nsec());
-    assert_eq!(first.permissions().mode() & 0o7777, 0o600);
-    session.complete().await;
-}
-
-#[tokio::test]
-async fn no_op_has_no_setters_or_link_count_ctime_effects_and_optional_hash() {
-    for verify in [false, true] {
-        let root = old_group();
-        let before = std::fs::metadata(root.path().join("first")).unwrap();
-        let mut request = open(false, true, 0o640);
-        request.verify_bytes = verify;
-        let mut session = Session::start(root, request, &["first", "second"], false).await;
-        assert_eq!(
-            session.prepare().await,
-            WireGroupResult::DestinationReady {
-                publish: false,
-                size: 3,
-                digest: verify.then(|| *blake3::hash(b"OLD").as_bytes()),
-                literal_bytes: 0,
-                reused_bytes: 0,
-            }
-        );
-        session.publish(0).await;
-        session.publish(1).await;
-        session.complete().await;
-        let after = std::fs::metadata(session.root.path().join("first")).unwrap();
-        assert_eq!(
-            (
-                before.ino(),
-                before.nlink(),
-                before.ctime(),
-                before.ctime_nsec()
-            ),
-            (
-                after.ino(),
-                after.nlink(),
-                after.ctime(),
-                after.ctime_nsec()
-            )
-        );
-    }
-}
-
-#[tokio::test]
-async fn later_failure_or_abort_never_rolls_back_published_names() {
-    for abort in [false, true] {
-        let mut session = Session::start(
-            old_group(),
-            open(true, false, 0o600),
-            &["first", "second"],
-            false,
-        )
-        .await;
-        session.prepare().await;
-        session.publish(0).await;
-        if abort {
-            session.step(WireGroupStep::Abort).await;
-        } else {
-            std::fs::remove_file(session.root.path().join("second")).unwrap();
-            std::fs::write(session.root.path().join("second"), b"FOREIGN").unwrap();
-            session.step(WireGroupStep::Publish(1)).await;
-        }
-        let root_path = session.root.path().to_path_buf();
-        // Keep TempDir alive while consuming the server result.
-        let error = tokio::time::timeout(std::time::Duration::from_secs(10), &mut session.server)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert!(
-            matches!(error, GroupError::PartialPublication { published: 1, .. }),
-            "{error}"
-        );
-        assert_eq!(std::fs::read(root_path.join("first")).unwrap(), CANONICAL);
-        assert_eq!(
-            std::fs::metadata(root_path.join("first")).unwrap().nlink(),
-            1
-        );
-        assert_eq!(
-            std::fs::read(root_path.join("second")).unwrap(),
-            if abort { b"OLD" as &[u8] } else { b"FOREIGN" }
-        );
-        assert_eq!(std::fs::read(root_path.join("outside")).unwrap(), b"OLD");
-        assert_eq!(std::fs::read_dir(&root_path).unwrap().count(), 3);
-    }
-}
-
-#[tokio::test]
-async fn original_stage_survives_relocation_of_held_remote_root() {
-    let mut session = Session::start(
-        old_group(),
-        open(true, false, 0o600),
-        &["first", "second"],
-        false,
-    )
-    .await;
-    session.prepare().await;
-    let container = tempfile::tempdir().unwrap();
-    let moved = container.path().join("held");
-    std::fs::rename(session.root.path(), &moved).unwrap();
-    std::fs::create_dir(session.root.path()).unwrap();
-    std::fs::write(session.root.path().join("first"), b"FOREIGN").unwrap();
     session.publish(0).await;
-    session.publish(1).await;
-    assert_eq!(std::fs::read(moved.join("first")).unwrap(), CANONICAL);
     assert_eq!(
-        std::fs::read(session.root.path().join("first")).unwrap(),
-        b"FOREIGN"
+        std::fs::metadata(session.root.path().join("second"))
+            .unwrap()
+            .ino(),
+        outside.ino()
     );
-    session.complete().await;
+    session.publish(1).await;
+    let identity = session.complete().await;
+    let a = std::fs::metadata(session.root.path().join("first")).unwrap();
+    assert_eq!((a.mode() & 0o7777, a.nlink()), (0o600, 2));
+    assert_eq!(
+        Some(identity),
+        crate::endpoint::local_identity::metadata_identity(&a, EntryKind::File)
+    );
+    assert_ne!(a.ino(), outside.ino());
+    assert_eq!(
+        a.ino(),
+        std::fs::metadata(session.root.path().join("second"))
+            .unwrap()
+            .ino()
+    );
+    let alias = std::fs::metadata(session.root.path().join("outside")).unwrap();
+    assert_eq!(
+        (alias.mode(), alias.mtime(), alias.mtime_nsec()),
+        (outside.mode(), outside.mtime(), outside.mtime_nsec())
+    );
+    for name in ["first", "second", "outside"] {
+        assert_eq!(
+            std::fs::read(session.root.path().join(name)).unwrap(),
+            b"OLD"
+        );
+    }
+    assert_eq!(std::fs::read_dir(session.root.path()).unwrap().count(), 3);
 }
-
 #[tokio::test]
-async fn fulfilled_basic_noop_needs_no_old_reader_but_byte_verification_still_does() {
-    for verify_bytes in [false, true] {
+async fn fulfilled_basic_noop_needs_no_old_reader_or_setter() {
+    for compare in [false, true] {
         let root = old_group();
         std::fs::set_permissions(
             root.path().join("first"),
@@ -441,467 +265,324 @@ async fn fulfilled_basic_noop_needs_no_old_reader_but_byte_verification_still_do
             std::io::ErrorKind::PermissionDenied
         );
         let before = std::fs::metadata(root.path().join("first")).unwrap();
-        let original =
-            crate::endpoint::local_identity::metadata_identity(&before, EntryKind::File).unwrap();
-        let mut request = open(false, true, 0);
-        request.verify_bytes = verify_bytes;
-        let mut session = Session::start(root, request, &["first", "second"], false).await;
-        if verify_bytes {
-            session.step(WireGroupStep::Prepare).await;
-            let result =
-                tokio::time::timeout(std::time::Duration::from_secs(5), &mut session.server)
-                    .await
-                    .unwrap()
-                    .unwrap();
-            assert!(
-                matches!(result, Err(GroupError::Rooted(RootedFsError::Io(ref error))) if error.kind() == std::io::ErrorKind::PermissionDenied),
-                "{result:?}"
-            );
-        } else {
-            assert_eq!(
-                session.prepare().await,
-                WireGroupResult::DestinationReady {
-                    publish: false,
-                    size: 3,
-                    digest: None,
-                    literal_bytes: 0,
-                    reused_bytes: 0,
-                }
-            );
-            session.publish(0).await;
-            session.publish(1).await;
-            // Negotiated held-root authority survives relocation; no configured
-            // pathname check may accidentally turn this into local authority.
-            let container = tempfile::tempdir().unwrap();
-            let moved = container.path().join("held");
-            std::fs::rename(session.root.path(), &moved).unwrap();
-            session.complete().await;
-            for name in ["first", "second", "outside"] {
-                assert_eq!(
-                    crate::endpoint::local_identity::metadata_identity(
-                        &std::fs::metadata(moved.join(name)).unwrap(),
-                        EntryKind::File
-                    ),
-                    Some(original)
-                );
-            }
-        }
-        if verify_bytes {
-            assert_eq!(
-                crate::endpoint::local_identity::metadata_identity(
-                    &std::fs::metadata(session.root.path().join("first")).unwrap(),
-                    EntryKind::File
-                ),
-                Some(original)
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn captured_metadata_applies_at_file_end_and_rejects_late_duplicates() {
-    for duplicate in [false, true] {
-        let mut request = open(true, true, 0o600);
-        request.xattrs = true;
-        request.acls = cfg!(feature = "acl");
-        let root = old_group();
-        // SOURCE's exact set discards these values: the receiver must not
-        // read an oversized OLD default before applying the supplied metadata.
-        let old_metadata = if cfg!(target_os = "macos") && !duplicate {
-            vec![b'x'; crate::protocol::MAX_XATTR_TOTAL_BYTES + 1]
-        } else {
-            b"old metadata".to_vec()
-        };
-        xattr::set(root.path().join("first"), "user.retained", &old_metadata).unwrap();
-        let mut session = Session::start(root, request, &["first", "second"], false).await;
-        // A complete mirror must include native required attributes (notably
-        // SELinux labels), just as a real original-source FD capture does.
-        let source_root = tempfile::tempdir().unwrap();
-        std::fs::write(source_root.path().join("source"), CANONICAL).unwrap();
-        xattr::set(
-            source_root.path().join("source"),
-            "user.sy-group",
-            b"source",
-        )
-        .unwrap();
-        let source = RootedFs::open(source_root.path().to_path_buf())
-            .await
-            .unwrap();
-        let relative = RelativePath::new("source").unwrap();
-        let file = source.open_regular_blocking(&relative).unwrap();
-        let attrs = WireXattrResult::new(
-            source
-                .read_open_file_xattrs_blocking(&file, &relative)
-                .unwrap()
-                .into_iter()
-                .map(|(name, value)| {
-                    WireXattr::new(crate::remote::xattr::name_bytes(&name), Bytes::from(value))
-                        .unwrap()
-                })
-                .collect(),
-        )
-        .unwrap();
+        let mut session = Session::start(root, open(Some(0o000))).await;
         session
-            .send(FrameKind::FileXattrs, attrs.encode().unwrap())
+            .step(if compare {
+                WireGroupStep::Compare
+            } else {
+                WireGroupStep::Prepare
+            })
             .await;
-        if session.open.acls {
-            session
-                .send(
-                    FrameKind::FileAcls,
-                    WireAcl::new(String::new()).unwrap().encode(),
-                )
-                .await;
-        }
-        if duplicate {
-            session.step(WireGroupStep::Prepare).await;
-            session
-                .send(FrameKind::FileBegin, session.open.file.encode())
-                .await;
-            session
-                .send(FrameKind::FileXattrs, attrs.encode().unwrap())
-                .await;
-            let root_path = session.root.path().to_path_buf();
-            let error =
-                tokio::time::timeout(std::time::Duration::from_secs(10), &mut session.server)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap_err();
-            assert!(matches!(error, GroupError::Transfer(_)), "{error}");
-            assert_eq!(std::fs::read(root_path.join("first")).unwrap(), b"OLD");
-            assert_eq!(std::fs::read_dir(root_path).unwrap().count(), 3);
-        } else {
-            session.prepare().await;
-            session.publish(0).await;
-            session.publish(1).await;
-            assert_eq!(
-                xattr::get(session.root.path().join("first"), "user.sy-group")
-                    .unwrap()
-                    .unwrap(),
-                b"source"
-            );
-            assert!(
-                xattr::get(session.root.path().join("outside"), "user.sy-group")
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                xattr::get(session.root.path().join("first"), "user.retained")
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(
-                xattr::get(session.root.path().join("outside"), "user.retained")
-                    .unwrap()
-                    .unwrap(),
-                old_metadata
-            );
-            session.complete().await;
-        }
-    }
-}
-
-#[tokio::test]
-async fn abort_before_publication_removes_only_private_staging() {
-    let mut session = Session::start(
-        old_group(),
-        open(true, true, 0o600),
-        &["first", "second"],
-        false,
-    )
-    .await;
-    session.prepare().await;
-    session.step(WireGroupStep::Abort).await;
-    assert_eq!(session.reply().await, WireGroupResult::Aborted);
-    session.server.await.unwrap().unwrap();
-    assert_eq!(
-        std::fs::read(session.root.path().join("first")).unwrap(),
-        b"OLD"
-    );
-    assert_eq!(std::fs::read_dir(session.root.path()).unwrap().count(), 3);
-}
-
-#[tokio::test]
-async fn retained_selection_requires_native_coalescence_and_no_op_final_proof() {
-    let root = old_group();
-    std::fs::remove_file(root.path().join("second")).unwrap();
-    std::fs::write(root.path().join("second"), b"OLD").unwrap();
-    let session = Session::start(root, open(false, true, 0o640), &["first", "second"], false).await;
-    session.step(WireGroupStep::Prepare).await;
-    assert!(matches!(session.failure().await, GroupError::Phase(_)));
-
-    let mut session = Session::start(
-        old_group(),
-        open(false, true, 0o640),
-        &["first", "second"],
-        false,
-    )
-    .await;
-    session.prepare().await;
-    session.publish(0).await;
-    session.publish(1).await;
-    std::fs::write(session.root.path().join("outside"), b"changed OLD").unwrap();
-    session.step(WireGroupStep::Finish(session.seal)).await;
-    assert!(matches!(session.failure().await, GroupError::Rooted(_)));
-}
-
-#[tokio::test]
-async fn canonical_reconstruction_uses_declared_target_not_optional_copy_basis() {
-    for kind in ["absent", "symlink", "directory", "single-link"] {
-        let root = old_group();
-        std::fs::remove_file(root.path().join("first")).unwrap();
-        match kind {
-            "symlink" => std::os::unix::fs::symlink("outside", root.path().join("first")).unwrap(),
-            "directory" => std::fs::create_dir(root.path().join("first")).unwrap(),
-            "single-link" => std::fs::write(root.path().join("first"), b"single OLD").unwrap(),
-            _ => {}
-        }
-        let mut session =
-            Session::start(root, open(true, false, 0o600), &["first", "second"], false).await;
-        session.prepare().await;
+        assert_eq!(
+            session.reply().await,
+            WireGroupResult::DestinationReady {
+                publish: false,
+                size: 3,
+                digest: None,
+                literal_bytes: 0,
+                reused_bytes: 0
+            }
+        );
         session.publish(0).await;
         session.publish(1).await;
         session.complete().await;
+        let after = std::fs::metadata(session.root.path().join("first")).unwrap();
+        assert_eq!(
+            (
+                before.ino(),
+                before.nlink(),
+                before.mode(),
+                before.mtime(),
+                before.mtime_nsec(),
+                before.ctime(),
+                before.ctime_nsec()
+            ),
+            (
+                after.ino(),
+                after.nlink(),
+                after.mode(),
+                after.mtime(),
+                after.mtime_nsec(),
+                after.ctime(),
+                after.ctime_nsec()
+            )
+        );
+        assert_eq!(std::fs::read_dir(session.root.path()).unwrap().count(), 3);
+    }
+}
+#[tokio::test]
+async fn negative_comparison_releases_sole_stream_without_preparing_or_mutating_old() {
+    let mut session = Session::start(old_group(), open(Some(0o600))).await;
+    let before = std::fs::metadata(session.root.path().join("first")).unwrap();
+    session.step(WireGroupStep::Compare).await;
+    assert_eq!(
+        session.reply().await,
+        WireGroupResult::DestinationReady {
+            publish: true,
+            size: 3,
+            digest: None,
+            literal_bytes: 0,
+            reused_bytes: 0
+        }
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut session.server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let after = std::fs::metadata(session.root.path().join("first")).unwrap();
+    assert_eq!(
+        (
+            before.ino(),
+            before.ctime(),
+            before.ctime_nsec(),
+            before.nlink(),
+            before.mode()
+        ),
+        (
+            after.ino(),
+            after.ctime(),
+            after.ctime_nsec(),
+            after.nlink(),
+            after.mode()
+        )
+    );
+    assert_eq!(std::fs::read_dir(session.root.path()).unwrap().count(), 3);
+    // Drop the requester reservation, then exercise the peer's actual single
+    // incoming slot. It was released before flushing the comparison result.
+    let Session {
+        mut client,
+        mut peer,
+        sender,
+        inbox,
+        ..
+    } = session;
+    drop(inbox);
+    let next = sender.open_stream().unwrap();
+    sender
+        .send(
+            Frame::new(
+                FrameKind::Metadata,
+                FrameFlags::empty(),
+                next.stream_id(),
+                Bytes::new(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let incoming = tokio::time::timeout(std::time::Duration::from_secs(5), peer.incoming().recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(incoming.first.frame().stream_id(), next.stream_id());
+    drop((incoming, next));
+    client.shutdown().await.unwrap();
+    peer.shutdown().await.unwrap();
+}
+#[tokio::test]
+async fn later_failure_or_abort_never_rolls_back_published_names() {
+    for abort in [false, true] {
+        let mut session = Session::start(old_group(), open(Some(0o600))).await;
+        let old_inode = std::fs::metadata(session.root.path().join("outside"))
+            .unwrap()
+            .ino();
+        session.prepare().await;
+        session.publish(0).await;
+        if abort {
+            session.step(WireGroupStep::Abort).await;
+            assert_eq!(session.reply().await, WireGroupResult::Aborted);
+        } else {
+            std::fs::write(session.root.path().join("foreign"), b"FOREIGN").unwrap();
+            std::fs::rename(
+                session.root.path().join("foreign"),
+                session.root.path().join("second"),
+            )
+            .unwrap();
+            session.step(WireGroupStep::Publish(1)).await;
+        }
+        let error = session.failure().await;
+        assert!(
+            matches!(error, GroupError::PartialPublication { published: 1, .. }),
+            "{error:?}"
+        );
+        let first = std::fs::metadata(session.root.path().join("first")).unwrap();
+        assert_ne!(first.ino(), old_inode);
+        assert_eq!((first.mode() & 0o7777, first.nlink()), (0o600, 1));
         assert_eq!(
             std::fs::read(session.root.path().join("first")).unwrap(),
-            CANONICAL
+            b"OLD"
+        );
+        assert_eq!(
+            std::fs::read(session.root.path().join("second")).unwrap(),
+            if abort { b"OLD" as &[u8] } else { b"FOREIGN" }
         );
         assert_eq!(
             std::fs::read(session.root.path().join("outside")).unwrap(),
             b"OLD"
         );
-    }
-}
-
-#[tokio::test]
-async fn copy_basis_reconstruction_is_private_and_counted_once() {
-    let mut session = Session::start(
-        old_group(),
-        open(true, true, 0o600),
-        &["first", "second"],
-        true,
-    )
-    .await;
-    session.step(WireGroupStep::Prepare).await;
-    session
-        .send(FrameKind::FileBegin, session.open.file.encode())
-        .await;
-    session
-        .send(
-            FrameKind::DeltaCopy,
-            crate::protocol::WireDeltaCopy::new(0, 3).unwrap().encode(),
-        )
-        .await;
-    session
-        .send(FrameKind::Data, Bytes::from_static(b"suffix"))
-        .await;
-    let digest = *blake3::hash(b"OLDsuffix").as_bytes();
-    session
-        .send_flags(
-            FrameKind::FileEnd,
-            FrameFlags::ACK_REQUIRED,
-            WireFileEnd::new(9, digest).encode(),
-        )
-        .await;
-    assert_eq!(
-        session.reply().await,
-        WireGroupResult::DestinationReady {
-            publish: true,
-            size: 9,
-            digest: Some(digest),
-            literal_bytes: 6,
-            reused_bytes: 3,
-        }
-    );
-    assert_eq!(
-        std::fs::read(session.root.path().join("first")).unwrap(),
-        b"OLD"
-    );
-    session.publish(0).await;
-    session.publish(1).await;
-    session.complete().await;
-    assert_eq!(
-        std::fs::read(session.root.path().join("second")).unwrap(),
-        b"OLDsuffix"
-    );
-    assert_eq!(
-        std::fs::read(session.root.path().join("outside")).unwrap(),
-        b"OLD"
-    );
-}
-
-#[tokio::test]
-async fn invalid_byte_phase_or_changed_original_observation_never_publishes() {
-    for defect in ["begin", "digest", "end-flags", "prepare-observation"] {
-        let mut session = Session::start(
-            old_group(),
-            open(true, false, 0o600),
-            &["first", "second"],
-            false,
-        )
-        .await;
-        if defect == "prepare-observation" {
-            std::fs::remove_file(session.root.path().join("second")).unwrap();
-            std::fs::write(session.root.path().join("second"), b"FOREIGN").unwrap();
-        }
-        session.step(WireGroupStep::Prepare).await;
-        if defect != "prepare-observation" {
-            let begin = if defect == "begin" {
-                WireFileBegin::whole(path("first"), 9)
-                    .with_metadata(Some(0o644), None)
-                    .unwrap()
-            } else {
-                session.open.file.clone()
-            };
-            session.send(FrameKind::FileBegin, begin.encode()).await;
-            if defect != "begin" {
-                session
-                    .send(FrameKind::Data, Bytes::from_static(CANONICAL))
-                    .await;
-                let digest = if defect == "digest" {
-                    [0; 32]
-                } else {
-                    *blake3::hash(CANONICAL).as_bytes()
-                };
-                let flags = if defect == "end-flags" {
-                    FrameFlags::FINAL | FrameFlags::ACK_REQUIRED
-                } else {
-                    FrameFlags::ACK_REQUIRED
-                };
-                session
-                    .send_flags(
-                        FrameKind::FileEnd,
-                        flags,
-                        WireFileEnd::new(9, digest).encode(),
-                    )
-                    .await;
-            }
-        }
-        let error = tokio::time::timeout(std::time::Duration::from_secs(10), &mut session.server)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert!(
-            !matches!(error, GroupError::PartialPublication { .. }),
-            "{error}"
-        );
-        assert_eq!(
-            std::fs::read(session.root.path().join("first")).unwrap(),
-            b"OLD"
-        );
         assert_eq!(std::fs::read_dir(session.root.path()).unwrap().count(), 3);
     }
 }
-
 #[tokio::test]
-async fn wrong_cursor_or_finish_seal_poison_group_and_cleanup_private_anchor() {
-    for defect in [
-        "out-of-order",
-        "premature-finish",
-        "wrong-seal",
-        "final-binding",
-    ] {
-        let mut session = Session::start(
-            old_group(),
-            open(true, false, 0o600),
-            &["first", "second"],
-            false,
-        )
-        .await;
-        session.prepare().await;
-        if defect != "out-of-order" {
-            session.publish(0).await;
+async fn root_rebinding_refuses_before_publication_and_cleans_original_private_stage() {
+    let mut session = Session::start(old_group(), open(Some(0o600))).await;
+    session.prepare().await;
+    let container = tempfile::tempdir().unwrap();
+    let moved = container.path().join("held");
+    std::fs::rename(session.root.path(), &moved).unwrap();
+    std::fs::create_dir(session.root.path()).unwrap();
+    std::fs::write(session.root.path().join("first"), b"FOREIGN").unwrap();
+    session.step(WireGroupStep::Publish(0)).await;
+    let error = session.failure().await;
+    assert!(
+        matches!(error, GroupError::Rooted(RootedFsError::RootChanged(_))),
+        "{error:?}"
+    );
+    assert_eq!(
+        std::fs::read(session.root.path().join("first")).unwrap(),
+        b"FOREIGN"
+    );
+    for name in ["first", "second", "outside"] {
+        assert_eq!(std::fs::read(moved.join(name)).unwrap(), b"OLD");
+    }
+    assert_eq!(std::fs::read_dir(moved).unwrap().count(), 3);
+}
+#[tokio::test]
+async fn retained_selection_requires_native_coalescence_and_fresh_noop_metadata() {
+    for rebound in [false, true] {
+        let root = old_group();
+        if !rebound {
+            std::fs::remove_file(root.path().join("second")).unwrap();
+            std::fs::write(root.path().join("second"), b"OLD").unwrap();
         }
-        let step = match defect {
-            "out-of-order" => WireGroupStep::Publish(1),
-            "premature-finish" => WireGroupStep::Finish(session.seal),
-            "wrong-seal" => WireGroupStep::Finish(WireGroupSeal {
-                count: 2,
-                digest: [0; 32],
-            }),
-            _ => {
-                session.publish(1).await;
-                std::fs::remove_file(session.root.path().join("second")).unwrap();
-                std::fs::write(session.root.path().join("second"), b"FOREIGN").unwrap();
-                WireGroupStep::Finish(session.seal)
-            }
-        };
-        session.step(step).await;
-        let error = tokio::time::timeout(std::time::Duration::from_secs(10), &mut session.server)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        if defect == "out-of-order" {
-            assert!(matches!(error, GroupError::Phase(_)), "{error}");
-            assert_eq!(
-                std::fs::read(session.root.path().join("first")).unwrap(),
-                b"OLD"
+        let mut session = Session::start(root, open(Some(0o640))).await;
+        if rebound {
+            session.prepare().await;
+            session.publish(0).await;
+            session.publish(1).await;
+            std::fs::set_permissions(
+                session.root.path().join("first"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            session.step(WireGroupStep::Finish(session.seal)).await;
+        } else {
+            session.step(WireGroupStep::Prepare).await;
+        }
+        let error = session.failure().await;
+        if rebound {
+            assert!(
+                matches!(
+                    error,
+                    GroupError::Rooted(RootedFsError::DestinationChanged(_))
+                ),
+                "{error:?}"
             );
         } else {
             assert!(
-                matches!(error, GroupError::PartialPublication { .. }),
-                "{error}"
+                matches!(
+                    error,
+                    GroupError::Phase("retained group is not natively coalesced")
+                ),
+                "{error:?}"
             );
+        }
+        assert_eq!(std::fs::read_dir(session.root.path()).unwrap().count(), 3);
+    }
+}
+#[tokio::test]
+async fn wrong_cursor_or_finish_seal_cleans_unpublished_private_anchor() {
+    for finish in [false, true] {
+        let mut session = Session::start(old_group(), open(Some(0o600))).await;
+        session.prepare().await;
+        session
+            .step(if finish {
+                WireGroupStep::Finish(WireGroupSeal {
+                    count: 3,
+                    ..session.seal
+                })
+            } else {
+                WireGroupStep::Publish(1)
+            })
+            .await;
+        assert!(matches!(
+            session.failure().await,
+            GroupError::Phase("destination command, ordinal or seal mismatch")
+        ));
+        assert_eq!(std::fs::read_dir(session.root.path()).unwrap().count(), 3);
+        assert_eq!(
+            std::fs::metadata(session.root.path().join("first"))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o640
+        );
+    }
+}
+#[tokio::test]
+async fn unexpected_bytes_or_late_metadata_cannot_change_prepared_group() {
+    for kind in [FrameKind::Data, FrameKind::FileXattrs] {
+        let mut session = Session::start(old_group(), open(Some(0o600))).await;
+        session.prepare().await;
+        let payload = if kind == FrameKind::Data {
+            Bytes::from_static(b"FOREIGN")
+        } else {
+            WireXattrResult::new(vec![WireXattr::new(
+                b"user.foreign".to_vec(),
+                b"FOREIGN".to_vec(),
+            )
+            .unwrap()])
+            .unwrap()
+            .encode()
+            .unwrap()
+        };
+        session.send(kind, payload).await;
+        assert!(matches!(
+            session.failure().await,
+            GroupError::Phase("expected destination publication or completion")
+        ));
+        assert_eq!(std::fs::read_dir(session.root.path()).unwrap().count(), 3);
+        for name in ["first", "second", "outside"] {
             assert_eq!(
-                std::fs::read(session.root.path().join("first")).unwrap(),
-                CANONICAL
+                std::fs::read(session.root.path().join(name)).unwrap(),
+                b"OLD"
             );
         }
     }
 }
-
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn retained_flags_finalize_after_anchor_retirement_and_source_flags_override() {
-    use std::os::macos::fs::MetadataExt as _;
-    for source_override in [false, true] {
+async fn retained_flags_finalize_after_anchor_retirement_and_explicit_flags_override() {
+    use std::os::fd::AsRawFd;
+    use std::os::macos::fs::MetadataExt as MacMetadataExt;
+    for flags in [None, Some(0)] {
         let root = old_group();
-        // Configure fixture metadata before sharing the inode: the production
-        // in-place setter correctly refuses changes to outside aliases.
-        std::fs::remove_file(root.path().join("second")).unwrap();
-        std::fs::remove_file(root.path().join("outside")).unwrap();
-        let rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
-        tokio::task::spawn_blocking(move || {
-            rooted.write_bsd_flags_blocking(
-                &decode_relative_path(path("first"), Platform::current().os).unwrap(),
-                EntryKind::File,
-                libc::UF_NODUMP,
-            )
-        })
-        .await
-        .unwrap()
-        .unwrap();
-        std::fs::hard_link(root.path().join("first"), root.path().join("second")).unwrap();
-        std::fs::hard_link(root.path().join("first"), root.path().join("outside")).unwrap();
-        let mut request = open(true, true, 0o600);
-        if source_override {
-            request.source_flags = true;
-            request.file = request.file.with_bsd_flags(Some(0));
-        }
-        let mut session = Session::start(root, request, &["first", "second"], false).await;
+        let file = std::fs::File::open(root.path().join("first")).unwrap();
+        // SAFETY: the fixture owns a live FD and UF_HIDDEN never blocks cleanup.
+        assert_eq!(
+            unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_HIDDEN) },
+            0
+        );
+        let mut request = open(Some(0o600));
+        request.source_flags = flags.is_some();
+        request.file = request.file.with_bsd_flags(flags);
+        let mut session = Session::start(root, request).await;
         session.prepare().await;
         session.publish(0).await;
         session.publish(1).await;
-        assert_eq!(
-            std::fs::metadata(session.root.path().join("first"))
-                .unwrap()
-                .st_flags(),
-            0
-        );
         session.complete().await;
-        let final_metadata = std::fs::metadata(session.root.path().join("first")).unwrap();
-        assert_eq!(final_metadata.nlink(), 2);
-        assert_eq!(
-            final_metadata.st_flags(),
-            if source_override { 0 } else { libc::UF_NODUMP }
-        );
+        for name in ["first", "second"] {
+            let stat = std::fs::metadata(session.root.path().join(name)).unwrap();
+            assert_eq!(stat.nlink(), 2);
+            assert_eq!(stat.st_flags(), flags.unwrap_or(libc::UF_HIDDEN));
+        }
         assert_eq!(
             std::fs::metadata(session.root.path().join("outside"))
                 .unwrap()
                 .st_flags(),
-            libc::UF_NODUMP
+            libc::UF_HIDDEN
         );
     }
 }

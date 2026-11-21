@@ -1,6 +1,8 @@
 //! Initial root creation is new-only work, admitted after the full LOCAL plan.
 use super::*;
-use crate::rooted_fs::local_source_effects::{native_object, LocalSourceEffects};
+use crate::rooted_fs::local_source_effects::{
+    native_object, preflight::DeclarationScope, LocalSourceEffects,
+};
 
 #[derive(Default)]
 pub(super) enum CreationState {
@@ -24,6 +26,7 @@ pub(super) struct CreationProof {
     source: LocalSourceEffects,
     ancestor: native_object::NativeObjectKey,
     namespace: namespace::Shared,
+    declaration: DeclarationScope,
 }
 
 impl CreationProof {
@@ -40,6 +43,7 @@ impl PendingRoot {
     pub(in crate::rooted_fs) fn with_declared_source_effect_blocking<T>(
         &self,
         effects: &LocalSourceEffects,
+        declaration: &DeclarationScope,
         path: &Path,
         kind: SourceEffectKind,
         validate: impl FnOnce(SourceEffect<'_>) -> Result<T>,
@@ -59,7 +63,7 @@ impl PendingRoot {
             kind,
             validate,
         )?;
-        let ancestor = native_object::object_key(self.ancestor.root_fd.as_raw_fd(), None)?
+        let ancestor = native_object::effect_key(self.ancestor.root_fd.as_raw_fd(), None)?
             .ok_or_else(|| RootedFsError::SourceEffectUnqualified(self.path.clone()))?;
         let namespace = self
             .ancestor
@@ -76,10 +80,13 @@ impl PendingRoot {
                     source: effects.clone(),
                     ancestor,
                     namespace: Arc::clone(namespace),
+                    declaration: declaration.clone(),
                 });
             }
             CreationState::Declared(proof)
-                if proof.same_scope(effects, &self.ancestor) && proof.ancestor == ancestor => {}
+                if proof.same_scope(effects, &self.ancestor)
+                    && proof.declaration.same(declaration)
+                    && proof.ancestor == ancestor => {}
             _ => return Err(RootedFsError::SourceEffectUnqualified(self.path.clone())),
         }
         Ok(result)
@@ -88,6 +95,7 @@ impl PendingRoot {
     pub(in crate::rooted_fs) fn complete_source_effects(
         &self,
         effects: &LocalSourceEffects,
+        declaration: &DeclarationScope,
     ) -> Result<()> {
         let mut state = self
             .source_creation
@@ -95,7 +103,9 @@ impl PendingRoot {
             .map_err(|_| RootedFsError::NamespaceCatalogueTerminal)?;
         match &*state {
             CreationState::Undeclared => return Ok(()),
-            CreationState::Declared(proof) if proof.same_scope(effects, &self.ancestor) => {}
+            CreationState::Declared(proof)
+                if proof.same_scope(effects, &self.ancestor)
+                    && proof.declaration.same(declaration) => {}
             _ => return Err(RootedFsError::SourceEffectUnqualified(self.path.clone())),
         }
         // Undeclared is fail-closed if unwinding interrupts this move. Only the
@@ -111,7 +121,7 @@ impl PendingRoot {
         let Some(effects) = &self.ancestor.local_source_effects else {
             return Ok(());
         };
-        effects.validate_originals_blocking()?;
+        effects.validate_lifetime_blocking()?;
         let ancestor = {
             let state = self
                 .source_creation
@@ -124,7 +134,7 @@ impl PendingRoot {
                 _ => return Err(RootedFsError::SourceEffectUnqualified(self.path.clone())),
             }
         };
-        if native_object::object_key(self.ancestor.root_fd.as_raw_fd(), None)? != Some(ancestor) {
+        if native_object::effect_key(self.ancestor.root_fd.as_raw_fd(), None)? != Some(ancestor) {
             return Err(RootedFsError::SourceEffectUnqualified(self.path.clone()));
         }
         Ok(())

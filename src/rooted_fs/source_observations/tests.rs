@@ -11,6 +11,80 @@ async fn scanned(root: &Path) -> (RootedFs, Vec<crate::engine::domain::Entry>) {
     (rooted, entries)
 }
 
+#[test]
+fn binding_only_stat_checks_do_not_replace_strict_version_evidence() {
+    let file = tempfile::tempfile().unwrap();
+    let stat = stat_fd(file.as_raw_fd()).unwrap();
+    let original = NativeObservation::from_stat(&stat).unwrap();
+    let metadata_changes: [fn(&mut libc::stat); 5] = [
+        |stat| stat.st_mode ^= libc::S_IXUSR,
+        |stat| stat.st_nlink = stat.st_nlink.wrapping_add(1),
+        |stat| stat.st_size = stat.st_size.wrapping_add(1),
+        |stat| stat.st_mtime_nsec = (stat.st_mtime_nsec + 1) % 1_000_000_000,
+        |stat| stat.st_ctime_nsec = (stat.st_ctime_nsec + 1) % 1_000_000_000,
+    ];
+    for change in metadata_changes {
+        let mut changed = stat;
+        change(&mut changed);
+        assert!(original.same_binding_as_stat(&changed));
+        assert!(!original.matches(NativeObservation::from_stat(&changed).unwrap(), true));
+    }
+    let binding_changes: [fn(&mut libc::stat); 3] = [
+        |stat| stat.st_dev = stat.st_dev.wrapping_add(1),
+        |stat| stat.st_ino = stat.st_ino.wrapping_add(1),
+        |stat| stat.st_mode = (stat.st_mode & !libc::S_IFMT) | libc::S_IFDIR,
+    ];
+    for change in binding_changes {
+        let mut changed = stat;
+        change(&mut changed);
+        assert!(!original.same_binding_as_stat(&changed));
+        assert!(!original.matches(NativeObservation::from_stat(&changed).unwrap(), true));
+    }
+}
+
+#[test]
+fn duplicate_canonical_append_cannot_replace_original_or_other_record_types() {
+    for other_record in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let directory = File::open(root.path()).unwrap();
+        let mut catalogue = Catalogue::new(directory.as_raw_fd()).unwrap();
+        let mut replacement = catalogue.get([0; 32]).unwrap().unwrap();
+        replacement.name = OsString::from("not-the-original");
+        let key = if other_record {
+            let key = [17; 32];
+            catalogue
+                .set_index_record(key, IndexRecord::Epoch(7))
+                .unwrap();
+            key
+        } else {
+            [0; 32]
+        };
+        let image = |file: &File| {
+            let mut bytes = vec![0; file.metadata().unwrap().len() as usize];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            bytes
+        };
+        let original_index = image(&catalogue.index.file);
+        let original_hints = image(&catalogue.original_hints);
+        let end = catalogue.end;
+        let count = catalogue.count;
+        catalogue.begin().unwrap();
+        let error = catalogue.append(key, &replacement, None).unwrap_err();
+        assert!(
+            matches!(error, RootedFsError::Io(error) if error.kind() == io::ErrorKind::InvalidData)
+        );
+        assert_eq!(image(&catalogue.index.file), original_index);
+        assert_eq!(image(&catalogue.original_hints), original_hints);
+        assert_eq!(catalogue.end, end);
+        assert_eq!(catalogue.count, count);
+        assert!(matches!(
+            catalogue.begin(),
+            Err(RootedFsError::SourceCatalogueTerminal)
+        ));
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+}
+
 #[tokio::test]
 async fn cancellation_between_active_and_begin_irrevocably_ends_the_owner() {
     let root = tempfile::tempdir().unwrap();
@@ -58,7 +132,7 @@ async fn original_scan_parent_is_required_before_first_data_open_and_for_every_h
             .find(|entry| entry.path.as_path() == Path::new("file"))
             .unwrap();
         let source = (!representative).then(|| {
-            crate::remote::source_file::SourceFile::capture_blocking(
+            crate::remote::source_file::SourceObservation::capture_blocking(
                 rooted.clone(),
                 opener.path.clone(),
                 opener.identity.unwrap(),
@@ -95,14 +169,14 @@ async fn original_scan_parent_is_required_before_first_data_open_and_for_every_h
 }
 
 #[tokio::test]
-async fn omitted_special_descendants_are_protected_metadata_not_sync_candidates() {
+async fn omitted_scope_keeps_parent_bindings_without_recording_special_descendants() {
     let root = tempfile::tempdir().unwrap();
     for name in [".git", "ignored", "depth"] {
         std::fs::create_dir(root.path().join(name)).unwrap();
     }
     std::fs::write(root.path().join(".ignore"), b"ignored/\n").unwrap();
-    // Special entries cannot become transfer work. Protection-only metadata
-    // still records their physical bindings without opening their contents.
+    // Omitted descendants are neither sync work nor catalogue records. Native
+    // scope protection must not require opening or enumerating their names.
     for name in [".git/socket", "ignored/socket", "depth/socket"] {
         let _socket = std::os::unix::net::UnixListener::bind(root.path().join(name)).unwrap();
     }
@@ -132,9 +206,7 @@ async fn omitted_special_descendants_are_protected_metadata_not_sync_candidates(
         assert!(!entries
             .iter()
             .any(|entry| entry.path.as_path() == Path::new(name)));
-        let observed = catalogue.get(path_key(Path::new(name))).unwrap().unwrap();
-        assert_eq!(observed.named.kind, libc::S_IFSOCK as u64);
-        assert!(!observed.followed);
+        assert!(catalogue.get(path_key(Path::new(name))).unwrap().is_none());
     }
     catalogue.healthy = true;
     drop(owner);

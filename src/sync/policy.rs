@@ -23,24 +23,28 @@ use sy::engine::reconcile::EntryStream;
 use sy::engine::scan::{EntryMetadataRequest, ScanRequest};
 
 #[cfg(feature = "ssh")]
-pub(super) fn admit_remote_preservation(
-    remote: &sy::remote::runtime::ClientRemoteHandle,
-    local: &sy::endpoint::Capabilities,
-    config: &SyncConfig,
-) -> Result<()> {
-    remote
-        .admit_preservation(
-            local,
-            sy::remote::preservation::PreservationRequest {
-                xattrs: config.preserve.xattrs,
-                acls: config.preserve.acls,
-                hardlinks: config.preserve.hardlinks,
-                flags: config.preserve.flags,
-            },
-        )
-        .map_err(map_io)
+pub(super) fn session_intent(config: &SyncConfig) -> sy::protocol::SessionIntent {
+    sy::protocol::SessionIntent {
+        preservation: sy::protocol::PreservationRequest {
+            xattrs: config.preserve.xattrs,
+            acls: config.preserve.acls,
+            hardlinks: config.preserve.hardlinks,
+            flags: config.preserve.flags,
+        },
+        follow_source_symlinks: config.preserve.symlink_mode == SymlinkMode::Follow,
+    }
 }
 
+pub(crate) fn sync_reporter(config: &SyncConfig) -> std::sync::Arc<sy::sync::output::SyncReporter> {
+    std::sync::Arc::new(sy::sync::output::SyncReporter::new(
+        config.itemize_changes,
+        config.json,
+        config.quiet,
+        config.perf,
+    ))
+}
+
+/// Emit terminal success only after required filesystem and transport completion.
 pub(crate) fn finish_report(
     reporter: &sy::sync::output::SyncReporter,
     stats: &SyncStats,
@@ -147,10 +151,10 @@ pub(crate) async fn observed_hash(
     let digest = tokio::task::spawn_blocking(move || {
         let validate = |file: &std::fs::File| -> Result<()> {
             hashing_root.verify_root_path_blocking().map_err(map_io)?;
-            if crate::endpoint::local_identity::metadata_identity(
-                &file.metadata()?,
-                EntryKind::File,
-            ) != Some(expected)
+            if hashing_root
+                .source_file_identity_blocking(file)
+                .map_err(map_io)?
+                != Some(expected)
             {
                 return Err(SyncError::SourceChanged {
                     path: entry.path.as_path().to_path_buf(),
@@ -158,22 +162,30 @@ pub(crate) async fn observed_hash(
             }
             Ok(())
         };
-        let mut file = file;
-        validate(&file)?;
-        let digest =
-            crate::endpoint::existing::hash_observed_bytes(&mut file, entry.size, &entry.path)
-                .map_err(|error| match error {
-                    crate::endpoint::existing::ExistingDestinationError::ObservationChanged(
-                        path,
-                    ) => SyncError::SourceChanged {
-                        path: path.into_path_buf(),
-                    },
-                    crate::endpoint::existing::ExistingDestinationError::Io(error) => {
-                        SyncError::Io(error)
-                    }
-                    error => map_io(error),
-                })?;
-        validate(&file)?;
+        file.verify()?;
+        let read = hashing_root
+            .begin_original_source_read_blocking(&entry.path, file.file())
+            .map_err(map_io)?;
+        validate(file.file())?;
+        let digest = crate::endpoint::existing::hash_observed_bytes(
+            &mut file.file(),
+            entry.size,
+            &entry.path,
+        )
+        .map_err(|error| match error {
+            crate::endpoint::existing::ExistingDestinationError::ObservationChanged(path) => {
+                SyncError::SourceChanged {
+                    path: path.into_path_buf(),
+                }
+            }
+            crate::endpoint::existing::ExistingDestinationError::Io(error) => SyncError::Io(error),
+            error => map_io(error),
+        })?;
+        validate(file.file())?;
+        if let Some(read) = read {
+            read.finish().map_err(map_io)?;
+        }
+        file.finish()?;
         Ok::<_, SyncError>(digest)
     })
     .await
@@ -188,10 +200,10 @@ pub(crate) async fn observed_hash(
         })?;
     tokio::task::spawn_blocking(move || {
         rooted.verify_root_path_blocking().map_err(map_io)?;
-        if crate::endpoint::local_identity::metadata_identity(
-            &reopened.metadata()?,
-            EntryKind::File,
-        ) != Some(expected)
+        if rooted
+            .source_file_identity_blocking(reopened.file())
+            .map_err(map_io)?
+            != Some(expected)
         {
             return Err(SyncError::SourceChanged {
                 path: path.into_path_buf(),
@@ -256,10 +268,7 @@ pub(crate) fn entry_in_vcs_scope(entry: &Entry, include_git_dir: bool) -> bool {
 /// in the reconciliation stream, so their destination counterparts keep
 /// delete protection (selection must never narrow deletion scope).
 pub(crate) fn entry_selected_by_symlink_mode(entry: &Entry, skip_symlinks: bool) -> bool {
-    if skip_symlinks && entry.kind == sy::engine::domain::EntryKind::Symlink {
-        return false;
-    }
-    true
+    !(skip_symlinks && entry.kind == sy::engine::domain::EntryKind::Symlink)
 }
 
 pub(crate) fn entry_not_source_ignored(
@@ -312,7 +321,12 @@ pub(crate) fn comparison_policy(config: &SyncConfig) -> ComparisonPolicy {
         ignore_existing: config.comparison.ignore_existing,
         existing_only: config.existing,
         update_only: config.comparison.update_only,
-        preserve_permissions: config.preserve.permissions,
+        // Linux POSIX ACLs include the native permission bits. Treat -A as
+        // permission preservation (including special bits), rather than pair
+        // a SOURCE ACL with an implicit OLD-mode constraint. macOS ACLs are
+        // independent of mode; raw -X does not select this policy.
+        preserve_permissions: config.preserve.permissions
+            || (cfg!(target_os = "linux") && config.preserve.acls),
         preserve_times: config.preserve.times,
     }
 }
@@ -554,7 +568,7 @@ mod tests {
         for path in [original.join("file"), held.join("file")] {
             assert_eq!(std::fs::read(&path).unwrap(), b"same inode and bytes");
             assert_eq!(
-                crate::endpoint::local_identity::metadata_identity(
+                crate::endpoint::source_identity::metadata_identity(
                     &std::fs::metadata(path).unwrap(),
                     EntryKind::File
                 ),
@@ -576,6 +590,21 @@ mod tests {
         assert!(policy.update_only);
         assert!(policy.preserve_permissions);
         assert!(policy.preserve_times);
+    }
+
+    #[test]
+    fn acl_preservation_selects_permissions_only_for_posix_acl_platforms() {
+        let mut config = test_config();
+        config.preserve.acls = true;
+        assert_eq!(
+            comparison_policy(&config).preserve_permissions,
+            cfg!(target_os = "linux")
+        );
+        config.preserve.acls = false;
+        config.preserve.xattrs = true;
+        assert!(!comparison_policy(&config).preserve_permissions);
+        config.preserve.permissions = true;
+        assert!(comparison_policy(&config).preserve_permissions);
     }
 
     #[test]

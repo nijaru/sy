@@ -3,6 +3,149 @@ use crate::endpoint::source_root::SourceRoot;
 use futures::TryStreamExt;
 
 #[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires Linux 6.12+ and TMPDIR on native ext2/3/4 or Btrfs"
+)]
+async fn namespace_denial_cannot_hide_later_original_address_damage() {
+    use crate::rooted_fs::local_source_effects::{
+        LocalSourceEffects, SourceEffect, SourceEffectKind,
+    };
+    for fault in 0..3 {
+        let fixture = tempfile::tempdir().unwrap();
+        let actual = fixture.path().join("actual");
+        let moved = fixture.path().join("moved");
+        std::fs::create_dir(&actual).unwrap();
+        std::fs::write(actual.join("file"), b"original SOURCE").unwrap();
+        std::os::unix::fs::symlink(&actual, fixture.path().join("portal")).unwrap();
+        let source = SourceRoot::open(fixture.path().join("portal"))
+            .await
+            .unwrap();
+        source
+            .entries(Default::default())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let rooted = source.rooted();
+        let effects = LocalSourceEffects::seal(&source).await.unwrap();
+        let parent = File::open(fixture.path()).unwrap();
+        let damaged = if fault == 1 {
+            let mut owner = rooted.source_observations.lock().unwrap();
+            let c = owner.active().unwrap();
+            let offset = c.operator.as_ref().unwrap().end - 1;
+            let mut byte = [0];
+            c.file.read_exact_at(&mut byte, offset).unwrap();
+            c.file.write_all_at(&[byte[0] ^ 1], offset).unwrap();
+            Some((offset, byte))
+        } else {
+            None
+        };
+        if fault == 2 {
+            std::fs::rename(&actual, &moved).unwrap();
+        }
+        let result = effects.admit_native_effect_blocking(SourceEffect {
+            kind: SourceEffectKind::NamespaceRetirement,
+            parent: parent.as_raw_fd(),
+            name: OsStr::new("portal"),
+            object: None,
+            path: Path::new("portal"),
+        });
+        match fault {
+            0 => assert!(matches!(
+                result,
+                Err(RootedFsError::SourceEffectUnqualified(_))
+            )),
+            1 => assert!(
+                matches!(result, Err(RootedFsError::Io(ref error)) if error.kind() == io::ErrorKind::InvalidData)
+            ),
+            _ => assert!(matches!(result, Err(RootedFsError::Io(ref error))
+                if error.get_ref().and_then(|inner| inner.downcast_ref::<RootedFsError>())
+                    .is_some_and(|inner| matches!(inner, RootedFsError::RootChanged(_))))),
+        }
+        if let Some((offset, byte)) = damaged {
+            let mut owner = rooted.source_observations.lock().unwrap();
+            let CatalogueState::Active(c) = &mut *owner else {
+                panic!("retained owner")
+            };
+            c.file.write_all_at(&byte, offset).unwrap();
+        }
+        if fault == 2 {
+            std::fs::rename(&moved, &actual).unwrap();
+        }
+        if fault == 0 {
+            effects.validate_lifetime_blocking().unwrap();
+        } else {
+            assert!(
+                effects.validate_lifetime_blocking().is_err(),
+                "fault={fault} stays terminal"
+            );
+        }
+        assert_eq!(
+            std::fs::read(actual.join("file")).unwrap(),
+            b"original SOURCE"
+        );
+        assert_eq!(
+            std::fs::read_link(fixture.path().join("portal")).unwrap(),
+            actual
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn denied_operator_namespace_keeps_searchless_root_binding_authority_usable() {
+    use crate::rooted_fs::local_source_effects::{
+        LocalSourceEffects, SourceEffect, SourceEffectKind,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let actual = fixture.path().join("actual");
+    std::fs::create_dir(&actual).unwrap();
+    std::fs::write(actual.join("file"), b"original SOURCE").unwrap();
+    std::os::unix::fs::symlink(&actual, fixture.path().join("portal")).unwrap();
+    let bound = BoundSource::open_local_following(fixture.path().join("portal/file"), false)
+        .await
+        .unwrap();
+    let SourceShape::Leaf { name } = bound.shape else {
+        panic!("selected file")
+    };
+    let source = SourceRoot::from_rooted(bound.rooted).unwrap();
+    source
+        .selected_entries(name, Default::default(), false)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let effects = LocalSourceEffects::seal(&source).await.unwrap();
+    let parent = File::open(fixture.path()).unwrap();
+    std::fs::set_permissions(&actual, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = effects.admit_native_effect_blocking(SourceEffect {
+        kind: SourceEffectKind::NamespaceRetirement,
+        parent: parent.as_raw_fd(),
+        name: OsStr::new("portal"),
+        object: None,
+        path: Path::new("portal"),
+    });
+    let lifetime = effects.validate_lifetime_blocking();
+    std::fs::set_permissions(&actual, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(result, Err(RootedFsError::SourceEffectUnqualified(_))),
+        "{result:?}"
+    );
+    assert!(
+        lifetime.is_ok(),
+        "denial is not damaged SOURCE authority: {lifetime:?}"
+    );
+    assert_eq!(
+        std::fs::read(actual.join("file")).unwrap(),
+        b"original SOURCE"
+    );
+    assert_eq!(
+        std::fs::read_link(fixture.path().join("portal")).unwrap(),
+        actual
+    );
+}
+
+#[tokio::test]
 async fn ordinary_and_followed_readers_keep_the_authenticated_opening_parent_not_a_fresh_alias() {
     use std::os::unix::fs::MetadataExt;
     for followed in [false, true] {
@@ -591,7 +734,10 @@ async fn selected_followed_file_rejects_foreign_target_ancestor(reads: bool) {
             .unwrap()
             .unwrap();
         rooted
-            .validate_source_reader_blocking(&name, &reader)
+            .source_reference_blocking(&name)
+            .and_then(|reference| {
+                rooted.validate_source_reader_reference_blocking(reference, reader.file())
+            })
             .unwrap();
         let original_link = NativeObservation::from_stat(
             &stat_at_no_follow(rooted.root_fd.as_raw_fd(), OsStr::new("selected")).unwrap(),
@@ -636,7 +782,10 @@ async fn selected_followed_file_rejects_foreign_target_ancestor(reads: bool) {
                 ))
             ));
             assert!(matches!(
-                rooted.validate_source_reader_blocking(&name, &reader),
+                rooted
+                    .source_reference_blocking(&name)
+                    .and_then(|reference| rooted
+                        .validate_source_reader_reference_blocking(reference, reader.file())),
                 Err(RootedFsError::RootChanged(_))
             ));
         } else {
@@ -723,16 +872,21 @@ async fn completed_followed_selected_file_runs_refresh_only_file_data() {
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].size, data.len() as u64);
             assert_eq!(entries[0].kind, EntryKind::File);
-            let mut reader = next
+            let reader = next
                 .endpoint()
                 .open_native_file_following(name.as_path())
                 .await
                 .unwrap()
                 .unwrap();
             let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes).unwrap();
+            let (reader, ()) = reader
+                .read(|file| (&*file).read_to_end(&mut bytes).map(|_| ()))
+                .unwrap();
             rooted
-                .validate_source_reader_blocking(&name, &reader)
+                .source_reference_blocking(&name)
+                .and_then(|reference| {
+                    rooted.validate_source_reader_reference_blocking(reference, reader.file())
+                })
                 .unwrap();
             assert_eq!(bytes, data);
             assert_eq!(
@@ -824,7 +978,10 @@ async fn followed_selected_file_same_run_changes_cannot_refresh_failed_authority
         } else if let Some(reader) = reader {
             assert!(source
                 .rooted()
-                .validate_source_reader_blocking(&name, &reader)
+                .source_reference_blocking(&name)
+                .and_then(|reference| source
+                    .rooted()
+                    .validate_source_reader_reference_blocking(reference, reader.file()))
                 .is_err());
         } else {
             assert!(source
@@ -887,7 +1044,17 @@ async fn operator_records_are_authenticated_but_not_source_inventory_members() {
         let mut owner = rooted.source_observations.lock().unwrap();
         let catalogue = owner.active().unwrap();
         assert_eq!(catalogue.count, 2, "only TREE ROOT and its actual child");
-        let offset = catalogue.operator.as_ref().unwrap().start;
+        let address = catalogue.operator.as_ref().unwrap();
+        let offset = address.start;
+        for ordinal in 0..address.locators.len() as u64 {
+            assert!(
+                catalogue
+                    .index_record(record_key(ordinal))
+                    .unwrap()
+                    .is_none(),
+                "operator step {ordinal} leaked into the tree index"
+            );
+        }
         catalogue.file.seek(SeekFrom::Start(offset)).unwrap();
         let mut original = [0];
         catalogue.file.read_exact(&mut original).unwrap();
@@ -1033,7 +1200,8 @@ async fn race_successor_has_fresh_children_but_old_proofs_stay_terminal() {
         Some(RootedFsError::SourceBindingChanged(_))
     ));
     assert!(rooted
-        .validate_source_reader_blocking(&entries[0].path, &reader)
+        .source_reference_blocking(&entries[0].path)
+        .and_then(|reference| rooted.validate_source_reader_reference_blocking(reference, &reader))
         .is_err());
     assert!(source.begin_run().await.is_err());
     std::fs::write(fixture.path().join("arrival"), b"new child").unwrap();
@@ -1055,9 +1223,10 @@ async fn race_successor_has_fresh_children_but_old_proofs_stay_terminal() {
         .any(|entry| entry.path.as_path() == Path::new("arrival")));
     next.validate().await.unwrap();
     assert!(rooted
-        .validate_source_reader_blocking(&entries[0].path, &reader)
+        .source_reference_blocking(&entries[0].path)
+        .and_then(|reference| rooted.validate_source_reader_reference_blocking(reference, &reader))
         .is_err());
-    assert!(inventory.validate_originals_blocking().is_err());
+    assert!(inventory.check_all_fixture_bindings().is_err());
     assert!(
         existing::fingerprint(rooted.clone(), entries[0].clone(), Default::default())
             .await
@@ -1191,15 +1360,23 @@ async fn followed_file_race_refreshes_data_not_original_link_or_target_ancestry(
             follow_symlinks: true,
             ..Default::default()
         };
-        source
+        let entries = source
             .selected_entries(name.clone(), request, false)
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
         std::fs::write(&file, b"fresh data").unwrap();
+        // Operator binding continuity does not freeze FILE contents. Actual
+        // input acquisition must still refuse this now-incompatible candidate.
+        source.validate().await.unwrap();
         assert!(matches!(
-            source.validate().await,
-            Err(RootedFsError::SourceBindingChanged(_))
+            crate::remote::source_file::SourceFile::capture_blocking(
+                source.rooted(),
+                name.clone(),
+                entries[0].identity.unwrap(),
+                entries[0].size
+            ),
+            Err(crate::remote::source_file::SourceFileError::Changed { .. })
         ));
         assert!(source.begin_run().await.is_err());
         if change == "ancestor" {

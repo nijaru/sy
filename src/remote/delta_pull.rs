@@ -18,6 +18,7 @@ use crate::remote::transfer::population::{
     prepare_pull_reconstruction_blocking, ReconstructionReceiver,
 };
 use crate::remote::transfer::{RemoteTransferError, Result, PRODUCER_QUEUE_DEPTH};
+#[cfg(test)]
 use crate::rooted_fs::PublishedFileProof;
 use crate::transfer::delta::{
     BasisBlock, BasisIndex, BasisIndexBuilder, BasisIndexLimits, DEFAULT_MAX_BASIS_BLOCKS,
@@ -49,14 +50,13 @@ pub(crate) struct PullTarget {
     pub endpoint: LocalEndpoint,
     pub path: RelativePath,
     pub old: Entry,
-    pub unix_mode: u32,
-    pub modified: Option<crate::engine::domain::Timestamp>,
-    pub final_flags: Option<u32>,
+    pub metadata: crate::endpoint::transfer::MetadataIntent,
 }
 
 /// The native reconstruction owner receives the genuine OLD description used
 /// for signatures. It validates OLD/binding, staged digest and metadata before
 /// its existing publication admission/commit, then acknowledges SOURCE.
+#[cfg(test)]
 pub(crate) async fn fetch_delta(
     sender: &RouterSender,
     source: &Entry,
@@ -64,6 +64,35 @@ pub(crate) async fn fetch_delta(
     target: PullTarget,
     policy: FetchPolicy<'_>,
 ) -> Result<(crate::engine::work::TransferSummary, PublishedFileProof)> {
+    let (prepared, summary, receipt) = prepare_delta(sender, source, peer, target, policy).await?;
+    let result = prepared
+        .publish()
+        .await
+        .map(|(_, proof)| (summary, proof))
+        .map_err(RemoteTransferError::from);
+    match result {
+        Ok(published) => {
+            receipt.acknowledge().await?;
+            Ok(published)
+        }
+        Err(error) => {
+            receipt.cancel().await;
+            Err(error)
+        }
+    }
+}
+
+pub(crate) async fn prepare_delta(
+    sender: &RouterSender,
+    source: &Entry,
+    peer: PlatformOs,
+    target: PullTarget,
+    policy: FetchPolicy<'_>,
+) -> Result<(
+    crate::endpoint::io::PreparedFile,
+    crate::engine::work::TransferSummary,
+    crate::endpoint::connected::SourceReceipt,
+)> {
     if !policy.capabilities.delta_pull || !policy.capabilities.blake3 {
         return Err(RemoteTransferError::PreservationUnavailable {
             feature: "delta PULL",
@@ -72,10 +101,10 @@ pub(crate) async fn fetch_delta(
     if policy.compression.is_some() && !policy.capabilities.zstd {
         return Err(RemoteTransferError::PreservationUnavailable { feature: "zstd" });
     }
-    crate::remote::preservation::PreservationRequest {
+    crate::protocol::PreservationRequest {
         xattrs: policy.preservation.xattrs,
         acls: policy.preservation.acls,
-        flags: target.final_flags.is_some(),
+        flags: policy.preservation.flags,
         ..Default::default()
     }
     .validate(policy.capabilities)?;
@@ -108,26 +137,21 @@ pub(crate) async fn fetch_delta(
                 }
             },
         )
-        .with_preservation(policy.preservation.xattrs, policy.preservation.acls),
+        .with_preservation(
+            policy.preservation.xattrs,
+            policy.preservation.acls,
+            policy.preservation.flags,
+        ),
         block_size,
         basis_size: target.old.size,
         basis_identity: *old_identity.as_bytes(),
     };
-    // Apply the same bounded announcement validation to local policy mistakes.
-    WireDeltaFetchRequest::decode(&request.encode())?;
+    // Validate once before admitting a stream or preparing the destination.
+    let payload = request.encode()?;
     let basis = WireFileBasis::new(target.old.size, *old_identity.as_bytes());
-    let begin = WireFileBegin::delta(
-        crate::remote::path::encode_relative_path(target.path.as_path())?,
-        source.size,
-        basis,
-    )
-    .with_metadata(
-        Some(target.unix_mode),
-        target
-            .modified
-            .map(|time| (time.seconds(), time.nanoseconds())),
-    )?
-    .with_bsd_flags(target.final_flags);
+    let destination_wire_path = crate::remote::path::encode_relative_path(target.path.as_path())?;
+    let metadata_intent = target.metadata;
+    let flags_requested = policy.preservation.flags;
     let mut inbox = sender.open_stream()?;
     let stream_id = inbox.stream_id();
     let rooted = target.endpoint.rooted_fs(false).await?;
@@ -143,7 +167,7 @@ pub(crate) async fn fetch_delta(
             &target.path,
             basis,
             overrides,
-            target.final_flags.is_some(),
+            flags_requested,
         )
     })
     .await
@@ -154,7 +178,7 @@ pub(crate) async fn fetch_delta(
                 FrameKind::DeltaFetchRequest,
                 FrameFlags::empty(),
                 stream_id,
-                request.encode(),
+                payload,
             )?)
             .await?;
         let ready = inbox
@@ -210,7 +234,7 @@ pub(crate) async fn fetch_delta(
                     FrameKind::Signature,
                     FrameFlags::empty(),
                     stream_id,
-                    signature.encode(),
+                    signature.encode()?,
                 )?)
                 .await?;
         }
@@ -256,30 +280,49 @@ pub(crate) async fn fetch_delta(
                             FrameKind::SignatureEnd,
                             FrameFlags::empty(),
                             stream_id,
-                            end.encode(),
+                            end.encode()?,
                         )?)
                         .await?;
-                    Ok(())
+                    let (actual, flags) = crate::remote::fetch::receive_metadata(
+                        &mut inbox,
+                        source.size,
+                        flags_requested,
+                    )
+                    .await?;
+                    let resolved = metadata_intent.resolve(&actual)?;
+                    WireFileBegin::delta(destination_wire_path, actual.size, basis)
+                        .with_metadata(
+                            resolved.unix_mode,
+                            resolved
+                                .modified
+                                .map(|time| (time.seconds(), time.nanoseconds())),
+                        )
+                        .map(|begin| begin.with_bsd_flags(flags))
+                        .map_err(RemoteTransferError::from)
                 }
                 .await
             }
             Err(error) => Err(error),
         };
-        if let Err(operation) = sent {
-            let aborted = tokio::task::spawn_blocking(move || prepared.abort_blocking())
-                .await
-                .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))
-                .and_then(|result| result);
-            return Err(match aborted {
-                Ok(()) => operation,
-                Err(abort) => RemoteTransferError::ReconstructionAbortFailed {
-                    operation: Box::new(operation),
-                    abort: Box::new(abort),
-                },
-            });
-        }
-        let mut receiver = ReconstructionReceiver::start(prepared, begin)
-            .with_pull_policy(policy.preservation, policy.rate_limiter.cloned());
+        let begin = match sent {
+            Ok(begin) => begin,
+            Err(operation) => {
+                let aborted = tokio::task::spawn_blocking(move || prepared.abort_blocking())
+                    .await
+                    .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))
+                    .and_then(|result| result);
+                return Err(match aborted {
+                    Ok(()) => operation,
+                    Err(abort) => RemoteTransferError::ReconstructionAbortFailed {
+                        operation: Box::new(operation),
+                        abort: Box::new(abort),
+                    },
+                });
+            }
+        };
+        let mut receiver =
+            ReconstructionReceiver::start(prepared, begin, policy.capabilities.preserve_acls)
+                .with_pull_policy(policy.preservation, policy.rate_limiter.cloned());
         let ready = receiver
             .receive(&mut inbox, |frame| {
                 if frame.flags() != (FrameFlags::FINAL | FrameFlags::ACK_REQUIRED) {
@@ -290,27 +333,14 @@ pub(crate) async fn fetch_delta(
                 Ok(())
             })
             .await?;
-        let admission = sender.publication_admission();
-        let (summary, proof) = tokio::task::spawn_blocking(move || {
-            let (staged, summary, flags) = ready.into_staged_blocking()?;
-            let proof = endpoint.commit_reconstruction_blocking(
-                &destination_path,
-                staged,
-                flags,
-                &admission,
-            )?;
-            Ok::<_, RemoteTransferError>((summary, proof))
-        })
-        .await
-        .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))??;
-        crate::remote::fetch::acknowledge_fetch(sender, stream_id)
-            .await
-            .map_err(|error| {
-                RemoteTransferError::Io(std::io::Error::other(format!(
-                    "delta PULL destination committed, but ACK failed: {error}"
-                )))
-            })?;
-        Ok((summary, proof))
+        let (file, summary) = endpoint
+            .prepare_reconstruction(&destination_path, ready)
+            .await?;
+        Ok((
+            file,
+            summary,
+            crate::endpoint::connected::SourceReceipt::new(sender.clone(), stream_id),
+        ))
     }
     .await;
     if result.is_err() {

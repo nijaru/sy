@@ -9,6 +9,7 @@ const COUNT: usize = CLOSED - 1;
 #[derive(Debug, Default)]
 pub(crate) struct PublicationAdmission {
     state: AtomicUsize,
+    closed: tokio::sync::Notify,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,6 +21,16 @@ pub(crate) enum AdmissionError {
 impl PublicationAdmission {
     pub(crate) fn close(&self) {
         self.state.fetch_or(CLOSED, Ordering::AcqRel);
+        self.closed.notify_waiters();
+    }
+
+    pub(crate) async fn closed(&self) {
+        let notified = self.closed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_closed() {
+            notified.await;
+        }
     }
 
     /// Control-flow hint only. Native effects still require admit() after their
@@ -85,6 +96,7 @@ mod tests {
     fn count_exhaustion_is_not_closure_or_wrapping_admission() {
         let admission = PublicationAdmission {
             state: AtomicUsize::new(COUNT),
+            closed: tokio::sync::Notify::new(),
         };
         assert!(matches!(admission.admit(), Err(AdmissionError::Exhausted)));
         admission.close();

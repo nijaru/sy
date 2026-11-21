@@ -257,8 +257,19 @@ async fn session(root: &Path, operation: Operation) -> (ClientRemoteSession, Ser
         ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            operation,
-            root,
+            match operation {
+                crate::protocol::Operation::Pull => crate::remote::operand::SessionQuery::Source {
+                    path: root,
+                    contents: true,
+                    intent: Default::default()
+                },
+                operation => crate::remote::operand::SessionQuery::Destination {
+                    path: root,
+                    source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview: operation == crate::protocol::Operation::PreviewPush,
+                    intent: Default::default()
+                },
+            },
             RouterConfig::default()
         ),
         ServerRemoteSession::accept(server_reader, server_writer, RouterConfig::default()),

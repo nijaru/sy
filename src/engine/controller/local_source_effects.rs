@@ -51,15 +51,15 @@ impl SyncPlan {
                         let first = members.next().await?.ok_or(
                             crate::engine::hardlink_runtime::GroupError::Invalid("empty group"),
                         )?;
-                        let mut intent = GroupIntent::new(&first, self.execution_policy);
+                        let mut intent = GroupIntent::new(&first);
                         while let Some(member) = members.next().await? {
                             intent.include(&member);
                         }
                         let matching = destination(&first).is_some_and(|old| {
-                            intent
-                                .unix_mode
-                                .is_none_or(|mode| old.unix_mode == Some(mode))
-                                && intent.modified.is_none_or(|time| old.modified == time)
+                            (!self.execution_policy.preserve_permissions
+                                || first.source().unix_mode == old.unix_mode)
+                                && (!self.execution_policy.preserve_times
+                                    || first.source().modified == old.modified)
                         });
                         if intent.canonical_source || extended_preservation || !matching {
                             // Even M/E members can publish for isolation or
@@ -104,7 +104,10 @@ impl SyncPlan {
                             SourceEffectKind::SymlinkMetadata
                         }
                         SyncOp::Metadata { .. } | SyncOp::Unchanged { .. } => {
-                            SourceEffectKind::InodeMetadata
+                            // Ordinary file metadata may isolate OLD into a new
+                            // inode. In-place setters still qualify the actual
+                            // exclusive inode again at execution.
+                            SourceEffectKind::LeafPublication
                         }
                         _ => SourceEffectKind::Unknown,
                     }
@@ -165,17 +168,6 @@ impl SyncPlan {
             .finish()
             .await
             .map_err(|error| ControllerError::backend("LOCAL SOURCE preflight", error))?;
-        // No root can materialize on one declaration while a later member,
-        // backup, delete or directory policy remains unqualified.
-        effects
-            .complete_root_declarations(destination_root)
-            .map_err(|error| ControllerError::backend("LOCAL SOURCE root effects", error))?;
-        if let Some((_, Some(root))) = backup {
-            root.complete_local_source_effects(effects)
-                .map_err(|error| {
-                    ControllerError::backend("LOCAL SOURCE backup root effects", error)
-                })?;
-        }
         Ok(())
     }
 }

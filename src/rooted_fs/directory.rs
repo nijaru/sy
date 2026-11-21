@@ -18,63 +18,17 @@ pub struct DirectoryPreservationRequest {
 impl RootedFs {
     #[cfg(unix)]
     fn observed_directory(&self, path: &RelativePath, expected: EntryIdentity) -> Result<File> {
-        self.validate_source_observation_blocking(path)?;
         let file = self.open_xattr_entry_blocking(path.as_path(), EntryKind::Directory)?;
-        if identity_from_stat(&stat_fd(file.as_raw_fd())?) != Some(expected)
+        let stat = stat_fd(file.as_raw_fd())?;
+        let identity = identity_from_stat(&stat);
+        if identity != Some(expected)
             || self.path_identity_blocking(path)? != Some((EntryKind::Directory, expected))
         {
             return Err(RootedFsError::DestinationChanged(
                 path.as_path().to_path_buf(),
             ));
         }
-        self.validate_source_reader_blocking(path, &file)?;
         Ok(file)
-    }
-
-    /// Every requested field comes from the same observed no-follow directory FD.
-    pub fn read_directory_preservation_blocking(
-        &self,
-        path: &RelativePath,
-        expected: EntryIdentity,
-        request: DirectoryPreservationRequest,
-    ) -> Result<DirectoryPreservation> {
-        #[cfg(unix)]
-        {
-            let file = self.observed_directory(path, expected)?;
-            let xattrs = request
-                .xattrs
-                .then(|| read_xattrs_from_file(&file))
-                .transpose()?;
-            let acl = if request.acl {
-                Some(self.read_acl_from_file(&file)?.unwrap_or_default())
-            } else {
-                None
-            };
-            let bsd_flags = if request.bsd_flags {
-                #[cfg(target_os = "macos")]
-                {
-                    use std::os::macos::fs::MetadataExt;
-                    Some(file.metadata()?.st_flags())
-                }
-                #[cfg(not(target_os = "macos"))]
-                return Err(RootedFsError::UnsupportedPlatform);
-            } else {
-                None
-            };
-            // Directory identity excludes times: our own descendant writes are
-            // allowed, but replacing the observed inode is not.
-            self.observed_directory(path, expected)?;
-            Ok(DirectoryPreservation {
-                xattrs,
-                acl,
-                bsd_flags,
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (path, expected, request);
-            Err(RootedFsError::UnsupportedPlatform)
-        }
     }
 
     /// In-place canonical finalization, not rollback-capable replacement.

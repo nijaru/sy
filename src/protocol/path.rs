@@ -1,5 +1,6 @@
 use super::{ProtocolError, Result};
 use bytes::{BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
 
 pub const MAX_WIRE_PATH_BYTES: usize = 128 * 1024;
 pub const MAX_WIRE_COMPONENT_BYTES: usize = u16::MAX as usize;
@@ -27,6 +28,25 @@ impl WirePath {
 
     pub fn into_bytes(self) -> Bytes {
         self.0
+    }
+}
+
+impl Serialize for WirePath {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.as_bytes())
+    }
+}
+
+impl<'de> Deserialize<'de> for WirePath {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let bytes = <&[u8]>::deserialize(deserializer)?;
+        validate_total_len(bytes.len()).map_err(serde::de::Error::custom)?;
+        Ok(Self(Bytes::copy_from_slice(bytes)))
     }
 }
 
@@ -109,6 +129,14 @@ impl RelativeWirePath {
     /// object per component. The validated encoded bytes are retained directly.
     pub fn decode(encoded: impl Into<Bytes>) -> Result<Self> {
         let encoded = encoded.into();
+        let component_count = Self::validate_encoding(&encoded)?;
+        Ok(Self {
+            encoded,
+            component_count,
+        })
+    }
+
+    fn validate_encoding(encoded: &[u8]) -> Result<u16> {
         validate_total_len(encoded.len())?;
         if encoded.len() < 2 {
             return Err(ProtocolError::InvalidMessage(
@@ -150,10 +178,7 @@ impl RelativeWirePath {
             ));
         }
 
-        Ok(Self {
-            encoded,
-            component_count,
-        })
+        Ok(component_count)
     }
 
     pub fn as_encoded(&self) -> &[u8] {
@@ -174,6 +199,29 @@ impl RelativeWirePath {
             offset: 2,
             remaining: self.component_count,
         }
+    }
+}
+
+impl Serialize for RelativeWirePath {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.as_encoded())
+    }
+}
+
+impl<'de> Deserialize<'de> for RelativeWirePath {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let encoded = <&[u8]>::deserialize(deserializer)?;
+        // Validate the complete borrowed component encoding before owning bytes.
+        let component_count = Self::validate_encoding(encoded).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            encoded: Bytes::copy_from_slice(encoded),
+            component_count,
+        })
     }
 }
 
@@ -253,6 +301,12 @@ mod tests {
         .unwrap();
         let decoded = RelativeWirePath::decode(path.as_encoded().to_vec()).unwrap();
         assert_eq!(decoded, path);
+        let control = postcard::to_allocvec(&path).unwrap();
+        assert_eq!(control, postcard::to_allocvec(&path.as_encoded()).unwrap());
+        assert_eq!(
+            postcard::from_bytes::<RelativeWirePath>(&control).unwrap(),
+            path
+        );
         assert_eq!(
             decoded.components().collect::<Vec<_>>(),
             vec![
@@ -274,11 +328,24 @@ mod tests {
         let encoded = path.as_encoded();
         for len in 0..encoded.len() {
             assert!(RelativeWirePath::decode(Bytes::copy_from_slice(&encoded[..len])).is_err());
+            let control = postcard::to_allocvec(&&encoded[..len]).unwrap();
+            assert!(postcard::from_bytes::<RelativeWirePath>(&control).is_err());
         }
 
         let mut trailing = encoded.to_vec();
         trailing.push(0);
+        let control = postcard::to_allocvec(&trailing.as_slice()).unwrap();
+        assert!(postcard::from_bytes::<RelativeWirePath>(&control).is_err());
         assert!(RelativeWirePath::decode(trailing).is_err());
+    }
+
+    #[test]
+    fn relative_path_serde_enforces_its_own_field_bound() {
+        let oversized = vec![0; MAX_WIRE_PATH_BYTES + 1];
+        let payload = postcard::to_allocvec(&oversized.as_slice()).unwrap();
+        assert!(postcard::from_bytes::<RelativeWirePath>(&payload).is_err());
+        let huge_claim = postcard::to_allocvec(&u64::MAX).unwrap();
+        assert!(postcard::from_bytes::<RelativeWirePath>(&huge_claim).is_err());
     }
 
     #[test]

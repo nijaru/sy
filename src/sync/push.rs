@@ -7,14 +7,12 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
 use sy::engine::controller::{preflight_sync_scoped_with_content, preview_sync, SyncController};
+use sy::engine::executor::SyncExecutor;
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
-use sy::protocol::Operation;
 use sy::remote::hash::{hash_rooted_file, RemoteHashError};
-use sy::remote::push::{RemoteBackupPlan, RemotePushExecutor};
 use sy::remote::router::RouterConfig;
 use sy::remote::runtime::ClientRemoteHandle;
 use sy::remote::ssh::{SshLaunchOptions, SshRemoteSession};
-use sy::transfer::delta::BasisIndexLimits;
 
 pub(super) async fn run_acquired(
     bound: sy::rooted_fs::operand::BoundSource,
@@ -35,6 +33,12 @@ pub(super) async fn run_acquired(
     )
     .await
     .map_err(map_io)?;
+    use sy::endpoint::Endpoint;
+    let intent = session_intent(config);
+    intent
+        .preservation
+        .validate(source_authority.endpoint().capabilities())
+        .map_err(map_io)?;
     let started = Instant::now();
     // OpenSSH resolves this alias with the user's own ssh_config; only an
     // explicit `user@` from the command line overrides it.
@@ -53,16 +57,13 @@ pub(super) async fn run_acquired(
         // --contimeout bounds the OpenSSH connection establishment.
         connect_timeout: config.contimeout,
     };
-    let session = SshRemoteSession::connect_operand_with_options(
+    let session = SshRemoteSession::connect(
         &target,
-        if config.dry_run {
-            Operation::PreviewPush
-        } else {
-            Operation::Push
-        },
-        destination_root,
-        &sy::remote::operand::RemoteOperand::Destination {
+        sy::remote::operand::SessionQuery::Destination {
+            path: destination_root,
             source: bound.shape.clone(),
+            preview: config.dry_run,
+            intent,
         },
         router_config,
         launch,
@@ -70,6 +71,7 @@ pub(super) async fn run_acquired(
     .await
     .map_err(map_io)?;
     let remote = session.remote().request_handle();
+    let reporter = sync_reporter(config);
     let result = async {
         let scope = match (&bound.shape, &remote.binding().resolved) {
             (
@@ -97,23 +99,28 @@ pub(super) async fn run_acquired(
             config,
             scan_options,
             scope,
+            reporter.clone(),
         )
         .await
     }
     .await;
-    let mut stats = match result {
-        Ok(stats) => {
+    let (mut stats, timings) = match result {
+        Ok(completed) => {
             session.finish().await.map_err(map_io)?;
-            stats
+            completed
         }
         Err(error) => {
-            if let Err(cleanup) = session.abort().await {
-                tracing::warn!(%cleanup, "failed to clean up SSH push");
-            }
-            return Err(error);
+            return Err(match session.abort().await {
+                Ok(()) => error,
+                Err(cleanup) => SyncError::OperationAndCleanup {
+                    operation: Box::new(error),
+                    cleanup,
+                },
+            });
         }
     };
     stats.duration = started.elapsed();
+    finish_report(&reporter, &stats, timings.scan, timings.transfer);
     Ok(stats)
 }
 
@@ -135,8 +142,10 @@ pub(super) async fn execute_with_handle(
         config,
         scan_options,
         sy::engine::domain::SyncScope::Tree,
+        sync_reporter(config),
     )
     .await
+    .map(|(stats, _)| stats)
 }
 
 async fn execute_bound(
@@ -146,17 +155,15 @@ async fn execute_bound(
     config: &SyncConfig,
     scan_options: ScanOptions,
     scope: sy::engine::domain::SyncScope,
-) -> Result<SyncStats> {
+    reporter: std::sync::Arc<sy::sync::output::SyncReporter>,
+) -> Result<(SyncStats, sy::sync::output::SyncTimings)> {
     use sy::endpoint::Endpoint;
     source_authority.validate().await.map_err(map_io)?;
-    admit_remote_preservation(&remote, source_authority.endpoint().capabilities(), config)?;
+    session_intent(config)
+        .preservation
+        .validate(source_authority.endpoint().capabilities())
+        .map_err(map_io)?;
     let source_root = source_authority.path();
-    let reporter = std::sync::Arc::new(sy::sync::output::SyncReporter::new(
-        config.itemize_changes,
-        config.json,
-        config.quiet,
-        config.perf,
-    ));
     let scan_started = std::time::Instant::now();
     let source_request = source_scan_request(config, scan_options);
     let source_rooted = source_authority.rooted();
@@ -170,14 +177,15 @@ async fn execute_bound(
             }
             None => None,
         };
-        Some(RemoteBackupPlan {
-            suffix: config.suffix.clone(),
-            dir,
-        })
+        Some(sy::engine::backup::FileBackup::connected(
+            sy::engine::backup::BackupPolicy::in_root(dir, config.suffix.clone()),
+        ))
     } else {
         None
     };
-    let backup_policy = backup_plan.as_ref().map(RemoteBackupPlan::policy);
+    let backup_policy = backup_plan
+        .as_ref()
+        .map(sy::engine::backup::FileBackup::policy);
     let namespace = remote
         .begin_namespace_qualification()
         .await
@@ -192,16 +200,23 @@ async fn execute_bound(
             potential_hardlinks: config.preserve.hardlinks,
         });
     }
-    let destination = match &scope {
-        sy::engine::domain::SyncScope::Tree => remote.scan(destination_scan_request(config)).await,
-        sy::engine::domain::SyncScope::SelectedLeaf { destination, .. } => {
-            remote
-                .scan_entry(destination_scan_request(config), destination.clone())
-                .await
-        }
-    }
-    .map_err(map_io)?;
     reporter.start(source_root, destination_root);
+    let selected = match &scope {
+        sy::engine::domain::SyncScope::Tree => None,
+        sy::engine::domain::SyncScope::SelectedLeaf { destination, .. } => {
+            Some(destination.clone())
+        }
+    };
+    let mut progress = reporter.planning_observer();
+    let destination = remote
+        .scan_observed(destination_scan_request(config), selected, |entry| {
+            progress(
+                sy::engine::reconcile::PlanningPhase::DestinationDiscovery,
+                entry.path.as_path(),
+            );
+        })
+        .await
+        .map_err(map_io)?;
     let source = filtered_source_stream(
         match &scope {
             sy::engine::domain::SyncScope::Tree => source_authority.entries(source_request),
@@ -228,7 +243,8 @@ async fn execute_bound(
     ));
     let hash_remote = remote.clone();
     let mut plan = preflight_sync_scoped_with_content(
-        sy::engine::reconcile::OrderedReconciler::with_scope(source, destination, scope),
+        sy::engine::reconcile::OrderedReconciler::with_scope(source, destination, scope)
+            .with_progress(reporter.planning_observer()),
         comparison_policy(config),
         delete_policy(&config.delete),
         preflight,
@@ -290,8 +306,11 @@ async fn execute_bound(
         .map_err(map_controller_error)?;
         let mut stats = preview_stats(preview)?;
         stats.duration = scan_started.elapsed();
-        finish_report(&reporter, &stats, stats.duration, std::time::Duration::ZERO);
-        return Ok(stats);
+        let timings = sy::sync::output::SyncTimings {
+            scan: stats.duration,
+            transfer: std::time::Duration::ZERO,
+        };
+        return Ok((stats, timings));
     }
 
     let max_in_flight = NonZeroUsize::new(config.max_concurrent).ok_or_else(|| {
@@ -305,13 +324,15 @@ async fn execute_bound(
         ..ResourceBudget::default()
     };
     let scheduler = Scheduler::new(budget).map_err(map_io)?;
-    let executor = RemotePushExecutor::new(
-        source_authority,
-        remote,
+    let executor = SyncExecutor::new(
+        sy::endpoint::execution::EndpointPair::Push {
+            source: source_authority,
+            destination: remote,
+        },
         scheduler,
-        BasisIndexLimits::default(),
     )
     .with_remove_source_files(config.remove_source_files)
+    .map_err(map_io)?
     .with_backup(backup_plan)
     .with_compression(compression_policy(config))
     .with_hardlinks(config.preserve.hardlinks)
@@ -327,14 +348,55 @@ async fn execute_bound(
         .await
         .map_err(map_controller_error)?;
     let mut stats = summary_stats(summary)?;
-    stats.duration = scan_elapsed + transfer_started.elapsed();
-    finish_report(&reporter, &stats, scan_elapsed, transfer_started.elapsed());
-    Ok(stats)
+    let timings = sy::sync::output::SyncTimings {
+        scan: scan_elapsed,
+        transfer: transfer_started.elapsed(),
+    };
+    stats.duration = timings.scan + timings.transfer;
+    Ok((stats, timings))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, any(not(feature = "acl"), not(target_os = "macos"))))]
+    #[tokio::test]
+    async fn local_required_preservation_is_checked_before_ssh_launch() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let destination = fixture.path().join("missing-destination");
+        let mut config = SyncConfig::test_default();
+        let expected = if cfg!(feature = "acl") {
+            config.preserve.flags = true;
+            "BSD flags"
+        } else {
+            config.preserve.acls = true;
+            "ACLs"
+        };
+        for preview in [false, true] {
+            config.dry_run = preview;
+            let bound = sy::rooted_fs::operand::BoundSource::open_local(source.clone(), true)
+                .await
+                .unwrap();
+            // This native launch argument cannot reach an SSH process. A
+            // missing local admission check would instead fail at spawn.
+            let error = run_acquired(
+                bound,
+                &destination,
+                "invalid\0host",
+                &None,
+                &config,
+                ScanOptions::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(!error.to_string().contains("spawn"), "{error}");
+            assert!(!destination.exists());
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -361,14 +423,16 @@ mod tests {
                 .unwrap();
             namespace.seal().await.unwrap();
             drop(namespace);
-            let inner = RemotePushExecutor::new(
-                fixture.source.clone(),
-                client.request_handle(),
+            let inner = SyncExecutor::new(
+                sy::endpoint::execution::EndpointPair::Push {
+                    source: fixture.source.clone(),
+                    destination: client.request_handle(),
+                },
                 Scheduler::new(ResourceBudget::default()).unwrap(),
-                BasisIndexLimits::default(),
             )
             .with_hardlinks(preserve_hardlinks)
-            .with_remove_source_files(true);
+            .with_remove_source_files(true)
+            .unwrap();
             if !after_publication {
                 fixture.swap();
             }
@@ -389,7 +453,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn followed_source_removal_refuses_before_remote_parent_acquisition() {
+    async fn followed_source_removal_acquires_remote_parent_and_retires_only_selected_link() {
         use std::os::unix::fs::MetadataExt;
         let fixture = TempDir::new().unwrap();
         let target = fixture.path().join("target");
@@ -424,12 +488,13 @@ mod tests {
             Default::default(),
         ));
         let (reader, writer) = tokio::io::split(client_io);
-        let client = ClientRemoteSession::connect_operand(
+        let client = ClientRemoteSession::connect(
             reader,
             writer,
-            Operation::Push,
-            &destination,
-            &sy::remote::operand::RemoteOperand::Destination {
+            sy::remote::operand::SessionQuery::Destination {
+                path: &destination,
+                preview: false,
+                intent: Default::default(),
                 source: bound.shape,
             },
             Default::default(),
@@ -449,17 +514,16 @@ mod tests {
                 source: name,
                 destination: RelativePath::new("output").unwrap(),
             },
+            sync_reporter(&config),
         )
         .await;
         super::super::hardlink_tests::finish_session(client, server).await;
-        assert!(!destination.parent().unwrap().exists());
-        assert_eq!([identity(&selected), identity(&target)], originals);
+        result.unwrap();
+        assert!(destination.parent().unwrap().is_dir());
+        assert!(std::fs::symlink_metadata(&selected).is_err());
+        assert_eq!(identity(&target), originals[1]);
         assert_eq!(std::fs::read(&target).unwrap(), b"SOURCE DATA");
-        assert_eq!(std::fs::read_link(&selected).unwrap(), target);
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("--remove-source-files does not support followed SOURCE names"));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"SOURCE DATA");
     }
 
     #[cfg(unix)]
@@ -489,11 +553,9 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn hardlink_create_and_quick_equal_repair_use_selected_first_metadata() {
+    async fn hardlink_create_and_quick_equal_repair_use_new_file_metadata() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        for (missing, permissions, expected_mode) in
-            [("a", false, 0o640), ("b", false, 0o600), ("b", true, 0o640)]
-        {
+        for (missing, permissions) in [("a", false), ("b", false), ("b", true)] {
             let source = TempDir::new().unwrap();
             let destination = TempDir::new().unwrap();
             std::fs::write(source.path().join("a"), b"SOURCE").unwrap();
@@ -530,7 +592,7 @@ mod tests {
             let a = std::fs::metadata(destination.path().join("a")).unwrap();
             let b = std::fs::metadata(destination.path().join("b")).unwrap();
             assert_eq!(a.ino(), b.ino());
-            assert_eq!(a.mode() & 0o777, expected_mode);
+            assert_eq!(a.mode() & 0o777, 0o640);
             assert_eq!(
                 std::fs::read(destination.path().join("b")).unwrap(),
                 b"SOURCE"
@@ -613,8 +675,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -695,8 +761,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -773,8 +843,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -798,9 +872,9 @@ mod tests {
         super::super::hardlink_tests::finish_session(session, server).await;
         assert_eq!(stats.files_created, 1);
         assert_eq!(stats.files_updated, 1);
-        // sub/gone plus the sub directory (its removal request is issued;
-        // the server tolerates the non-empty survivor case).
-        assert_eq!(stats.files_deleted, 2);
+        // Only sub/gone was removed. Its backup retains sub, so an issued
+        // directory-removal request must not inflate confirmed deletions.
+        assert_eq!(stats.files_deleted, 1);
         // New destination contents.
         assert_eq!(
             std::fs::read(destination_root.path().join("updated")).unwrap(),
@@ -838,9 +912,11 @@ mod tests {
         )
         .unwrap();
 
-        let (session, server) =
-            super::super::hardlink_tests::remote_session(Operation::Push, destination_root.path())
-                .await;
+        let (session, server) = super::super::hardlink_tests::remote_session(
+            sy::protocol::Operation::Push,
+            destination_root.path(),
+        )
+        .await;
         let mut config = supported_config();
         config.preserve.hardlinks = true;
         config.remove_source_files = true;
@@ -903,8 +979,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -979,8 +1059,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1074,8 +1158,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1158,8 +1246,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1227,8 +1319,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1328,8 +1424,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1408,8 +1508,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1501,8 +1605,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1625,8 +1733,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1685,8 +1797,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1735,8 +1851,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1789,8 +1909,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1842,8 +1966,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1899,8 +2027,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1965,8 +2097,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -2064,8 +2200,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -2142,8 +2282,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -2190,8 +2334,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -2255,8 +2403,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await

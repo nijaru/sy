@@ -1,6 +1,7 @@
 //! Separate private-entry cleanup ownership from its prepared publication seal.
+#[cfg(unix)]
+use super::local_source_effects::LocalSourceEffects;
 use super::*;
-use local_source_effects::LocalSourceEffects;
 
 #[derive(Clone, Copy)]
 pub(super) struct VerifiedObservation {
@@ -72,7 +73,7 @@ impl RootedStagedFile {
                 source: Some(birth),
             } if birth.same_source(effects) && self.namespace.group_links.is_none() => {
                 effects.validate_lifetime_blocking()?;
-                self.verify_single_allocated_link(&observed)?;
+                self.verify_private_link_topology(&observed)?;
                 #[cfg(test)]
                 self.namespace
                     .rooted
@@ -86,7 +87,14 @@ impl RootedStagedFile {
             self.namespace
                 .rooted
                 .require_source_effect_blocking(SourceEffect {
-                    kind: SourceEffectKind::PrivateLeafMetadata,
+                    kind: if self.namespace.group_links.is_some() {
+                        // The group owner accounts for every retained link.
+                        SourceEffectKind::PrivateLeafMetadata
+                    } else {
+                        // Registration or another SOURCE owner is not creator
+                        // evidence. Ordinary inode admission requires nlink=1.
+                        SourceEffectKind::InodeMetadata
+                    },
                     parent: self.namespace.staging_dir_fd.as_raw_fd(),
                     name: &self.namespace.temp_name,
                     object: Some(self.file.as_raw_fd()),
@@ -96,18 +104,17 @@ impl RootedStagedFile {
         // Either SOURCE proof can outlive the original private-DIR binding.
         self.namespace.verify_group_links_blocking()?;
         self.namespace.verify_private_cleanup_directory_blocking()?;
-        self.verify_single_allocated_link(&self.observe_original_file()?)
+        self.verify_private_link_topology(&self.observe_original_file()?)
     }
 
     #[cfg(unix)]
-    fn verify_single_allocated_link(&self, observed: &VerifiedObservation) -> Result<()> {
+    fn verify_private_link_topology(&self, observed: &VerifiedObservation) -> Result<()> {
         let owned = self
             .namespace
             .staged
             .as_ref()
             .ok_or_else(|| self.namespace.staging_changed())?;
-        if matches!(owned.origin, StagingObjectOrigin::Allocated { .. })
-            && self.namespace.group_links.is_none()
+        if self.namespace.group_links.is_none()
             && (owned.created.st_nlink != 1
                 || observed.stat.st_nlink != 1
                 || observed.stat.st_mode & libc::S_IFMT != libc::S_IFREG)
@@ -304,7 +311,7 @@ impl RootedNamespaceTransaction {
         }
         let owned = self.staged.as_ref().ok_or_else(|| self.staging_changed())?;
         if same_inode(&owned.created, &named) {
-            if self.strict_cleanup || self.committed {
+            if self.strict_cleanup || self.disposition != NamespaceDisposition::Owned {
                 // Groups and completed publications may share a visible inode.
                 // Their full seal includes each proven own link transition.
                 self.sealed.ok_or_else(|| self.staging_changed())?;
@@ -314,7 +321,7 @@ impl RootedNamespaceTransaction {
             if !same_inode(&owned.created, &held)
                 || !same_observation(&held, &named)
                 || (!self.strict_cleanup
-                    && !self.committed
+                    && self.disposition == NamespaceDisposition::Owned
                     && held.st_nlink
                         != match owned.origin {
                             StagingObjectOrigin::Allocated { .. } => 1,
@@ -337,7 +344,17 @@ impl RootedNamespaceTransaction {
                 path: &self.destination_path,
             })?;
         }
-        self.verify_group_links_blocking()?;
+        // Retiring the original creator ends the group's custody and needs
+        // the all-member check. Removing this member's own private alias (or
+        // retired OLD) changes no published binding or preservation metadata.
+        if matches!(
+            self.group_private_link,
+            Some(group_links::PrivateLink::Anchor)
+        ) {
+            self.verify_group_links_blocking()?;
+        } else {
+            self.verify_group_creator_blocking()?;
+        }
         if self.group_links.is_some() {
             self.verify_private_cleanup_directory_blocking()?;
             self.observe_staging()?;

@@ -3,9 +3,8 @@
 use crate::protocol::{
     AcquireRoot, Frame, FrameKind, PlatformOs, ProtocolError, RelativeWirePath, ResolvedOperand,
     WireDirectoryMetadata, WireFileBegin, WireFileFetchRequest, WireHashRequest, WireMetadata,
-    WireMutation, WireMutationKind, WireObservationRead, WirePath, WireScanRequest, WireScanScope,
-    WireSignatureRequest, WireSourceMetadataRead, DIRECTORY_FINALIZE, DIRECTORY_READ,
-    OBSERVATION_READ,
+    WireMutation, WirePath, WireScanRequest, WireScanScope, WireSignatureRequest,
+    WireSourceMetadataRead, DIRECTORY_FINALIZE,
 };
 use crate::remote::path::{
     decode_relative_path, encode_relative_path, ensure_compatible_path_encoding, RemotePathError,
@@ -101,18 +100,18 @@ pub(crate) fn authorize(
         FrameKind::GroupOpen => crate::protocol::WireGroupOpen::decode(payload)?.file.path,
         FrameKind::GroupMember => crate::protocol::WireGroupMember::decode(payload)?.path,
         FrameKind::Metadata => match payload.first() {
-            Some(&DIRECTORY_READ) | Some(&DIRECTORY_FINALIZE) => {
-                WireDirectoryMetadata::decode(payload)?.path
+            Some(&DIRECTORY_FINALIZE) => WireDirectoryMetadata::decode(payload)?.path,
+            Some(&crate::protocol::LINK_CAPTURE) => {
+                crate::protocol::WireLinkCapture::decode(payload)?.path
             }
-            Some(&OBSERVATION_READ) => WireObservationRead::decode(payload)?.path,
+            Some(&crate::protocol::METADATA_CAPTURE) => {
+                crate::protocol::WireMetadataCapture::decode(payload)?.path
+            }
             _ => WireMetadata::decode(payload)?.path,
         },
         FrameKind::Mutation => {
             let mutation = WireMutation::decode(payload)?;
-            if mutation.kind() == WireMutationKind::CopyFile {
-                let source = mutation
-                    .copy_source()
-                    .ok_or(ProtocolError::InvalidMessage("copy mutation has no source"))?;
+            if let Some(source) = mutation.copy_source() {
                 require_selected(source.clone())?;
                 // Backups may write a separate root-confined slot, never the
                 // selected leaf itself (including normalized aliases).

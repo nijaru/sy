@@ -157,7 +157,7 @@ fn configuration_is_file_at(parent: RawFd, relative: &Path) -> Result<Option<boo
         return Err(RootedFsError::InvalidRelativePath);
     }
     let path = component_cstring(relative.as_os_str())?;
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    let mut stat = MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: parent/path remain live and stat is writable for the native type.
     // Following trusted configuration pointers is not peer data-path authority.
     if unsafe { libc::fstatat(parent, path.as_ptr(), stat.as_mut_ptr(), 0) } < 0 {
@@ -171,7 +171,7 @@ fn configuration_is_file_at(parent: RawFd, relative: &Path) -> Result<Option<boo
             Err(error.into())
         };
     }
-    // SAFETY: successful fstatat initialized the complete stat.
+    // SAFETY: reserved fields were zeroed; fstatat initialized the result fields.
     let stat = unsafe { stat.assume_init() };
     Ok(Some(stat.st_mode & libc::S_IFMT == libc::S_IFREG))
 }

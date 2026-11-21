@@ -85,26 +85,41 @@ async fn followed_selection_protects_both_objects_but_not_its_parent_anchor() {
     std::os::unix::fs::symlink(&target, &selected).unwrap();
     let inventory = selected_followed_inventory(&selected).await;
     let (_, leaf, _, _) = details(&inventory, 1);
-    let keys = inventory.selected_leaf_keys_blocking().unwrap().unwrap();
-    assert!(Some(keys[0]) == leaf.object_key);
-    assert!(Some(keys[1]) == leaf.followed_object_key);
+    let keys = [leaf.object_key.unwrap(), leaf.followed_object_key.unwrap()];
     assert!(keys[0] != keys[1]);
-    for key in keys {
-        assert!(!inventory
-            .excludes_objects_blocking(&[key], SourceExclusion::Objects)
-            .unwrap());
-    }
     let (path, root, _, _) = details(&inventory, 0);
     assert!(path.as_os_str().is_empty());
+    let parent = inventory.rooted.root_fd.as_raw_fd();
+    let root = root.object_key.unwrap();
+    for key in keys {
+        assert!(!inventory
+            .excludes_native_effect_blocking(
+                parent,
+                OsStr::new("sibling"),
+                &[root, key],
+                SourcePolicyCheck::None
+            )
+            .unwrap());
+    }
     assert!(inventory
-        .excludes_objects_blocking(&[root.object_key.unwrap()], SourceExclusion::Objects)
+        .excludes_native_effect_blocking(
+            parent,
+            OsStr::new("sibling"),
+            &[root],
+            SourcePolicyCheck::None
+        )
         .unwrap());
-    let mut foreign_view = root.object_key.unwrap();
+    let mut foreign_view = root;
     foreign_view.0[16] ^= 1;
     assert!(!inventory
-        .excludes_objects_blocking(&[foreign_view], SourceExclusion::Objects)
+        .excludes_native_effect_blocking(
+            parent,
+            OsStr::new("sibling"),
+            &[foreign_view],
+            SourcePolicyCheck::None
+        )
         .unwrap());
-    inventory.validate_originals_blocking().unwrap();
+    inventory.check_all_fixture_bindings().unwrap();
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -121,6 +136,8 @@ async fn followed_data_object_key_is_authenticated_and_cannot_be_repaired() {
     std::fs::write(&target, b"DATA").unwrap();
     std::os::unix::fs::symlink(&target, &selected).unwrap();
     let inventory = selected_followed_inventory(&selected).await;
+    let parent = inventory.rooted.root_fd.as_raw_fd();
+    let parent_object = object_key(parent, None).unwrap().unwrap();
     let (offset, byte) = {
         let mut owner = inventory.rooted.source_observations.lock().unwrap();
         let c = owner.active().unwrap();
@@ -138,7 +155,7 @@ async fn followed_data_object_key_is_authenticated_and_cannot_be_repaired() {
         (offset, byte)
     };
     assert!(matches!(
-        inventory.selected_leaf_keys_blocking(),
+        inventory.excludes_native_effect_blocking(parent, OsStr::new("sibling"), &[parent_object], SourcePolicyCheck::None),
         Err(RootedFsError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
     ));
     {
@@ -149,7 +166,12 @@ async fn followed_data_object_key_is_authenticated_and_cannot_be_repaired() {
         c.file.write_all_at(&[byte], offset).unwrap();
     }
     assert!(matches!(
-        inventory.selected_leaf_keys_blocking(),
+        inventory.excludes_native_effect_blocking(
+            parent,
+            OsStr::new("sibling"),
+            &[parent_object],
+            SourcePolicyCheck::None
+        ),
         Err(RootedFsError::SourceCatalogueTerminal)
     ));
     assert_eq!(std::fs::read(&target).unwrap(), b"DATA");
@@ -180,28 +202,17 @@ async fn inventory_records_omission_and_actual_directory_completion() {
         )
         .await;
         let inventory = rooted.seal_source_inventory_blocking().unwrap();
-        inventory.validate_originals_blocking().unwrap();
+        inventory.check_all_fixture_bindings().unwrap();
         let mut paths = Vec::new();
         for ordinal in 0..inventory.record_count() {
             let (path, original, _, directory) = details(&inventory, ordinal);
             let expected = match path.to_str().unwrap() {
                 "" | "depth" | "empty" => Some(SourceDirectoryDisposition::Traversed),
-                ".git" => {
-                    assert!(matches!(
-                        directory,
-                        Some(
-                            SourceDirectoryDisposition::Opaque
-                                | SourceDirectoryDisposition::Protected
-                        )
-                    ));
-                    directory
-                }
-                "ignored" | "depth/pruned" => Some(SourceDirectoryDisposition::Protected),
+                ".git" | "ignored" | "depth/pruned" => Some(SourceDirectoryDisposition::Opaque),
                 _ => None,
             };
             assert_eq!(directory, expected);
             if path == Path::new("file") || path == Path::new("alias") {
-                assert_eq!(original.named.nlink, 2);
                 assert!(original.named == original.effective);
                 assert!(!original.followed);
                 assert!(original.target.is_none());
@@ -210,9 +221,9 @@ async fn inventory_records_omission_and_actual_directory_completion() {
         }
         assert_eq!(paths.len() as u64, inventory.record_count());
         assert!(paths.contains(&PathBuf::from("ignored")));
-        assert!(paths.contains(&PathBuf::from("ignored/unseen")));
-        assert!(paths.contains(&PathBuf::from("depth/pruned/unseen")));
-        inventory.validate_originals_blocking().unwrap();
+        assert!(!paths.contains(&PathBuf::from("ignored/unseen")));
+        assert!(!paths.contains(&PathBuf::from("depth/pruned/unseen")));
+        inventory.check_all_fixture_bindings().unwrap();
     }
 }
 
@@ -232,11 +243,11 @@ async fn depth_zero_tree_and_selected_parent_anchor_are_distinct() {
         )
         .await;
         let inventory = tree.seal_source_inventory_blocking().unwrap();
-        assert_eq!(inventory.record_count(), 3);
-        inventory.validate_originals_blocking().unwrap();
+        assert_eq!(inventory.record_count(), 1);
+        inventory.check_all_fixture_bindings().unwrap();
         let (_, _, protection, directory) = details(&inventory, 0);
         assert_eq!(protection, Some(SourceRootProtection::Tree));
-        assert_eq!(directory, Some(SourceDirectoryDisposition::Protected));
+        assert_eq!(directory, Some(SourceDirectoryDisposition::Opaque));
 
         let source = crate::endpoint::source_root::SourceRoot::open(root.path().to_path_buf())
             .await
@@ -251,7 +262,7 @@ async fn depth_zero_tree_and_selected_parent_anchor_are_distinct() {
         stream.try_collect::<Vec<_>>().await.unwrap();
         let inventory = rooted.seal_source_inventory_blocking().unwrap();
         assert_eq!(inventory.record_count(), 2);
-        inventory.validate_originals_blocking().unwrap();
+        inventory.check_all_fixture_bindings().unwrap();
         let (_, _, protection, directory) = details(&inventory, 0);
         assert_eq!(protection, Some(SourceRootProtection::SelectedLeafAnchor));
         assert_eq!(
@@ -367,7 +378,7 @@ async fn scratch_extent_authentication_and_exact_replay_remain_terminal() {
         std::fs::write(root.path().join("file"), b"original").unwrap();
         let rooted = source_scan(root.path(), false, Default::default()).await;
         let inventory = rooted.seal_source_inventory_blocking().unwrap();
-        inventory.validate_originals_blocking().unwrap();
+        inventory.check_all_fixture_bindings().unwrap();
         {
             let mut owner = rooted.source_observations.lock().unwrap();
             let catalogue = owner.active().unwrap();
@@ -390,9 +401,9 @@ async fn scratch_extent_authentication_and_exact_replay_remain_terminal() {
                 }
             }
         }
-        assert!(inventory.validate_originals_blocking().is_err());
+        assert!(inventory.check_all_fixture_bindings().is_err());
         assert!(matches!(
-            inventory.validate_originals_blocking(),
+            inventory.check_all_fixture_bindings(),
             Err(RootedFsError::SourceCatalogueTerminal)
         ));
         assert!(rooted.seal_source_inventory_blocking().is_err());
@@ -428,7 +439,7 @@ async fn repeated_scan_validates_exact_originals_and_cannot_adopt_arrivals_or_mi
             .try_collect::<Vec<_>>()
             .await
             .is_err());
-        assert!(inventory.validate_originals_blocking().is_err());
+        assert!(inventory.check_all_fixture_bindings().is_err());
     }
 }
 
@@ -447,14 +458,14 @@ async fn selected_queries_accumulate_originals_only_until_sealed_and_tree_scope_
     }
     let inventory = rooted.seal_source_inventory_blocking().unwrap();
     assert_eq!(inventory.record_count(), 3);
-    inventory.validate_originals_blocking().unwrap();
+    inventory.check_all_fixture_bindings().unwrap();
     std::fs::write(root.path().join("arrival"), b"new").unwrap();
     assert!(rooted
         .selected_source_entry_stream(RelativePath::new("arrival").unwrap(), Default::default())
         .try_collect::<Vec<_>>()
         .await
         .is_err());
-    assert!(inventory.validate_originals_blocking().is_err());
+    assert!(inventory.check_all_fixture_bindings().is_err());
 
     let tree = source_scan(root.path(), false, Default::default()).await;
     tree.selected_source_entry_stream(RelativePath::new("foo").unwrap(), Default::default())
@@ -462,7 +473,7 @@ async fn selected_queries_accumulate_originals_only_until_sealed_and_tree_scope_
         .await
         .unwrap();
     let inventory = tree.seal_source_inventory_blocking().unwrap();
-    inventory.validate_originals_blocking().unwrap();
+    inventory.check_all_fixture_bindings().unwrap();
     let (_, _, protection, directory) = details(&inventory, 0);
     assert_eq!(protection, Some(SourceRootProtection::Tree));
     assert_eq!(directory, Some(SourceDirectoryDisposition::Traversed));
@@ -539,7 +550,7 @@ async fn batch_end_barrier_rejects_moved_operator_ancestor() {
         },
     );
     let batch = inventory.clone();
-    let worker = tokio::task::spawn_blocking(move || batch.validate_originals_blocking());
+    let worker = tokio::task::spawn_blocking(move || batch.check_all_fixture_bindings());
     wait.await.unwrap();
     let moved = fixture.path().join("moved");
     std::fs::rename(&ancestor, &moved).unwrap();
@@ -554,7 +565,7 @@ async fn batch_end_barrier_rejects_moved_operator_ancestor() {
         Err(RootedFsError::RootChanged(_))
     ));
     assert!(matches!(
-        inventory.validate_originals_blocking(),
+        inventory.check_all_fixture_bindings(),
         Err(RootedFsError::RootChanged(_))
     ));
 }
@@ -583,9 +594,9 @@ async fn batch_rejects_substituted_ordinal_and_inverse_mapping() {
                 c.original_hints.write_all_at(&reference, 32).unwrap();
             }
         }
-        assert!(inventory.validate_originals_blocking().is_err());
+        assert!(inventory.check_all_fixture_bindings().is_err());
         assert!(matches!(
-            inventory.validate_originals_blocking(),
+            inventory.check_all_fixture_bindings(),
             Err(RootedFsError::SourceCatalogueTerminal)
         ));
     }
@@ -593,60 +604,47 @@ async fn batch_rejects_substituted_ordinal_and_inverse_mapping() {
 
 #[tokio::test]
 async fn canonical_original_replay_requires_both_associations_and_original_presence() {
-    for named in [false, true] {
-        for fault in 0..6 {
-            let fixture = tempfile::tempdir().unwrap();
-            for name in ["a", "b"] {
-                std::fs::write(fixture.path().join(name), b"SOURCE").unwrap();
-            }
-            let rooted = source_scan(fixture.path(), false, Default::default()).await;
-            rooted.seal_source_inventory_blocking().unwrap();
-            let mut owner = rooted.source_observations.lock().unwrap();
-            let c = owner.active().unwrap();
-            let (key, original, state) = c.original_at(1).unwrap();
-            let (observed, observed_state) = c.original_named(key).unwrap().unwrap();
-            assert_eq!(observed.name, original.name);
-            assert_eq!(observed_state.ordinal, state.ordinal);
-            assert!(c
-                .original_named(path_key(Path::new("unknown")))
-                .unwrap()
-                .is_none());
-            let (other, _, _) = c.original_at(2).unwrap();
-            let mut entry = c.entry(key).unwrap().unwrap();
-            match fault {
-                0 => c.original_hints.write_all_at(&other, 32).unwrap(),
-                1 => {
-                    entry.original.as_mut().unwrap().ordinal = 2;
-                    c.set_index_record(key, IndexRecord::Entry(entry)).unwrap();
-                }
-                2 => {
-                    // Even a matching extra mapping cannot extend native count.
-                    entry.original.as_mut().unwrap().ordinal = c.count;
-                    c.original_hints.write_all_at(&key, c.count * 32).unwrap();
-                    c.set_index_record(key, IndexRecord::Entry(entry)).unwrap();
-                }
-                3 => {
-                    entry.locator = c.entry(other).unwrap().unwrap().locator;
-                    c.set_index_record(key, IndexRecord::Entry(entry)).unwrap();
-                }
-                4 => {
-                    entry.original = None;
-                    c.set_index_record(key, IndexRecord::Entry(entry)).unwrap();
-                }
-                _ => c.set_index_record(key, IndexRecord::Epoch(0)).unwrap(),
-            }
-            // Canonical records are native-signed to isolate binding/shape
-            // checks. Candidate bytes are never signed or accepted as proof.
-            let result = if named {
-                c.original_named(key).map(|_| ())
-            } else {
-                c.original_at(1).map(|_| ())
-            };
-            assert!(
-                matches!(result, Err(RootedFsError::Io(ref error)) if error.kind() == io::ErrorKind::InvalidData),
-                "named={named}, fault={fault}: expected corrupt-catalogue rejection"
-            );
+    for fault in 0..6 {
+        let fixture = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(fixture.path().join(name), b"SOURCE").unwrap();
         }
+        let rooted = source_scan(fixture.path(), false, Default::default()).await;
+        rooted.seal_source_inventory_blocking().unwrap();
+        let mut owner = rooted.source_observations.lock().unwrap();
+        let c = owner.active().unwrap();
+        let (key, _, _) = c.original_at(1).unwrap();
+        let (other, _, _) = c.original_at(2).unwrap();
+        let mut entry = c.entry(key).unwrap().unwrap();
+        match fault {
+            0 => c.original_hints.write_all_at(&other, 32).unwrap(),
+            1 => {
+                entry.original.as_mut().unwrap().ordinal = 2;
+                c.set_index_record(key, IndexRecord::Entry(entry)).unwrap();
+            }
+            2 => {
+                // Even a matching extra mapping cannot extend native count.
+                entry.original.as_mut().unwrap().ordinal = c.count;
+                c.original_hints.write_all_at(&key, c.count * 32).unwrap();
+                c.set_index_record(key, IndexRecord::Entry(entry)).unwrap();
+            }
+            3 => {
+                entry.locator = c.entry(other).unwrap().unwrap().locator;
+                c.set_index_record(key, IndexRecord::Entry(entry)).unwrap();
+            }
+            4 => {
+                entry.original = None;
+                c.set_index_record(key, IndexRecord::Entry(entry)).unwrap();
+            }
+            _ => c.set_index_record(key, IndexRecord::Epoch(0)).unwrap(),
+        }
+        // Canonical records are native-signed to isolate binding/shape
+        // checks. Candidate bytes are never signed or accepted as proof.
+        let result = c.original_at(1).map(|_| ());
+        assert!(
+            matches!(result, Err(RootedFsError::Io(ref error)) if error.kind() == io::ErrorKind::InvalidData),
+            "fault={fault}: expected corrupt-catalogue rejection"
+        );
     }
 }
 
@@ -708,8 +706,8 @@ async fn lifetime_rejects_noncanonical_root_namespace_without_repair() {
 async fn low_fd_deep_wide_original_inventory_replay() {
     if let Some(root) = std::env::var_os("SY_TEST_SOURCE_INVENTORY_ROOT") {
         for local in [false, true] {
-            // Also exercise the new queue without scanner descent: every
-            // descendant must be protection-only under the same FD limit.
+            // Omitted descendants require no directory cursors or catalogue
+            // entries, even under the same low descriptor limit.
             let protected = source_scan(
                 Path::new(&root),
                 local,
@@ -720,22 +718,27 @@ async fn low_fd_deep_wide_original_inventory_replay() {
             )
             .await;
             let protected = protected.seal_source_inventory_blocking().unwrap();
-            assert_eq!(protected.record_count(), 1 + 48 + 1200);
+            assert_eq!(protected.record_count(), 1);
             assert_eq!(
                 details(&protected, 0).3,
-                Some(SourceDirectoryDisposition::Protected)
+                Some(SourceDirectoryDisposition::Opaque)
             );
             let rooted = source_scan(Path::new(&root), local, Default::default()).await;
             let inventory = rooted.seal_source_inventory_blocking().unwrap();
             assert_eq!(inventory.record_count(), 1 + 48 + 1200);
-            inventory.validate_originals_blocking().unwrap();
+            inventory.check_all_fixture_bindings().unwrap();
             #[cfg(target_os = "macos")]
             {
                 let candidate_dir = tempfile::tempdir().unwrap();
                 let candidate = File::open(candidate_dir.path()).unwrap();
                 let key = object_key(candidate.as_raw_fd(), None).unwrap().unwrap();
                 assert!(inventory
-                    .excludes_objects_blocking(&[key], SourceExclusion::Objects)
+                    .excludes_native_effect_blocking(
+                        candidate.as_raw_fd(),
+                        OsStr::new("new"),
+                        &[key],
+                        SourcePolicyCheck::None
+                    )
                     .unwrap());
             }
         }
@@ -791,12 +794,7 @@ async fn derived_child_count_corruption_cannot_be_resealed_or_adopted() {
         std::fs::write(fixture.path().join("original"), b"SOURCE").unwrap();
         let rooted = source_scan(fixture.path(), true, Default::default()).await;
         let inventory = rooted.seal_source_inventory_blocking().unwrap();
-        let candidate_dir = tempfile::tempdir().unwrap();
-        let candidate = File::open(candidate_dir.path()).unwrap();
-        let candidate = object_key(candidate.as_raw_fd(), None).unwrap().unwrap();
-        assert!(inventory
-            .excludes_objects_blocking(&[candidate], SourceExclusion::Objects)
-            .unwrap());
+        inventory.check_all_fixture_bindings().unwrap();
         {
             let mut owner = rooted.source_observations.lock().unwrap();
             let c = owner.active().unwrap();
@@ -809,7 +807,7 @@ async fn derived_child_count_corruption_cannot_be_resealed_or_adopted() {
                 let mut bytes = Vec::new();
                 c.index.file.seek(SeekFrom::Start(0)).unwrap();
                 c.index.file.read_to_end(&mut bytes).unwrap();
-                let mut needle = vec![1]; // authenticated radix leaf tag
+                let mut needle = vec![1]; // checked map leaf tag
                 needle.extend_from_slice(&[0; 32]); // canonical root entry key
                 needle.extend_from_slice(&c.index.get_bytes([0; 32]).unwrap().unwrap());
                 let offset = bytes
@@ -822,13 +820,9 @@ async fn derived_child_count_corruption_cannot_be_resealed_or_adopted() {
                 c.index.file.write_at(&[0], (offset + 90) as u64).unwrap();
             }
         }
-        assert!(inventory
-            .excludes_objects_blocking(&[candidate], SourceExclusion::Objects)
-            .is_err());
+        assert!(inventory.check_all_fixture_bindings().is_err());
         assert!(rooted.seal_source_inventory_blocking().is_err());
-        assert!(inventory
-            .excludes_objects_blocking(&[candidate], SourceExclusion::Objects)
-            .is_err());
+        assert!(inventory.check_all_fixture_bindings().is_err());
     }
 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::domain::{EntryKind, Timestamp};
-use crate::protocol::{read_frame, write_frame, Operation, Platform, WireFileEnd};
+use crate::protocol::{read_frame, write_frame, Platform, WireFileEnd};
 use crate::remote::router::{FrameRouter, RouterRole};
 use crate::rooted_fs::{PublicationPause, PublicationPausePoint, RootedFs};
 use bytes::Bytes;
@@ -42,8 +42,11 @@ async fn queued_delta_requests_do_not_starve_admitted_uploads_or_completion_acks
     let client = crate::remote::runtime::ClientRemoteSession::connect(
         cr,
         cw,
-        Operation::Pull,
-        &root,
+        crate::remote::operand::SessionQuery::Source {
+            path: &root,
+            contents: true,
+            intent: Default::default(),
+        },
         Default::default(),
     )
     .await
@@ -82,7 +85,7 @@ async fn queued_delta_requests_do_not_starve_admitted_uploads_or_completion_acks
             .send(frame(
                 FrameKind::DeltaFetchRequest,
                 inbox.stream_id(),
-                request.encode(),
+                request.encode().unwrap(),
             ))
             .await
             .unwrap();
@@ -115,7 +118,8 @@ async fn queued_delta_requests_do_not_starve_admitted_uploads_or_completion_acks
                         id,
                         WireSignature::new(index, 4096, 0, [0; 16])
                             .unwrap()
-                            .encode(),
+                            .encode()
+                            .unwrap(),
                     ))
                     .await
                     .unwrap();
@@ -126,10 +130,16 @@ async fn queued_delta_requests_do_not_starve_admitted_uploads_or_completion_acks
                     id,
                     WireSignatureEnd::new(512 * 4096, 512, [9; 32])
                         .unwrap()
-                        .encode(),
+                        .encode()
+                        .unwrap(),
                 ))
                 .await
                 .unwrap();
+            let (metadata, flags) = crate::remote::fetch::receive_metadata(&mut inbox, 4096, false)
+                .await
+                .unwrap();
+            assert_eq!(metadata.size, 4096);
+            assert_eq!(flags, None);
             let mut bytes = Vec::new();
             loop {
                 let received = inbox.recv().await.unwrap().unwrap();
@@ -243,9 +253,10 @@ async fn readiness_is_exact_and_cannot_be_an_ack_or_a_data_phase_message() {
                         .with_rooted_authority(rooted),
                     path: old.path.clone(),
                     old: old.clone(),
-                    unix_mode: 0o640,
-                    modified: None,
-                    final_flags: None,
+                    metadata: crate::endpoint::transfer::MetadataIntent {
+                        mode: crate::endpoint::transfer::ModeIntent::Exact(0o640),
+                        preserve_times: false,
+                    },
                 },
                 FetchPolicy {
                     compression: None,
@@ -303,6 +314,24 @@ async fn local_root_loss_at_publication_is_committed_failure_without_ack() {
                     break;
                 }
             }
+            write_frame(
+                &mut sw,
+                &frame(
+                    FrameKind::FileMetadata,
+                    id,
+                    crate::protocol::WireFileMetadata::new(
+                        4096,
+                        Some(0o640),
+                        Timestamp::UNIX_EPOCH,
+                        None,
+                    )
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
             let bytes = vec![b'n'; 4096];
             write_frame(&mut sw, &frame(FrameKind::Data, id, bytes.clone().into()))
                 .await
@@ -313,7 +342,9 @@ async fn local_root_loss_at_publication_is_committed_failure_without_ack() {
                     FrameKind::FileEnd,
                     FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
                     id,
-                    WireFileEnd::new(4096, *blake3::hash(&bytes).as_bytes()).encode(),
+                    WireFileEnd::new(4096, *blake3::hash(&bytes).as_bytes())
+                        .encode()
+                        .unwrap(),
                 )
                 .unwrap(),
             )
@@ -336,9 +367,10 @@ async fn local_root_loss_at_publication_is_committed_failure_without_ack() {
                     endpoint,
                     path: old.path.clone(),
                     old: old.clone(),
-                    unix_mode: 0o640,
-                    modified: None,
-                    final_flags: None,
+                    metadata: crate::endpoint::transfer::MetadataIntent {
+                        mode: crate::endpoint::transfer::ModeIntent::Exact(0o640),
+                        preserve_times: false,
+                    },
                 },
                 FetchPolicy {
                     compression: None,

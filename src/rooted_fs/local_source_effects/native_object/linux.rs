@@ -6,6 +6,7 @@ enum Backend {
     Ext,
     Xfs,
     Btrfs,
+    Tmpfs,
 }
 
 #[repr(C)]
@@ -40,6 +41,14 @@ impl Backend {
                 u64::from_ne_bytes(h.bytes[..8].try_into().ok()?),
                 0,
             ),
+            // Linux v6.12 mm/shmem.c::shmem_encode_fh: generation, low
+            // inode word, high inode word. This is DEST identity only.
+            (Self::Tmpfs, 1, 12) => (
+                *b"tmpf",
+                u64::from(u32::from_ne_bytes(h.bytes[4..8].try_into().ok()?))
+                    | (u64::from(u32::from_ne_bytes(h.bytes[8..12].try_into().ok()?)) << 32),
+                0,
+            ),
             (Self::Btrfs, 0x4d, 20) => (
                 *b"btrf",
                 u64::from_ne_bytes(h.bytes[..8].try_into().ok()?),
@@ -62,6 +71,7 @@ impl Backend {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn handle(fd: RawFd, name: Option<&OsStr>) -> Result<Option<MountedHandle>> {
     let name = name.map(component_cstring).transpose()?;
     let mut value = MountedHandle {
@@ -114,10 +124,25 @@ fn handle(fd: RawFd, name: Option<&OsStr>) -> Result<Option<MountedHandle>> {
     Ok(Some(value))
 }
 
+#[cfg(target_os = "linux")]
 pub(in crate::rooted_fs) fn object_key(
     fd: RawFd,
     name: Option<&OsStr>,
 ) -> Result<Option<NativeObjectKey>> {
+    key(fd, name, false)
+}
+
+/// DEST observations must never extend SOURCE capture or following authority.
+#[cfg(target_os = "linux")]
+pub(in crate::rooted_fs) fn effect_key(
+    fd: RawFd,
+    name: Option<&OsStr>,
+) -> Result<Option<NativeObjectKey>> {
+    key(fd, name, true)
+}
+
+#[cfg(target_os = "linux")]
+fn key(fd: RawFd, name: Option<&OsStr>, destination: bool) -> Result<Option<NativeObjectKey>> {
     let mut fs = MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: fd is held and fs is writable statfs storage.
     if unsafe { libc::fstatfs(fd, fs.as_mut_ptr()) } != 0 {
@@ -130,6 +155,7 @@ pub(in crate::rooted_fs) fn object_key(
         value if value == i128::from(libc::EXT4_SUPER_MAGIC) => Backend::Ext,
         value if value == i128::from(libc::XFS_SUPER_MAGIC) => Backend::Xfs,
         value if value == i128::from(libc::BTRFS_SUPER_MAGIC) => Backend::Btrfs,
+        value if destination && value == i128::from(libc::TMPFS_MAGIC) => Backend::Tmpfs,
         _ => return Ok(None),
     };
     let Some(parent) = handle(fd, None)? else {

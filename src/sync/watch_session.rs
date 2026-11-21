@@ -312,8 +312,14 @@ mod tests {
         for index in 0..16 {
             fs::write(source.path().join(format!("file{index:02}")), b"source").unwrap();
         }
+        // Pacing two captures leaves later planned inputs unread after the
+        // first publication, without relying on native-copy scheduling speed.
+        let paced = vec![b'x'; 2 * 1024 * 1024];
+        fs::write(source.path().join("file00"), &paced).unwrap();
+        fs::write(source.path().join("file01"), &paced).unwrap();
         let mut config = SyncConfig::test_default();
         config.max_concurrent = 1;
+        config.bwlimit = Some(1024 * 1024);
         let watch = session(
             source.path(),
             destination.path(),
@@ -324,8 +330,10 @@ mod tests {
         let (stop, stopped) = oneshot::channel();
         let producer = async {
             wait_for(&destination.path().join("file00")).await;
-            // No notify signal accompanies this change. Later work must detect
-            // the race and the joined failure itself must schedule convergence.
+            // Discovery is complete, so an arrival alone need not be observed.
+            // Change an existing unread candidate to force a real SOURCE race;
+            // its joined failure must schedule convergence without notify.
+            fs::write(source.path().join("file15"), b"changed input").unwrap();
             fs::write(source.path().join("arrival"), b"new child").unwrap();
             wait_for(&destination.path().join("arrival")).await;
             // Shutdown must still join the successful retry after publication.
@@ -339,6 +347,10 @@ mod tests {
         assert_eq!(
             fs::read(destination.path().join("arrival")).unwrap(),
             b"new child"
+        );
+        assert_eq!(
+            fs::read(destination.path().join("file15")).unwrap(),
+            b"changed input"
         );
     }
 

@@ -159,6 +159,12 @@ impl GroupLinks {
         }
         // Member replay may be long. Recheck the private anchor binding last,
         // rather than carrying its proof across those blocking native reads.
+        self.verify_anchor_binding(observed)?;
+        self.provenance = LinkProvenance::Certified;
+        Ok(())
+    }
+
+    fn verify_anchor_binding(&self, observed: &libc::stat) -> Result<()> {
         if let Some(anchor) = &self.anchor {
             self.rooted
                 .verify_parent_binding_blocking(&anchor.path, &anchor.parent)?;
@@ -181,12 +187,26 @@ impl GroupLinks {
                 return Err(RootedFsError::StagingEntryChanged(anchor.path.clone()));
             }
         }
-        self.provenance = LinkProvenance::Certified;
         Ok(())
     }
 }
 
 impl RootedNamespaceTransaction {
+    /// Check creator custody without walking already-published member paths.
+    pub(super) fn verify_group_creator_blocking(&self) -> Result<()> {
+        if let Some(links) = &self.group_links {
+            let links = links
+                .lock()
+                .map_err(|_| RootedFsError::IncompleteStagedGroup)?;
+            if matches!(links.provenance, LinkProvenance::Uncertain) || links.anchor.is_none() {
+                return Err(RootedFsError::GroupLinkOwnershipUncertain);
+            }
+            let sealed = self.sealed.ok_or(RootedFsError::IncompleteStagedGroup)?;
+            links.verify_anchor_binding(&sealed.stat)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn verify_group_links_blocking(&self) -> Result<()> {
         if let Some(links) = &self.group_links {
             let owned = self

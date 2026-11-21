@@ -1,43 +1,21 @@
-use super::codec::SliceReader;
+use super::codec::{decode_control, encode_control};
 use super::{ProtocolError, RelativeWirePath, Result, WirePath, MAX_WIRE_PATH_BYTES};
-use bitflags::bitflags;
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
+use serde::{
+    de::{SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 
-const ENTRY_FIXED_BYTES: usize = 1 + 1 + 8 + 8 + 4 + 4;
 const IDENTITY_BYTES: usize = 32;
+// The largest valid shape is a symlink with a maximal path and target,
+// full scalar widths, mode and identity, but no hardlink group.
+const MAX_ENTRY_CONTROL_BYTES: usize = 2 * MAX_WIRE_PATH_BYTES + 73;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WireEntryKind {
-    File = 1,
-    Directory = 2,
-    Symlink = 3,
-}
-
-impl TryFrom<u8> for WireEntryKind {
-    type Error = ProtocolError;
-
-    fn try_from(value: u8) -> Result<Self> {
-        match value {
-            1 => Ok(Self::File),
-            2 => Ok(Self::Directory),
-            3 => Ok(Self::Symlink),
-            _ => Err(ProtocolError::InvalidField {
-                field: "entry_kind",
-                reason: "unknown entry kind",
-            }),
-        }
-    }
-}
-
-bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct EntryFields: u8 {
-        const UNIX_MODE = 1 << 0;
-        const IDENTITY = 1 << 1;
-        const HARDLINK_GROUP = 1 << 2;
-        const SYMLINK_TARGET = 1 << 3;
-    }
+    File,
+    Directory,
+    Symlink,
 }
 
 /// Cheap ordered metadata record exchanged during reconciliation.
@@ -46,9 +24,8 @@ bitflags! {
 /// The endpoint adapter interprets them using the sender platform negotiated in
 /// the hello exchange. Expensive metadata and signatures are separate protocol
 /// requests and must not be added to this record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WireEntry {
-    pub path: RelativeWirePath,
     pub kind: WireEntryKind,
     pub size: u64,
     pub modified_seconds: i64,
@@ -57,204 +34,128 @@ pub struct WireEntry {
     pub identity: Option<[u8; IDENTITY_BYTES]>,
     pub hardlink_group: Option<[u8; IDENTITY_BYTES]>,
     pub symlink_target: Option<WirePath>,
+    pub path: RelativeWirePath,
 }
 
 impl WireEntry {
     pub fn validate(&self) -> Result<()> {
-        if self.modified_nanoseconds >= 1_000_000_000 {
-            return Err(ProtocolError::InvalidField {
-                field: "modified_nanoseconds",
-                reason: "nanoseconds must be below 1,000,000,000",
-            });
-        }
-        if self.kind != WireEntryKind::File && self.hardlink_group.is_some() {
-            return Err(ProtocolError::InvalidField {
-                field: "hardlink_group",
-                reason: "hardlink group is only valid for regular files",
-            });
-        }
-        if matches!(self.kind, WireEntryKind::File | WireEntryKind::Directory)
-            && self.symlink_target.is_some()
-        {
-            return Err(ProtocolError::InvalidField {
-                field: "symlink_target",
-                reason: "target is only valid for symlink entries",
-            });
-        }
-        if self.kind == WireEntryKind::Directory && self.size != 0 {
-            return Err(ProtocolError::InvalidField {
-                field: "size",
-                reason: "directory entry size must be zero",
-            });
-        }
-        Ok(())
+        validate_metadata(
+            self.kind,
+            self.size,
+            self.modified_nanoseconds,
+            self.hardlink_group.is_some(),
+            self.symlink_target.is_some(),
+        )
     }
 
     pub fn encode(&self) -> Result<Bytes> {
         self.validate()?;
-        let path_len = u32::try_from(self.path.as_encoded().len()).map_err(|_| {
-            ProtocolError::InvalidField {
-                field: "path",
-                reason: "encoded relative path length exceeds u32",
-            }
-        })?;
-        let fields = self.fields();
-        let target_len = match self.symlink_target.as_ref() {
-            Some(target) => Some(u32::try_from(target.as_bytes().len()).map_err(|_| {
-                ProtocolError::InvalidField {
-                    field: "symlink_target",
-                    reason: "symlink target length exceeds u32",
-                }
-            })?),
-            None => None,
-        };
-
-        let mut capacity = ENTRY_FIXED_BYTES
-            .checked_add(self.path.as_encoded().len())
-            .ok_or(ProtocolError::InvalidMessage(
-                "entry payload length overflow",
-            ))?;
-        if self.unix_mode.is_some() {
-            capacity = capacity
-                .checked_add(4)
-                .ok_or(ProtocolError::InvalidMessage(
-                    "entry payload length overflow",
-                ))?;
-        }
-        if self.identity.is_some() {
-            capacity =
-                capacity
-                    .checked_add(IDENTITY_BYTES)
-                    .ok_or(ProtocolError::InvalidMessage(
-                        "entry payload length overflow",
-                    ))?;
-        }
-        if self.hardlink_group.is_some() {
-            capacity =
-                capacity
-                    .checked_add(IDENTITY_BYTES)
-                    .ok_or(ProtocolError::InvalidMessage(
-                        "entry payload length overflow",
-                    ))?;
-        }
-        if let Some(target) = self.symlink_target.as_ref() {
-            capacity = capacity
-                .checked_add(4)
-                .and_then(|value| value.checked_add(target.as_bytes().len()))
-                .ok_or(ProtocolError::InvalidMessage(
-                    "entry payload length overflow",
-                ))?;
-        }
-
-        let mut out = BytesMut::with_capacity(capacity);
-        out.put_u8(self.kind as u8);
-        out.put_u8(fields.bits());
-        out.put_u64(self.size);
-        out.put_i64(self.modified_seconds);
-        out.put_u32(self.modified_nanoseconds);
-        out.put_u32(path_len);
-        out.extend_from_slice(self.path.as_encoded());
-        if let Some(mode) = self.unix_mode {
-            out.put_u32(mode);
-        }
-        if let Some(identity) = self.identity {
-            out.extend_from_slice(&identity);
-        }
-        if let Some(group) = self.hardlink_group {
-            out.extend_from_slice(&group);
-        }
-        if let (Some(target), Some(target_len)) = (self.symlink_target.as_ref(), target_len) {
-            out.put_u32(target_len);
-            out.extend_from_slice(target.as_bytes());
-        }
-        Ok(out.freeze())
+        encode_control(self, MAX_ENTRY_CONTROL_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let kind = WireEntryKind::try_from(reader.u8()?)?;
-        let raw_fields = reader.u8()?;
-        let fields = EntryFields::from_bits(raw_fields).ok_or(ProtocolError::InvalidField {
-            field: "entry_fields",
-            reason: "unknown entry field bits",
-        })?;
-        let size = reader.u64()?;
-        let modified_seconds = reader.i64()?;
-        let modified_nanoseconds = reader.u32()?;
-        if modified_nanoseconds >= 1_000_000_000 {
-            return Err(ProtocolError::InvalidField {
-                field: "modified_nanoseconds",
-                reason: "nanoseconds must be below 1,000,000,000",
-            });
-        }
-
-        let path_len = reader.u32()? as usize;
-        if path_len > MAX_WIRE_PATH_BYTES {
-            return Err(ProtocolError::PathTooLong {
-                len: path_len,
-                max: MAX_WIRE_PATH_BYTES,
-            });
-        }
-        let path = RelativeWirePath::decode(Bytes::copy_from_slice(reader.take(path_len)?))?;
-
-        let unix_mode = fields
-            .contains(EntryFields::UNIX_MODE)
-            .then(|| reader.u32())
-            .transpose()?;
-        let identity = if fields.contains(EntryFields::IDENTITY) {
-            Some(read_identity(&mut reader)?)
-        } else {
-            None
-        };
-        let hardlink_group = if fields.contains(EntryFields::HARDLINK_GROUP) {
-            Some(read_identity(&mut reader)?)
-        } else {
-            None
-        };
-        let symlink_target = if fields.contains(EntryFields::SYMLINK_TARGET) {
-            let len = reader.u32()? as usize;
-            if len > MAX_WIRE_PATH_BYTES {
-                return Err(ProtocolError::PathTooLong {
-                    len,
-                    max: MAX_WIRE_PATH_BYTES,
-                });
-            }
-            Some(WirePath::new(Bytes::copy_from_slice(reader.take(len)?))?)
-        } else {
-            None
-        };
-        reader.finish()?;
-
-        let entry = Self {
-            path,
-            kind,
-            size,
-            modified_seconds,
-            modified_nanoseconds,
-            unix_mode,
-            identity,
-            hardlink_group,
-            symlink_target,
-        };
-        entry.validate()?;
-        Ok(entry)
-    }
-
-    fn fields(&self) -> EntryFields {
-        let mut fields = EntryFields::empty();
-        fields.set(EntryFields::UNIX_MODE, self.unix_mode.is_some());
-        fields.set(EntryFields::IDENTITY, self.identity.is_some());
-        fields.set(EntryFields::HARDLINK_GROUP, self.hardlink_group.is_some());
-        fields.set(EntryFields::SYMLINK_TARGET, self.symlink_target.is_some());
-        fields
+        decode_control(payload, MAX_ENTRY_CONTROL_BYTES)
     }
 }
 
-pub(super) fn read_identity(reader: &mut SliceReader<'_>) -> Result<[u8; IDENTITY_BYTES]> {
-    let bytes = reader.take(IDENTITY_BYTES)?;
-    let mut identity = [0_u8; IDENTITY_BYTES];
-    identity.copy_from_slice(bytes);
-    Ok(identity)
+impl<'de> Deserialize<'de> for WireEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct EntryVisitor;
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = WireEntry;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("nine bounded scan entry fields")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let kind = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let size = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let modified_seconds = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                let modified_nanoseconds = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                validate_metadata(kind, size, modified_nanoseconds, false, false)
+                    .map_err(serde::de::Error::custom)?;
+                let unix_mode = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+                let identity = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
+                let hardlink_group: Option<[u8; IDENTITY_BYTES]> = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(6, &self))?;
+                let symlink_target: Option<WirePath> = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(7, &self))?;
+                validate_metadata(
+                    kind,
+                    size,
+                    modified_nanoseconds,
+                    hardlink_group.is_some(),
+                    symlink_target.is_some(),
+                )
+                .map_err(serde::de::Error::custom)?;
+                let path = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(8, &self))?;
+                Ok(WireEntry {
+                    kind,
+                    size,
+                    modified_seconds,
+                    modified_nanoseconds,
+                    unix_mode,
+                    identity,
+                    hardlink_group,
+                    symlink_target,
+                    path,
+                })
+            }
+        }
+        deserializer.deserialize_tuple(9, EntryVisitor)
+    }
+}
+
+fn validate_metadata(
+    kind: WireEntryKind,
+    size: u64,
+    nanos: u32,
+    hardlink_group: bool,
+    symlink_target: bool,
+) -> Result<()> {
+    if nanos >= 1_000_000_000 {
+        return Err(ProtocolError::InvalidField {
+            field: "modified_nanoseconds",
+            reason: "nanoseconds must be below 1,000,000,000",
+        });
+    }
+    if kind != WireEntryKind::File && hardlink_group {
+        return Err(ProtocolError::InvalidField {
+            field: "hardlink_group",
+            reason: "hardlink group is only valid for regular files",
+        });
+    }
+    if kind != WireEntryKind::Symlink && symlink_target {
+        return Err(ProtocolError::InvalidField {
+            field: "symlink_target",
+            reason: "target is only valid for symlink entries",
+        });
+    }
+    if kind == WireEntryKind::Directory && size != 0 {
+        return Err(ProtocolError::InvalidField {
+            field: "size",
+            reason: "directory entry size must be zero",
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -264,6 +165,55 @@ mod tests {
 
     fn path() -> RelativeWirePath {
         RelativeWirePath::from_components([b"dir".as_slice(), b"\xffname".as_slice()]).unwrap()
+    }
+
+    #[test]
+    fn entry_uses_independent_typed_postcard_fields() {
+        let path = path();
+        for kind in 0_u32..3 {
+            let size = if kind == 1 { 0_u64 } else { 42 };
+            let group = (kind == 0).then_some([2_u8; 32]);
+            let target = (kind == 2).then_some(b"..\0\xff".as_slice());
+            let fixture = postcard::to_allocvec(&(
+                kind,
+                size,
+                -1_i64,
+                999_999_999_u32,
+                Some(0o100640_u32),
+                Some([1_u8; 32]),
+                group,
+                target,
+                path.as_encoded(),
+            ))
+            .unwrap();
+            let entry = WireEntry::decode(&fixture).unwrap();
+            assert_eq!(entry.path, path);
+            assert_eq!(
+                entry.kind,
+                [
+                    WireEntryKind::File,
+                    WireEntryKind::Directory,
+                    WireEntryKind::Symlink
+                ][kind as usize]
+            );
+            assert_eq!(entry.size, size);
+            assert_eq!(entry.modified_seconds, -1);
+            assert_eq!(entry.modified_nanoseconds, 999_999_999);
+            assert_eq!(entry.unix_mode, Some(0o100640));
+            assert_eq!(entry.identity, Some([1; 32]));
+            assert_eq!(entry.hardlink_group, group);
+            assert_eq!(
+                entry.symlink_target.as_ref().map(WirePath::as_bytes),
+                target
+            );
+            assert_eq!(entry.encode().unwrap().as_ref(), fixture);
+            for len in 0..fixture.len() {
+                assert!(WireEntry::decode(&fixture[..len]).is_err());
+            }
+            let mut extra = fixture;
+            extra.push(0);
+            assert!(WireEntry::decode(&extra).is_err());
+        }
     }
 
     #[test]
@@ -363,7 +313,254 @@ mod tests {
         assert!(WireEntry::decode(&trailing).is_err());
     }
 
+    #[test]
+    fn semantic_invariants_hold_on_encode_and_direct_deserialization() {
+        let base = WireEntry {
+            kind: WireEntryKind::File,
+            size: 0,
+            modified_seconds: 0,
+            modified_nanoseconds: 0,
+            unix_mode: None,
+            identity: None,
+            hardlink_group: None,
+            symlink_target: None,
+            path: path(),
+        };
+        for invalid in [
+            WireEntry {
+                modified_nanoseconds: 1_000_000_000,
+                ..base.clone()
+            },
+            WireEntry {
+                kind: WireEntryKind::Directory,
+                size: 1,
+                ..base.clone()
+            },
+            WireEntry {
+                kind: WireEntryKind::Directory,
+                hardlink_group: Some([0; 32]),
+                ..base.clone()
+            },
+            WireEntry {
+                kind: WireEntryKind::Symlink,
+                hardlink_group: Some([0; 32]),
+                ..base.clone()
+            },
+            WireEntry {
+                symlink_target: Some(WirePath::new(Bytes::new()).unwrap()),
+                ..base.clone()
+            },
+            WireEntry {
+                kind: WireEntryKind::Directory,
+                symlink_target: Some(WirePath::new(b"target".as_slice()).unwrap()),
+                ..base.clone()
+            },
+        ] {
+            assert!(invalid.encode().is_err());
+            let payload = postcard::to_allocvec(&invalid).unwrap();
+            assert!(WireEntry::decode(&payload).is_err());
+            assert_eq!(
+                postcard::from_bytes::<WireEntry>(&payload),
+                Err(postcard::Error::SerdeDeCustom)
+            );
+        }
+        // Invalid scalar metadata is refused before any optional fields or path
+        // are even requested, not merely after a later truncation.
+        for prefix in [
+            postcard::to_allocvec(&(0_u32, 0_u64, 0_i64, 1_000_000_000_u32)).unwrap(),
+            postcard::to_allocvec(&(1_u32, 1_u64, 0_i64, 0_u32)).unwrap(),
+        ] {
+            assert_eq!(
+                postcard::from_bytes::<WireEntry>(&prefix),
+                Err(postcard::Error::SerdeDeCustom)
+            );
+        }
+        let explicit_zero = WireEntry {
+            unix_mode: Some(0),
+            identity: Some([0; 32]),
+            hardlink_group: Some([0; 32]),
+            ..base.clone()
+        };
+        assert_ne!(explicit_zero, base);
+        assert_eq!(
+            WireEntry::decode(&explicit_zero.encode().unwrap()).unwrap(),
+            explicit_zero
+        );
+        for target in [None, Some(WirePath::new(Bytes::new()).unwrap())] {
+            let entry = WireEntry {
+                kind: WireEntryKind::Symlink,
+                symlink_target: target,
+                ..base.clone()
+            };
+            assert_eq!(WireEntry::decode(&entry.encode().unwrap()).unwrap(), entry);
+        }
+    }
+
+    #[test]
+    fn entry_paths_targets_and_aggregate_are_bounded() {
+        let first = vec![b'a'; super::super::MAX_WIRE_COMPONENT_BYTES];
+        let second = vec![b'b'; MAX_WIRE_PATH_BYTES - 6 - first.len()];
+        let max_path =
+            RelativeWirePath::from_components([first.as_slice(), second.as_slice()]).unwrap();
+        let maximal = WireEntry {
+            kind: WireEntryKind::Symlink,
+            size: u64::MAX,
+            modified_seconds: i64::MIN,
+            modified_nanoseconds: 999_999_999,
+            unix_mode: Some(u32::MAX),
+            identity: Some([255; 32]),
+            hardlink_group: None,
+            symlink_target: Some(WirePath::new(vec![255; MAX_WIRE_PATH_BYTES]).unwrap()),
+            path: max_path,
+        };
+        let payload = maximal.encode().unwrap();
+        assert_eq!(payload.len(), MAX_ENTRY_CONTROL_BYTES);
+        assert_eq!(WireEntry::decode(&payload).unwrap(), maximal);
+        assert!(matches!(
+            WireEntry::decode(&vec![255; MAX_ENTRY_CONTROL_BYTES + 1]),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+
+        let mut oversized_path = Vec::new();
+        oversized_path.extend_from_slice(&2_u16.to_be_bytes());
+        oversized_path.extend_from_slice(&(first.len() as u16).to_be_bytes());
+        oversized_path.extend_from_slice(&first);
+        oversized_path.extend_from_slice(&((second.len() + 1) as u16).to_be_bytes());
+        oversized_path.extend_from_slice(&second);
+        oversized_path.push(b'b');
+        assert_eq!(oversized_path.len(), MAX_WIRE_PATH_BYTES + 1);
+        let oversized_target = vec![0; MAX_WIRE_PATH_BYTES + 1];
+        for (wire_path, target) in [
+            (oversized_path.as_slice(), None),
+            (path().as_encoded(), Some(oversized_target.as_slice())),
+            (b"\0\x01\0\0".as_slice(), None),
+        ] {
+            let payload = postcard::to_allocvec(&(
+                2_u32,
+                0_u64,
+                0_i64,
+                0_u32,
+                None::<u32>,
+                None::<[u8; 32]>,
+                None::<[u8; 32]>,
+                target,
+                wire_path,
+            ))
+            .unwrap();
+            assert!(payload.len() <= MAX_ENTRY_CONTROL_BYTES);
+            assert!(WireEntry::decode(&payload).is_err());
+            assert_eq!(
+                postcard::from_bytes::<WireEntry>(&payload),
+                Err(postcard::Error::SerdeDeCustom)
+            );
+        }
+        let claimed_target = postcard::to_allocvec(&(
+            2_u32,
+            0_u64,
+            0_i64,
+            0_u32,
+            None::<u32>,
+            None::<[u8; 32]>,
+            None::<[u8; 32]>,
+            1_u8,
+            usize::MAX,
+        ))
+        .unwrap();
+        assert!(WireEntry::decode(&claimed_target).is_err());
+    }
+
+    #[test]
+    fn entry_kinds_and_all_option_tags_are_strict() {
+        let path = path();
+        for tag in 2_u8..=255 {
+            let payloads = [
+                postcard::to_allocvec(&(
+                    0_u32,
+                    0_u64,
+                    0_i64,
+                    0_u32,
+                    tag,
+                    None::<[u8; 32]>,
+                    None::<[u8; 32]>,
+                    None::<&[u8]>,
+                    path.as_encoded(),
+                ))
+                .unwrap(),
+                postcard::to_allocvec(&(
+                    0_u32,
+                    0_u64,
+                    0_i64,
+                    0_u32,
+                    None::<u32>,
+                    tag,
+                    None::<[u8; 32]>,
+                    None::<&[u8]>,
+                    path.as_encoded(),
+                ))
+                .unwrap(),
+                postcard::to_allocvec(&(
+                    0_u32,
+                    0_u64,
+                    0_i64,
+                    0_u32,
+                    None::<u32>,
+                    None::<[u8; 32]>,
+                    tag,
+                    None::<&[u8]>,
+                    path.as_encoded(),
+                ))
+                .unwrap(),
+                postcard::to_allocvec(&(
+                    0_u32,
+                    0_u64,
+                    0_i64,
+                    0_u32,
+                    None::<u32>,
+                    None::<[u8; 32]>,
+                    None::<[u8; 32]>,
+                    tag,
+                    path.as_encoded(),
+                ))
+                .unwrap(),
+            ];
+            for payload in payloads {
+                assert!(WireEntry::decode(&payload).is_err());
+                assert!(postcard::from_bytes::<WireEntry>(&payload).is_err());
+            }
+        }
+        for kind in 3_u32..=255 {
+            let payload = postcard::to_allocvec(&(
+                kind,
+                0_u64,
+                0_i64,
+                0_u32,
+                None::<u32>,
+                None::<[u8; 32]>,
+                None::<[u8; 32]>,
+                None::<&[u8]>,
+                path.as_encoded(),
+            ))
+            .unwrap();
+            assert!(WireEntry::decode(&payload).is_err());
+        }
+    }
+
     proptest! {
+        #[test]
+        fn all_entry_scalars_and_optional_observations_round_trip(
+            kind in 0_usize..3, size in any::<u64>(), seconds in any::<i64>(), nanos in 0_u32..1_000_000_000,
+            mode in prop::option::of(any::<u32>()), identity in prop::option::of(any::<[u8;32]>()),
+            group in prop::option::of(any::<[u8;32]>()), target in prop::option::of(prop::collection::vec(any::<u8>(), 0..1024))
+        ) {
+            let entry = WireEntry {
+                kind: [WireEntryKind::File, WireEntryKind::Directory, WireEntryKind::Symlink][kind],
+                size: if kind == 1 {0} else {size}, modified_seconds: seconds, modified_nanoseconds: nanos,
+                unix_mode: mode, identity, hardlink_group: if kind == 0 {group} else {None},
+                symlink_target: if kind == 2 {target.map(|bytes| WirePath::new(bytes).unwrap())} else {None}, path: path(),
+            };
+            prop_assert_eq!(WireEntry::decode(&entry.encode().unwrap()).unwrap(), entry);
+        }
+
         #[test]
         fn arbitrary_entry_payload_never_panics(payload in prop::collection::vec(any::<u8>(), 0..4096)) {
             let _ = WireEntry::decode(&payload);

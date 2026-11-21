@@ -71,27 +71,7 @@ async fn sibling_file_follow_has_physical_membership_and_authenticated_data() {
             names.len() as u64 + 1,
             "discovery must not invent an extra physical member"
         );
-        inventory.validate_originals_blocking().unwrap();
-        let destination_root = RootedFs::open(destination.path().to_path_buf())
-            .await
-            .unwrap();
-        let independent = object_key(
-            destination_root.root_fd.as_raw_fd(),
-            Some(OsStr::new("independent")),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(inventory
-            .excludes_objects_blocking(&[independent], SourceExclusion::Objects)
-            .unwrap());
-        for name in &names {
-            let protected = object_key(rooted.root_fd.as_raw_fd(), Some(name))
-                .unwrap()
-                .unwrap();
-            assert!(!inventory
-                .excludes_objects_blocking(&[protected], SourceExclusion::Objects)
-                .unwrap());
-        }
+        inventory.check_all_fixture_bindings().unwrap();
         let mut reader = rooted
             .open_source_following_blocking(&followed.path)
             .unwrap();
@@ -106,10 +86,9 @@ async fn sibling_file_follow_has_physical_membership_and_authenticated_data() {
             originals
         );
         assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(first_target));
-        assert!(matches!(
-            rooted.check_source_removal_support_blocking(&followed.path),
-            Err(RootedFsError::SourceFollowRemovalUnsupported(_))
-        ));
+        rooted
+            .check_source_removal_support_blocking(&followed.path)
+            .unwrap();
     }
 }
 
@@ -134,7 +113,7 @@ async fn sibling_target_change_is_a_child_race_not_an_operator_root_replacement(
     std::fs::remove_file(root.path().join("link")).unwrap();
     std::os::unix::fs::symlink("other", root.path().join("link")).unwrap();
     assert!(matches!(
-        inventory.validate_originals_blocking(),
+        inventory.check_all_fixture_bindings(),
         Err(RootedFsError::SourceBindingChanged(_))
     ));
     // There is no active work in this native owner test; production watch needs
@@ -197,25 +176,21 @@ async fn sibling_discovery_and_enumerated_target_must_agree_in_either_order() {
             .record_source_name_blocking(rooted.root_fd.as_raw_fd(), Path::new(names[0]), true)
             .unwrap();
         std::fs::write(root.path().join("target"), b"B-version").unwrap();
-        rooted
-            .record_source_name_blocking(rooted.root_fd.as_raw_fd(), Path::new(names[1]), true)
-            .unwrap();
-        rooted
-            .complete_source_directory_blocking(Path::new(""))
-            .unwrap();
-        attempt.finish(true, || true).unwrap();
-        let inventory = rooted.seal_source_inventory_blocking().unwrap();
-        // Authentic records and exact physical enumeration cannot repair
-        // contradictory original DATA observations into a closed TREE proof.
-        assert_eq!(inventory.record_count(), 3);
+        // A second original DATA observation must agree immediately, before
+        // scan completion, sealing, or any reader can select its newer version.
         assert!(matches!(
-            inventory.excludes_objects_blocking(&[], SourceExclusion::Objects),
+            rooted.record_source_name_blocking(
+                rooted.root_fd.as_raw_fd(),
+                Path::new(names[1]),
+                true
+            ),
             Err(RootedFsError::SourceBindingChanged(_))
         ));
         assert!(matches!(
-            inventory.validate_originals_blocking(),
+            rooted.seal_source_inventory_blocking(),
             Err(RootedFsError::SourceRaceCutoff)
         ));
+        drop(attempt);
     }
 }
 

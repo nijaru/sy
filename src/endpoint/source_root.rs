@@ -235,7 +235,7 @@ mod tests {
         std::fs::rename(&replacement, &original).unwrap();
         for path in [held.join("file"), original.join("file")] {
             assert_eq!(
-                crate::endpoint::local_identity::metadata_identity(
+                crate::endpoint::source_identity::metadata_identity(
                     &std::fs::metadata(path).unwrap(),
                     source.kind,
                 ),

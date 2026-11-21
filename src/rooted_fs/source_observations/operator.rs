@@ -1,6 +1,9 @@
 //! Native operator-address provenance. This is binding-only evidence, not
 //! SOURCE membership or permission to inspect siblings/ancestor file data.
 use super::*;
+use crate::rooted_fs::local_source_effects::{
+    namespace_binding::NamespaceEffect, native_object::effect_key,
+};
 use crate::rooted_fs::operand::{BoundSource, SourceShape};
 use std::collections::VecDeque;
 
@@ -31,11 +34,18 @@ enum LeafData {
 }
 
 #[derive(Clone, Copy)]
-enum ReplayPurpose {
+enum ReplayPurpose<'a> {
     Address(LeafData),
+    /// Original names, link literals and physical objects, not FILE data history.
+    Bindings,
     Root,
-    DirectoryPolicy(NativeObjectKey),
+    DirectoryPolicy {
+        object: NativeObjectKey,
+        #[cfg(target_os = "linux")]
+        device: libc::dev_t,
+    },
     SymlinkEffect(NativeObjectKey),
+    NamespaceEffect(NamespaceEffect<'a>),
 }
 
 enum ReplayedAddress {
@@ -45,7 +55,9 @@ enum ReplayedAddress {
 
 pub(super) struct OriginalAddress {
     cwd: Option<Arc<OwnedFd>>,
-    count: u64,
+    // One locator per operator step, bounded by MAX_STEPS rather than tree
+    // size. Records are still read and checked from scratch on every replay.
+    locators: Box<[[u8; 48]]>,
     start: u64,
     end: u64,
     root: u64,
@@ -121,6 +133,7 @@ fn push(
         record_key(records.len() as u64 - 1)
     };
     records.push(Observation {
+        objects: super::object_versions::ObjectIds::default(),
         parent,
         name,
         named,
@@ -172,7 +185,7 @@ pub(in crate::rooted_fs) fn acquire(
             && !(named.kind == libc::S_IFLNK as u64 && follow)
         {
             if let Some(selected) = selected_link.take() {
-                let original = inspect_selected(
+                let mut original = inspect_selected(
                     selected.parent.as_raw_fd(),
                     Path::new(&selected.name),
                     named,
@@ -184,6 +197,11 @@ pub(in crate::rooted_fs) fn acquire(
                 {
                     return Err(RootedFsError::RootChanged(path));
                 }
+                original.objects = super::object_versions::ObjectIds::selected(
+                    selected.parent.as_raw_fd(),
+                    &original,
+                    directory.as_raw_fd(),
+                )?;
                 // Retain the entire native target resolution, including its
                 // terminal parent/name. The operational ROOT remains the
                 // ORIGINAL selected link's parent, never its effective parent.
@@ -198,7 +216,7 @@ pub(in crate::rooted_fs) fn acquire(
                 directory = selected.parent;
                 leaf = Some((selected.name, original));
             } else {
-                let original = inspect(
+                let original = super::object_versions::inspect_captured(
                     ResolutionRoot::Held(directory.as_raw_fd()),
                     directory.as_raw_fd(),
                     Path::new(&name),
@@ -247,9 +265,8 @@ pub(in crate::rooted_fs) fn acquire(
         }
         let next = directory_at(directory.as_raw_fd(), &name)?;
         let opened = NativeObservation::from_stat(&stat_fd(next.as_raw_fd())?)?;
-        let after =
-            NativeObservation::from_stat(&stat_at_no_follow(directory.as_raw_fd(), &name)?)?;
-        if !named.same_binding(opened) || !named.same_binding(after) {
+        let after = stat_at_no_follow(directory.as_raw_fd(), &name)?;
+        if !named.same_binding(opened) || !named.same_binding_as_stat(&after) {
             return Err(RootedFsError::RootChanged(path));
         }
         push(&mut records, name, named, opened, None)?;
@@ -260,9 +277,7 @@ pub(in crate::rooted_fs) fn acquire(
     // never by reopening the operator pathname after classification.
     let root_fd = open_dir_at(directory.as_raw_fd(), OsStr::new("."))?;
     let held = NativeObservation::from_stat(&stat_fd(root_fd.as_raw_fd())?)?;
-    if !held.same_binding(NativeObservation::from_stat(&stat_fd(
-        directory.as_raw_fd(),
-    )?)?) {
+    if !held.same_binding_as_stat(&stat_fd(directory.as_raw_fd())?) {
         return Err(RootedFsError::RootChanged(path));
     }
     drop(directory);
@@ -297,13 +312,14 @@ pub(in crate::rooted_fs) fn acquire(
     let mut catalogue = Catalogue::new(root_fd.as_raw_fd())?;
     let start = catalogue.end;
     let count = records.len() as u64;
-    for (ordinal, record) in records.iter().enumerate() {
-        catalogue.append(record_key(ordinal as u64), record, None)?;
-    }
+    let locators = records
+        .iter()
+        .map(|record| catalogue.append_observation(record))
+        .collect::<Result<Box<[_]>>>()?;
     drop(records);
     catalogue.operator = Some(OriginalAddress {
         cwd,
-        count,
+        locators,
         start,
         end: catalogue.end,
         root: followed_leaf.map_or(count - 1, |(parent, _)| parent),
@@ -331,6 +347,15 @@ impl Catalogue {
         rooted: &RootedFs,
         path: &Path,
     ) -> Result<Option<TerminalBinding>> {
+        self.selected_terminal_for_binding(rooted, path, BindingCheck::Original(true))
+    }
+
+    pub(super) fn selected_terminal_for_binding(
+        &mut self,
+        rooted: &RootedFs,
+        path: &Path,
+        check: BindingCheck,
+    ) -> Result<Option<TerminalBinding>> {
         let Some(leaf) = self
             .operator
             .as_ref()
@@ -346,7 +371,16 @@ impl Catalogue {
         {
             return Err(RootedFsError::SourceFollowUnsupported(path.to_path_buf()));
         }
-        self.replay_address(rooted, LeafData::CurrentRun)
+        match check {
+            BindingCheck::Original(_) => self.replay_address(rooted, LeafData::CurrentRun),
+            BindingCheck::Input => {
+                let result = self.walk_operator(rooted, ReplayPurpose::Bindings);
+                match self.operator_result(rooted, result)? {
+                    ReplayedAddress::Address(terminal) => Ok(terminal.map(|terminal| *terminal)),
+                    ReplayedAddress::Root(_) => Err(invalid().into()),
+                }
+            }
+        }
     }
 
     fn validate_operator(
@@ -363,19 +397,26 @@ impl Catalogue {
     fn walk_operator(
         &mut self,
         rooted: &RootedFs,
-        purpose: ReplayPurpose,
+        purpose: ReplayPurpose<'_>,
     ) -> Result<ReplayedAddress> {
         let data = match purpose {
             ReplayPurpose::Address(data) => data,
-            ReplayPurpose::Root
-            | ReplayPurpose::DirectoryPolicy(_)
-            | ReplayPurpose::SymlinkEffect(_) => LeafData::CurrentRun,
+            ReplayPurpose::Bindings
+            | ReplayPurpose::Root
+            | ReplayPurpose::DirectoryPolicy { .. }
+            | ReplayPurpose::SymlinkEffect(_)
+            | ReplayPurpose::NamespaceEffect(_) => LeafData::CurrentRun,
         };
         let address = self
             .operator
             .as_ref()
             .ok_or(RootedFsError::SourceCatalogueTerminal)?;
-        let (count, start, end, root) = (address.count, address.start, address.end, address.root);
+        let (count, start, end, root) = (
+            address.locators.len() as u64,
+            address.start,
+            address.end,
+            address.root,
+        );
         let cwd = address.cwd.clone();
         let leaf = address.followed_leaf;
         let target = leaf.map(|leaf| leaf.terminal);
@@ -408,15 +449,12 @@ impl Catalogue {
         }
         let mut cursor = None;
         let mut terminal_data = None;
+        let mut namespace_excluded = true;
         let mut offset = start;
         let mut previous = [0; 32];
         for ordinal in 0..count {
             let key = record_key(ordinal);
-            let entry = self.entry(key)?.ok_or_else(invalid)?;
-            if entry.original.is_some() {
-                return Err(invalid().into());
-            }
-            let locator = entry.locator;
+            let locator = self.operator.as_ref().ok_or_else(invalid)?.locators[ordinal as usize];
             let record_offset = u64::from_le_bytes(locator[..8].try_into().map_err(|_| invalid())?);
             let length = u64::from_le_bytes(locator[8..16].try_into().map_err(|_| invalid())?);
             offset = offset.checked_add(length).ok_or_else(invalid)?;
@@ -448,9 +486,7 @@ impl Catalogue {
                 && ordinal == root
                 && !record
                     .effective
-                    .same_binding(NativeObservation::from_stat(&stat_fd(
-                        rooted.root_fd.as_raw_fd(),
-                    )?)?)
+                    .same_binding_as_stat(&stat_fd(rooted.root_fd.as_raw_fd())?)
             {
                 return Err(RootedFsError::RootChanged(
                     rooted.root_path.as_ref().clone(),
@@ -473,7 +509,7 @@ impl Catalogue {
                 )?;
                 if !record
                     .effective
-                    .same_binding(NativeObservation::from_stat(&stat_fd(next.as_raw_fd())?)?)
+                    .same_binding_as_stat(&stat_fd(next.as_raw_fd())?)
                 {
                     return Err(RootedFsError::RootChanged(
                         rooted.root_path.as_ref().clone(),
@@ -482,9 +518,10 @@ impl Catalogue {
                 cursor = Some(if ordinal == 0 {
                     match &cwd {
                         Some(cwd) => {
-                            if !record.effective.same_binding(NativeObservation::from_stat(
-                                &stat_fd(cwd.as_raw_fd())?,
-                            )?) {
+                            if !record
+                                .effective
+                                .same_binding_as_stat(&stat_fd(cwd.as_raw_fd())?)
+                            {
                                 return Err(RootedFsError::RootChanged(
                                     rooted.root_path.as_ref().clone(),
                                 ));
@@ -512,9 +549,15 @@ impl Catalogue {
                 let matches = if refresh_file {
                     current.kind == libc::S_IFREG as u64
                 } else {
-                    record
-                        .named
-                        .matches(current, record.followed || target == Some(ordinal))
+                    record.named.matches(
+                        current,
+                        record.followed
+                            || (target == Some(ordinal)
+                                && !matches!(
+                                    purpose,
+                                    ReplayPurpose::Bindings | ReplayPurpose::NamespaceEffect(_)
+                                )),
+                    )
                 };
                 if !matches {
                     if data == LeafData::CurrentRun
@@ -535,6 +578,24 @@ impl Catalogue {
                         rooted.root_path.as_ref().clone(),
                     ));
                 }
+                if let ReplayPurpose::NamespaceEffect(binding) = purpose {
+                    if record.named.kind != libc::S_IFDIR as u64 {
+                        // Compare this authenticated prefix binding to DEST;
+                        // never use this projection to capture a SOURCE input.
+                        if namespace_excluded {
+                            namespace_excluded = match effect_key(directory.as_raw_fd(), None)? {
+                                Some(parent) => binding.excludes_name(
+                                    directory.as_raw_fd(),
+                                    parent,
+                                    &record.name,
+                                )?,
+                                None => false,
+                            };
+                        }
+                        // A denied destination name is not a reason to skip
+                        // validation of later source bindings in this replay.
+                    }
+                }
                 if let Some(target) = &record.target {
                     if !record.followed
                         || record.named.kind != libc::S_IFLNK as u64
@@ -552,16 +613,13 @@ impl Catalogue {
                         ));
                     }
                     if let ReplayPurpose::SymlinkEffect(candidate) = purpose {
-                        let object = object_key(directory.as_raw_fd(), Some(&record.name))?
+                        let object = effect_key(directory.as_raw_fd(), Some(&record.name))?
                             .ok_or_else(|| {
                                 RootedFsError::SourceEffectUnqualified(
                                     rooted.root_path.as_ref().clone(),
                                 )
                             })?;
-                        if object.0[..16] == candidate.0[..16]
-                            && (object.0[16..24] != candidate.0[16..24]
-                                || object.0[24..] == candidate.0[24..])
-                        {
+                        if object.may_alias(candidate) {
                             return Err(RootedFsError::SourceEffectUnqualified(
                                 rooted.root_path.as_ref().clone(),
                             ));
@@ -609,15 +667,19 @@ impl Catalogue {
                     // The last directory is already genuinely held. Binding
                     // validation needs named metadata, not fresh search/read
                     // permission on that root (e.g. a later mode-000 census).
-                    if ordinal == count - 1 && matches!(purpose, ReplayPurpose::Address(_)) {
-                        let after = NativeObservation::from_stat(&stat_at_no_follow(
-                            directory.as_raw_fd(),
-                            &record.name,
-                        )?)?;
-                        if !record.named.same_binding(after)
-                            || !record.effective.same_binding(NativeObservation::from_stat(
-                                &stat_fd(rooted.root_fd.as_raw_fd())?,
-                            )?)
+                    if ordinal == count - 1
+                        && matches!(
+                            purpose,
+                            ReplayPurpose::Address(_)
+                                | ReplayPurpose::Bindings
+                                | ReplayPurpose::NamespaceEffect(_)
+                        )
+                    {
+                        let after = stat_at_no_follow(directory.as_raw_fd(), &record.name)?;
+                        if !record.named.same_binding_as_stat(&after)
+                            || !record
+                                .effective
+                                .same_binding_as_stat(&stat_fd(rooted.root_fd.as_raw_fd())?)
                         {
                             return Err(RootedFsError::RootChanged(
                                 rooted.root_path.as_ref().clone(),
@@ -626,19 +688,19 @@ impl Catalogue {
                         if offset != end {
                             return Err(invalid().into());
                         }
+                        if !namespace_excluded {
+                            return Err(RootedFsError::SourceEffectUnqualified(
+                                rooted.root_path.as_ref().clone(),
+                            ));
+                        }
                         return Ok(ReplayedAddress::Address(None));
                     }
                     let next = directory_at(directory.as_raw_fd(), &record.name)?;
-                    let after = NativeObservation::from_stat(&stat_at_no_follow(
-                        directory.as_raw_fd(),
-                        &record.name,
-                    )?)?;
-                    if !record.named.same_binding(after)
+                    let after = stat_at_no_follow(directory.as_raw_fd(), &record.name)?;
+                    if !record.named.same_binding_as_stat(&after)
                         || !record
                             .effective
-                            .same_binding(NativeObservation::from_stat(&stat_fd(
-                                next.as_raw_fd(),
-                            )?)?)
+                            .same_binding_as_stat(&stat_fd(next.as_raw_fd())?)
                     {
                         return Err(RootedFsError::RootChanged(
                             rooted.root_path.as_ref().clone(),
@@ -647,24 +709,39 @@ impl Catalogue {
                     cursor = Some(next);
                 }
             }
-            if let ReplayPurpose::DirectoryPolicy(candidate) = purpose {
+            if let ReplayPurpose::DirectoryPolicy {
+                object: candidate,
+                #[cfg(target_os = "linux")]
+                device,
+            } = purpose
+            {
                 let fd = cursor.as_ref().ok_or_else(invalid)?.as_raw_fd();
-                let object = object_key(fd, None)?.ok_or_else(|| {
-                    RootedFsError::SourceEffectUnqualified(rooted.root_path.as_ref().clone())
-                })?;
-                // Logical operator ancestors may be outside the physical ROOT
-                // chain (e.g. before a symlink). Protect those actual objects
-                // too; a mixed view of the same real volume remains unknown.
-                if object.0[..16] == candidate.0[..16]
-                    && (object.0[16..24] != candidate.0[16..24]
-                        || object.0[24..] == candidate.0[24..])
-                {
+                // Protect logical ancestors before a symlink as well as
+                // physical ones. On Linux an unqualified directory in a
+                // different device view (e.g. a container's overlay root)
+                // need not expose a native handle. Bind views of the same
+                // directory retain st_dev and still require the native check.
+                let overlaps = match effect_key(fd, None)? {
+                    Some(object) => object.may_alias(candidate),
+                    #[cfg(target_os = "linux")]
+                    None => stat_fd(fd)?.st_dev == device,
+                    #[cfg(not(target_os = "linux"))]
+                    None => true,
+                };
+                if overlaps {
                     return Err(RootedFsError::SourceEffectUnqualified(
                         rooted.root_path.as_ref().clone(),
                     ));
                 }
             }
-            if ordinal == root && !matches!(purpose, ReplayPurpose::Address(_)) {
+            if ordinal == root
+                && !matches!(
+                    purpose,
+                    ReplayPurpose::Address(_)
+                        | ReplayPurpose::Bindings
+                        | ReplayPurpose::NamespaceEffect(_)
+                )
+            {
                 if ordinal == count - 1 && offset != end {
                     return Err(invalid().into());
                 }
@@ -676,14 +753,15 @@ impl Catalogue {
         }
         if offset != end
             || (target.is_none()
-                && !NativeObservation::from_stat(&stat_fd(
-                    cursor.as_ref().ok_or_else(invalid)?.as_raw_fd(),
-                )?)?
-                .same_binding(NativeObservation::from_stat(&stat_fd(
-                    rooted.root_fd.as_raw_fd(),
-                )?)?))
+                && native_stat_binding(&stat_fd(cursor.as_ref().ok_or_else(invalid)?.as_raw_fd())?)
+                    != native_stat_binding(&stat_fd(rooted.root_fd.as_raw_fd())?))
         {
             return Err(RootedFsError::RootChanged(
+                rooted.root_path.as_ref().clone(),
+            ));
+        }
+        if !namespace_excluded {
+            return Err(RootedFsError::SourceEffectUnqualified(
                 rooted.root_path.as_ref().clone(),
             ));
         }
@@ -705,9 +783,10 @@ impl CatalogueState {
 
     /// The inventory batch owns the locked, unhealthy catalogue until both
     /// original-address barriers and all native bindings have succeeded.
-    pub(super) fn validate_original_operator(&mut self, rooted: &RootedFs) -> Result<()> {
-        self.replay_operator(rooted, LeafData::CurrentRun)
-            .map(|_| ())
+    pub(super) fn validate_original_bindings(&mut self, rooted: &RootedFs) -> Result<()> {
+        let catalogue = self.active()?;
+        let result = catalogue.walk_operator(rooted, ReplayPurpose::Bindings);
+        catalogue.operator_result(rooted, result).map(|_| ())
     }
 
     fn replay_operator(
@@ -771,9 +850,7 @@ impl Catalogue {
         let original = self.require(Path::new(""))?;
         let expected_key = original.object_key.ok_or_else(unsupported)?;
         let matches_root = |fd| -> Result<bool> {
-            Ok(original
-                .effective
-                .same_binding(NativeObservation::from_stat(&stat_fd(fd)?)?)
+            Ok(original.effective.same_binding_as_stat(&stat_fd(fd)?)
                 && object_key(fd, None)? == Some(expected_key))
         };
         let has_operator = self.operator.is_some();
@@ -842,14 +919,38 @@ impl Catalogue {
         &mut self,
         rooted: &RootedFs,
         candidate: NativeObjectKey,
+        #[cfg(target_os = "linux")] device: libc::dev_t,
     ) -> Result<bool> {
         if self.operator.is_none() {
             return Ok(false);
         }
-        let result = self.walk_operator(rooted, ReplayPurpose::DirectoryPolicy(candidate));
+        let result = self.walk_operator(
+            rooted,
+            ReplayPurpose::DirectoryPolicy {
+                object: candidate,
+                #[cfg(target_os = "linux")]
+                device,
+            },
+        );
         match self.operator_result(rooted, result) {
             Ok(_) => Ok(true),
             // An overlapping/unqualified effect is not damaged SOURCE evidence.
+            Err(RootedFsError::SourceEffectUnqualified(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn excludes_operator_namespace(
+        &mut self,
+        rooted: &RootedFs,
+        binding: NamespaceEffect<'_>,
+    ) -> Result<bool> {
+        if self.operator.is_none() {
+            return Ok(true);
+        }
+        let result = self.walk_operator(rooted, ReplayPurpose::NamespaceEffect(binding));
+        match self.operator_result(rooted, result) {
+            Ok(_) => Ok(true),
             Err(RootedFsError::SourceEffectUnqualified(_)) => Ok(false),
             Err(error) => Err(error),
         }
@@ -904,6 +1005,24 @@ impl RootedFs {
         follow: bool,
         read: impl FnOnce(RawFd, &OsStr, &libc::stat) -> Result<T>,
     ) -> Result<T> {
+        self.with_source_binding(path, follow, BindingCheck::Original(true), read)
+    }
+
+    fn with_source_input_binding<T>(
+        &self,
+        path: &RelativePath,
+        read: impl FnOnce(RawFd, &OsStr, &libc::stat) -> Result<T>,
+    ) -> Result<T> {
+        self.with_source_binding(path, true, BindingCheck::Input, read)
+    }
+
+    fn with_source_binding<T>(
+        &self,
+        path: &RelativePath,
+        follow: bool,
+        check: BindingCheck,
+        read: impl FnOnce(RawFd, &OsStr, &libc::stat) -> Result<T>,
+    ) -> Result<T> {
         self.verify_source_root_path_blocking()?;
         let mut owner = self
             .source_observations
@@ -922,15 +1041,16 @@ impl RootedFs {
                 path.as_path().to_path_buf(),
             ));
         }
-        let result = c.validate_native_binding(self, path.as_path(), true);
+        let result = c.native_binding(self, path.as_path(), check);
         let binding = c
             .native_result(result)?
             .ok_or(RootedFsError::InvalidRelativePath)?;
         #[cfg(test)]
         self.pause_mutation(PublicationPausePoint::AfterSourceBinding);
-        if !original
-            .effective
-            .matches(NativeObservation::from_stat(&binding.stat)?, true)
+        if matches!(check, BindingCheck::Original(_))
+            && !original
+                .effective
+                .matches(NativeObservation::from_stat(&binding.stat)?, true)
         {
             return Err(c.changed(path.as_path().to_path_buf()));
         }
@@ -938,20 +1058,35 @@ impl RootedFs {
         self.pause_mutation(PublicationPausePoint::AfterSourceValidation);
         let result = read(binding.parent.as_raw_fd(), &binding.name, &binding.stat);
         let value = c.native_result(result)?;
-        let result = c.validate_native_binding(self, path.as_path(), true);
-        c.native_result(result)?;
-        if self.source_path_continuity {
+        let result = c.native_binding(self, path.as_path(), check);
+        let after = c
+            .native_result(result)?
+            .ok_or(RootedFsError::InvalidRelativePath)?;
+        if matches!(check, BindingCheck::Input)
+            && NativeObservation::from_stat(&binding.stat)?
+                != NativeObservation::from_stat(&after.stat)?
+        {
+            return Err(c.changed(path.as_path().to_path_buf()));
+        }
+        if self.source_path_continuity && matches!(check, BindingCheck::Original(_)) {
             c.replay_address(self, LeafData::CurrentRun)?;
         }
         c.healthy = true;
         Ok(value)
     }
 
-    pub(crate) fn source_following_identity_blocking(
+    pub(crate) fn source_input_identity_blocking(
         &self,
         path: &RelativePath,
     ) -> Result<Option<EntryIdentity>> {
-        self.with_source_follow_binding(path, true, |_, _, stat| Ok(identity_from_stat(stat)))
+        self.with_source_input_binding(path, |_, _, stat| {
+            let kind = match stat.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => EntryKind::Directory,
+                libc::S_IFLNK => EntryKind::Symlink,
+                _ => EntryKind::File,
+            };
+            Ok(crate::endpoint::source_identity::stat_identity(stat, kind))
+        })
     }
 
     pub(crate) fn source_metadata_following_blocking(
@@ -969,8 +1104,181 @@ impl RootedFs {
         self.with_source_follow_binding(path, follow, |_, _, stat| Self::metadata_from_stat(stat))
     }
 
+    /// All basic fields come from one actual no-follow stat under the retained
+    /// terminal parent. macOS O_EVTONLY still requires read permission, so basic
+    /// metadata must not open the leaf at all. This grants no payload authority.
+    pub(crate) fn capture_source_file_metadata_blocking(
+        &self,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        size: u64,
+        flags: bool,
+    ) -> Result<(crate::endpoint::FileMetadata, Option<u32>)> {
+        self.with_source_input_binding(path, |_, _, stat| {
+            if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+                || crate::endpoint::source_identity::stat_identity(stat, EntryKind::File)
+                    != Some(expected)
+                || u64::try_from(stat.st_size).ok() != Some(size)
+            {
+                return Err(RootedFsError::SourceBindingChanged(
+                    path.as_path().to_path_buf(),
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            let flags = flags.then_some(stat.st_flags);
+            #[cfg(not(target_os = "macos"))]
+            let flags = if flags {
+                return Err(RootedFsError::UnsupportedPlatform);
+            } else {
+                None
+            };
+            Ok((Self::metadata_from_stat(stat)?, flags))
+        })
+    }
+
+    /// Capture directory metadata without retaining a SOURCE input. Extended
+    /// fields share one qualified FD and one strict current-version window;
+    /// earlier descendant activity is not an immutable directory snapshot.
+    pub(crate) fn capture_source_directory_metadata_blocking(
+        &self,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        request: super::super::DirectoryPreservationRequest,
+    ) -> Result<(
+        crate::endpoint::FileMetadata,
+        super::super::DirectoryPreservation,
+    )> {
+        let changed = || RootedFsError::SourceBindingChanged(path.as_path().to_path_buf());
+        let (metadata, version, file, flags) =
+            self.with_source_follow_binding(path, true, |parent, name, stat| {
+                if stat.st_mode & libc::S_IFMT != libc::S_IFDIR
+                    || crate::endpoint::source_identity::stat_identity(stat, EntryKind::Directory)
+                        != Some(expected)
+                {
+                    return Err(changed());
+                }
+                let mut metadata = Self::metadata_from_stat(stat)?;
+                // Directory byte extent is not a transport input or a plan size.
+                metadata.size = 0;
+                #[cfg(target_os = "macos")]
+                let flags = request.bsd_flags.then_some(stat.st_flags);
+                #[cfg(not(target_os = "macos"))]
+                let flags = if request.bsd_flags {
+                    return Err(RootedFsError::UnsupportedPlatform);
+                } else {
+                    None
+                };
+                let version = NativeObservation::from_stat(stat)?;
+                let file = if request.xattrs || request.acl {
+                    let file = File::from(
+                        super::super::scan::open_dir_at(parent, name, path.as_path()).map_err(
+                            |error| match error {
+                                super::super::scan::RootedScanError::Metadata {
+                                    source, ..
+                                } => source_read_race(source.into(), path.as_path()),
+                                error => io::Error::other(error).into(),
+                            },
+                        )?,
+                    );
+                    let opened = stat_fd(file.as_raw_fd())?;
+                    if NativeObservation::from_stat(&opened)? != version {
+                        return Err(changed());
+                    }
+                    metadata = Self::metadata_from_stat(&opened)?;
+                    metadata.size = 0;
+                    Some(file)
+                } else {
+                    None
+                };
+                Ok((metadata, version, file, flags))
+            })?;
+        let Some(file) = file else {
+            return Ok((
+                metadata,
+                super::super::DirectoryPreservation {
+                    bsd_flags: flags,
+                    ..Default::default()
+                },
+            ));
+        };
+        // Track native activity during this actual read without treating the
+        // discovery version as an immutable directory snapshot. Registration
+        // must happen after the qualified opening releases its binding lock.
+        let lease = self.source_activity.read(&file)?;
+        let xattrs = request
+            .xattrs
+            .then(|| super::super::read_xattrs_from_file(&file))
+            .transpose()?;
+        let acl = request
+            .acl
+            .then(|| self.read_acl_from_file(&file))
+            .transpose()?
+            .map(|acl| acl.unwrap_or_default());
+        if !lease.verify(&file)? {
+            return Err(changed());
+        }
+        self.with_source_follow_binding(path, true, |_, _, stat| {
+            if NativeObservation::from_stat(stat)? != version
+                || NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)? != version
+            {
+                return Err(changed());
+            }
+            Ok(())
+        })?;
+        drop(lease);
+        drop(file);
+        Ok((
+            metadata,
+            super::super::DirectoryPreservation {
+                xattrs,
+                acl,
+                bsd_flags: flags,
+            },
+        ))
+    }
+
     pub(crate) fn open_source_following_blocking(&self, path: &RelativePath) -> Result<File> {
-        self.with_source_follow_binding(path, true, |parent, name, stat| {
+        self.open_source_bound_file(path, BindingCheck::Original(true))
+    }
+
+    pub(crate) fn open_source_input_blocking(&self, path: &RelativePath) -> Result<File> {
+        self.open_source_bound_file(path, BindingCheck::Input)
+    }
+
+    pub(crate) fn source_input_removal_state_blocking(
+        &self,
+        path: &RelativePath,
+    ) -> Result<(EntryIdentity, HardlinkSourceState)> {
+        self.with_source_input_binding(path, |_, _, stat| {
+            let version = crate::endpoint::local_identity::stat_identity(stat, EntryKind::File)
+                .ok_or_else(|| RootedFsError::SourceBindingChanged(path.as_path().to_path_buf()))?;
+            Ok((version, hardlink_state_from_stat(stat, path.as_path())?))
+        })
+    }
+
+    pub(crate) fn validate_source_input_binding_blocking(&self, path: &RelativePath) -> Result<()> {
+        self.with_source_input_binding(path, |_, _, _| Ok(()))
+    }
+
+    pub(crate) fn validate_source_input_file_blocking(
+        &self,
+        path: &RelativePath,
+        file: &File,
+    ) -> Result<()> {
+        self.with_source_input_binding(path, |_, _, stat| {
+            if NativeObservation::from_stat(stat)?
+                != NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)?
+            {
+                return Err(RootedFsError::SourceBindingChanged(
+                    path.as_path().to_path_buf(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn open_source_bound_file(&self, path: &RelativePath, check: BindingCheck) -> Result<File> {
+        self.with_source_binding(path, true, check, |parent, name, stat| {
             if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
                 return Err(RootedFsError::NotRegularFile(path.as_path().to_path_buf()));
             }
@@ -1097,7 +1405,7 @@ impl RootedFs {
             .as_ref()
             .ok_or(RootedFsError::SourceOperatorUncaptured)?;
         let cwd = address.cwd.clone();
-        let count = address.count;
+        let count = address.locators.len();
         let root_ordinal = address.root;
         let leaf = address.followed_leaf;
         let root = original.require(Path::new(""))?;
@@ -1107,6 +1415,11 @@ impl RootedFs {
                 let terminal = terminal_data.as_ref().ok_or_else(invalid)?;
                 record.effective = NativeObservation::from_stat(&terminal.stat)?;
                 record.followed_object_key = terminal.object_key;
+                record.objects.effective = super::object_versions::qualify(
+                    terminal.parent.as_raw_fd(),
+                    terminal.object_key,
+                    record.effective,
+                )?;
                 Ok(record)
             })
             .transpose()?;
@@ -1117,21 +1430,22 @@ impl RootedFs {
         next.lifetime = original.lifetime.clone();
         next.insert([0; 32], &root)?;
         let start = next.end;
-        for ordinal in 0..count {
-            let key = record_key(ordinal);
-            let mut record = original.get(key)?.ok_or_else(invalid)?;
-            if leaf.is_some_and(|leaf| leaf.terminal == ordinal) {
+        let mut locators = Vec::with_capacity(count);
+        let address = original.operator.as_ref().ok_or_else(invalid)?;
+        for (ordinal, &locator) in address.locators.iter().enumerate() {
+            let mut record = original.read_locator(locator)?;
+            if leaf.is_some_and(|leaf| leaf.terminal == ordinal as u64) {
                 let observed = NativeObservation::from_stat(
                     &terminal_data.as_ref().ok_or_else(invalid)?.stat,
                 )?;
                 record.named = observed;
                 record.effective = observed;
             }
-            next.append(key, &record, None)?;
+            locators.push(next.append_observation(&record)?);
         }
         next.operator = Some(OriginalAddress {
             cwd,
-            count,
+            locators: locators.into_boxed_slice(),
             start,
             end: next.end,
             root: root_ordinal,
@@ -1158,8 +1472,9 @@ impl RootedFs {
             .source_observations
             .lock()
             .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
-        owner
-            .validate_operator(self, LeafData::CurrentRun)
-            .map(|_| ())
+        owner.active()?.begin()?;
+        owner.validate_original_bindings(self)?;
+        owner.active()?.healthy = true;
+        Ok(())
     }
 }

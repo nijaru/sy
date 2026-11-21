@@ -1,24 +1,21 @@
 //! Deferred source removal for standalone and hardlink-group members, after
 //! the caller's main-work finalization.
 //!
-//! Eligibility is authenticated by the original PlanJournal append seals. No
-//! destination proof is minted from a fresh scan or a replay scratch checksum.
+//! Eligibility retains the actual closed input separately from publication.
+//! No destination or SOURCE authority is minted from a replay scratch checksum.
 //! Destination validation is endpoint-owned; source authority is always the
 //! original local SourceRoot (including for Push). These observational checks
 //! are not namespace CAS, snapshot isolation, or whole-run rollback.
 
+mod spool;
 mod state_index;
-use super::domain::{
-    ContentComparison, Entry, EntryIdentity, EntryKind, RelativePath, SyncOp, Timestamp,
-};
-use super::plan_journal::{PlanJournal, PlanJournalError, PlanJournalReader};
+use super::domain::{Entry, EntryIdentity, EntryKind, RelativePath};
 use crate::endpoint::existing::{self, ExistingDestinationError};
 use crate::endpoint::source_root::SourceRoot;
 use crate::endpoint::{PublishedDestinationReceipt, VerifiedExistingDestinationReceipt};
 use crate::rooted_fs::{HardlinkSourceState, PublishedEntryProof, RootedFs, RootedFsError};
-use state_index::StateIndex;
-#[cfg(test)]
-use state_index::STATE_RECORD_BYTES;
+use spool::{CompletionSpool, Eligibility, Record};
+use state_index::{Continuation, StateIndex};
 #[cfg(test)]
 use std::fs::File;
 use std::future::Future;
@@ -28,7 +25,7 @@ use std::io::{Seek, SeekFrom, Write};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-/// Distinct authorities reconstructed only from authenticated original records.
+/// Destination observations remain distinct from actual SOURCE eligibility.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SourceDestinationProof {
     Published(PublishedEntryProof),
@@ -40,7 +37,7 @@ pub(crate) enum SourceDestinationProof {
     },
 }
 
-/// A source-only continuation read from the authenticated native state index.
+/// A source-only continuation read from the drained phase's private state map.
 /// It qualifies equal original tokens only within the local native inode domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OwnSourceEffect {
@@ -81,26 +78,19 @@ impl SourceDestinationProof {
                         source_path.clone(),
                     )));
                 }
+                let expected = destination
+                    .retired_destination_identity_blocking(*identity)
+                    .map_err(io::Error::other)?;
                 match own_source_effect {
-                    Some(effect) => {
-                        if effect.original_identity != *identity {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "source continuation does not match original destination",
-                            ));
-                        }
+                    Some(effect) if effect.original_identity == expected => {
                         // Both original tokens were native local observations of
                         // the same inode. Only our SOURCE unlink can advance it;
                         // destination retirement is never source authority.
                         destination
-                            .validate_source_continuation_blocking(
-                                path,
-                                effect.original_identity,
-                                &effect.current,
-                            )
+                            .validate_source_continuation_blocking(path, &effect.current)
                             .map_err(io::Error::other)?;
                     }
-                    None => destination
+                    _ => destination
                         .verify_retired_destination_blocking(path, EntryKind::File, *identity)
                         .map_err(io::Error::other)?,
                 }
@@ -117,8 +107,6 @@ impl SourceDestinationProof {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RemovalCause {
-    #[error(transparent)]
-    Journal(#[from] PlanJournalError),
     #[error(transparent)]
     Receipt(#[from] crate::error::SyncError),
     #[error(transparent)]
@@ -157,23 +145,22 @@ pub(crate) struct SourceRemovalJournal {
 #[derive(Default)]
 struct JournalState {
     terminal: bool,
-    writer: Option<Box<PlanJournal>>,
-    reader: Option<PlanJournalReader>,
+    writer: Option<Box<CompletionSpool>>,
+    reader: Option<CompletionSpool>,
     // Retained across cancellation: close() must join already-admitted work.
     worker: Option<JoinHandle<Result<NativeCompletion>>>,
-    plan_worker: Option<JoinHandle<super::plan_journal::Result<PlanCompletion>>>,
+    spool_worker: Option<JoinHandle<io::Result<SpoolCompletion>>>,
     worker_removing: bool,
     removed: u64,
 }
 
-// Plan operations retain their owner in a task so cancelling the joining future
-// cannot detach PlanJournal's admitted filesystem work. close() joins the task.
-enum PlanOwner {
-    Writer(Box<PlanJournal>),
-    Reader(PlanJournalReader),
+// Retain the actual spill owner across cancellation; close() joins its worker.
+enum SpoolOwner {
+    Writer(Box<CompletionSpool>),
+    Reader(CompletionSpool),
 }
 
-type PlanCompletion = (PlanOwner, Option<SyncOp>);
+type SpoolCompletion = (SpoolOwner, Option<Record>);
 // One source phase returns its native owner and, for the late gate, one proof.
 // The retained worker owns both until joined, including after cancellation.
 type NativeCompletion = (NativeState, Option<SourceDestinationProof>);
@@ -187,24 +174,24 @@ impl JournalState {
         }
     }
 
-    async fn join_plan(&mut self) -> Result<Option<SyncOp>> {
-        let Some(worker) = self.plan_worker.as_mut() else {
+    async fn join_spool(&mut self) -> Result<Option<Record>> {
+        let Some(worker) = self.spool_worker.as_mut() else {
             return Ok(None);
         };
         let joined = worker.await;
-        self.plan_worker.take();
+        self.spool_worker.take();
         let (owner, operation) = joined
             .map_err(|e| self.error(RemovalCause::Worker(e)))?
             .map_err(|e| self.error(e))?;
         match owner {
-            PlanOwner::Writer(writer) => self.writer = Some(writer),
-            PlanOwner::Reader(reader) => self.reader = Some(reader),
+            SpoolOwner::Writer(writer) => self.writer = Some(writer),
+            SpoolOwner::Reader(reader) => self.reader = Some(reader),
         }
         Ok(operation)
     }
 
     async fn join_worker(&mut self) -> Result<Option<NativeCompletion>> {
-        self.join_plan().await?;
+        self.join_spool().await?;
         let Some(worker) = self.worker.as_mut() else {
             return Ok(None);
         };
@@ -239,43 +226,39 @@ impl JournalState {
             .ok_or_else(|| self.error(RemovalCause::Invalid("missing native worker")))
     }
 
-    async fn append(&mut self, operation: SyncOp) -> Result<()> {
+    async fn append(&mut self, record: Record) -> Result<()> {
         let writer = self.writer.take();
-        self.plan_worker = Some(tokio::spawn(async move {
+        self.spool_worker = Some(tokio::task::spawn_blocking(move || {
             let mut writer = match writer {
                 Some(writer) => writer,
-                None => Box::new(PlanJournal::new().await?),
+                None => Box::new(CompletionSpool::new()?),
             };
-            writer.append(&operation).await?;
-            Ok((PlanOwner::Writer(writer), None))
+            writer.append(&record)?;
+            Ok((SpoolOwner::Writer(writer), None))
         }));
-        self.join_plan().await?;
+        self.join_spool().await?;
         self.terminal = false;
         Ok(())
     }
 
-    async fn seal(&mut self, writer: Box<PlanJournal>) -> Result<()> {
-        self.plan_worker = Some(tokio::spawn(async move {
-            Ok((PlanOwner::Reader((*writer).seal().await?), None))
+    async fn seal(&mut self, writer: Box<CompletionSpool>) -> Result<()> {
+        self.spool_worker = Some(tokio::task::spawn_blocking(move || {
+            Ok((SpoolOwner::Reader((*writer).seal()?), None))
         }));
-        self.join_plan().await?;
+        self.join_spool().await?;
         Ok(())
     }
 
-    async fn next(&mut self) -> Result<Option<(Entry, SourceDestinationProof)>> {
+    async fn next(&mut self) -> Result<Option<Record>> {
         let mut reader = self
             .reader
             .take()
             .ok_or_else(|| self.error(RemovalCause::Invalid("missing sealed journal")))?;
-        self.plan_worker = Some(tokio::spawn(async move {
-            let op = reader.next().await?;
-            Ok((PlanOwner::Reader(reader), op))
+        self.spool_worker = Some(tokio::task::spawn_blocking(move || {
+            let record = reader.next()?;
+            Ok((SpoolOwner::Reader(reader), record))
         }));
-        self.join_plan()
-            .await?
-            .map(decode_record)
-            .transpose()
-            .map_err(|e| self.error(e))
+        self.join_spool().await
     }
 
     fn rewind(&mut self) -> Result<()> {
@@ -309,13 +292,22 @@ impl SourceRemovalJournal {
             .validate_source_removal(source)
             .map_err(|e| state.error(e))?;
         let proof = receipt.publication().map_err(|e| state.error(e))?;
-        let destination = destination_entry(proof.path.clone(), proof.kind, proof.identity);
-        state
-            .append(SyncOp::Update {
-                source: source.clone(),
-                destination,
-            })
-            .await
+        let eligibility =
+            if source.is_file() {
+                Eligibility::Copied(receipt.copied_input().ok_or_else(|| {
+                    state.error(RemovalCause::Invalid("missing copied SOURCE input"))
+                })?)
+            } else {
+                Eligibility::Link
+            };
+        let record = Record {
+            source: source.clone(),
+            destination: proof.path.clone(),
+            destination_identity: proof.identity,
+            eligibility,
+        };
+        record.validate().map_err(|error| state.error(error))?;
+        state.append(record).await
     }
 
     pub async fn append_existing(
@@ -338,16 +330,22 @@ impl SourceRemovalJournal {
                 "verified-existing receipt source mismatch",
             )));
         }
-        let destination = destination_entry(
-            receipt.destination_path().clone(),
-            EntryKind::File,
-            receipt.destination_identity(),
-        );
+        let fingerprint = receipt.source_fingerprint();
+        let version = fingerprint.version.ok_or_else(|| {
+            state.error(RemovalCause::Invalid(
+                "missing fingerprinted SOURCE version",
+            ))
+        })?;
         state
-            .append(SyncOp::Unchanged {
+            .append(Record {
                 source: source.clone(),
-                destination,
-                comparison: ContentComparison::Blake3,
+                destination: receipt.destination_path().clone(),
+                destination_identity: receipt.destination_identity(),
+                eligibility: Eligibility::Existing {
+                    version,
+                    content: fingerprint.content,
+                    preservation: fingerprint.preservation,
+                },
             })
             .await
     }
@@ -373,9 +371,9 @@ impl SourceRemovalJournal {
             return Ok(0);
         };
         state.seal(writer).await?;
-        // A complete authentication/eligibility/destination pass precedes effects.
-        while let Some((_, proof)) = state.next().await? {
-            validate(proof).await.map_err(|e| state.error(e))?;
+        // Every completion and destination passes before any SOURCE effect.
+        while let Some(record) = state.next().await? {
+            validate(record.proof()).await.map_err(|e| state.error(e))?;
         }
         state.rewind()?;
         let (mut native, _) = state
@@ -383,21 +381,23 @@ impl SourceRemovalJournal {
                 NativeState::new(source_root).map(|native| (native, None))
             })
             .await?;
-        while let Some((source, _)) = state.next().await? {
+        while let Some(record) = state.next().await? {
             (native, _) = state
                 .native(false, move || {
-                    native.validate(&source).map(|native| (native, None))
+                    native
+                        .validate(&record.source, record.version())
+                        .map(|native| (native, None))
                 })
                 .await?;
         }
         state.rewind()?;
-        // Each execution read checks the original seal again, not a gate checksum.
-        while let Some((source, proof)) = state.next().await? {
+        // Replay keeps each original completion, not a new SOURCE snapshot.
+        while let Some(record) = state.next().await? {
+            let proof = record.proof();
+            let source = record.source;
             // The complete gate is not a snapshot: a later candidate's checks
             // may run after this destination was replaced or modified.
-            let proof = if matches!(&proof, SourceDestinationProof::Existing { identity, .. }
-                if Some(*identity) == source.identity)
-            {
+            let proof = if matches!(&proof, SourceDestinationProof::Existing { .. }) {
                 let phase_source = source.clone();
                 let (owner, proof) = state
                     .native(false, move || {
@@ -446,54 +446,6 @@ fn validate_source(source: &Entry) -> std::result::Result<(), RemovalCause> {
     Ok(())
 }
 
-fn destination_entry(path: RelativePath, kind: EntryKind, identity: EntryIdentity) -> Entry {
-    let mut entry = Entry::file(path, 0, Timestamp::UNIX_EPOCH);
-    entry.kind = kind;
-    entry.identity = Some(identity);
-    entry
-}
-
-fn decode_record(op: SyncOp) -> std::result::Result<(Entry, SourceDestinationProof), RemovalCause> {
-    let (source, destination, published) = match op {
-        SyncOp::Update {
-            source,
-            destination,
-        } => (source, destination, true),
-        SyncOp::Unchanged {
-            source,
-            destination,
-            comparison: ContentComparison::Blake3,
-        } => (source, destination, false),
-        _ => {
-            return Err(RemovalCause::Invalid(
-                "invalid authenticated removal record",
-            ))
-        }
-    };
-    validate_source(&source)?;
-    let identity = destination
-        .identity
-        .ok_or(RemovalCause::Invalid("missing destination identity"))?;
-    if destination.kind != source.kind || (!published && !source.is_file()) {
-        return Err(RemovalCause::Invalid("destination kind mismatch"));
-    }
-    let proof = if published {
-        SourceDestinationProof::Published(PublishedEntryProof {
-            path: destination.path,
-            kind: destination.kind,
-            identity,
-        })
-    } else {
-        SourceDestinationProof::Existing {
-            source_path: source.path.clone(),
-            path: destination.path,
-            identity,
-            own_source_effect: None,
-        }
-    };
-    Ok((source, proof))
-}
-
 struct NativeState {
     root: SourceRoot,
     states: StateIndex,
@@ -524,20 +476,41 @@ impl NativeState {
         })
     }
 
-    fn validate(self, source: &Entry) -> Result<Self> {
+    fn validate(mut self, source: &Entry, version: Option<EntryIdentity>) -> Result<Self> {
         self.root
             .validate_blocking()
             .map_err(|e| self.error(e, false))?;
         let rooted = self.root.rooted();
         if source.is_file() {
-            rooted
-                .validate_hardlink_source_member_blocking(
-                    &source.path,
-                    source.identity.ok_or_else(|| {
-                        self.error(RemovalCause::Invalid("missing source identity"), false)
-                    })?,
+            let identity = source.identity.ok_or_else(|| {
+                self.error(RemovalCause::Invalid("missing source identity"), false)
+            })?;
+            let version = version.ok_or_else(|| {
+                self.error(
+                    RemovalCause::Invalid("missing closed SOURCE version"),
+                    false,
                 )
+            })?;
+            let (original, current) = rooted
+                .capture_source_removal_state_blocking(&source.path, version)
                 .map_err(|e| self.error(e, false))?;
+            let snapshot = Continuation { original, current };
+            if let Some(expected) = self
+                .states
+                .get(*identity.as_bytes())
+                .map_err(|e| self.error(e, false))?
+            {
+                if expected != snapshot {
+                    return Err(self.error(
+                        RootedFsError::SourceBindingChanged(source.path.as_path().to_path_buf()),
+                        false,
+                    ));
+                }
+            } else {
+                self.states
+                    .set(*identity.as_bytes(), snapshot)
+                    .map_err(|e| self.error(e, false))?;
+            }
         } else {
             existing::validate_path(&rooted, source).map_err(|e| self.error(e, false))?;
         }
@@ -553,24 +526,20 @@ impl NativeState {
         mut proof: SourceDestinationProof,
     ) -> Result<NativeCompletion> {
         if let SourceDestinationProof::Existing {
-            identity,
-            own_source_effect,
-            ..
+            own_source_effect, ..
         } = &mut proof
         {
             let original_identity = source.identity.ok_or_else(|| {
                 self.error(RemovalCause::Invalid("missing source identity"), false)
             })?;
-            if *identity == original_identity {
-                *own_source_effect = self
-                    .states
-                    .get(*original_identity.as_bytes())
-                    .map_err(|e| self.error(e, false))?
-                    .map(|current| OwnSourceEffect {
-                        original_identity,
-                        current,
-                    });
-            }
+            *own_source_effect = self
+                .states
+                .get(*original_identity.as_bytes())
+                .map_err(|e| self.error(e, false))?
+                .map(|state| OwnSourceEffect {
+                    original_identity: state.original,
+                    current: state.current,
+                });
         }
         Ok((self, Some(proof)))
     }
@@ -590,20 +559,24 @@ impl NativeState {
             let identity = source.identity.ok_or_else(|| {
                 self.error(RemovalCause::Invalid("missing source identity"), false)
             })?;
-            let expected = self
+            let mut expected = self
                 .states
                 .get(*identity.as_bytes())
-                .map_err(|e| self.error(e, false))?;
+                .map_err(|e| self.error(e, false))?
+                .ok_or_else(|| {
+                    self.error(RemovalCause::Invalid("unvalidated source removal"), false)
+                })?;
             let updated = rooted
-                .remove_hardlink_source_member_blocking(&source.path, identity, expected.as_ref())
+                .remove_source_file_member_blocking(&source.path, &expected.current)
                 .map_err(|e| {
                     let uncertain = !matches!(e, RootedFsError::CommitCancelled);
                     self.error(e, uncertain)
                 })?;
             // Count the native effect BEFORE any fallible continuation-state I/O.
             self.removed = next;
+            expected.current = updated;
             self.states
-                .set(*identity.as_bytes(), updated)
+                .set(*identity.as_bytes(), expected)
                 .map_err(|e| self.error(e, false))?;
         } else {
             existing::remove_observed_source_blocking(&rooted, source).map_err(|e| {

@@ -51,7 +51,7 @@ impl Declarations {
         if self.paths.get(key)?.is_some() {
             return Err(DeclarationError::Invalid("duplicate physical path"));
         }
-        let payload = member.encode();
+        let payload = member.encode()?;
         let length = u32::try_from(payload.len())
             .map_err(|_| DeclarationError::Invalid("record too large"))?;
         let record_digest = blake3::hash(&payload);
@@ -119,7 +119,7 @@ impl Declarations {
         let mut raw_length = [0; 4];
         self.file.read_exact(&mut raw_length)?;
         let length = u32::from_be_bytes(raw_length) as usize;
-        if length > crate::protocol::MAX_FRAME_PAYLOAD || length == 0 {
+        if length > WireGroupMember::MAX_ENCODED_BYTES || length == 0 {
             return Err(DeclarationError::Invalid("record length"));
         }
         let next_offset = cursor
@@ -169,15 +169,15 @@ pub(super) struct Cursor {
     digest: blake3::Hasher,
 }
 
-/// Clients use the same transcript framing without owning a second journal.
+/// Hash and return the same encoded member that the client sends.
 pub(crate) fn add_to_seal(
     hasher: &mut blake3::Hasher,
     member: &WireGroupMember,
-) -> Result<(), ProtocolError> {
-    let payload = member.encode();
+) -> Result<bytes::Bytes, ProtocolError> {
+    let payload = member.encode()?;
     let length = u32::try_from(payload.len())
         .map_err(|_| ProtocolError::InvalidMessage("group member length"))?;
     hasher.update(&length.to_be_bytes());
     hasher.update(&payload);
-    Ok(())
+    Ok(payload)
 }

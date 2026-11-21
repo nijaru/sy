@@ -585,13 +585,13 @@ fn test_itemize_changes() {
 
     assert!(output.status.success());
 
-    // Check itemize output in stdout
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected = ">f+++++++++ new.txt";
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("f"),
-        "Expected itemize output in stdout: {}",
-        stdout
+        stderr.lines().any(|line| line == expected),
+        "Expected exact file itemization on stderr: {stderr}"
     );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(expected));
 }
 
 #[test]

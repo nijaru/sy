@@ -1,4 +1,4 @@
-//! One backup-address policy shared by declaration and native execution.
+//! Backup addressing and execution ordering shared by file replacement and deletion.
 use super::domain::{InvalidRelativePath, RelativePath};
 use std::path::{Path, PathBuf};
 
@@ -75,11 +75,68 @@ impl BackupPolicy {
             .to_os_string();
         name.push(&self.suffix);
         result.set_file_name(name);
-        let result = RelativePath::new(result)?;
+        // Operator directory spellings may contain redundant separators or
+        // internal `.`. Declare the same native components discovery emits;
+        // otherwise collision and deletion planning disagree about one slot.
+        let result = RelativePath::new(result.components().collect::<PathBuf>())?;
         Ok(if self.external {
             BackupAddress::FixedRoot(result)
         } else {
             BackupAddress::Main(result)
         })
+    }
+}
+
+#[derive(Clone)]
+pub struct FileBackup {
+    policy: BackupPolicy,
+    fixed_directory: Option<PathBuf>,
+    root: Option<crate::rooted_fs::backup::BackupRoot>,
+}
+
+impl FileBackup {
+    pub fn policy(&self) -> &BackupPolicy {
+        &self.policy
+    }
+
+    pub fn local(
+        main: &Path,
+        directory: Option<&Path>,
+        suffix: String,
+        root: Option<crate::rooted_fs::backup::BackupRoot>,
+    ) -> std::result::Result<Self, crate::engine::domain::InvalidRelativePath> {
+        Ok(Self {
+            policy: BackupPolicy::local(main, directory, suffix)?,
+            fixed_directory: directory.map(Path::to_path_buf),
+            root,
+        })
+    }
+
+    pub fn connected(policy: BackupPolicy) -> Self {
+        Self {
+            policy,
+            fixed_directory: None,
+            root: None,
+        }
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        destination: &crate::endpoint::destination::Destination<'_>,
+        source: &RelativePath,
+        expected: super::domain::EntryIdentity,
+    ) -> Result<(), crate::endpoint::destination::DestinationError> {
+        let address = self.policy.destination(source).map_err(|_| {
+            crate::endpoint::destination::DestinationError::BackupPath(source.clone())
+        })?;
+        destination
+            .backup_file(
+                source,
+                expected,
+                address,
+                self.fixed_directory.as_deref(),
+                self.root.as_ref(),
+            )
+            .await
     }
 }

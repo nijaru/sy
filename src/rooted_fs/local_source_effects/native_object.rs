@@ -5,9 +5,30 @@ use super::*;
 pub(in crate::rooted_fs) struct NativeObjectKey(pub(in crate::rooted_fs) [u8; 32]);
 
 impl NativeObjectKey {
-    pub(in crate::rooted_fs) fn independent(self, other: Self) -> bool {
-        // Different/unknown volumes are not negative certificates.
-        self.0[..24] == other.0[..24] && self != other
+    /// Conservative LOCAL object relation across native mounted views. Never
+    /// interpret unequal mount IDs as physical object independence.
+    pub(in crate::rooted_fs) fn may_alias(self, other: Self) -> bool {
+        if self.0[..24] == other.0[..24] {
+            return self == other;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Real DEVID/FSID qualify physical APFS volume identity; a different
+            // mounted view of that volume is not qualified by FILEID inequality.
+            self.0[..16] == other.0[..16]
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Native exportfs inode/root numbers survive bind-mount aliases.
+            // Different filesystems may collide here: that only refuses work.
+            self.0[..4] == other.0[..4]
+                && self.0[12..20] == other.0[12..20]
+                && self.0[24..] == other.0[24..]
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            true
+        }
     }
 }
 
@@ -99,10 +120,12 @@ pub(in crate::rooted_fs) fn object_key(
     Ok(Some(NativeObjectKey(key)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 pub(super) mod linux;
 #[cfg(target_os = "linux")]
-pub(in crate::rooted_fs) use linux::object_key;
+pub(in crate::rooted_fs) use linux::{effect_key, object_key};
+#[cfg(not(target_os = "linux"))]
+pub(in crate::rooted_fs) use object_key as effect_key;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(in crate::rooted_fs) fn object_key(

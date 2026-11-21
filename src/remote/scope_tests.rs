@@ -3,7 +3,7 @@ use super::{ClientRemoteSession, RemoteSessionError, ScopeError};
 use crate::endpoint::existing::FingerprintOptions;
 use crate::engine::domain::{EntryKind, RelativePath};
 use crate::protocol::*;
-use crate::remote::operand::RemoteOperand;
+use crate::remote::operand::SessionQuery;
 use crate::remote::router::RouterConfig;
 use crate::remote::serve::{serve_transport, ServeError};
 use crate::rooted_fs::operand::SourceShape;
@@ -40,6 +40,7 @@ fn scan(scope: WireScanScope) -> Bytes {
         hardlink_group: false,
     }
     .encode()
+    .unwrap()
 }
 
 fn identity(path: &Path, kind: EntryKind) -> [u8; 32] {
@@ -57,23 +58,17 @@ async fn reject(selected: &Path, operation: Operation, kind: FrameKind, payload:
         let (reader, writer) = tokio::io::split(server_io);
         let server = tokio::spawn(serve_transport(reader, writer, RouterConfig::default()));
         let (reader, writer) = tokio::io::split(client_io);
-        let operand = if operation == Operation::Pull {
-            RemoteOperand::Source { contents: false }
+        let selected_path = selected;
+        let query = if operation == Operation::Pull {
+            SessionQuery::Source { path: selected_path, contents: false, intent: Default::default() }
         } else {
-            RemoteOperand::Destination {
+            SessionQuery::Destination { path: selected_path, preview: operation == Operation::PreviewPush, intent: Default::default(),
                 source: SourceShape::Leaf {
                     name: RelativePath::new("physical-source").unwrap(),
                 },
             }
         };
-        let mut client = ClientRemoteSession::connect_operand(
-            reader,
-            writer,
-            operation,
-            selected,
-            &operand,
-            RouterConfig::default(),
-        )
+        let mut client = ClientRemoteSession::connect(reader, writer, query, RouterConfig::default())
         .await
         .unwrap();
         assert!(matches!(client.request_handle().binding().resolved, ResolvedOperand::Entry { .. }));
@@ -177,15 +172,6 @@ async fn entry_sessions_refuse_tree_sibling_and_descendant_read_openers() {
                     block_size: SignatureBlockSize::new(4096).unwrap(),
                     expected_identity: sibling_identity,
                 }
-                .encode(),
-            ),
-            (
-                FrameKind::Metadata,
-                WireObservationRead {
-                    path: sibling_path.clone(),
-                    kind: WireEntryKind::File,
-                    identity: sibling_identity,
-                }
                 .encode()
                 .unwrap(),
             ),
@@ -195,6 +181,34 @@ async fn entry_sessions_refuse_tree_sibling_and_descendant_read_openers() {
         ];
         for (kind, payload) in requests {
             reject(&selected, operation, kind, payload).await;
+        }
+    }
+    for path in [sibling_path.clone(), descendant_wire] {
+        for kind in [
+            crate::protocol::WireMetadataKind::File,
+            crate::protocol::WireMetadataKind::Directory,
+        ] {
+            reject(
+                &selected,
+                Operation::Pull,
+                FrameKind::Metadata,
+                WireMetadataCapture::new(
+                    path.clone(),
+                    sibling_identity,
+                    kind,
+                    if kind == crate::protocol::WireMetadataKind::File {
+                        6
+                    } else {
+                        0
+                    },
+                    false,
+                    false,
+                    false,
+                )
+                .encode()
+                .unwrap(),
+            )
+            .await;
         }
     }
     reject(
@@ -207,7 +221,8 @@ async fn entry_sessions_refuse_tree_sibling_and_descendant_read_openers() {
             sibling_identity,
             WireFetchCompression::None,
         )
-        .encode(),
+        .encode()
+        .unwrap(),
     )
     .await;
     assert_eq!(std::fs::read(&sibling).unwrap(), b"secret");
@@ -254,7 +269,8 @@ async fn entry_push_refuses_sibling_mutators_without_native_effects() {
                 0,
                 WireFileBasis::new(before.len(), sibling_identity),
             )
-            .encode(),
+            .encode()
+            .unwrap(),
         ),
         (FrameKind::Metadata, metadata.encode().unwrap()),
         (
@@ -264,6 +280,7 @@ async fn entry_push_refuses_sibling_mutators_without_native_effects() {
                 sibling_identity,
                 WireEntryKind::File,
             )
+            .unwrap()
             .encode()
             .unwrap(),
         ),
@@ -290,27 +307,11 @@ async fn entry_push_refuses_sibling_mutators_without_native_effects() {
         (
             FrameKind::Metadata,
             WireDirectoryMetadata {
-                path: directory_path.clone(),
-                identity: identity(&directory, EntryKind::Directory),
-                action: WireDirectoryAction::Read {
-                    xattrs: false,
-                    acl: false,
-                    flags: false,
-                },
-            }
-            .encode()
-            .unwrap(),
-        ),
-        (
-            FrameKind::Metadata,
-            WireDirectoryMetadata {
                 path: directory_path,
                 identity: identity(&directory, EntryKind::Directory),
-                action: WireDirectoryAction::Finalize {
-                    mode: Some(0o700),
-                    modified: None,
-                    preservation: WireDirectoryPreservation::default(),
-                },
+                mode: Some(0o700),
+                modified: None,
+                preservation: WireDirectoryPreservation::default(),
             }
             .encode()
             .unwrap(),
@@ -376,25 +377,27 @@ async fn selected_entry_reads_and_backup_retain_original_parent_fd_after_relocat
             let (reader, writer) = tokio::io::split(server_io);
             let server = tokio::spawn(serve_transport(reader, writer, RouterConfig::default()));
             let (reader, writer) = tokio::io::split(client_io);
-            let operand = if operation == Operation::Pull {
-                RemoteOperand::Source { contents: false }
+            let selected_path = &root.join(&name);
+            let query = if operation == Operation::Pull {
+                SessionQuery::Source {
+                    path: selected_path,
+                    contents: false,
+                    intent: Default::default(),
+                }
             } else {
-                RemoteOperand::Destination {
+                SessionQuery::Destination {
+                    path: selected_path,
+                    preview: operation == Operation::PreviewPush,
+                    intent: Default::default(),
                     source: SourceShape::Leaf {
                         name: RelativePath::new("physical-source").unwrap(),
                     },
                 }
             };
-            let mut client = ClientRemoteSession::connect_operand(
-                reader,
-                writer,
-                operation,
-                &root.join(&name),
-                &operand,
-                RouterConfig::default(),
-            )
-            .await
-            .unwrap();
+            let mut client =
+                ClientRemoteSession::connect(reader, writer, query, RouterConfig::default())
+                    .await
+                    .unwrap();
             if operation == Operation::Push {
                 let namespace = client
                     .request_handle()

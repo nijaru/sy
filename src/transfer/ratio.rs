@@ -91,10 +91,10 @@ pub fn estimate_change_ratio(
 ) -> std::io::Result<ChangeRatioResult> {
     // Explicit sample buffers already provide the desired bounded I/O. Extra
     // BufReaders here only duplicate memory without improving random seeks.
-    let mut source_file = File::open(source)?;
+    let source_file = File::open(source)?;
     let mut dest_file = File::open(dest)?;
     estimate_change_ratio_files(
-        &mut source_file,
+        &source_file,
         &mut dest_file,
         block_size,
         sample_count,
@@ -106,7 +106,7 @@ pub fn estimate_change_ratio(
 /// use this form to keep sampling bound to the validated source and destination
 /// observations rather than reopening visible paths.
 pub fn estimate_change_ratio_files(
-    source_file: &mut File,
+    mut source_file: &File,
     dest_file: &mut File,
     block_size: usize,
     sample_count: Option<usize>,
@@ -251,7 +251,7 @@ mod tests {
         let original = vec![42_u8; 1024 * 1024];
         std::fs::write(&source, &original).unwrap();
         std::fs::write(&dest, &original).unwrap();
-        let mut source_file = File::open(&source).unwrap();
+        let source_file = File::open(&source).unwrap();
         let mut dest_file = File::open(&dest).unwrap();
 
         std::fs::write(&replacement_source, vec![1_u8; original.len()]).unwrap();
@@ -260,7 +260,7 @@ mod tests {
         std::fs::rename(&replacement_dest, &dest).unwrap();
 
         let result =
-            estimate_change_ratio_files(&mut source_file, &mut dest_file, 64 * 1024, None, None)
+            estimate_change_ratio_files(&source_file, &mut dest_file, 64 * 1024, None, None)
                 .unwrap();
 
         assert_eq!(result.blocks_changed, 0);

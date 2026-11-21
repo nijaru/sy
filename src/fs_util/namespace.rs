@@ -18,12 +18,12 @@ pub(crate) fn directory_semantics(fd: BorrowedFd<'_>) -> std::io::Result<Namespa
 
 #[cfg(target_os = "linux")]
 pub(crate) fn qualify_directory(fd: BorrowedFd<'_>) -> std::io::Result<DirectoryNamespace> {
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: live FD and writable native output buffer.
     if unsafe { libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: successful fstatfs initialized stat.
+    // SAFETY: reserved fields were zeroed; fstatfs initialized the result fields.
     let stat = unsafe { stat.assume_init() };
     let mut fsid = [0u8; 8];
     // SAFETY: fsid is an initialized native fixed-size value; copy only its bytes.
@@ -58,13 +58,25 @@ pub(crate) fn qualify_directory(fd: BorrowedFd<'_>) -> std::io::Result<Directory
     };
     Ok(DirectoryNamespace {
         semantics,
-        filesystem: [stat.f_type as u64, u64::from_ne_bytes(fsid), 0],
+        // GNU and musl disagree on f_type signedness; retain the same bits.
+        filesystem: [i128::from(stat.f_type) as u64, u64::from_ne_bytes(fsid), 0],
         inherits,
     })
 }
 
 #[cfg(target_os = "linux")]
 fn linux_casefolded(fd: BorrowedFd<'_>) -> std::io::Result<Option<bool>> {
+    // O_PATH supports namespace observation but cannot issue this ioctl. Do
+    // not reopen it for data access or mistake unknown folding for byte-exact
+    // names. Distinguish this mode from a genuinely bad descriptor first.
+    // SAFETY: F_GETFL reads flags from the held FD without pointer arguments.
+    let mode = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if mode < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if mode & libc::O_PATH != 0 {
+        return Ok(None);
+    }
     let mut flags: libc::c_uint = 0;
     // SAFETY: live FD and the unsigned-int output used by FS_IOC_GETFLAGS.
     if unsafe { libc::ioctl(fd.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } == 0 {
@@ -79,12 +91,12 @@ fn linux_casefolded(fd: BorrowedFd<'_>) -> std::io::Result<Option<bool>> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn qualify_directory(fd: BorrowedFd<'_>) -> std::io::Result<DirectoryNamespace> {
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: live FD and writable native output buffer.
     if unsafe { libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: successful fstatfs initialized stat.
+    // SAFETY: reserved fields were zeroed; fstatfs initialized the result fields.
     let stat = unsafe { stat.assume_init() };
     #[repr(C)]
     struct Buffer {
@@ -191,6 +203,18 @@ pub(crate) fn qualify_directory(_fd: BorrowedFd<'_>) -> std::io::Result<Director
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
+    #[test]
+    fn opath_casefold_query_is_unknown_not_a_bad_descriptor() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(fixture.path())
+            .unwrap();
+        assert_eq!(linux_casefolded(fd.as_fd()).unwrap(), None);
+    }
+
     #[test]
     fn unsupported_flags_do_not_certify_exact_names() {
         let file = std::fs::File::open("/dev/null").unwrap();

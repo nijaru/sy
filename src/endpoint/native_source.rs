@@ -1,0 +1,242 @@
+//! One held input version spans preservation and every native/streaming strategy.
+//! Returning the input owner, rather than a bare FD, prevents fallback or a
+//! second byte pass from silently adopting a newer version.
+use crate::endpoint::local_identity;
+use crate::engine::domain::{EntryIdentity, EntryKind, RelativePath};
+use crate::error::{Result, SyncError};
+use crate::rooted_fs::source_read::SourceRead;
+use crate::rooted_fs::RootedFs;
+use std::fs::File;
+
+#[cfg(all(test, unix))]
+mod tests;
+
+enum Input {
+    Unopened {
+        file: File,
+        rooted: Option<RootedFs>,
+    },
+    Source(SourceRead<'static>),
+    Local(File),
+}
+
+/// The strict opening observation moves with the same FD from acquisition into
+/// capture. It owns no descriptor and cannot acquire or reopen an input.
+pub(crate) struct FileVersion {
+    metadata: super::FileMetadata,
+    identity: Option<EntryIdentity>,
+}
+
+impl FileVersion {
+    pub(crate) fn capture(file: &File) -> Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(SyncError::Config(
+                "native source is not a regular file".into(),
+            ));
+        }
+        let identity = local_identity::metadata_identity(&metadata, EntryKind::File);
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            identity,
+            metadata: super::FileMetadata {
+                size: metadata.len(),
+                modified: metadata.modified()?,
+                is_dir: false,
+                is_symlink: false,
+                #[cfg(unix)]
+                mode: metadata.mode(),
+            },
+        })
+    }
+
+    pub(crate) fn verify(&self, file: &File, path: &RelativePath) -> Result<()> {
+        if local_identity::metadata_identity(&file.metadata()?, EntryKind::File) != self.identity {
+            return Err(SyncError::SourceChanged {
+                path: path.as_path().to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+}
+
+pub struct NativeSource {
+    input: Input,
+    version: FileVersion,
+    path: RelativePath,
+    preservation: Option<[u8; 32]>,
+    // Declared after the input so its FD closes before capture admission ends.
+    capture: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl std::fmt::Debug for NativeSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeSource")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeSource {
+    pub(crate) fn new(file: File, rooted: Option<RootedFs>, path: RelativePath) -> Result<Self> {
+        let version = FileVersion::capture(&file)?;
+        Self::from_opening(file, rooted, path, version)
+    }
+
+    pub(crate) fn from_opening(
+        file: File,
+        rooted: Option<RootedFs>,
+        path: RelativePath,
+        version: FileVersion,
+    ) -> Result<Self> {
+        let input = Self {
+            input: Input::Unopened { file, rooted },
+            version,
+            path,
+            preservation: None,
+            capture: None,
+        };
+        input.verify_version()?;
+        Ok(input)
+    }
+
+    pub(crate) fn hold_capture(mut self, permit: tokio::sync::OwnedRwLockReadGuard<()>) -> Self {
+        self.capture = Some(permit);
+        self
+    }
+
+    pub(super) fn with_preservation(mut self, digest: [u8; 32]) -> Self {
+        self.preservation = Some(digest);
+        self
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        match &self.input {
+            Input::Unopened { file, .. } | Input::Local(file) => file,
+            Input::Source(read) => read.file(),
+        }
+    }
+
+    pub(crate) fn metadata(&self) -> &super::FileMetadata {
+        &self.version.metadata
+    }
+
+    fn verify_version(&self) -> Result<()> {
+        let result = self.version.verify(self.file(), &self.path);
+        if matches!(&result, Err(SyncError::SourceChanged { .. })) {
+            let changed = match &self.input {
+                Input::Unopened {
+                    rooted: Some(rooted),
+                    ..
+                } => Some(rooted.changed_source_read(&self.path)),
+                Input::Source(read) => Some(read.changed()),
+                _ => None,
+            };
+            if let Some(error) = changed {
+                return Err(super::local::map_source_rooted_fs_error(error));
+            }
+        }
+        result
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.verify_version()?;
+        if let Input::Source(read) = &self.input {
+            read.verify()
+                .map_err(super::local::map_source_rooted_fs_error)?;
+        }
+        // Binding replay may perform native lookups. Keep the same opening
+        // version on both sides; an edit during that check is still in-window.
+        self.verify_version()
+    }
+
+    pub(crate) fn read_preservation(
+        &self,
+        request: super::source_capture::CaptureRequest,
+    ) -> Result<(super::io::Preservation, Option<u32>)> {
+        self.verify()?;
+        if !request.preservation.xattrs && !request.preservation.acl && !request.flags {
+            return Ok((super::io::Preservation::default(), None));
+        }
+        let capture = |read: &SourceRead<'_>| {
+            let xattrs = request
+                .preservation
+                .xattrs
+                .then(|| read.xattrs())
+                .transpose()?;
+            let acl = request
+                .preservation
+                .acl
+                .then(|| read.acl())
+                .transpose()?
+                .map(|acl| acl.unwrap_or_default());
+            let flags = request.flags.then(|| read.bsd_flags()).transpose()?;
+            Ok::<_, crate::rooted_fs::RootedFsError>((
+                super::io::Preservation { xattrs, acl },
+                flags,
+            ))
+        };
+        let captured = match &self.input {
+            Input::Unopened {
+                file,
+                rooted: Some(rooted),
+            } => {
+                let read = rooted
+                    .begin_source_input_read_blocking(&self.path, file)
+                    .map_err(super::local::map_source_rooted_fs_error)?;
+                let captured = capture(&read).map_err(super::local::map_source_rooted_fs_error)?;
+                read.finish()
+                    .map_err(super::local::map_source_rooted_fs_error)?;
+                captured
+            }
+            Input::Source(read) => {
+                capture(read).map_err(super::local::map_source_rooted_fs_error)?
+            }
+            Input::Unopened { rooted: None, .. } | Input::Local(_) => {
+                return Err(SyncError::Config(
+                    "input cannot bind requested preservation to its held file".into(),
+                ));
+            }
+        };
+        self.verify()?;
+        Ok(captured)
+    }
+
+    fn begin(self) -> Result<Self> {
+        self.verify()?;
+        // Admission is lazy, but never resets the opening version captured by
+        // `new`, including across preservation, fallback and second passes.
+        let input = match self.input {
+            Input::Unopened {
+                file,
+                rooted: Some(rooted),
+            } => Input::Source(
+                rooted
+                    .begin_owned_source_input_read_blocking(self.path.clone(), file)
+                    .map_err(super::local::map_source_rooted_fs_error)?,
+            ),
+            Input::Unopened { file, rooted: None } => Input::Local(file),
+            input => input,
+        };
+        Ok(Self { input, ..self })
+    }
+
+    /// Run blocking IO and retain the same input version for subsequent passes.
+    pub fn read<T>(self, read: impl FnOnce(&File) -> std::io::Result<T>) -> Result<(Self, T)> {
+        let input = self.begin()?;
+        let value = read(input.file())?;
+        input.verify()?;
+        Ok((input, value))
+    }
+
+    /// Verify completion and close the actual input before prepared work escapes.
+    pub(crate) fn finish(self) -> Result<super::source_input::ClosedInput> {
+        self.verify()?;
+        Ok(super::source_input::ClosedInput {
+            version: self.version.identity.map(|identity| *identity.as_bytes()),
+            preservation: self.preservation,
+        })
+    }
+}

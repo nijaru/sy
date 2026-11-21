@@ -7,27 +7,35 @@ mod namespace;
 #[path = "rooted_fs/namespace/unsupported.rs"]
 mod namespace;
 pub use namespace::DestinationNamespace;
+mod file_metadata;
+pub(crate) use file_metadata::MetadataObservation;
 mod metadata;
 #[cfg(all(unix, feature = "acl"))]
 use acl_state::{acl_matches_fd, apply_acl_fd, desired_acl_entries, read_acl_entries_fd};
 mod group;
 #[cfg(unix)]
 mod group_links;
-pub(crate) use group::RootedStagedGroup;
+pub(crate) use group::{RootedFinalizedGroup, RootedStagedGroup};
 pub mod backup;
-mod group_metadata;
 #[cfg(all(test, unix))]
 mod group_tests;
 #[cfg(unix)]
 pub mod local_source_effects;
+mod retained_metadata;
 #[cfg(unix)]
 use local_source_effects::{SourceEffect, SourceEffectKind};
+mod capture_effects;
 pub mod operand;
 mod publication;
 #[cfg(unix)]
+mod source_activity;
+#[cfg(unix)]
 mod source_observations;
 mod source_policy;
+pub(crate) mod source_read;
 mod staging;
+#[cfg(unix)]
+pub(crate) mod storage_identity;
 mod symlink;
 #[cfg(unix)]
 use symlink::open_symlink_at;
@@ -65,7 +73,7 @@ use crate::endpoint::publication::PublicationAdmission;
 #[cfg(unix)]
 use crate::endpoint::publication::{AdmissionError, PublicationPermit};
 use crate::endpoint::ExpectedDestination;
-use crate::engine::domain::{EntryIdentity, EntryKind, RelativePath, Timestamp};
+use crate::engine::domain::{EntryIdentity, EntryKind, RelativePath, RemovalOutcome, Timestamp};
 use bounded_xattrs::read_from_file as read_xattrs_from_file;
 mod bounded_xattrs;
 
@@ -154,6 +162,9 @@ pub enum RootedFsError {
 
     #[error("source observation catalogue is terminal")]
     SourceCatalogueTerminal,
+
+    #[error("source IO admission is terminal")]
+    SourceActivityTerminal,
 
     #[error("local SOURCE requires operator provenance captured at original acquisition")]
     SourceOperatorUncaptured,
@@ -300,6 +311,8 @@ pub struct RootedFs {
     source_path_continuity: bool,
     #[cfg(unix)]
     source_observations: Arc<std::sync::Mutex<source_observations::CatalogueState>>,
+    #[cfg(unix)]
+    source_activity: Arc<source_activity::Activity>,
     // Clones retain their run's proof; beginning another run never rebinds them.
     #[cfg(unix)]
     destination_namespace: Option<namespace::Shared>,
@@ -330,13 +343,6 @@ enum RootedMutationAdmission {
 enum RemovalAuthority {
     Source(EntryIdentity),
     Destination(Option<EntryIdentity>),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum RemovalOutcome {
-    Removed,
-    AlreadyAbsent,
-    RetainedNonempty,
 }
 
 impl RemovalOutcome {
@@ -572,13 +578,13 @@ pub(crate) enum PublicationPausePoint {
     AfterDestinationObservation,
     AfterSourceBinding,
     AfterSourceValidation,
-    AfterSourceCensus,
     AfterPrivateDirectoryCreation,
     AfterPrivateFileCreation,
     AfterSymlinkCreation,
     BeforeSymlinkMetadata,
     BeforeAdmission,
     AfterAdmission,
+    AfterPublication,
 }
 
 #[cfg(all(test, unix))]
@@ -596,6 +602,15 @@ struct FileObservationPause {
 
 /// Owns private staging and publication independently of regular-file bytes.
 /// Symlinks and files use the same expected-state, parent binding and cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamespaceDisposition {
+    Owned,
+    /// The native name publication succeeded, regardless of later checks.
+    Published,
+    /// Cleanup ownership was explicitly released; an error may retain artifacts.
+    Released,
+}
+
 struct RootedNamespaceTransaction {
     #[cfg(all(test, unix))]
     publication_pause: Option<PublicationPause>,
@@ -635,14 +650,14 @@ struct RootedNamespaceTransaction {
     // Backup-only spelling proof supplements SnapshotAtOpen, including late
     // same-inode case/normalization renames that identity cannot detect.
     backup_address: bool,
-    committed: bool,
+    disposition: NamespaceDisposition,
 }
 
 impl std::fmt::Debug for RootedStagedFile {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("RootedStagedFile")
-            .field("committed", &self.namespace.committed)
+            .field("disposition", &self.namespace.disposition)
             .finish_non_exhaustive()
     }
 }
@@ -857,7 +872,9 @@ impl RootedNamespaceTransaction {
             return Err(self.abort_after(operation));
         }
         match self.commit_blocking(admission, validate_source) {
-            Err(operation) if !self.committed => Err(self.abort_after(operation)),
+            Err(operation) if self.disposition == NamespaceDisposition::Owned => {
+                Err(self.abort_after(operation))
+            }
             Err(operation) => Err(operation),
             Ok(()) => self
                 .sealed
@@ -895,7 +912,9 @@ impl RootedNamespaceTransaction {
             .err();
         let remove_dir = self.remove_private_directory_blocking().err();
         if remove_file.is_none() && remove_dir.is_none() {
-            self.committed = true;
+            if self.disposition != NamespaceDisposition::Published {
+                self.disposition = NamespaceDisposition::Released;
+            }
             return Ok(());
         }
         Err(RootedFsError::StagingAbortFailed {
@@ -1027,6 +1046,7 @@ impl RootedNamespaceTransaction {
                 } else {
                     RetirementStep::Unlink
                 },
+                self.rooted.local_source_effects.as_ref(),
             )?,
             None => {
                 // Preserve capture's last native absence check. There can be
@@ -1057,12 +1077,12 @@ impl RootedNamespaceTransaction {
         validate_source()?;
         staging_check?;
         self.validate_publication_source_effect_blocking()?;
-        // Repeat selected SOURCE/data validation after census. This callback
-        // may block, so the aggregate group and DST proofs follow it.
+        // Repeat selected SOURCE/data validation after effect admission. Check
+        // the group creator and this destination name after the callback.
         if self.rooted.local_source_effects.is_some() {
             validate_source()?;
         }
-        self.verify_group_links_blocking()?;
+        self.verify_group_creator_blocking()?;
         // SOURCE census can block after the preceding OLD observations. Never
         // retire an inode that acquired a foreign alias during that validation.
         self.verify_parent_binding()?;
@@ -1084,7 +1104,7 @@ impl RootedNamespaceTransaction {
                 self.parent_fd.as_raw_fd(),
                 &self.destination_name,
             )?;
-            self.committed = true;
+            self.disposition = NamespaceDisposition::Published;
         } else if matches!(
             self.expected_destination,
             HeldDestinationExpectation::Absent
@@ -1103,7 +1123,7 @@ impl RootedNamespaceTransaction {
                 }
                 other => other,
             })?;
-            self.committed = true;
+            self.disposition = NamespaceDisposition::Published;
         } else {
             rename_between_at(
                 self.staging_dir_fd.as_raw_fd(),
@@ -1111,9 +1131,12 @@ impl RootedNamespaceTransaction {
                 self.parent_fd.as_raw_fd(),
                 &self.destination_name,
             )?;
-            self.committed = true;
+            self.disposition = NamespaceDisposition::Published;
         }
 
+        #[cfg(test)]
+        self.rooted
+            .pause_mutation(PublicationPausePoint::AfterPublication);
         if let Some(links) = &self.group_links {
             links
                 .lock()
@@ -1210,8 +1233,7 @@ impl RootedNamespaceTransaction {
                 ));
             }
             if let Some(stat) = named {
-                // Only the old entry itself is authorized. New descendants are
-                // retained inside private staging if rmdir refuses them.
+                // Only the old entry is authorized; never recurse into late arrivals.
                 if let Some(observation) = self.retired_destination.as_ref() {
                     observation.verify(&stat, &self.destination_path)?;
                 }
@@ -1389,7 +1411,7 @@ enum StagingOrigin {
 
 impl Drop for RootedNamespaceTransaction {
     fn drop(&mut self) {
-        if self.committed {
+        if self.disposition != NamespaceDisposition::Owned {
             return;
         }
         #[cfg(unix)]
@@ -1647,11 +1669,57 @@ impl RootedFs {
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn validate_source_reader_blocking(
+    pub(crate) fn changed_source_read(&self, _path: &RelativePath) -> RootedFsError {
+        RootedFsError::UnsupportedPlatform
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn open_source_input_blocking(&self, _path: &RelativePath) -> Result<File> {
+        Err(RootedFsError::UnsupportedPlatform)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn validate_source_input_binding_blocking(
         &self,
         _path: &RelativePath,
+    ) -> Result<()> {
+        Err(RootedFsError::UnsupportedPlatform)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn validate_source_input_file_blocking(
+        &self,
+        _path: &RelativePath,
+        _file: &File,
+    ) -> Result<()> {
+        Err(RootedFsError::UnsupportedPlatform)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn capture_source_file_metadata_blocking(
+        &self,
+        _path: &RelativePath,
+        _expected: EntryIdentity,
+        _size: u64,
+        _flags: bool,
+    ) -> Result<(crate::endpoint::FileMetadata, Option<u32>)> {
+        Err(RootedFsError::UnsupportedPlatform)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn validate_source_reader_reference_blocking(
+        &self,
+        _reference: crate::engine::domain::SourceReference,
         _file: &std::fs::File,
     ) -> Result<()> {
+        Err(RootedFsError::UnsupportedPlatform)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn source_reference_blocking(
+        &self,
+        _path: &RelativePath,
+    ) -> Result<crate::engine::domain::SourceReference> {
         Err(RootedFsError::UnsupportedPlatform)
     }
 
@@ -1673,7 +1741,7 @@ impl RootedFs {
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn source_following_identity_blocking(
+    pub(crate) fn source_input_identity_blocking(
         &self,
         _path: &RelativePath,
     ) -> Result<Option<EntryIdentity>> {
@@ -1835,53 +1903,77 @@ impl RootedFs {
         relative: &RelativePath,
         scanned: EntryIdentity,
     ) -> Result<std::fs::Metadata> {
+        if self.is_source_authority() {
+            let reference = self.source_reference_blocking(relative)?;
+            self.validate_source_reader_reference_blocking(reference, file)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file()
+                || crate::endpoint::source_identity::metadata_identity(&metadata, EntryKind::File)
+                    != Some(scanned)
+            {
+                return Err(self.changed_source_read(relative));
+            }
+            #[cfg(test)]
+            self.pause_file_observation();
+            self.validate_source_reader_reference_blocking(reference, file)?;
+            return Ok(metadata);
+        }
         let mut lineage = self
             .retirement
             .lock()
             .map_err(|_| std::io::Error::other("retirement authority lock poisoned"))?;
-        // Source observations are always exact. Destination retirement is not
-        // permission to adopt a new source version, even on an aliasing inode.
         self.validate_source_observation_blocking(relative)?;
-        let source = self.is_source_authority();
-        let expected = if source {
-            scanned
-        } else {
-            lineage.resolve(scanned)?
-        };
+        let expected = lineage.resolve(scanned)?;
         let metadata = file.metadata()?;
         if !metadata.is_file()
             || crate::endpoint::local_identity::metadata_identity(&metadata, EntryKind::File)
                 != Some(expected)
         {
-            return Err(if source {
-                RootedFsError::SourceBindingChanged(relative.as_path().to_path_buf())
-            } else {
-                RootedFsError::DestinationChanged(relative.as_path().to_path_buf())
-            });
+            return Err(RootedFsError::DestinationChanged(
+                relative.as_path().to_path_buf(),
+            ));
         }
-        #[cfg(all(test, unix))]
-        {
-            let pause = self.file_observation_pause.lock().unwrap().take();
-            if let Some(pause) = pause {
-                let _ = pause.reached.send(());
-                let _ = pause
-                    .resume
-                    .recv_timeout(std::time::Duration::from_secs(15));
-            }
-        }
+        #[cfg(test)]
+        self.pause_file_observation();
         // Compare the name with the same required version, not a fresh FD stat:
         // a foreign edit between the checks must not be adopted as ownership.
-        if source {
-            // The original SOURCE may be a selected LINK with FILE DATA.
-            // Validate its actual reader and original transcript, not the
-            // no-follow LINK identity, and never apply destination lineage.
-            self.validate_source_reader_blocking(relative, file)?;
-        } else if self.path_identity_blocking(relative)? != Some((EntryKind::File, expected)) {
+        if self.path_identity_blocking(relative)? != Some((EntryKind::File, expected)) {
             return Err(RootedFsError::DestinationChanged(
                 relative.as_path().to_path_buf(),
             ));
         }
         Ok(metadata)
+    }
+
+    #[cfg(all(test, unix))]
+    fn pause_file_observation(&self) {
+        let pause = self.file_observation_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause
+                .resume
+                .recv_timeout(std::time::Duration::from_secs(15));
+        }
+    }
+
+    /// Use the observation contract of this retained root. SOURCE observations
+    /// tolerate link bookkeeping; destination readers retain strict OLD tokens.
+    pub(crate) fn source_file_identity_blocking(
+        &self,
+        file: &File,
+    ) -> Result<Option<EntryIdentity>> {
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        if self.is_source_authority() {
+            return Ok(crate::endpoint::source_identity::metadata_identity(
+                &metadata,
+                EntryKind::File,
+            ));
+        }
+        Ok(crate::endpoint::local_identity::metadata_identity(
+            &metadata,
+            EntryKind::File,
+        ))
     }
 
     #[cfg(not(unix))]
@@ -2079,8 +2171,12 @@ impl RootedFs {
         } else {
             EntryKind::File
         };
-        let identity = crate::endpoint::local_identity::stat_identity(&stat, kind)
-            .ok_or_else(|| RootedFsError::DestinationChanged(relative.as_path().to_path_buf()))?;
+        let identity = if self.is_source_authority() {
+            crate::endpoint::source_identity::stat_identity(&stat, kind)
+        } else {
+            crate::endpoint::local_identity::stat_identity(&stat, kind)
+        }
+        .ok_or_else(|| RootedFsError::DestinationChanged(relative.as_path().to_path_buf()))?;
         Ok(Some((kind, identity)))
     }
 
@@ -2092,28 +2188,27 @@ impl RootedFs {
         Err(RootedFsError::UnsupportedPlatform)
     }
 
-    /// Validate one deferred hardlink source name against its exact scanned
-    /// identity. The removal journal runs this for every published member
-    /// before unlinking any of them, so a pre-deferred race preserves the whole
-    /// group.
+    /// The terminal snapshot is usable only if it still equals the actual
+    /// closed input. Names and follow scope have independent qualification.
     #[cfg(unix)]
-    pub(crate) fn validate_hardlink_source_member_blocking(
+    pub(crate) fn capture_source_removal_state_blocking(
         &self,
         relative: &RelativePath,
-        expected: EntryIdentity,
-    ) -> Result<()> {
-        self.verify_source_root_path_blocking()?;
-        let (_, state) = self.open_source_member_blocking(relative.as_path(), expected, None)?;
-        let _ = state;
-        Ok(())
+        closed: EntryIdentity,
+    ) -> Result<(EntryIdentity, HardlinkSourceState)> {
+        let (version, state) = self.source_input_removal_state_blocking(relative)?;
+        if version != closed {
+            return Err(self.changed_source_read(relative));
+        }
+        Ok((closed, state))
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn validate_hardlink_source_member_blocking(
+    pub(crate) fn capture_source_removal_state_blocking(
         &self,
         _relative: &RelativePath,
-        _expected: EntryIdentity,
-    ) -> Result<()> {
+        _closed: EntryIdentity,
+    ) -> Result<(EntryIdentity, HardlinkSourceState)> {
         Err(RootedFsError::UnsupportedPlatform)
     }
 
@@ -2123,11 +2218,9 @@ impl RootedFs {
     pub(crate) fn validate_source_continuation_blocking(
         &self,
         relative: &RelativePath,
-        original: EntryIdentity,
         current: &HardlinkSourceState,
     ) -> Result<()> {
-        let (member, _) =
-            self.open_source_member_blocking(relative.as_path(), original, Some(current))?;
+        let (member, _) = self.open_source_member_blocking(relative.as_path(), current)?;
         self.verify_parent_binding_blocking(relative.as_path(), &member.parent)
     }
 
@@ -2135,25 +2228,63 @@ impl RootedFs {
     pub(crate) fn validate_source_continuation_blocking(
         &self,
         _relative: &RelativePath,
-        _original: EntryIdentity,
         _current: &HardlinkSourceState,
     ) -> Result<()> {
         Err(RootedFsError::UnsupportedPlatform)
     }
 
-    /// Unlink one deferred hardlink source name while allowing only the
-    /// ctime/nlink transition caused by our own previous unlink in the same
-    /// group. The returned state becomes the next expected group anchor.
+    /// Only confirmed own SOURCE unlinks advance this drained continuation.
+    /// A selected FILE link retires its LINK name, never the captured referent.
     #[cfg(unix)]
-    pub(crate) fn remove_hardlink_source_member_blocking(
+    pub(crate) fn remove_source_file_member_blocking(
         &self,
         relative: &RelativePath,
-        scanned: EntryIdentity,
-        expected: Option<&HardlinkSourceState>,
+        expected: &HardlinkSourceState,
     ) -> Result<HardlinkSourceState> {
         self.verify_source_root_path_blocking()?;
-        let (member, before) =
-            self.open_source_member_blocking(relative.as_path(), scanned, expected)?;
+        self.validate_source_input_binding_blocking(relative)?;
+        let (parent, leaf) = self.open_parent_blocking(relative.as_path())?;
+        let named = stat_at_no_follow(parent.as_raw_fd(), &leaf)?;
+        if named.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            let target = self.open_source_input_blocking(relative)?;
+            let link = open_symlink_at(parent.as_raw_fd(), &leaf)?;
+            let link_version =
+                identity_from_stat(&named).ok_or_else(|| self.changed_source_read(relative))?;
+            if identity_from_stat(&stat_fd(link.as_raw_fd())?) != Some(link_version)
+                || hardlink_state_from_stat(&stat_fd(target.as_raw_fd())?, relative.as_path())?
+                    != *expected
+            {
+                return Err(self.changed_source_read(relative));
+            }
+            self.validate_source_input_file_blocking(relative, &target)?;
+            self.verify_parent_binding_blocking(relative.as_path(), &parent)?;
+            let _permit = self.admit_mutation_blocking(SourceEffect {
+                kind: SourceEffectKind::NamespaceRetirement,
+                parent: parent.as_raw_fd(),
+                name: &leaf,
+                object: Some(link.as_raw_fd()),
+                path: relative.as_path(),
+            })?;
+            self.verify_source_root_path_blocking()?;
+            self.validate_source_input_file_blocking(relative, &target)?;
+            if identity_from_stat(&stat_at_no_follow(parent.as_raw_fd(), &leaf)?)
+                != Some(link_version)
+                || hardlink_state_from_stat(&stat_fd(target.as_raw_fd())?, relative.as_path())?
+                    != *expected
+            {
+                return Err(self.changed_source_read(relative));
+            }
+            unlink_at(parent.as_raw_fd(), &leaf, false)?;
+            let after =
+                hardlink_state_from_stat(&stat_fd(target.as_raw_fd())?, relative.as_path())?;
+            if after != *expected {
+                return Err(RootedFsError::DestinationChanged(
+                    relative.as_path().to_path_buf(),
+                ));
+            }
+            return Ok(after);
+        }
+        let (member, before) = self.open_source_member_blocking(relative.as_path(), expected)?;
         self.verify_parent_binding_blocking(relative.as_path(), &member.parent)?;
         let _permit = self.admit_mutation_blocking(SourceEffect {
             kind: SourceEffectKind::NamespaceRetirement,
@@ -2162,9 +2293,13 @@ impl RootedFs {
             object: Some(member.file.as_raw_fd()),
             path: relative.as_path(),
         })?;
-        // The pathname guard detects divergence; the syscall still uses the
-        // original descriptor if the namespace changes after this check.
         self.verify_source_root_path_blocking()?;
+        self.validate_source_input_file_blocking(relative, &member.file)?;
+        if hardlink_state_from_stat(&stat_fd(member.file.as_raw_fd())?, relative.as_path())?
+            != *expected
+        {
+            return Err(self.changed_source_read(relative));
+        }
         unlink_at(member.parent.as_raw_fd(), &member.leaf, false)?;
         let after =
             hardlink_state_from_stat(&stat_fd(member.file.as_raw_fd())?, relative.as_path())?;
@@ -2177,11 +2312,10 @@ impl RootedFs {
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn remove_hardlink_source_member_blocking(
+    pub(crate) fn remove_source_file_member_blocking(
         &self,
         _relative: &RelativePath,
-        _scanned: EntryIdentity,
-        _expected: Option<&HardlinkSourceState>,
+        _expected: &HardlinkSourceState,
     ) -> Result<HardlinkSourceState> {
         Err(RootedFsError::UnsupportedPlatform)
     }
@@ -2398,25 +2532,49 @@ impl RootedFs {
         expected: EntryIdentity,
         read: impl FnOnce(&File) -> Result<T>,
     ) -> Result<T> {
-        if kind == EntryKind::File && self.is_source_authority() {
-            let file = self.open_observed_regular_blocking(relative)?;
-            self.observed_regular_metadata_blocking(&file, relative, expected)?;
-            let value = read(&file)?;
-            self.observed_regular_metadata_blocking(&file, relative, expected)?;
+        if self.is_source_authority() {
+            let file = if kind == EntryKind::File {
+                self.open_observed_regular_blocking(relative)?
+            } else {
+                self.open_xattr_entry_blocking(relative.as_path(), kind)?
+            };
+            let window = self.begin_source_read_blocking(relative, &file)?;
+            if crate::endpoint::source_identity::metadata_identity(&file.metadata()?, kind)
+                != Some(expected)
+            {
+                return Err(self.changed_source_read(relative));
+            }
+            let value = read(window.file())?;
+            window.finish()?;
             return Ok(value);
         }
+        self.read_observed_destination_metadata_blocking(relative, kind, expected, read)
+            .map_err(|error| match error {
+                RootedFsError::DestinationChanged(path) => {
+                    RootedFsError::SourceMetadataChanged(path)
+                }
+                error => error,
+            })
+    }
+
+    /// Retained OLD metadata has destination identity and lineage, never a
+    /// SOURCE read window or a source-change/retry classification.
+    #[cfg(unix)]
+    fn read_observed_destination_metadata_blocking<T>(
+        &self,
+        relative: &RelativePath,
+        kind: EntryKind,
+        expected: EntryIdentity,
+        read: impl FnOnce(&File) -> Result<T>,
+    ) -> Result<T> {
         let mut lineage = self
             .retirement
             .lock()
             .map_err(|_| std::io::Error::other("retirement authority lock poisoned"))?;
-        self.validate_source_observation_blocking(relative)?;
-        let expected = if self.is_source_authority() {
-            expected
-        } else {
-            lineage.resolve(expected)?
-        };
+        self.verify_root_path_blocking()?;
+        let expected = lineage.resolve(expected)?;
         let file = self.open_xattr_entry_blocking(relative.as_path(), kind)?;
-        let changed = || RootedFsError::SourceMetadataChanged(relative.as_path().to_path_buf());
+        let changed = || RootedFsError::DestinationChanged(relative.as_path().to_path_buf());
         let validate = || -> Result<()> {
             if crate::endpoint::local_identity::metadata_identity(&file.metadata()?, kind)
                 != Some(expected)
@@ -2460,12 +2618,12 @@ impl RootedFs {
                 relative.as_path().to_path_buf(),
             ));
         }
-        #[cfg(unix)]
-        self.validate_source_reader_blocking(relative, file)?;
-        let value = read_xattrs_from_file(file)?;
-        #[cfg(unix)]
-        self.validate_source_reader_blocking(relative, file)?;
-        Ok(value)
+        if let Some(read) = self.begin_original_source_read_blocking(relative, file)? {
+            let value = read.xattrs()?;
+            read.finish()?;
+            return Ok(value);
+        }
+        read_xattrs_from_file(file)
     }
 
     /// Mirror an extended-attribute set onto a regular file beneath the
@@ -2507,12 +2665,12 @@ impl RootedFs {
                 relative.as_path().to_path_buf(),
             ));
         }
-        #[cfg(unix)]
-        self.validate_source_reader_blocking(relative, file)?;
-        let value = self.read_acl_from_file(file)?;
-        #[cfg(unix)]
-        self.validate_source_reader_blocking(relative, file)?;
-        Ok(value)
+        if let Some(read) = self.begin_original_source_read_blocking(relative, file)? {
+            let value = read.acl()?;
+            read.finish()?;
+            return Ok(value);
+        }
+        self.read_acl_from_file(file)
     }
 
     /// Mirror an access-control list, as exacl unified-entries text, onto one
@@ -2674,6 +2832,7 @@ impl RootedFs {
             local_source_effects: None,
             source_path_continuity: false,
             source_observations: Arc::new(std::sync::Mutex::new(Default::default())),
+            source_activity: Arc::new(source_activity::Activity::default()),
             destination_namespace: None,
             namespace_qualification_required: false,
             namespace_prefix: PathBuf::new(),
@@ -2702,7 +2861,10 @@ impl RootedFs {
         }
         let path = RelativePath::new(relative.to_path_buf())
             .map_err(|_| RootedFsError::InvalidRelativePath)?;
-        self.validate_source_reader_blocking(&path, &file)?;
+        if self.is_source_authority() {
+            let reference = self.source_reference_blocking(&path)?;
+            self.validate_source_reader_reference_blocking(reference, &file)?;
+        }
         Ok(file)
     }
 
@@ -2811,7 +2973,7 @@ impl RootedFs {
                 group_links: None,
                 group_private_link: None,
                 backup_address: false,
-                committed: false,
+                disposition: NamespaceDisposition::Owned,
             });
         }
 
@@ -3035,29 +3197,22 @@ impl RootedFs {
     fn open_source_member_blocking(
         &self,
         relative: &Path,
-        scanned: EntryIdentity,
-        expected: Option<&HardlinkSourceState>,
+        expected: &HardlinkSourceState,
     ) -> Result<(SourceMember, HardlinkSourceState)> {
-        self.validate_source_binding_blocking(relative, expected.is_none())?;
+        if self.is_source_authority() {
+            let path = RelativePath::new(relative.to_path_buf())
+                .map_err(|_| RootedFsError::InvalidRelativePath)?;
+            self.validate_source_input_binding_blocking(&path)?;
+        }
         let changed = || RootedFsError::DestinationChanged(relative.to_path_buf());
         let (parent, leaf) = self.open_parent_blocking(relative)?;
         let file = open_file_at(parent.as_raw_fd(), &leaf)?;
-        let stat = stat_fd(file.as_raw_fd())?;
-        let state = hardlink_state_from_stat(&stat, relative)?;
+        let state = hardlink_state_from_stat(&stat_fd(file.as_raw_fd())?, relative)?;
         let named = stat_at_optional(parent.as_raw_fd(), &leaf)?
             .ok_or_else(changed)
             .and_then(|stat| hardlink_state_from_stat(&stat, relative))?;
-        if named != state {
+        if named != state || &state != expected {
             return Err(changed());
-        }
-        match expected {
-            Some(expected) if &state == expected => {}
-            Some(_) => return Err(changed()),
-            None => {
-                if identity_from_stat(&stat) != Some(scanned) {
-                    return Err(changed());
-                }
-            }
         }
         Ok((SourceMember { parent, leaf, file }, state))
     }
@@ -3093,6 +3248,7 @@ impl RootedFs {
         destination: &Path,
         expected: EntryIdentity,
     ) -> Result<()> {
+        self.require_writable()?;
         self.bind_copy_source(source, expected)?
             .copy_to(self, destination)
     }
@@ -3247,6 +3403,25 @@ impl RootedFs {
             .retirement
             .lock()
             .map_err(|_| std::io::Error::other("retirement authority lock poisoned"))?;
+        self.remove_path_with_lineage(relative, is_directory, authority, &mut lineage, || {
+            self.admit_validated_observation_blocking(None)
+        })
+    }
+
+    // Owned retired-tree cleanup already holds the namespace transaction's
+    // lineage lock and publication permit. Reuse the same checks/effects without
+    // reacquiring that mutex or opening a second cancellation admission window.
+    // SOURCE exclusion is still checked for every child effect, even when the
+    // enclosing transaction already owns the native publication permits.
+    #[cfg(unix)]
+    fn remove_path_with_lineage<'a>(
+        &self,
+        relative: &Path,
+        is_directory: bool,
+        authority: RemovalAuthority,
+        lineage: &mut RetirementLineage,
+        admit: impl FnOnce() -> Result<[Option<PublicationPermit<'a>>; 3]>,
+    ) -> Result<RemovalOutcome> {
         let expected_identity = match authority {
             RemovalAuthority::Source(expected) => Some(expected),
             RemovalAuthority::Destination(expected) => expected
@@ -3293,8 +3468,13 @@ impl RootedFs {
             } else {
                 EntryKind::File
             };
-            let actual_identity = crate::endpoint::local_identity::stat_identity(&stat, kind)
-                .ok_or_else(|| RootedFsError::DestinationChanged(relative.to_path_buf()))?;
+            let actual_identity = match authority {
+                RemovalAuthority::Source(_) if self.is_source_authority() => {
+                    crate::endpoint::source_identity::stat_identity(&stat, kind)
+                }
+                _ => crate::endpoint::local_identity::stat_identity(&stat, kind),
+            }
+            .ok_or_else(|| RootedFsError::DestinationChanged(relative.to_path_buf()))?;
             if actual_identity != expected {
                 return Err(RootedFsError::DestinationChanged(relative.to_path_buf()));
             }
@@ -3311,17 +3491,19 @@ impl RootedFs {
                     HeldDestinationExpectation::Unverified,
                     HeldDestinationExpectation::Unchanged,
                 ),
-                &mut lineage,
+                lineage,
                 RetirementStep::Unlink,
+                self.local_source_effects.as_ref(),
             )?,
         };
-        let _permit = self.admit_mutation_blocking(SourceEffect {
+        self.require_source_effect_blocking(SourceEffect {
             kind: SourceEffectKind::NamespaceRetirement,
             parent: parent.as_raw_fd(),
             name: &leaf,
             object: None,
             path: relative,
         })?;
+        let _permit = admit()?;
         if let Some(old) = &retired {
             self.verify_parent_binding_blocking(relative, &parent)?;
             let named = stat_at_optional(parent.as_raw_fd(), &leaf)?
@@ -3335,7 +3517,7 @@ impl RootedFs {
             Ok(()) => {
                 if let Some(retired) = &mut retired {
                     retired
-                        .record(&mut lineage, RetirementStep::Unlink, relative)
+                        .record(lineage, RetirementStep::Unlink, relative)
                         .map_err(|error| RootedFsError::DeletionCommittedFinalizationFailed {
                             path: relative.to_path_buf(),
                             reason: error.to_string(),
@@ -3347,9 +3529,9 @@ impl RootedFs {
             Err(RootedFsError::Io(error)) if error.raw_os_error() == Some(libc::ENOENT) => {
                 Ok(RemovalOutcome::AlreadyAbsent)
             }
-            // A non-empty directory is kept, not an error: under --backup a
-            // deletion's backup copy may legitimately repopulate the
-            // directory right before its removal (rsync behaves the same).
+            // Report what the syscall observed without recursing. The engine
+            // owns planned retention (including backup outputs); an unprotected
+            // nonempty candidate is an error, not successful mirror deletion.
             Err(RootedFsError::Io(error))
                 if is_directory
                     && (error.raw_os_error() == Some(libc::ENOTEMPTY)
@@ -3696,7 +3878,8 @@ fn verify_absent_at(parent: RawFd, component: &OsStr, path: &Path) -> Result<()>
 #[cfg(unix)]
 fn stat_at_optional(parent: RawFd, component: &OsStr) -> Result<Option<libc::stat>> {
     let component = component_cstring(component)?;
-    let mut metadata = MaybeUninit::<libc::stat>::uninit();
+    // Native stat calls need not write reserved integer fields.
+    let mut metadata = MaybeUninit::<libc::stat>::zeroed();
     let result = unsafe {
         // SAFETY: `parent` is held, `component` is a live single component,
         // and AT_SYMLINK_NOFOLLOW inspects the entry without following it.
@@ -3715,7 +3898,7 @@ fn stat_at_optional(parent: RawFd, component: &OsStr) -> Result<Option<libc::sta
         return Err(error.into());
     }
     Ok(Some(unsafe {
-        // SAFETY: successful fstatat initialized the complete stat structure.
+        // SAFETY: reserved fields were zeroed; fstatat initialized the result fields.
         metadata.assume_init()
     }))
 }
@@ -3786,7 +3969,7 @@ fn stat_at_no_follow(parent: RawFd, component: &OsStr) -> Result<libc::stat> {
 #[cfg(unix)]
 fn stat_at(parent: RawFd, component: &OsStr, flags: libc::c_int) -> Result<libc::stat> {
     let component = component_cstring(component)?;
-    let mut metadata = MaybeUninit::<libc::stat>::uninit();
+    let mut metadata = MaybeUninit::<libc::stat>::zeroed();
     let result = unsafe {
         // SAFETY: `parent` is held, `component` is a live single component,
         // and metadata is writable for one stat structure. Callers select
@@ -3797,7 +3980,7 @@ fn stat_at(parent: RawFd, component: &OsStr, flags: libc::c_int) -> Result<libc:
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(unsafe {
-        // SAFETY: successful fstatat initialized the complete stat structure.
+        // SAFETY: reserved fields were zeroed; fstatat initialized the result fields.
         metadata.assume_init()
     })
 }
@@ -3816,7 +3999,7 @@ fn verify_root_path_identity_values(
 ) -> Result<()> {
     let path_c =
         CString::new(path.as_os_str().as_bytes()).map_err(|_| RootedFsError::PathContainsNul)?;
-    let mut metadata = MaybeUninit::<libc::stat>::uninit();
+    let mut metadata = MaybeUninit::<libc::stat>::zeroed();
     let result = unsafe {
         // SAFETY: `path_c` is a live NUL-terminated path and `metadata` is
         // writable storage for one complete libc::stat value.
@@ -3830,7 +4013,7 @@ fn verify_root_path_identity_values(
         return Err(error.into());
     }
     let metadata = unsafe {
-        // SAFETY: successful stat initialized the complete metadata structure.
+        // SAFETY: reserved fields were zeroed; stat initialized the result fields.
         metadata.assume_init()
     };
     if metadata.st_dev == device && metadata.st_ino == inode {
@@ -3842,7 +4025,7 @@ fn verify_root_path_identity_values(
 
 #[cfg(unix)]
 fn stat_fd(fd: RawFd) -> Result<libc::stat> {
-    let mut metadata = MaybeUninit::<libc::stat>::uninit();
+    let mut metadata = MaybeUninit::<libc::stat>::zeroed();
     let result = unsafe {
         // SAFETY: `fd` is live and `metadata` is writable stat storage.
         libc::fstat(fd, metadata.as_mut_ptr())
@@ -3851,7 +4034,7 @@ fn stat_fd(fd: RawFd) -> Result<libc::stat> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(unsafe {
-        // SAFETY: successful fstat initialized the complete stat structure.
+        // SAFETY: reserved fields were zeroed; fstat initialized the result fields.
         metadata.assume_init()
     })
 }
@@ -3906,7 +4089,7 @@ fn make_staging_directory_private(parent: RawFd, fd: RawFd) -> Result<()> {
 
 #[cfg(unix)]
 fn remove_owned_staging_dir_at(parent: RawFd, staging_dir: RawFd, component: &OsStr) -> Result<()> {
-    let mut held = MaybeUninit::<libc::stat>::uninit();
+    let mut held = MaybeUninit::<libc::stat>::zeroed();
     let result = unsafe {
         // SAFETY: `staging_dir` is the held directory descriptor and `held` is
         // writable storage for fstat's complete result.
@@ -3916,7 +4099,7 @@ fn remove_owned_staging_dir_at(parent: RawFd, staging_dir: RawFd, component: &Os
         return Err(std::io::Error::last_os_error().into());
     }
     let held = unsafe {
-        // SAFETY: successful fstat initialized the complete stat structure.
+        // SAFETY: reserved fields were zeroed; fstat initialized the result fields.
         held.assume_init()
     };
     let Some(named) = stat_at_optional(parent, component)? else {
@@ -4122,15 +4305,41 @@ fn apply_fd_metadata(fd: RawFd, unix_mode: Option<u32>, modified: Option<Timesta
     }
     let times = modified.map(modified_timespecs).transpose()?;
     let current = stat_fd(fd)?;
+    #[cfg(target_os = "linux")]
+    let path_only = {
+        // SAFETY: F_GETFL reads flags from the held FD without pointer arguments.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        flags & libc::O_PATH != 0
+    };
     if let Some(mode) =
         unix_mode.filter(|mode| current.st_mode & 0o7777 != (mode & 0o7777) as libc::mode_t)
     {
-        let result = unsafe {
-            // SAFETY: `fd` is live for this call. chmod ignores file-type bits;
-            // explicitly retaining only permission/special bits makes the wire
-            // contract independent of platform-specific stat type constants.
-            libc::fchmod(fd, (mode & 0o7777) as libc::mode_t)
+        // Retain only permission/special bits, independently of stat type bits.
+        let mode = (mode & 0o7777) as libc::mode_t;
+        #[cfg(target_os = "linux")]
+        let result = if path_only {
+            // SAFETY: fd pins the observed leaf; EMPTY_PATH never reopens its
+            // mutable name. Linux 6.6+ fchmodat2 accepts an O_PATH descriptor.
+            unsafe {
+                libc::syscall(
+                    linux_raw_sys::general::__NR_fchmodat2 as libc::c_long,
+                    fd,
+                    c"".as_ptr(),
+                    mode,
+                    libc::AT_EMPTY_PATH,
+                )
+            }
+        } else {
+            // SAFETY: fd is a held ordinary descriptor; mode contains only bits
+            // accepted by fchmod. Keep this path for older-kernel compatibility.
+            libc::c_long::from(unsafe { libc::fchmod(fd, mode) })
         };
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: fd is live and mode contains only permission/special bits.
+        let result = unsafe { libc::fchmod(fd, mode) };
         if result < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -4141,10 +4350,10 @@ fn apply_fd_metadata(fd: RawFd, unix_mode: Option<u32>, modified: Option<Timesta
         #[cfg(target_os = "linux")]
         let result = unsafe {
             // SAFETY: fd is held and times owns two initialized timespecs.
-            // Linux O_PATH symlink FDs need utimensat EMPTY_PATH (Linux 6.6+),
+            // O_PATH metadata and symlink FDs need utimensat EMPTY_PATH,
             // not futimens or a mutable name. Neither call follows a link;
             // UTIME_OMIT preserves the existing access time.
-            if current.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            if path_only {
                 libc::utimensat(
                     fd,
                     c"".as_ptr(),
@@ -4216,16 +4425,20 @@ fn set_symlink_mtime_at(parent: RawFd, component: &OsStr, modified: Timestamp) -
 }
 
 #[cfg(unix)]
+#[allow(
+    clippy::useless_conversion,
+    reason = "retain checked conversion to the native timespec field across Unix ABIs"
+)]
 fn modified_timespecs(modified: Timestamp) -> Result<[libc::timespec; 2]> {
-    let seconds = libc::time_t::try_from(modified.seconds())
-        .map_err(|_| RootedFsError::TimestampOutOfRange)?;
     Ok([
         libc::timespec {
             tv_sec: 0,
             tv_nsec: libc::UTIME_OMIT as _,
         },
         libc::timespec {
-            tv_sec: seconds,
+            // Infer the native field type, not libc's deprecated musl time_t alias.
+            tv_sec: TryFrom::try_from(modified.seconds())
+                .map_err(|_| RootedFsError::TimestampOutOfRange)?,
             tv_nsec: modified.nanoseconds().into(),
         },
     ])

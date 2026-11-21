@@ -1,12 +1,8 @@
-//! Complete LOCAL declaration preflight. Scratch contains destination facts,
-//! never SOURCE permission. Public/native mutations do not consume this state.
+//! Completed-plan checks, not effect leases or another source catalogue.
+//! Each declaration is checked through its original destination authority.
+//! Native admission repeats the local proof against the actual held objects.
 use super::*;
 use std::sync::Mutex;
-mod records;
-#[cfg(all(test, target_os = "macos"))]
-mod tests;
-pub(in crate::rooted_fs) use records::Declarations;
-use records::{invalid, Record, Snapshot};
 
 #[derive(Clone, Copy)]
 pub(crate) enum EffectRoot {
@@ -14,15 +10,25 @@ pub(crate) enum EffectRoot {
     Backup,
 }
 
+/// A pending root can only be completed by the batch that declared it.
+#[derive(Clone)]
+pub(in crate::rooted_fs) struct DeclarationScope(Arc<()>);
+
+impl DeclarationScope {
+    pub(in crate::rooted_fs) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 pub(crate) struct EffectPreflight {
     effects: LocalSourceEffects,
+    scope: DeclarationScope,
     state: Arc<Mutex<State>>,
 }
 
 struct State {
     main: operand::DestinationRoot,
     backup: Option<std::result::Result<operand::DestinationRoot, Arc<RootedFsError>>>,
-    declarations: Declarations,
     collecting: bool,
 }
 
@@ -38,33 +44,27 @@ impl State {
     }
 }
 
+fn invalid() -> RootedFsError {
+    std::io::Error::other("LOCAL effect preflight is not collecting").into()
+}
+
 impl EffectPreflight {
     pub(crate) async fn new(
         effects: &LocalSourceEffects,
         main: &operand::DestinationRoot,
         backup: Option<&backup::BackupRoot>,
     ) -> Result<Self> {
-        let effects = effects.clone();
-        let main = main.clone();
-        // Retain optional capture errors without making an unused root an effect.
-        let backup = backup.map(|root| root.original().map_err(Arc::new));
-        tokio::task::spawn_blocking(move || {
-            effects
-                .inventory
-                .validate_preflight_scratch_blocking()
-                .map_err(source_error)?;
-            Ok(Self {
-                effects,
-                state: Arc::new(Mutex::new(State {
-                    main,
-                    backup,
-                    declarations: Declarations::new()?,
-                    collecting: true,
-                })),
-            })
+        Ok(Self {
+            effects: effects.clone(),
+            scope: DeclarationScope(Arc::new(())),
+            state: Arc::new(Mutex::new(State {
+                main: main.clone(),
+                // An unused backup root is not an effect. Preserve acquisition
+                // failure without retrying its spelling or rejecting a no-op.
+                backup: backup.map(|root| root.original().map_err(Arc::new)),
+                collecting: true,
+            })),
         })
-        .await
-        .map_err(|error| RootedFsError::Worker(error.to_string()))?
     }
 
     pub(crate) async fn declare(
@@ -75,28 +75,32 @@ impl EffectPreflight {
     ) -> Result<()> {
         let state = Arc::clone(&self.state);
         let effects = self.effects.clone();
+        let scope = self.scope.clone();
         tokio::task::spawn_blocking(move || {
             let mut state = state.lock().map_err(|_| invalid())?;
             if !state.collecting {
                 return Err(invalid());
             }
+            // Any failure makes this preflight terminal; no prefix of a failed
+            // declaration set may materialize a pending root.
             state.collecting = false;
             effects.validate_lifetime_blocking()?;
-            let destination = match state.root(root) {
-                Ok(root) => root,
-                Err(error) => {
-                    effects.validate_originals_blocking()?;
-                    return Err(error);
+            let destination = state.root(root)?;
+            let validate = |effect: SourceEffect<'_>| effects.admit_native_effect_blocking(effect);
+            match destination {
+                operand::DestinationRoot::Present(rooted) => {
+                    rooted.verify_root_path_blocking()?;
+                    rooted.with_declared_source_effect_blocking(path.as_path(), kind, validate)?;
                 }
-            };
-            let snapshot = capture(&effects, &destination, path.as_path(), kind)?;
-            if let Some(snapshot) = snapshot {
-                state.declarations.append(Record {
-                    root,
-                    path,
-                    kind,
-                    snapshot,
-                })?;
+                operand::DestinationRoot::Pending(pending) => {
+                    pending.with_declared_source_effect_blocking(
+                        &effects,
+                        &scope,
+                        path.as_path(),
+                        kind,
+                        validate,
+                    )?;
+                }
             }
             state.collecting = true;
             Ok(())
@@ -106,82 +110,26 @@ impl EffectPreflight {
     }
 
     pub(crate) async fn finish(self) -> Result<()> {
-        let effects = self.effects;
-        let state = self.state;
         tokio::task::spawn_blocking(move || {
-            let mut state = state.lock().map_err(|_| invalid())?;
+            let mut state = self.state.lock().map_err(|_| invalid())?;
             if !state.collecting {
                 return Err(invalid());
             }
             state.collecting = false;
-            if state.declarations.count == 0 {
-                return effects.validate_lifetime_blocking();
-            }
-            if !effects
-                .inventory
-                .excludes_declarations_blocking(&mut state.declarations)
-                .map_err(source_error)?
+            self.effects.validate_lifetime_blocking()?;
+            for root in std::iter::once(&state.main)
+                .chain(state.backup.as_ref().and_then(|root| root.as_ref().ok()))
             {
-                let ordinal = state.declarations.refused.unwrap_or(0);
-                let record = state.declarations.read(ordinal)?;
-                return Err(RootedFsError::SourceEffectUnqualified(
-                    record.path.into_path_buf(),
-                ));
-            }
-            // No FD-per-declaration retention: re-open through the same original
-            // namespace and authenticate the exact captured native footprint.
-            for ordinal in 0..state.declarations.count {
-                effects.validate_lifetime_blocking()?;
-                let record = state.declarations.read(ordinal)?;
-                let root = state.root(record.root)?;
-                let snapshot = capture(&effects, &root, record.path.as_path(), record.kind)?;
-                if snapshot.as_ref() != Some(&record.snapshot) {
-                    effects.validate_originals_blocking()?;
-                    return Err(RootedFsError::DestinationChanged(
-                        record.path.into_path_buf(),
-                    ));
+                if let operand::DestinationRoot::Pending(pending) = root {
+                    pending.complete_source_effects(&self.effects, &self.scope)?;
                 }
             }
-            effects.validate_lifetime_blocking()
+            Ok(())
         })
         .await
         .map_err(|error| RootedFsError::Worker(error.to_string()))?
     }
 }
 
-fn capture(
-    effects: &LocalSourceEffects,
-    destination: &operand::DestinationRoot,
-    path: &Path,
-    kind: SourceEffectKind,
-) -> Result<Option<Snapshot>> {
-    let validate = |effect: SourceEffect<'_>| {
-        let footprint = effect.capture_footprint()?;
-        if footprint.empty_directory.is_some() {
-            // Empty OLD retirement keeps its genuine pin through its own fresh
-            // SOURCE census and late EOF/binding checks. It is not a stored claim.
-            return Ok(effects
-                .validate_footprint_blocking(&effect, &footprint)
-                .map(|()| None));
-        }
-        Ok(Ok(Some(Snapshot::capture(&effect, footprint))))
-    };
-    let captured = match destination {
-        operand::DestinationRoot::Present(rooted) => rooted
-            .verify_root_path_blocking()
-            .and_then(|()| rooted.with_declared_source_effect_blocking(path, kind, validate)),
-        operand::DestinationRoot::Pending(pending) => {
-            pending.with_declared_source_effect_blocking(effects, path, kind, validate)
-        }
-    };
-    match captured {
-        Ok(source_checked) => source_checked,
-        Err(destination_error) => {
-            // Root/namespace walks and native capture have not checked SOURCE.
-            // Keep its error priority without rechecking an already failed
-            // empty-OLD census and masking that first typed SOURCE error.
-            effects.validate_originals_blocking()?;
-            Err(destination_error)
-        }
-    }
-}
+#[cfg(all(test, target_os = "macos"))]
+mod tests;

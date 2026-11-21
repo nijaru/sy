@@ -1,4 +1,4 @@
-//! Authenticated, bounded replay and exact completion of one selected group.
+//! Bounded replay and exact completion of one selected group.
 use super::domain::{EntryIdentity, SyncOp};
 use super::hardlink_preflight::catalogue::{HardlinkCatalogue, MemberCursor};
 use super::plan_journal::{PlanJournalReader, PlanRecordPosition};
@@ -175,16 +175,14 @@ pub(crate) struct CompletedGroups {
 }
 
 struct CompletionDisk {
-    index: crate::authenticated_index::AuthenticatedIndex<72>,
+    index: crate::scratch_index::ScratchIndex<72>,
     healthy: bool,
 }
 
 impl CompletionDisk {
     fn apply<T>(
         &mut self,
-        work: impl FnOnce(
-            &mut crate::authenticated_index::AuthenticatedIndex<72>,
-        ) -> Result<T, GroupError>,
+        work: impl FnOnce(&mut crate::scratch_index::ScratchIndex<72>) -> Result<T, GroupError>,
     ) -> Result<T, GroupError> {
         if !self.healthy {
             return Err(GroupError::Invalid("completion index is incomplete"));
@@ -245,7 +243,7 @@ impl CompletedGroups {
         self.with_disk(move |slot| {
             if slot.is_none() {
                 *slot = Some(CompletionDisk {
-                    index: crate::authenticated_index::AuthenticatedIndex::new()?,
+                    index: crate::scratch_index::ScratchIndex::new()?,
                     healthy: true,
                 });
             }

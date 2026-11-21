@@ -99,7 +99,7 @@ impl RootedPublishedFile {
                 let _permits = self.rooted.admit_mutation_with_transaction_blocking(
                     self.admission.as_deref(),
                     super::SourceEffect {
-                        kind: super::SourceEffectKind::InodeMetadata,
+                        kind: super::SourceEffectKind::PrivateLeafMetadata,
                         parent: parent.as_raw_fd(),
                         name: &leaf,
                         object: Some(self.file.as_raw_fd()),

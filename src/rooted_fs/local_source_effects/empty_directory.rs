@@ -16,7 +16,7 @@ pub(super) struct EmptyDirectory {
 impl EmptyDirectory {
     pub(super) fn capture(effect: &SourceEffect<'_>, before: libc::stat) -> Result<Self> {
         let directory = open_dir_at(effect.parent, effect.name)?;
-        let object = object_key(directory.as_raw_fd(), None)?
+        let object = effect_key(directory.as_raw_fd(), None)?
             .ok_or_else(|| RootedFsError::SourceEffectUnqualified(effect.path.to_path_buf()))?;
         let empty = Self {
             directory,
@@ -47,7 +47,7 @@ impl EmptyDirectory {
         if !staging::same_observation(&self.before, &stat_fd(self.directory.as_raw_fd())?)
             || !stat_at_optional(effect.parent, effect.name)?
                 .is_some_and(|named| staging::same_observation(&self.before, &named))
-            || object_key(effect.parent, Some(effect.name))? != Some(self.object)
+            || effect_key(effect.parent, Some(effect.name))? != Some(self.object)
         {
             return Err(RootedFsError::DestinationChanged(effect.path.to_path_buf()));
         }

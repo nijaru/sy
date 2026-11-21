@@ -12,7 +12,7 @@ pub(crate) struct RootedStagedGroup {
 #[derive(Debug)]
 enum GroupProgress {
     Active { members: u64 },
-    Failed,
+    Failed { members: u64 },
 }
 
 /// A member became visible, but later links/anchor retirement still change its
@@ -36,19 +36,32 @@ impl RootedStagedFile {
         #[cfg(unix)]
         {
             self.namespace.strict_cleanup = true;
-            let observed = self.observe_original_file()?;
-            if observed.stat.st_mode & libc::S_IFMT != libc::S_IFREG || observed.stat.st_nlink != 1
-            {
-                return Err(RootedFsError::StagingEntryChanged(
-                    self.namespace.destination_path.clone(),
-                ));
-            }
-            self.namespace.sealed.get_or_insert(observed);
-            if self.namespace.rooted.local_source_effects.is_some() {
-                self.namespace.group_links = Some(Arc::new(std::sync::Mutex::new(
-                    group_links::GroupLinks::new(&self.namespace)?,
-                )));
-                self.namespace.group_private_link = Some(group_links::PrivateLink::Anchor);
+            let prepared = (|| {
+                let observed = self.observe_original_file()?;
+                if observed.stat.st_mode & libc::S_IFMT != libc::S_IFREG
+                    || observed.stat.st_nlink != 1
+                {
+                    return Err(RootedFsError::StagingEntryChanged(
+                        self.namespace.destination_path.clone(),
+                    ));
+                }
+                self.namespace.sealed.get_or_insert(observed);
+                if self.namespace.rooted.local_source_effects.is_some() {
+                    self.namespace.group_links = Some(Arc::new(std::sync::Mutex::new(
+                        group_links::GroupLinks::new(&self.namespace)?,
+                    )));
+                    self.namespace.group_private_link = Some(group_links::PrivateLink::Anchor);
+                }
+                Ok(())
+            })();
+            if let Err(operation) = prepared {
+                return match self.abort() {
+                    Ok(()) => Err(operation),
+                    Err(abort) => Err(RootedFsError::StagingOperationAbortFailed {
+                        operation: operation.to_string(),
+                        abort: abort.to_string(),
+                    }),
+                };
             }
             Ok(RootedStagedGroup {
                 anchor: self,
@@ -63,6 +76,12 @@ impl RootedStagedFile {
 }
 
 impl RootedStagedGroup {
+    pub(crate) fn published_members(&self) -> u64 {
+        match self.progress {
+            GroupProgress::Active { members } | GroupProgress::Failed { members } => members,
+        }
+    }
+
     pub(crate) fn publish_member_blocking(
         &mut self,
         relative: &RelativePath,
@@ -70,19 +89,18 @@ impl RootedStagedGroup {
         admission: &Arc<PublicationAdmission>,
         validate_source: impl Fn() -> Result<()>,
     ) -> Result<PublishedGroupMember> {
-        if matches!(self.progress, GroupProgress::Failed) {
+        if matches!(self.progress, GroupProgress::Failed { .. }) {
             return Err(RootedFsError::IncompleteStagedGroup);
         }
-        let committed_members = match self.progress {
-            GroupProgress::Active { members } => members,
-            GroupProgress::Failed => return Err(RootedFsError::IncompleteStagedGroup),
-        };
         match self.publish_member(relative, expected, admission, validate_source) {
             Ok(receipt) => Ok(receipt),
             Err(source) => {
-                // No whole-group rollback. Report previously completed native
-                // publications explicitly; failed groups never issue final proofs.
-                self.progress = GroupProgress::Failed;
+                // Count the atomic effect even when this member's later seal,
+                // binding or cleanup check failed. It grants no final proof.
+                let committed_members = self.published_members();
+                self.progress = GroupProgress::Failed {
+                    members: committed_members,
+                };
                 if committed_members == 0 {
                     Err(source)
                 } else {
@@ -108,9 +126,18 @@ impl RootedStagedGroup {
             GroupProgress::Active { members } => members
                 .checked_add(1)
                 .ok_or(RootedFsError::StagedGroupCountExhausted)?,
-            GroupProgress::Failed => return Err(RootedFsError::IncompleteStagedGroup),
+            GroupProgress::Failed { .. } => return Err(RootedFsError::IncompleteStagedGroup),
         };
-        self.anchor.observe_original_file()?;
+        let anchor_links = u128::from(self.anchor.observe_original_file()?.stat.st_nlink);
+        // Prior members account for one link each; the private creator is
+        // the remaining link. A namespace move without an inode change is
+        // checked at group finalization, not by walking every prior member
+        // before adding a link at this member's qualified destination.
+        if anchor_links != u128::from(members) {
+            return Err(RootedFsError::StagingEntryChanged(
+                self.anchor.namespace.destination_path.clone(),
+            ));
+        }
         let mut alias = self.anchor.namespace.rooted.begin_namespace_blocking(
             relative.as_path(),
             expected,
@@ -151,7 +178,7 @@ impl RootedStagedGroup {
             let _permits = alias.rooted.admit_mutation_with_transaction_blocking(
                 Some(admission),
                 SourceEffect {
-                    kind: SourceEffectKind::LinkCountChange,
+                    kind: SourceEffectKind::OwnedLinkCountChange,
                     parent: self.anchor.namespace.staging_dir_fd.as_raw_fd(),
                     name: &self.anchor.namespace.temp_name,
                     object: Some(self.anchor.file.as_raw_fd()),
@@ -159,16 +186,19 @@ impl RootedStagedGroup {
                 },
             )?;
             validate_source()?;
-            // SOURCE census may be long. Recheck both original private DIR
-            // bindings, destination ancestry/OLD and the creator seal after it;
-            // a held contents FD alone cannot detect private-DIR relocation.
-            self.anchor.namespace.verify_group_links_blocking()?;
+            // Admission may perform I/O. Recheck both private-directory
+            // bindings, destination ancestry/OLD, and the creator seal; a
+            // held contents FD alone cannot detect private-directory relocation.
             alias.verify_parent_binding()?;
             alias.verify_expected_destination()?;
             alias.verify_private_cleanup_directory_blocking()?;
-            self.anchor
-                .namespace
-                .verify_private_cleanup_directory_blocking()?;
+            if self.anchor.namespace.group_links.is_some() {
+                self.anchor.namespace.verify_group_creator_blocking()?;
+            } else {
+                self.anchor
+                    .namespace
+                    .verify_private_cleanup_directory_blocking()?;
+            }
             self.anchor.observe_original_file()?;
             // Always link from the ORIGINAL protected staging namespace.
             // Cross-submount EXDEV is a safe failure, never a copy fallback.
@@ -199,7 +229,11 @@ impl RootedStagedGroup {
         // Abort has already reported retained artifacts. Do not let Drop
         // retry an unlink after we propagate the seal: such a later own delta
         // would be invisible to the live group owner.
-        alias.committed = true;
+        if alias.disposition == NamespaceDisposition::Published {
+            self.progress = GroupProgress::Active { members };
+        } else {
+            alias.disposition = NamespaceDisposition::Released;
+        }
         // A retained populated alias may have moved into SOURCE without any
         // FILE stat change. Exact nlink alone cannot authorize anchor retirement.
         // An empty pre-link alias or a proven own unlink does not revoke it.
@@ -231,7 +265,6 @@ impl RootedStagedGroup {
             path: relative.as_path().to_path_buf(),
             reason: error.to_string(),
         })?;
-        self.progress = GroupProgress::Active { members };
         Ok(PublishedGroupMember {
             path: relative.clone(),
             identity,
@@ -266,7 +299,7 @@ impl RootedStagedGroup {
                 let _permits = rooted.admit_mutation_with_transaction_blocking(
                     Some(&admission),
                     SourceEffect {
-                        kind: SourceEffectKind::LinkCountChange,
+                        kind: SourceEffectKind::OwnedLinkCountChange,
                         parent: self.anchor.namespace.staging_dir_fd.as_raw_fd(),
                         name: &self.anchor.namespace.temp_name,
                         object: Some(self.anchor.file.as_raw_fd()),

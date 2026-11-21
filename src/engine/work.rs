@@ -20,9 +20,9 @@ pub struct TransferSummary {
 /// One concrete execution action paired with the scheduler resources it may
 /// consume while running.
 ///
-/// Semantic planning remains separate from admission control: backends lower a
-/// `SyncOp` into their own action type, attach a bounded `ResourceRequest`, then
-/// hand the resulting work item to the shared scheduler.
+/// Semantic planning remains separate from admission control: the engine lowers
+/// a `SyncOp` into an action with a bounded `ResourceRequest`, then admits it
+/// through the shared scheduler before endpoint I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkItem<T> {
     action: T,

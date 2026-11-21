@@ -1,5 +1,5 @@
 //! Real process-pipe completion with the external SSH command substituted.
-//! Protocol responses and publication succeed before the wrapper's exit status.
+//! Exercise successful transfers, interruption while staging, and late exit failure.
 #![cfg(all(unix, feature = "ssh"))]
 
 use std::ffi::OsString;
@@ -33,13 +33,13 @@ impl FakeSsh {
         }
     }
 
-    async fn copy(
+    fn copy_command(
         &self,
         source: &Path,
         destination: &Path,
         pull: bool,
         flags: &[&str],
-    ) -> std::process::Output {
+    ) -> Command {
         let mut remote = OsString::from("test-peer:");
         remote.push(if pull { source } else { destination });
         let (source, destination) = if pull {
@@ -53,16 +53,29 @@ impl FakeSsh {
         command
             .args([source, destination])
             .args(flags)
-            .args(["--quiet", "--no-hooks"])
+            .arg("--no-hooks")
             .env("PATH", &self.path)
             .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
             .env("SY_TEST_PID", self.root.path().join("pid"))
             .env("SY_TEST_COMPLETED", self.root.path().join("completed"))
             .kill_on_drop(true);
-        tokio::time::timeout(Duration::from_secs(20), command.output())
-            .await
-            .expect("SSH completion or termination was not bounded")
-            .unwrap()
+        command
+    }
+
+    async fn copy(
+        &self,
+        source: &Path,
+        destination: &Path,
+        pull: bool,
+        flags: &[&str],
+    ) -> std::process::Output {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            self.copy_command(source, destination, pull, flags).output(),
+        )
+        .await
+        .expect("SSH completion or termination was not bounded")
+        .unwrap()
     }
 
     async fn assert_reaped(&self) {
@@ -80,9 +93,40 @@ impl FakeSsh {
     }
 }
 
+fn assert_terminal_reports(
+    output: &std::process::Output,
+    completed: bool,
+) -> Vec<serde_json::Value> {
+    let events: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for kind in ["summary", "performance"] {
+        assert_eq!(
+            events.iter().filter(|event| event["type"] == kind).count(),
+            usize::from(completed),
+            "unexpected terminal {kind} events: {events:?}"
+        );
+    }
+    if completed {
+        assert_eq!(events.last().unwrap()["type"], "performance");
+        let summary = events
+            .iter()
+            .find(|event| event["type"] == "summary")
+            .unwrap();
+        let performance = events
+            .iter()
+            .find(|event| event["type"] == "performance")
+            .unwrap();
+        assert_eq!(summary["duration_secs"], performance["total_duration_secs"]);
+    }
+    events
+}
+
 #[tokio::test]
-async fn completed_push_and_pull_require_clean_ssh_exit() {
-    for pull in [false, true] {
+async fn terminal_reports_wait_for_clean_ssh_exit_in_push_pull_and_preview() {
+    for (pull, preview) in [(false, false), (true, false), (false, true), (true, true)] {
         for code in [37, 0] {
             let fake = FakeSsh::new(&format!(
                 "\"$SY_TEST_AGENT\" __serve || exit 91\nprintf completed > \"$SY_TEST_COMPLETED\"\nexit {code}"
@@ -91,7 +135,11 @@ async fn completed_push_and_pull_require_clean_ssh_exit() {
             let destination = fake.root.path().join("destination");
             std::fs::create_dir(&source).unwrap();
             std::fs::write(source.join("file"), b"verified publication").unwrap();
-            let output = fake.copy(&source, &destination, pull, &[]).await;
+            let mut flags = vec!["--json", "--perf"];
+            if preview {
+                flags.push("--dry-run");
+            }
+            let output = fake.copy(&source, &destination, pull, &flags).await;
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.success(), code == 0, "{stderr}");
             if code != 0 {
@@ -104,15 +152,117 @@ async fn completed_push_and_pull_require_clean_ssh_exit() {
                 std::fs::read(fake.root.path().join("completed")).unwrap(),
                 b"completed"
             );
-            assert_eq!(
-                std::fs::read(destination.join("file")).unwrap(),
-                b"verified publication"
-            );
+            if preview {
+                assert!(!destination.exists());
+            } else {
+                assert_eq!(
+                    std::fs::read(destination.join("file")).unwrap(),
+                    b"verified publication"
+                );
+            }
             assert_eq!(
                 std::fs::read(source.join("file")).unwrap(),
                 b"verified publication"
             );
             fake.assert_reaped().await;
+            let events = assert_terminal_reports(&output, code == 0);
+            if preview && code == 0 {
+                let performance = events
+                    .iter()
+                    .find(|event| event["type"] == "performance")
+                    .unwrap();
+                assert_eq!(performance["transfer_duration_secs"].as_f64(), Some(0.0));
+            }
+            assert_eq!(
+                events.iter().any(|event| event["type"] == "create"
+                    && event["path"] == "file"
+                    && event["bytes_transferred"] == b"verified publication".len()),
+                !preview,
+                "publication events must describe confirmed effects even after late failure"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn late_ssh_failure_does_not_undo_confirmed_source_unlinks_or_report_success() {
+    for code in [37, 0] {
+        let fake = FakeSsh::new(&format!(
+            "\"$SY_TEST_AGENT\" __serve || exit 91\nprintf completed > \"$SY_TEST_COMPLETED\"\nexit {code}"
+        ));
+        let source = fake.root.path().join("source");
+        let destination = fake.root.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("file"), b"published and removed").unwrap();
+        let output = fake
+            .copy(
+                &source,
+                &destination,
+                false,
+                &["--json", "--perf", "--remove-source-files"],
+            )
+            .await;
+        assert_eq!(
+            output.status.success(),
+            code == 0,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read(fake.root.path().join("completed")).unwrap(),
+            b"completed"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(source.join("file"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(source.is_dir());
+        assert_eq!(
+            std::fs::read(destination.join("file")).unwrap(),
+            b"published and removed"
+        );
+        fake.assert_reaped().await;
+        let events = assert_terminal_reports(&output, code == 0);
+        assert!(events
+            .iter()
+            .any(|event| event["type"] == "create" && event["path"] == "file"));
+    }
+}
+
+#[tokio::test]
+async fn human_performance_waits_for_clean_ssh_exit_in_push_and_pull() {
+    for pull in [false, true] {
+        for code in [37, 0] {
+            let fake = FakeSsh::new(&format!(
+                "\"$SY_TEST_AGENT\" __serve || exit 91\nprintf completed > \"$SY_TEST_COMPLETED\"\nexit {code}"
+            ));
+            let source = fake.root.path().join("source");
+            let destination = fake.root.path().join("destination");
+            std::fs::create_dir(&source).unwrap();
+            std::fs::write(source.join("file"), b"human output").unwrap();
+            let output = fake.copy(&source, &destination, pull, &["--perf"]).await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.success(), code == 0, "{stderr}");
+            assert_eq!(
+                std::fs::read(fake.root.path().join("completed")).unwrap(),
+                b"completed"
+            );
+            assert_eq!(
+                std::fs::read(destination.join("file")).unwrap(),
+                b"human output"
+            );
+            assert_eq!(std::fs::read(source.join("file")).unwrap(), b"human output");
+            fake.assert_reaped().await;
+            assert_eq!(
+                stderr
+                    .lines()
+                    .filter(|line| line.starts_with("Performance:"))
+                    .count(),
+                usize::from(code == 0),
+                "unexpected terminal performance output: {stderr}"
+            );
         }
     }
 }
@@ -144,13 +294,192 @@ async fn ordinary_error_reaps_ssh_without_replacing_operation_error() {
 }
 
 #[tokio::test]
+async fn parallel_bulk_transfers_drain_real_pipes_before_mirror_deletion() {
+    // The payload is larger than the router's aggregate 16 MiB budget;
+    // the whole workload cannot fit in queues. Leave compression off.
+    const FILE_BYTES: usize = 5 * 1024 * 1024;
+    for pull in [false, true] {
+        let fake = FakeSsh::new("exec \"$SY_TEST_AGENT\" __serve");
+        let source = fake.root.path().join("source");
+        let destination = fake.root.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("stale"), b"delete only after transfer").unwrap();
+        // Keep the requested deletion within the normal 50% threshold.
+        std::fs::write(source.join("keep"), b"keep").unwrap();
+        std::fs::copy(source.join("keep"), destination.join("keep")).unwrap();
+        let modified = std::fs::metadata(source.join("keep"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::File::open(destination.join("keep"))
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        for index in 0..4 {
+            std::fs::write(
+                source.join(format!("file-{index}")),
+                vec![index; FILE_BYTES],
+            )
+            .unwrap();
+        }
+        let output = fake
+            .copy(
+                &source,
+                &destination,
+                pull,
+                &["--json", "--perf", "--delete", "--parallel=4"],
+            )
+            .await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events = assert_terminal_reports(&output, true);
+        let summary = events
+            .iter()
+            .find(|event| event["type"] == "summary")
+            .unwrap();
+        assert_eq!(summary["files_created"], 4);
+        assert_eq!(summary["bytes_transferred"], 4 * FILE_BYTES);
+        assert_eq!(summary["files_deleted"], 1);
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 5);
+        assert!(!destination.join("stale").exists());
+        assert_eq!(std::fs::read(destination.join("keep")).unwrap(), b"keep");
+        for index in 0..4 {
+            assert_eq!(
+                std::fs::read(destination.join(format!("file-{index}"))).unwrap(),
+                vec![index; FILE_BYTES]
+            );
+        }
+        fake.assert_reaped().await;
+    }
+}
+
+#[tokio::test]
+async fn interrupted_staging_preserves_old_and_suppresses_delete_and_source_removal() {
+    const FILE_BYTES: usize = 8 * 1024 * 1024;
+    for (pull, peer_loss) in [(false, true), (true, true), (false, false), (true, false)] {
+        let fake = FakeSsh::new("exec \"$SY_TEST_AGENT\" __serve");
+        let source = fake.root.path().join("source");
+        let destination = fake.root.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        // One earlier file must publish before the failure. Its confirmed
+        // progress should still be visible, but SOURCE removal must not run.
+        std::fs::write(source.join("a-first"), b"committed before interruption").unwrap();
+        let new = vec![b'n'; FILE_BYTES];
+        std::fs::write(source.join("file"), &new).unwrap();
+        std::fs::write(destination.join("file"), b"OLD").unwrap();
+        std::fs::write(destination.join("stale"), b"keep on failure").unwrap();
+
+        let mut flags = vec![
+            "--json",
+            "--perf",
+            "--delete",
+            "--parallel=1",
+            "--bwlimit=512KB",
+        ];
+        if !pull {
+            flags.push("--remove-source-files");
+        }
+        let child = fake
+            .copy_command(&source, &destination, pull, &flags)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let cli_pid = child.id().unwrap();
+        let copy = child.wait_with_output();
+        tokio::pin!(copy);
+        let interrupt = async {
+            loop {
+                let partial = destination.join("a-first").is_file()
+                    && std::fs::read_dir(&destination).unwrap().any(|entry| {
+                        let entry = entry.unwrap();
+                        entry
+                            .file_name()
+                            .as_encoded_bytes()
+                            .starts_with(b".sy-stage-")
+                            && std::fs::metadata(entry.path().join("contents")).is_ok_and(
+                                |metadata| (1..FILE_BYTES as u64).contains(&metadata.len()),
+                            )
+                    });
+                if partial {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let (signal, pid) = if peer_loss {
+                (
+                    "-KILL",
+                    std::fs::read_to_string(fake.root.path().join("pid")).unwrap(),
+                )
+            } else {
+                ("-INT", cli_pid.to_string())
+            };
+            assert!(Command::new("/bin/kill")
+                .args([signal, &pid])
+                .status()
+                .await
+                .unwrap()
+                .success());
+        };
+        tokio::select! {
+            output = &mut copy => panic!("copy exited before interruption: {}", String::from_utf8_lossy(&output.unwrap().stderr)),
+            result = tokio::time::timeout(Duration::from_secs(10), interrupt) => result.expect("no partially written stage"),
+        }
+        let output = tokio::time::timeout(Duration::from_secs(20), copy)
+            .await
+            .expect("interrupted transfer did not drain")
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        if !peer_loss {
+            assert!(stderr.contains("sync cancelled"), "{stderr}");
+        }
+        let events = assert_terminal_reports(&output, false);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "create" && event["path"] == "a-first"),
+            "missing confirmed publication: {events:?}"
+        );
+        for root in [&source, &destination] {
+            assert_eq!(
+                std::fs::read(root.join("a-first")).unwrap(),
+                b"committed before interruption"
+            );
+        }
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event["type"].as_str(), Some("update" | "delete"))));
+        assert_eq!(std::fs::read(destination.join("file")).unwrap(), b"OLD");
+        assert_eq!(
+            std::fs::read(destination.join("stale")).unwrap(),
+            b"keep on failure"
+        );
+        assert_eq!(std::fs::read(source.join("file")).unwrap(), new);
+        if pull {
+            // Local cleanup is joined. An agent killed in PUSH cannot clean
+            // its own private artifacts; no automatic crash cleanup promised.
+            assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 3);
+        }
+        fake.assert_reaped().await;
+    }
+}
+
+#[tokio::test]
 async fn completed_responses_do_not_allow_forever_hanging_ssh() {
     let fake = FakeSsh::new("\"$SY_TEST_AGENT\" __serve || exit 91\nprintf completed > \"$SY_TEST_COMPLETED\"\nexec /bin/sleep 60");
     let source = fake.root.path().join("source");
     let destination = fake.root.path().join("destination");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("file"), b"published before timeout").unwrap();
-    let output = fake.copy(&source, &destination, false, &[]).await;
+    let output = fake
+        .copy(&source, &destination, false, &["--json", "--perf"])
+        .await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(
@@ -167,4 +496,8 @@ async fn completed_responses_do_not_allow_forever_hanging_ssh() {
         b"published before timeout"
     );
     fake.assert_reaped().await;
+    let events = assert_terminal_reports(&output, false);
+    assert!(events
+        .iter()
+        .any(|event| event["type"] == "create" && event["path"] == "file"));
 }

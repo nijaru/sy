@@ -9,7 +9,7 @@ use std::time::Duration;
 
 fn request(root: &std::path::Path, name: &str) -> WireDeltaFetchRequest {
     let metadata = std::fs::metadata(root.join(name)).unwrap();
-    let identity = crate::endpoint::local_identity::metadata_identity(
+    let identity = crate::endpoint::source_identity::metadata_identity(
         &metadata,
         crate::engine::domain::EntryKind::File,
     )
@@ -32,7 +32,10 @@ fn signature(id: StreamId) -> Frame {
         FrameKind::Signature,
         FrameFlags::empty(),
         id,
-        WireSignature::new(0, 4096, 0, [0; 16]).unwrap().encode(),
+        WireSignature::new(0, 4096, 0, [0; 16])
+            .unwrap()
+            .encode()
+            .unwrap(),
     )
     .unwrap()
 }
@@ -42,7 +45,10 @@ fn footer(id: StreamId) -> Frame {
         FrameKind::SignatureEnd,
         FrameFlags::empty(),
         id,
-        WireSignatureEnd::new(4096, 1, [9; 32]).unwrap().encode(),
+        WireSignatureEnd::new(4096, 1, [9; 32])
+            .unwrap()
+            .encode()
+            .unwrap(),
     )
     .unwrap()
 }
@@ -96,7 +102,7 @@ async fn signature_upload_rejects_invalid_membership_truncation_and_phase() {
                 FrameKind::DeltaFetchRequest,
                 FrameFlags::empty(),
                 id,
-                request.encode(),
+                request.encode().unwrap(),
             )
             .unwrap(),
         )
@@ -111,22 +117,26 @@ async fn signature_upload_rejects_invalid_membership_truncation_and_phase() {
                 FrameKind::Signature,
                 FrameFlags::empty(),
                 id,
-                WireSignature::new(1, 4096, 0, [0; 16]).unwrap().encode(),
+                WireSignature::new(1, 4096, 0, [0; 16])
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
             )
             .unwrap(),
             "short" => Frame::new(
                 FrameKind::Signature,
                 FrameFlags::empty(),
                 id,
-                WireSignature::new(0, 1, 0, [0; 16]).unwrap().encode(),
+                WireSignature::new(0, 1, 0, [0; 16])
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
             )
             .unwrap(),
-            "truncated" => Frame::new(
-                FrameKind::Signature,
-                FrameFlags::empty(),
-                id,
-                Bytes::from_static(&[0; 31]),
-            )
+            "truncated" => Frame::new(FrameKind::Signature, FrameFlags::empty(), id, {
+                let payload = signature(id).payload().clone();
+                payload.slice(..payload.len() - 1)
+            })
             .unwrap(),
             "flags" => Frame::new(
                 FrameKind::Signature,
@@ -152,7 +162,10 @@ async fn signature_upload_rejects_invalid_membership_truncation_and_phase() {
                     FrameKind::SignatureEnd,
                     FrameFlags::empty(),
                     id,
-                    WireSignatureEnd::new(4096, 1, [8; 32]).unwrap().encode(),
+                    WireSignatureEnd::new(4096, 1, [8; 32])
+                        .unwrap()
+                        .encode()
+                        .unwrap(),
                 )
                 .unwrap()
             }
@@ -213,10 +226,19 @@ async fn runtime_refuses_delta_without_negotiated_capability_or_source_role() {
             read_frame(&mut client).await.unwrap().kind(),
             FrameKind::ServerHello
         );
-        let open = SessionOpen::new(
+        let open = SessionOpen {
             operation,
-            crate::remote::encode_target_root(root.path(), Platform::current().os).unwrap(),
-        );
+            path: crate::remote::encode_target_root(root.path(), Platform::current().os).unwrap(),
+            operand: match operation {
+                crate::protocol::Operation::Pull => {
+                    crate::protocol::OperandRequest::Source { contents: true }
+                }
+                _ => crate::protocol::OperandRequest::Destination {
+                    source: crate::protocol::SourceShape::Directory { basename: None },
+                },
+            },
+            intent: Default::default(),
+        };
         write_frame(
             &mut client,
             &Frame::control(FrameKind::SessionOpen, open.encode().unwrap()).unwrap(),
@@ -233,7 +255,7 @@ async fn runtime_refuses_delta_without_negotiated_capability_or_source_role() {
                 FrameKind::DeltaFetchRequest,
                 FrameFlags::empty(),
                 StreamId::new(1),
-                request.encode(),
+                request.encode().unwrap(),
             )
             .unwrap(),
         )
@@ -297,7 +319,7 @@ async fn source_races_during_delta_generation_never_authorize_file_end() {
                 FrameKind::DeltaFetchRequest,
                 FrameFlags::empty(),
                 id,
-                request.encode(),
+                request.encode().unwrap(),
             )
             .unwrap(),
             signature(id),
@@ -312,6 +334,14 @@ async fn source_races_during_delta_generation_never_authorize_file_end() {
                 );
             }
         }
+        let metadata = read_frame(&mut client).await.unwrap();
+        assert_eq!(metadata.kind(), FrameKind::FileMetadata);
+        assert_eq!(
+            crate::protocol::WireFileMetadata::decode(metadata.payload())
+                .unwrap()
+                .size(),
+            request.source.file_size()
+        );
         assert_eq!(
             read_frame(&mut client).await.unwrap().kind(),
             FrameKind::Data
@@ -367,7 +397,7 @@ async fn late_signature_and_early_ack_are_refused_before_footer() {
                 FrameKind::DeltaFetchRequest,
                 FrameFlags::empty(),
                 id,
-                request.encode(),
+                request.encode().unwrap(),
             )
             .unwrap(),
             signature(id),
@@ -382,6 +412,14 @@ async fn late_signature_and_early_ack_are_refused_before_footer() {
                 );
             }
         }
+        let metadata = read_frame(&mut client).await.unwrap();
+        assert_eq!(metadata.kind(), FrameKind::FileMetadata);
+        assert_eq!(
+            crate::protocol::WireFileMetadata::decode(metadata.payload())
+                .unwrap()
+                .size(),
+            request.source.file_size()
+        );
         assert_eq!(
             read_frame(&mut client).await.unwrap().kind(),
             FrameKind::Data
@@ -403,9 +441,27 @@ async fn late_signature_and_early_ack_are_refused_before_footer() {
                 }
             }
         }).await.unwrap();
+        let operation = match result.unwrap_err() {
+            RemoteTransferError::SendAndProducerFailed {
+                operation,
+                producer,
+            } => {
+                // Closing a backpressured queue also reports the joined native
+                // producer's sink failure; it must not hide the protocol cause.
+                assert!(
+                    matches!(&*producer,
+                    RemoteTransferError::Delta(crate::transfer::delta::DeltaMatchError::Sink(error))
+                        if error.downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)),
+                    "unexpected producer failure: {producer:?}"
+                );
+                *operation
+            }
+            operation => operation,
+        };
         assert!(
-            matches!(result, Err(RemoteTransferError::PrematureFetchFrame(actual)) if actual == early_kind),
-            "{result:?}"
+            matches!(operation, RemoteTransferError::PrematureFetchFrame(actual) if actual == early_kind),
+            "{operation:?}"
         );
         assert_eq!(request_source_identity(root.path()), before);
         assert_eq!(
@@ -436,7 +492,7 @@ async fn source_unreadability_is_mandatory_and_never_repaired() {
             FrameKind::DeltaFetchRequest,
             FrameFlags::empty(),
             StreamId::new(1),
-            request.encode(),
+            request.encode().unwrap(),
         )
         .unwrap(),
     )
@@ -541,9 +597,10 @@ async fn original_scan_binding_is_required_before_delta_reads_and_old_survives()
                         .with_rooted_authority(target),
                     path: old.path.clone(),
                     old,
-                    unix_mode: 0o640,
-                    modified: None,
-                    final_flags: None,
+                    metadata: crate::endpoint::transfer::MetadataIntent {
+                        mode: crate::endpoint::transfer::ModeIntent::Exact(0o640),
+                        preserve_times: false,
+                    },
                 },
                 FetchPolicy {
                     compression: None,

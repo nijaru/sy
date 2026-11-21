@@ -24,6 +24,9 @@ pub enum RemoteMetadataError {
     #[error(transparent)]
     RootedFs(#[from] RootedFsError),
 
+    #[error("SOURCE metadata capture failed: {0}")]
+    Capture(#[from] crate::error::SyncError),
+
     #[error("metadata worker failed: {0}")]
     Worker(String),
 
@@ -42,14 +45,11 @@ pub enum RemoteMetadataError {
     #[error("Metadata must use FINAL|ACK_REQUIRED and no other flags, got 0x{flags:02x}")]
     MetadataFlags { flags: u8 },
 
-    #[error("metadata acknowledgement must be an unflagged observed identity")]
+    #[error("metadata acknowledgement has invalid kind, flags, stream or payload")]
     InvalidAck,
 
     #[error("metadata source lacks an observation for {0}")]
     MissingObservation(RelativePath),
-
-    #[error("observed source entry changed at {0}")]
-    ObservationChanged(RelativePath),
 }
 
 impl From<SharedRouterError> for RemoteMetadataError {
@@ -104,6 +104,7 @@ pub async fn request_metadata(
     peer: PlatformOs,
 ) -> Result<EntryIdentity> {
     ensure_compatible_path_encoding(peer)?;
+    let payload = metadata.encode()?;
     let mut inbox = sender.open_stream()?;
     let stream_id = inbox.stream_id();
     sender
@@ -111,42 +112,10 @@ pub async fn request_metadata(
             FrameKind::Metadata,
             FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
             stream_id,
-            metadata.encode()?,
+            payload,
         )?)
         .await?;
     receive_ack(&mut inbox, stream_id).await
-}
-
-/// Validate scan-derived scalar values without reading any file payload or
-/// unrequested preservation fields. The ACK echoes only the requested token.
-pub(crate) async fn request_observation(
-    sender: &RouterSender,
-    entry: &crate::engine::domain::Entry,
-    peer: PlatformOs,
-) -> Result<()> {
-    ensure_compatible_path_encoding(peer)?;
-    let identity = entry
-        .identity
-        .ok_or_else(|| RemoteMetadataError::MissingObservation(entry.path.clone()))?;
-    let request = crate::protocol::WireObservationRead {
-        path: encode_relative_path(entry.path.as_path())?,
-        kind: wire_kind(entry.kind),
-        identity: *identity.as_bytes(),
-    };
-    let mut inbox = sender.open_stream()?;
-    let stream_id = inbox.stream_id();
-    sender
-        .send(Frame::new(
-            FrameKind::Metadata,
-            FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
-            stream_id,
-            request.encode()?,
-        )?)
-        .await?;
-    if receive_ack(&mut inbox, stream_id).await? != identity {
-        return Err(RemoteMetadataError::ObservationChanged(entry.path.clone()));
-    }
-    Ok(())
 }
 
 pub async fn serve_incoming_metadata_rooted(
@@ -156,9 +125,13 @@ pub async fn serve_incoming_metadata_rooted(
     peer: PlatformOs,
 ) -> Result<()> {
     ensure_compatible_path_encoding(peer)?;
-    if incoming.first.frame().payload().first().is_some_and(|tag| {
-        *tag == crate::protocol::DIRECTORY_READ || *tag == crate::protocol::DIRECTORY_FINALIZE
-    }) {
+    if incoming
+        .first
+        .frame()
+        .payload()
+        .first()
+        .is_some_and(|tag| *tag == crate::protocol::DIRECTORY_FINALIZE)
+    {
         return super::directory::serve(rooted, incoming, sender, peer).await;
     }
     let IncomingStream { first, inbox: _ } = incoming;
@@ -173,30 +146,16 @@ pub async fn serve_incoming_metadata_rooted(
         });
     }
 
-    if frame.payload().first() == Some(&crate::protocol::OBSERVATION_READ) {
-        let request = crate::protocol::WireObservationRead::decode(frame.payload())?;
-        let relative = decode_relative_path(request.path, peer)?;
-        let kind = domain_kind(request.kind);
-        let identity = EntryIdentity::from_bytes(request.identity);
+    if frame.payload().first() == Some(&crate::protocol::LINK_CAPTURE) {
+        let request = crate::protocol::WireLinkCapture::decode(frame.payload())?;
         drop(first);
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            rooted.validate_source_observation_blocking(&relative)?;
-            if rooted.path_identity_blocking(&relative)? != Some((kind, identity)) {
-                return Err(RemoteMetadataError::ObservationChanged(relative));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|error| RemoteMetadataError::Worker(error.to_string()))??;
-        sender
-            .send(Frame::new(
-                FrameKind::Ack,
-                FrameFlags::empty(),
-                stream_id,
-                Bytes::copy_from_slice(identity.as_bytes()),
-            )?)
-            .await?;
-        return Ok(());
+        return super::link_capture::serve(rooted, request, stream_id, sender, peer).await;
+    }
+
+    if frame.payload().first() == Some(&crate::protocol::METADATA_CAPTURE) {
+        let request = crate::protocol::WireMetadataCapture::decode(frame.payload())?;
+        drop(first);
+        return super::metadata_capture::serve(rooted, request, stream_id, sender, peer).await;
     }
 
     let metadata = WireMetadata::decode(frame.payload())?;
@@ -227,20 +186,30 @@ pub async fn serve_incoming_metadata_rooted(
         })?;
     drop(first);
 
-    let identity = tokio::task::spawn_blocking(move || match target {
-        WireMetadataTarget::Observed { kind, identity } => rooted
-            .apply_observed_preservation_blocking(
-                &relative,
-                domain_kind(kind),
-                EntryIdentity::from_bytes(identity),
-                unix_mode,
-                modified,
-                &crate::rooted_fs::MetadataPreservation {
-                    xattrs: xattrs.as_deref(),
-                    acl: acl.as_deref(),
-                    bsd_flags,
-                },
-            ),
+    let identity = tokio::task::spawn_blocking(move || {
+        rooted.verify_root_path_blocking()?;
+        let identity = match target {
+            WireMetadataTarget::Observed { kind, identity } => rooted
+                .apply_metadata_action_blocking(
+                    &relative,
+                    domain_kind(kind),
+                    EntryIdentity::from_bytes(identity),
+                    unix_mode,
+                    modified,
+                    &crate::rooted_fs::MetadataPreservation {
+                        xattrs: xattrs.as_deref(),
+                        acl: acl.as_deref(),
+                        bsd_flags,
+                    },
+                ),
+        }?;
+        rooted.verify_root_path_blocking().map_err(|error| {
+            RootedFsError::CommittedFinalizationFailed {
+                path: relative.as_path().to_path_buf(),
+                reason: error.to_string(),
+            }
+        })?;
+        Ok::<_, RootedFsError>(identity)
     })
     .await
     .map_err(|error| RemoteMetadataError::Worker(error.to_string()))??;
@@ -498,6 +467,135 @@ mod tests {
                 .is_none());
             assert_eq!(std::fs::read(&source_path).unwrap(), b"source");
         }
+    }
+
+    #[tokio::test]
+    async fn admitted_metadata_root_loss_is_committed_and_never_acked() {
+        let fixture = tempfile::tempdir().unwrap();
+        let destination = fixture.path().join("destination");
+        let held = fixture.path().join("held");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("file"), b"OLD").unwrap();
+        std::fs::set_permissions(
+            destination.join("file"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let mut rooted = RootedFs::open(destination.clone()).await.unwrap();
+        let path = RelativePath::new("file").unwrap();
+        let expected = rooted.path_identity_blocking(&path).unwrap().unwrap().1;
+        let request = observed_metadata(
+            &path,
+            EntryKind::File,
+            expected,
+            Some(0o600),
+            None,
+            &crate::rooted_fs::MetadataPreservation::default(),
+        )
+        .unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (sr, sw) = tokio::io::split(server_io);
+        let config = RouterConfig {
+            max_active_streams: 1,
+            ..Default::default()
+        };
+        let mut client = FrameRouter::start(cr, cw, RouterRole::Client, config).unwrap();
+        let mut server = FrameRouter::start(sr, sw, RouterRole::Server, config).unwrap();
+        let sender = server.sender();
+        rooted.bind_session_mutations(sender.publication_admission(), false);
+        let (reached, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        rooted.pause_mutation_at(
+            0,
+            crate::rooted_fs::PublicationPause {
+                point: crate::rooted_fs::PublicationPausePoint::AfterAdmission,
+                reached,
+                resume: wait,
+            },
+        );
+        let task = tokio::spawn(async move {
+            let incoming = server.incoming().recv().await.unwrap().unwrap();
+            let result = serve_incoming_metadata_rooted(
+                rooted,
+                incoming,
+                &sender,
+                crate::protocol::Platform::current().os,
+            )
+            .await;
+            (result, server)
+        });
+        let mut inbox = client.sender().open_stream().unwrap();
+        client
+            .sender()
+            .send(
+                Frame::new(
+                    FrameKind::Metadata,
+                    FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
+                    inbox.stream_id(),
+                    request.encode().unwrap(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::rename(&destination, &held).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("file"), b"FOREIGN").unwrap();
+        let foreign_mode = std::fs::metadata(destination.join("file"))
+            .unwrap()
+            .permissions()
+            .mode();
+        resume.send(()).unwrap();
+        let (result, mut server) = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let (client_done, server_done) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(client.finish(), server.finish())
+            })
+            .await
+            .unwrap();
+        client_done.unwrap();
+        server_done.unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), inbox.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(RemoteMetadataError::RootedFs(
+                    RootedFsError::CommittedFinalizationFailed { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(
+            matches!(response, Ok(None)),
+            "committed root loss must not ACK successful completion"
+        );
+        assert_eq!(std::fs::read(held.join("file")).unwrap(), b"OLD");
+        assert_eq!(
+            std::fs::metadata(held.join("file"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+        assert_eq!(std::fs::read(destination.join("file")).unwrap(), b"FOREIGN");
+        assert_eq!(
+            std::fs::metadata(destination.join("file"))
+                .unwrap()
+                .permissions()
+                .mode(),
+            foreign_mode
+        );
     }
 
     #[tokio::test]

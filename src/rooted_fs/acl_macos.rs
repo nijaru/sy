@@ -385,7 +385,7 @@ mod tests {
         let exported = exacl::from_str(&text).unwrap();
         assert_eq!(exported, entries);
         assert_eq!(exported[0].name, format_guid(&compatibility));
-        let wire = WireAcl::decode(&WireAcl::new(text).unwrap().encode()).unwrap();
+        let wire = WireAcl::decode(&WireAcl::new(text).unwrap().encode().unwrap()).unwrap();
         root.write_acl_blocking(
             &RelativePath::new("dest").unwrap(),
             EntryKind::File,

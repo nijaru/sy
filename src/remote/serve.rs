@@ -18,6 +18,24 @@ pub enum ServeError {
 
     #[error("v3 request task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+
+    #[error("{primary}{}", AdditionalFailures(.additional))]
+    Drain {
+        #[source]
+        primary: Box<ServeError>,
+        additional: Vec<ServeError>,
+    },
+}
+
+struct AdditionalFailures<'a>(&'a [ServeError]);
+
+impl std::fmt::Display for AdditionalFailures<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for error in self.0 {
+            write!(formatter, "; while draining: {error}")?;
+        }
+        Ok(())
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ServeError>;
@@ -85,6 +103,9 @@ async fn serve_requests(
     let mut handlers = RequestHandlers::new(session)?;
     let mut accepting = true;
     let mut failure = None;
+    // Admission stops at the first failure. Only the already bounded task set
+    // and the final transport join can contribute further failures.
+    let mut additional = Vec::new();
 
     while accepting || !tasks.is_empty() {
         let result = if !accepting || tasks.len() >= max_tasks {
@@ -140,6 +161,8 @@ async fn serve_requests(
                     crate::remote::router::RouterError::SessionFailed(error.to_string()),
                 ));
                 failure = Some(error);
+            } else {
+                additional.push(error);
             }
         }
     }
@@ -152,12 +175,48 @@ async fn serve_requests(
         session.finish().await
     };
     if let Err(error) = transport {
-        if failure.is_none() {
-            failure = Some(ServeError::Session(error));
+        // next_request and an actor join can report the exact same failure.
+        // Filter by owned Arc identity, including inside a two-actor failure;
+        // equal messages alone cannot identify repeated observations.
+        let distinct = match (&failure, error) {
+            (
+                Some(ServeError::Session(RemoteSessionError::Router(first))),
+                RemoteSessionError::Router(joined),
+            ) => match joined.as_ref() {
+                crate::remote::router::RouterError::TransportFailures { reader, writer } => {
+                    match (
+                        std::sync::Arc::ptr_eq(first, reader),
+                        std::sync::Arc::ptr_eq(first, writer),
+                    ) {
+                        (true, true) => None,
+                        (true, false) => {
+                            Some(RemoteSessionError::Router(std::sync::Arc::clone(writer)))
+                        }
+                        (false, true) => {
+                            Some(RemoteSessionError::Router(std::sync::Arc::clone(reader)))
+                        }
+                        (false, false) => Some(RemoteSessionError::Router(joined)),
+                    }
+                }
+                _ if std::sync::Arc::ptr_eq(first, &joined) => None,
+                _ => Some(RemoteSessionError::Router(joined)),
+            },
+            (_, error) => Some(error),
+        };
+        if let Some(error) = distinct {
+            if failure.is_none() {
+                failure = Some(ServeError::Session(error));
+            } else {
+                additional.push(ServeError::Session(error));
+            }
         }
     }
     match failure {
-        Some(error) => Err(error),
+        Some(error) if additional.is_empty() => Err(error),
+        Some(primary) => Err(ServeError::Drain {
+            primary: Box::new(primary),
+            additional,
+        }),
         None => Ok(()),
     }
 }
@@ -326,7 +385,7 @@ fn spawn_request(
                     buffered_bytes: if is_delta {
                         crate::remote::delta_pull::SERVER_WORKING_SET
                     } else {
-                        crate::remote::pull::REMOTE_FETCH_WORKING_SET
+                        crate::engine::action::FILE_WORKING_SET
                     },
                     metadata_ops: 1,
                     cpu_tasks: 1,
@@ -372,7 +431,7 @@ fn spawn_request(
                     .await
                     .map_err(|error| error.to_string())?;
                 let result = match role {
-                    crate::protocol::WireGroupRole::Source => {
+                    crate::protocol::WireGroupRole::SourceCandidates => {
                         crate::remote::group::serve_source(
                             handler.rooted.clone(),
                             incoming,
@@ -461,8 +520,8 @@ mod tests {
     #[tokio::test]
     async fn next_group_waits_for_prior_admission_retirement() {
         use crate::protocol::{
-            WireEntryKind, WireFetchCompression, WireFileBasis, WireFileBegin, WireGroupMember,
-            WireGroupOpen, WireGroupResult, WireGroupRole, WireGroupSeal, WireGroupStep,
+            WireEntryKind, WireFileBasis, WireFileBegin, WireGroupMember, WireGroupOpen,
+            WireGroupResult, WireGroupRole, WireGroupSeal,
         };
         use futures::TryStreamExt;
         let root = tempfile::tempdir().unwrap();
@@ -482,8 +541,11 @@ mod tests {
             ClientRemoteSession::connect(
                 cr,
                 cw,
-                Operation::Pull,
-                root.path(),
+                crate::remote::operand::SessionQuery::Source {
+                    path: root.path(),
+                    contents: true,
+                    intent: Default::default()
+                },
                 RouterConfig::default()
             ),
             ServerRemoteSession::accept(sr, sw, RouterConfig::default()),
@@ -510,14 +572,10 @@ mod tests {
                     FrameFlags::empty(),
                     stream,
                     WireGroupOpen {
-                        role: WireGroupRole::Source,
-                        source_bytes: false,
-                        retain_metadata: false,
+                        role: WireGroupRole::SourceCandidates,
                         xattrs: false,
                         acls: false,
                         source_flags: false,
-                        verify_bytes: false,
-                        compression: WireFetchCompression::None,
                         file: WireFileBegin::delta(
                             crate::remote::path::encode_relative_path(source.path.as_path())
                                 .unwrap(),
@@ -525,7 +583,8 @@ mod tests {
                             WireFileBasis::new(source.size, *source.identity.unwrap().as_bytes()),
                         ),
                     }
-                    .encode(),
+                    .encode()
+                    .unwrap(),
                 )
                 .unwrap(),
             )
@@ -536,7 +595,7 @@ mod tests {
             path: crate::remote::path::encode_relative_path(source.path.as_path()).unwrap(),
             observation: Some((WireEntryKind::File, *source.identity.unwrap().as_bytes())),
         };
-        let payload = member.encode();
+        let payload = member.encode().unwrap();
         let mut digest = blake3::Hasher::new();
         digest.update(&(payload.len() as u32).to_be_bytes());
         digest.update(&payload);
@@ -546,7 +605,7 @@ mod tests {
         };
         for (kind, payload) in [
             (FrameKind::GroupMember, payload),
-            (FrameKind::GroupMembersEnd, seal.encode()),
+            (FrameKind::GroupMembersEnd, seal.encode().unwrap()),
         ] {
             sender
                 .send(Frame::new(kind, FrameFlags::empty(), stream, payload).unwrap())
@@ -575,31 +634,6 @@ mod tests {
             WireGroupResult::Declarations(seal)
         );
         drop(declaration);
-        for (step, reply) in [
-            (
-                WireGroupStep::Prepare,
-                WireGroupResult::SourceReady { flags: None },
-            ),
-            (WireGroupStep::Abort, WireGroupResult::Aborted),
-        ] {
-            sender
-                .send(
-                    Frame::new(
-                        FrameKind::GroupStep,
-                        FrameFlags::empty(),
-                        stream,
-                        step.encode(),
-                    )
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
-            let received = inbox.recv().await.unwrap().unwrap();
-            assert_eq!(
-                WireGroupResult::decode(received.frame().payload()).unwrap(),
-                reply
-            );
-        }
         tokio::time::timeout(Duration::from_secs(5), tasks.join_next())
             .await
             .unwrap()
@@ -630,7 +664,16 @@ mod tests {
         let (cr, cw) = tokio::io::split(client_io);
         let (sr, sw) = tokio::io::split(server_io);
         let (client, server) = tokio::join!(
-            ClientRemoteSession::connect(cr, cw, Operation::Pull, root.path(), config),
+            ClientRemoteSession::connect(
+                cr,
+                cw,
+                crate::remote::operand::SessionQuery::Source {
+                    path: root.path(),
+                    contents: true,
+                    intent: Default::default()
+                },
+                config
+            ),
             ServerRemoteSession::accept(sr, sw, config),
         );
         let client = client.unwrap();
@@ -674,7 +717,7 @@ mod tests {
                         FrameKind::DeltaFetchRequest,
                         FrameFlags::empty(),
                         inbox.stream_id(),
-                        request.encode(),
+                        request.encode().unwrap(),
                     )
                     .unwrap(),
                 )
@@ -712,11 +755,17 @@ mod tests {
                 for (kind, payload) in [
                     (
                         FrameKind::Signature,
-                        WireSignature::new(0, 4096, 0, [0; 16]).unwrap().encode(),
+                        WireSignature::new(0, 4096, 0, [0; 16])
+                            .unwrap()
+                            .encode()
+                            .unwrap(),
                     ),
                     (
                         FrameKind::SignatureEnd,
-                        WireSignatureEnd::new(4096, 1, [9; 32]).unwrap().encode(),
+                        WireSignatureEnd::new(4096, 1, [9; 32])
+                            .unwrap()
+                            .encode()
+                            .unwrap(),
                     ),
                 ] {
                     sender
@@ -724,6 +773,12 @@ mod tests {
                         .await
                         .map_err(|error| error.to_string())?;
                 }
+                let (metadata, flags) =
+                    crate::remote::fetch::receive_metadata(&mut inbox, data.len() as u64, false)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                assert_eq!(metadata.size, data.len() as u64);
+                assert_eq!(flags, None);
                 let mut received = Vec::new();
                 loop {
                     let routed = inbox
@@ -823,9 +878,17 @@ mod tests {
                 RouterConfig::default(),
             ));
             let (mut reader, mut writer) = tokio::io::split(&mut client_io);
-            crate::remote::client_handshake(&mut reader, &mut writer, Operation::Pull, root.path())
-                .await
-                .unwrap();
+            crate::remote::client_handshake(
+                &mut reader,
+                &mut writer,
+                &crate::remote::operand::SessionQuery::Source {
+                    path: root.path(),
+                    contents: true,
+                    intent: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
             // The actual session, not a separate local observer, owns originals.
             let scan_id = StreamId::new(3);
             write_frame(
@@ -845,7 +908,8 @@ mod tests {
                         identity: true,
                         hardlink_group: false,
                     }
-                    .encode(),
+                    .encode()
+                    .unwrap(),
                 )
                 .unwrap(),
             )
@@ -883,12 +947,20 @@ mod tests {
                     FrameKind::FileFetchRequest,
                     FrameFlags::empty(),
                     id,
-                    request.encode(),
+                    request.encode().unwrap(),
                 )
                 .unwrap(),
             )
             .await
             .unwrap();
+            let metadata = read_frame(&mut reader).await.unwrap();
+            assert_eq!(metadata.kind(), FrameKind::FileMetadata);
+            assert_eq!(
+                crate::protocol::WireFileMetadata::decode(metadata.payload())
+                    .unwrap()
+                    .size(),
+                source.size
+            );
             loop {
                 let frame = read_frame(&mut reader).await.unwrap();
                 if frame.kind() == FrameKind::FileEnd {
@@ -952,8 +1024,14 @@ mod tests {
                 ClientRemoteSession::connect(
                     client_reader,
                     client_writer,
-                    Operation::Push,
-                    root.path(),
+                    crate::remote::operand::SessionQuery::Destination {
+                        path: root.path(),
+                        source: crate::rooted_fs::operand::SourceShape::Directory {
+                            basename: None
+                        },
+                        preview: false,
+                        intent: Default::default()
+                    },
                     RouterConfig::default()
                 ),
                 ServerRemoteSession::accept(server_reader, server_writer, RouterConfig::default()),
@@ -1093,6 +1171,231 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failure_drain_reports_native_cleanup_and_other_handler_failures() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::AsyncWrite;
+
+        struct CleanupPanicWriter<W> {
+            inner: W,
+            armed: Arc<AtomicBool>,
+        }
+
+        impl<W: AsyncWrite + Unpin> AsyncWrite for CleanupPanicWriter<W> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, bytes)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        impl<W> Drop for CleanupPanicWriter<W> {
+            fn drop(&mut self) {
+                assert!(
+                    !self.armed.swap(false, Ordering::SeqCst),
+                    "transport cleanup panic"
+                );
+            }
+        }
+
+        for cause in ["request", "task", "router"] {
+            let root = tempfile::tempdir().unwrap();
+            let scratch = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let rooted = crate::rooted_fs::RootedFs::open(scratch.path().into())
+                .await
+                .unwrap();
+            let mut staged = rooted
+                .begin_staged_file_blocking(
+                    &crate::engine::domain::RelativePath::new("file").unwrap(),
+                )
+                .unwrap();
+            staged.file_mut().write_all(b"private bytes").unwrap();
+            let staging = std::fs::read_dir(scratch.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let contents = staging.join("contents");
+            let alias = outside.path().join("foreign-alias");
+            std::fs::hard_link(&contents, &alias).unwrap();
+            let before = std::fs::metadata(&alias).unwrap();
+            assert_eq!(before.nlink(), 2);
+
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let (cr, cw) = tokio::io::split(client_io);
+            let (sr, sw) = tokio::io::split(server_io);
+            let cleanup_panic = Arc::new(AtomicBool::new(false));
+            let (client, server) = tokio::join!(
+                ClientRemoteSession::connect(
+                    cr,
+                    cw,
+                    crate::remote::operand::SessionQuery::Source {
+                        path: root.path(),
+                        contents: true,
+                        intent: Default::default(),
+                    },
+                    RouterConfig::default(),
+                ),
+                ServerRemoteSession::accept(
+                    sr,
+                    CleanupPanicWriter {
+                        inner: sw,
+                        armed: Arc::clone(&cleanup_panic),
+                    },
+                    RouterConfig::default()
+                ),
+            );
+            let mut client = client.unwrap();
+            let mut server = server.unwrap();
+            cleanup_panic.store(true, Ordering::SeqCst);
+            let sender = server.sender();
+            let panic_sender = sender.clone();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+            let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = reached_tx.send(());
+                // A failed assertion must not strand this native owner.
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let error = staged.abort().unwrap_err();
+                let message = error.to_string();
+                let _ = cleanup_tx.send(error);
+                Err(message)
+            });
+            let reached = tokio::time::timeout(Duration::from_secs(1), reached_rx).await;
+            let mut tasks = JoinSet::<RequestResult>::new();
+            tasks.spawn(async move { worker.await.map_err(|error| error.to_string())? });
+            tasks.spawn(async move {
+                panic_sender.closed().await;
+                panic!("draining handler panic");
+            });
+            match cause {
+                "request" => {
+                    tasks.spawn(async { Err("first handler failure".into()) });
+                }
+                "task" => {
+                    tasks.spawn(async {
+                        panic!("first handler panic");
+                    });
+                }
+                "router" => {
+                    let inbox = client.sender().open_stream().unwrap();
+                    client
+                        .sender()
+                        .send(
+                            Frame::new(
+                                FrameKind::Entry,
+                                FrameFlags::empty(),
+                                inbox.stream_id(),
+                                bytes::Bytes::new(),
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let mut serving =
+                tokio::spawn(async move { serve_requests(&mut server, &mut tasks, 8).await });
+            let terminal = tokio::time::timeout(Duration::from_secs(1), sender.closed()).await;
+            let early = tokio::time::timeout(Duration::from_millis(30), &mut serving).await;
+            let draining = early.is_err();
+            let _ = release_tx.send(());
+            let result = match early {
+                Ok(result) => result.unwrap(),
+                Err(_) => tokio::time::timeout(Duration::from_secs(2), serving)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            };
+            let cleanup = tokio::time::timeout(Duration::from_secs(1), cleanup_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            let _closed = client.shutdown().await;
+
+            assert!(
+                matches!(reached, Ok(Ok(()))),
+                "{cause}: worker never owned stage"
+            );
+            assert!(
+                terminal.is_ok(),
+                "{cause}: first failure did not close admission"
+            );
+            assert!(draining, "{cause}: returned before native cleanup");
+            assert!(matches!(
+                cleanup,
+                crate::rooted_fs::RootedFsError::StagingAbortFailed { .. }
+            ));
+            let rendered = result.unwrap_err().to_string();
+            let first = match cause {
+                "request" => "first handler failure",
+                "task" => "first handler panic",
+                "router" => "non-opening frame Entry",
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                rendered.matches(first).count(),
+                1,
+                "{cause}: first cause must be reported exactly once: {rendered}"
+            );
+            assert!(
+                rendered.contains(&cleanup.to_string()),
+                "{cause}: lost native cleanup: {rendered}"
+            );
+            assert!(
+                rendered.contains("draining handler panic"),
+                "{cause}: lost other task failure: {rendered}"
+            );
+            assert!(
+                rendered.contains("transport cleanup panic"),
+                "{cause}: lost transport failure: {rendered}"
+            );
+            assert!(!cleanup_panic.load(Ordering::SeqCst));
+            let after = std::fs::metadata(&alias).unwrap();
+            assert_eq!(
+                (
+                    after.dev(),
+                    after.ino(),
+                    after.nlink(),
+                    after.ctime(),
+                    after.ctime_nsec()
+                ),
+                (
+                    before.dev(),
+                    before.ino(),
+                    before.nlink(),
+                    before.ctime(),
+                    before.ctime_nsec()
+                )
+            );
+            assert_eq!(std::fs::read(&contents).unwrap(), b"private bytes");
+            assert!(!scratch.path().join("file").exists());
+            assert!(root.path().read_dir().unwrap().next().is_none());
+        }
+    }
+
     #[tokio::test]
     async fn dispatch_error_stops_admission_without_mutation() {
         let root = tempfile::TempDir::new().unwrap();
@@ -1107,8 +1410,11 @@ mod tests {
         let client = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Pull,
-            root.path(),
+            crate::remote::operand::SessionQuery::Source {
+                path: root.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await

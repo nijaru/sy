@@ -1,92 +1,83 @@
-use super::codec::SliceReader;
+use super::codec::{decode_control, encode_control};
 use super::{
     ProtocolError, RelativeWirePath, Result, WireEntryKind, WirePath, MAX_WIRE_PATH_BYTES,
 };
-use bytes::{BufMut, Bytes, BytesMut};
+use crate::engine::domain::RemovalOutcome;
+use bytes::Bytes;
+use serde::{Deserialize, Deserializer, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum WireMutationKind {
-    CreateDirectory = 1,
-    ReplaceSymlink = 2,
-    RemoveFileLike = 3,
-    RemoveDirectory = 4,
-    /// Server-side copy beneath the pinned root. Seeds the object-native
-    /// copy strategy and backs up replaced/deleted files for `--backup`.
-    CopyFile = 5,
-    /// Revalidate a finalized file/symlink or verified-existing destination
-    /// observation before source removal.
-    VerifyPublication = 7,
+const MAX_MUTATION_CONTROL_BYTES: usize = 2 * MAX_WIRE_PATH_BYTES + 56;
+const MAX_MUTATION_RESULT_BYTES: usize = 34;
+
+/// One root-confined destination operation. Its action owns exactly the fields
+/// that operation needs; regular-file contents use their own transfer stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireMutation {
+    action: WireMutationAction,
+    pub path: RelativeWirePath,
 }
 
-impl TryFrom<u8> for WireMutationKind {
-    type Error = ProtocolError;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum WireMutationAction {
+    CreateDirectory,
+    ReplaceSymlink {
+        expected_identity: Option<[u8; 32]>,
+        #[serde(deserialize_with = "deserialize_modified")]
+        modified: Option<(i64, u32)>,
+        target: WirePath,
+    },
+    RemoveFileLike {
+        expected_identity: Option<[u8; 32]>,
+    },
+    RemoveDirectory {
+        expected_identity: Option<[u8; 32]>,
+    },
+    /// Both addresses are beneath the DEST root; this observation identifies
+    /// the existing file being copied, not the backup destination or SOURCE.
+    CopyFile {
+        expected_source_identity: [u8; 32],
+        source: RelativeWirePath,
+    },
+    VerifyPublication {
+        #[serde(deserialize_with = "deserialize_verified_kind")]
+        kind: WireEntryKind,
+        identity: [u8; 32],
+    },
+}
 
-    fn try_from(value: u8) -> Result<Self> {
-        match value {
-            1 => Ok(Self::CreateDirectory),
-            2 => Ok(Self::ReplaceSymlink),
-            3 => Ok(Self::RemoveFileLike),
-            4 => Ok(Self::RemoveDirectory),
-            5 => Ok(Self::CopyFile),
-            7 => Ok(Self::VerifyPublication),
-            _ => Err(ProtocolError::InvalidField {
-                field: "mutation_kind",
-                reason: "unknown mutation kind",
-            }),
+impl WireMutationAction {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::ReplaceSymlink { modified, .. } => validate_modified(*modified),
+            Self::VerifyPublication { kind, .. } => validate_verified_kind(*kind),
+            _ => Ok(()),
         }
     }
-}
-
-/// One bounded namespace mutation request.
-///
-/// Regular-file contents have their own transfer stream. This message covers
-/// only operations represented atomically by a small request. The symlink
-/// target is opaque native path data encoded for the initiating platform; all
-/// destination paths remain validated relative wire paths.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WireMutation {
-    pub path: RelativeWirePath,
-    kind: WireMutationKind,
-    entry_kind: Option<WireEntryKind>,
-    symlink_target: Option<WirePath>,
-    /// Copy source for `CopyFile` mutations; the primary `path` is the copy
-    /// destination (the backup location). Both stay beneath the pinned root.
-    copy_source: Option<RelativeWirePath>,
-    /// For symlinks, None means expected Absent. For copies this
-    /// required token identifies the source, not the backup destination.
-    expected_identity: Option<[u8; 32]>,
-    modified: Option<(i64, u32)>,
 }
 
 impl WireMutation {
     pub const fn create_directory(path: RelativeWirePath) -> Self {
         Self {
+            action: WireMutationAction::CreateDirectory,
             path,
-            kind: WireMutationKind::CreateDirectory,
-            entry_kind: None,
-            symlink_target: None,
-            copy_source: None,
-            expected_identity: None,
-            modified: None,
         }
     }
 
-    pub const fn replace_symlink(
+    pub fn replace_symlink(
         path: RelativeWirePath,
         target: WirePath,
         expected_identity: Option<[u8; 32]>,
         modified: Option<(i64, u32)>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        validate_modified(modified)?;
+        Ok(Self {
+            action: WireMutationAction::ReplaceSymlink {
+                expected_identity,
+                modified,
+                target,
+            },
             path,
-            kind: WireMutationKind::ReplaceSymlink,
-            entry_kind: None,
-            symlink_target: Some(target),
-            copy_source: None,
-            expected_identity,
-            modified,
-        }
+        })
     }
 
     pub const fn remove_file_like(
@@ -94,13 +85,8 @@ impl WireMutation {
         expected_identity: Option<[u8; 32]>,
     ) -> Self {
         Self {
+            action: WireMutationAction::RemoveFileLike { expected_identity },
             path,
-            kind: WireMutationKind::RemoveFileLike,
-            entry_kind: None,
-            symlink_target: None,
-            copy_source: None,
-            expected_identity,
-            modified: None,
         }
     }
 
@@ -109,354 +95,115 @@ impl WireMutation {
         expected_identity: Option<[u8; 32]>,
     ) -> Self {
         Self {
+            action: WireMutationAction::RemoveDirectory { expected_identity },
             path,
-            kind: WireMutationKind::RemoveDirectory,
-            entry_kind: None,
-            symlink_target: None,
-            copy_source: None,
-            expected_identity,
-            modified: None,
         }
     }
 
-    /// Copy an existing root-relative file to another root-relative path.
-    /// Used for `--backup`: the server copies the soon-to-be-replaced or
-    /// deleted destination file before the mutation, keeping every resolved
-    /// path beneath the session root.
     pub fn copy_file(
         source: RelativeWirePath,
-        destination: RelativeWirePath,
+        path: RelativeWirePath,
         expected_source_identity: [u8; 32],
     ) -> Self {
         Self {
-            path: destination,
-            kind: WireMutationKind::CopyFile,
-            entry_kind: None,
-            symlink_target: None,
-            copy_source: Some(source),
-            expected_identity: Some(expected_source_identity),
-            modified: None,
+            action: WireMutationAction::CopyFile {
+                expected_source_identity,
+                source,
+            },
+            path,
         }
     }
 
-    pub const fn verify_publication(
+    pub fn verify_publication(
         path: RelativeWirePath,
         identity: [u8; 32],
         kind: WireEntryKind,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        validate_verified_kind(kind)?;
+        Ok(Self {
+            action: WireMutationAction::VerifyPublication { kind, identity },
             path,
-            kind: WireMutationKind::VerifyPublication,
-            entry_kind: Some(kind),
-            symlink_target: None,
-            copy_source: None,
-            expected_identity: Some(identity),
-            modified: None,
-        }
-    }
-
-    pub const fn kind(&self) -> WireMutationKind {
-        self.kind
-    }
-
-    pub fn symlink_target(&self) -> Option<&WirePath> {
-        self.symlink_target.as_ref()
+        })
     }
 
     pub fn copy_source(&self) -> Option<&RelativeWirePath> {
-        self.copy_source.as_ref()
+        match &self.action {
+            WireMutationAction::CopyFile { source, .. } => Some(source),
+            _ => None,
+        }
     }
 
-    pub const fn expected_identity(&self) -> Option<&[u8; 32]> {
-        self.expected_identity.as_ref()
-    }
-
-    pub const fn entry_kind(&self) -> Option<WireEntryKind> {
-        self.entry_kind
-    }
-
-    pub const fn modified(&self) -> Option<(i64, u32)> {
-        self.modified
+    pub(crate) fn into_parts(self) -> (RelativeWirePath, WireMutationAction) {
+        (self.path, self.action)
     }
 
     pub fn encode(&self) -> Result<Bytes> {
-        self.validate()?;
-        let path_len = u32::try_from(self.path.as_encoded().len()).map_err(|_| {
-            ProtocolError::InvalidField {
-                field: "mutation_path",
-                reason: "encoded relative path length exceeds u32",
-            }
-        })?;
-        let target_len = self
-            .symlink_target
-            .as_ref()
-            .map(|target| {
-                u32::try_from(target.as_bytes().len()).map_err(|_| ProtocolError::InvalidField {
-                    field: "symlink_target",
-                    reason: "symlink target length exceeds u32",
-                })
-            })
-            .transpose()?;
-        let copy_len = self
-            .copy_source
-            .as_ref()
-            .map(|source| {
-                u32::try_from(source.as_encoded().len()).map_err(|_| ProtocolError::InvalidField {
-                    field: "copy_source",
-                    reason: "encoded copy source length exceeds u32",
-                })
-            })
-            .transpose()?;
-
-        let mut capacity = 5_usize.checked_add(self.path.as_encoded().len()).ok_or(
-            ProtocolError::InvalidMessage("mutation payload length overflow"),
-        )?;
-        if let Some(target) = self.symlink_target.as_ref() {
-            capacity = capacity
-                .checked_add(4)
-                .and_then(|value| value.checked_add(target.as_bytes().len()))
-                .ok_or(ProtocolError::InvalidMessage(
-                    "mutation payload length overflow",
-                ))?;
-        }
-        if let Some(source) = self.copy_source.as_ref() {
-            capacity = capacity
-                .checked_add(4)
-                .and_then(|value| value.checked_add(source.as_encoded().len()))
-                .ok_or(ProtocolError::InvalidMessage(
-                    "mutation payload length overflow",
-                ))?;
-        }
-        if self.kind == WireMutationKind::ReplaceSymlink {
-            capacity = capacity
-                .checked_add(1 + if self.modified.is_some() { 12 } else { 0 })
-                .ok_or(ProtocolError::InvalidMessage(
-                    "mutation payload length overflow",
-                ))?;
-        }
-        if self.kind == WireMutationKind::RemoveFileLike
-            || self.kind == WireMutationKind::RemoveDirectory
-            || self.kind == WireMutationKind::ReplaceSymlink
-            || self.kind == WireMutationKind::CopyFile
-            || self.kind == WireMutationKind::VerifyPublication
-        {
-            capacity = capacity
-                .checked_add(
-                    1 + if self.expected_identity.is_some() {
-                        32
-                    } else {
-                        0
-                    },
-                )
-                .ok_or(ProtocolError::InvalidMessage(
-                    "mutation payload length overflow",
-                ))?;
-        }
-
-        capacity = capacity
-            .checked_add(usize::from(self.entry_kind.is_some()))
-            .ok_or(ProtocolError::InvalidMessage(
-                "mutation payload length overflow",
-            ))?;
-        let mut out = BytesMut::with_capacity(capacity);
-        out.put_u8(self.kind as u8);
-        out.put_u32(path_len);
-        out.extend_from_slice(self.path.as_encoded());
-        if let (Some(target), Some(target_len)) = (self.symlink_target.as_ref(), target_len) {
-            out.put_u32(target_len);
-            out.extend_from_slice(target.as_bytes());
-        }
-        if let (Some(source), Some(copy_len)) = (self.copy_source.as_ref(), copy_len) {
-            out.put_u32(copy_len);
-            out.extend_from_slice(source.as_encoded());
-        }
-        if self.kind == WireMutationKind::RemoveFileLike
-            || self.kind == WireMutationKind::RemoveDirectory
-            || self.kind == WireMutationKind::ReplaceSymlink
-            || self.kind == WireMutationKind::CopyFile
-            || self.kind == WireMutationKind::VerifyPublication
-        {
-            if let Some(identity) = self.expected_identity {
-                out.put_u8(1);
-                out.extend_from_slice(&identity);
-            } else {
-                out.put_u8(0);
-            }
-        }
-        if self.kind == WireMutationKind::ReplaceSymlink {
-            if let Some((seconds, nanos)) = self.modified {
-                out.put_u8(1);
-                out.put_i64(seconds);
-                out.put_u32(nanos);
-            } else {
-                out.put_u8(0);
-            }
-        }
-        if let Some(kind) = self.entry_kind {
-            out.put_u8(kind as u8);
-        }
-        Ok(out.freeze())
+        self.action.validate()?;
+        encode_control(self, MAX_MUTATION_CONTROL_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let kind = WireMutationKind::try_from(reader.u8()?)?;
-        let path_len = reader.u32()? as usize;
-        if path_len > MAX_WIRE_PATH_BYTES {
-            return Err(ProtocolError::PathTooLong {
-                len: path_len,
-                max: MAX_WIRE_PATH_BYTES,
-            });
-        }
-        let path = RelativeWirePath::decode(Bytes::copy_from_slice(reader.take(path_len)?))?;
-        let symlink_target = if kind == WireMutationKind::ReplaceSymlink {
-            let target_len = reader.u32()? as usize;
-            if target_len > MAX_WIRE_PATH_BYTES {
-                return Err(ProtocolError::PathTooLong {
-                    len: target_len,
-                    max: MAX_WIRE_PATH_BYTES,
-                });
-            }
-            Some(WirePath::new(Bytes::copy_from_slice(
-                reader.take(target_len)?,
-            ))?)
-        } else {
-            None
-        };
-        let copy_source = if kind == WireMutationKind::CopyFile {
-            let source_len = reader.u32()? as usize;
-            if source_len > MAX_WIRE_PATH_BYTES {
-                return Err(ProtocolError::PathTooLong {
-                    len: source_len,
-                    max: MAX_WIRE_PATH_BYTES,
-                });
-            }
-            Some(RelativeWirePath::decode(Bytes::copy_from_slice(
-                reader.take(source_len)?,
-            ))?)
-        } else {
-            None
-        };
-        let expected_identity = if kind == WireMutationKind::RemoveFileLike
-            || kind == WireMutationKind::RemoveDirectory
-            || kind == WireMutationKind::ReplaceSymlink
-            || kind == WireMutationKind::CopyFile
-            || kind == WireMutationKind::VerifyPublication
-        {
-            match reader.u8()? {
-                0 => None,
-                1 => Some(reader.array::<32>()?),
-                _ => {
-                    return Err(ProtocolError::InvalidField {
-                        field: "expected_identity",
-                        reason: "unknown identity presence flag",
-                    })
-                }
-            }
-        } else {
-            None
-        };
-        let modified = if kind == WireMutationKind::ReplaceSymlink {
-            match reader.u8()? {
-                0 => None,
-                1 => Some((reader.i64()?, reader.u32()?)),
-                _ => {
-                    return Err(ProtocolError::InvalidField {
-                        field: "modified",
-                        reason: "unknown timestamp presence flag",
-                    })
-                }
-            }
-        } else {
-            None
-        };
-        let entry_kind = if kind == WireMutationKind::VerifyPublication {
-            Some(WireEntryKind::try_from(reader.u8()?)?)
-        } else {
-            None
-        };
-        reader.finish()?;
-        let mutation = Self {
-            path,
-            kind,
-            entry_kind,
-            symlink_target,
-            copy_source,
-            expected_identity,
-            modified,
-        };
-        mutation.validate()?;
-        Ok(mutation)
+        decode_control(payload, MAX_MUTATION_CONTROL_BYTES)
     }
+}
 
-    fn validate(&self) -> Result<()> {
-        if self.entry_kind.is_some() != (self.kind == WireMutationKind::VerifyPublication)
-            || self.entry_kind == Some(WireEntryKind::Directory)
-        {
-            return Err(ProtocolError::InvalidMessage(
-                "invalid mutation publication authority",
-            ));
-        }
-        if self.modified.is_some() && self.kind != WireMutationKind::ReplaceSymlink {
-            return Err(ProtocolError::InvalidField {
-                field: "modified",
-                reason: "timestamp is valid only for replace-symlink mutation",
-            });
-        }
-        if self
-            .modified
-            .is_some_and(|(_, nanos)| nanos >= 1_000_000_000)
-        {
-            return Err(ProtocolError::InvalidField {
-                field: "modified_nanoseconds",
-                reason: "nanoseconds must be less than one second",
-            });
-        }
-        match (
-            self.kind,
-            self.symlink_target.is_some(),
-            self.copy_source.is_some(),
-            self.expected_identity.is_some(),
-        ) {
-            (WireMutationKind::ReplaceSymlink, true, false, _)
-            | (WireMutationKind::CopyFile, false, true, true)
-            | (WireMutationKind::CreateDirectory, false, false, false)
-            | (WireMutationKind::RemoveFileLike, false, false, _)
-            | (WireMutationKind::RemoveDirectory, false, false, _)
-            | (WireMutationKind::VerifyPublication, false, false, true) => Ok(()),
-            (WireMutationKind::VerifyPublication, false, false, false) => {
-                Err(ProtocolError::InvalidField {
-                    field: "expected_identity",
-                    reason: "publication verification requires identity",
-                })
-            }
-            (WireMutationKind::ReplaceSymlink, false, _, _) => Err(ProtocolError::InvalidField {
-                field: "symlink_target",
-                reason: "replace-symlink mutation requires a target",
-            }),
-            (WireMutationKind::CopyFile, false, true, false) => Err(ProtocolError::InvalidField {
-                field: "expected_identity",
-                reason: "copy-file mutation requires a source identity",
-            }),
-            (WireMutationKind::CopyFile, _, _, _) => Err(ProtocolError::InvalidField {
-                field: "copy_source",
-                reason: "copy-file mutation requires a source path",
-            }),
-            (_, true, _, _) => Err(ProtocolError::InvalidField {
-                field: "symlink_target",
-                reason: "target is valid only for replace-symlink mutation",
-            }),
-            (_, _, true, _) => Err(ProtocolError::InvalidField {
-                field: "copy_source",
-                reason: "copy source is valid only for copy-file mutation",
-            }),
-            (_, _, _, true) => Err(ProtocolError::InvalidField {
-                field: "expected_identity",
-                reason:
-                    "expected identity is valid only for remove, replace-symlink or copy mutations",
-            }),
-        }
+/// Actual mutation results, not SOURCE grants or all-work completion receipts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum WireMutationResult {
+    DirectoryCreated([u8; 32]),
+    Published {
+        kind: WireEntryKind,
+        identity: [u8; 32],
+    },
+    Removed(RemovalOutcome),
+    Copied,
+    Verified {
+        binding: [u8; 32],
+    },
+}
+
+impl WireMutationResult {
+    pub fn encode(self) -> Result<Bytes> {
+        encode_control(&self, MAX_MUTATION_RESULT_BYTES)
     }
+    pub fn decode(payload: &[u8]) -> Result<Self> {
+        decode_control(payload, MAX_MUTATION_RESULT_BYTES)
+    }
+}
+
+fn validate_modified(modified: Option<(i64, u32)>) -> Result<()> {
+    if modified.is_some_and(|(_, nanos)| nanos >= 1_000_000_000) {
+        return Err(ProtocolError::InvalidField {
+            field: "modified_nanoseconds",
+            reason: "nanoseconds must be less than one second",
+        });
+    }
+    Ok(())
+}
+
+fn deserialize_modified<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<(i64, u32)>, D::Error> {
+    let modified = Option::<(i64, u32)>::deserialize(deserializer)?;
+    validate_modified(modified).map_err(serde::de::Error::custom)?;
+    Ok(modified)
+}
+
+fn validate_verified_kind(kind: WireEntryKind) -> Result<()> {
+    if kind == WireEntryKind::Directory {
+        return Err(ProtocolError::InvalidMessage(
+            "publication verification requires a file or symlink",
+        ));
+    }
+    Ok(())
+}
+
+fn deserialize_verified_kind<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<WireEntryKind, D::Error> {
+    let kind = WireEntryKind::deserialize(deserializer)?;
+    validate_verified_kind(kind).map_err(serde::de::Error::custom)?;
+    Ok(kind)
 }
 
 #[cfg(test)]
@@ -469,19 +216,29 @@ mod tests {
     }
 
     #[test]
+    fn mutation_matches_independent_typed_action_and_path() {
+        let path = RelativeWirePath::from_components([b"f\xff".as_slice()]).unwrap();
+        let payload = postcard::to_allocvec(&(0_u32, path.as_encoded())).unwrap();
+        assert_eq!(
+            WireMutation::decode(&payload).unwrap(),
+            WireMutation::create_directory(path)
+        );
+    }
+
+    #[test]
     fn mutation_round_trips_all_kinds() {
         let target = WirePath::new(Bytes::from_static(b"../target")).unwrap();
         let backup_dir = RelativeWirePath::from_components([b"backup".as_slice()]).unwrap();
         let mutations = [
             WireMutation::create_directory(path()),
-            WireMutation::replace_symlink(path(), target.clone(), None, None),
-            WireMutation::replace_symlink(path(), target, Some([9; 32]), Some((-10, 123))),
+            WireMutation::replace_symlink(path(), target.clone(), None, None).unwrap(),
+            WireMutation::replace_symlink(path(), target, Some([9; 32]), Some((-10, 123))).unwrap(),
             WireMutation::remove_file_like(path(), None),
             WireMutation::remove_file_like(path(), Some([7; 32])),
             WireMutation::remove_directory(path(), None),
             WireMutation::remove_directory(path(), Some([8; 32])),
             WireMutation::copy_file(path(), backup_dir, [7; 32]),
-            WireMutation::verify_publication(path(), [4; 32], WireEntryKind::Symlink),
+            WireMutation::verify_publication(path(), [4; 32], WireEntryKind::Symlink).unwrap(),
         ];
         for mutation in mutations {
             assert_eq!(
@@ -492,85 +249,373 @@ mod tests {
     }
 
     #[test]
-    fn decoder_rejects_unknown_kind_truncation_and_trailing_data() {
-        let symlink = WireMutation::replace_symlink(
-            path(),
-            WirePath::new(Bytes::from_static(b"target")).unwrap(),
-            Some([9; 32]),
-            Some((-10, 123)),
-        )
-        .encode()
-        .unwrap();
-        let encoded = WireMutation::create_directory(path()).encode().unwrap();
-        let copy = WireMutation::copy_file(path(), path(), [7; 32])
-            .encode()
-            .unwrap();
-        let verification =
-            WireMutation::verify_publication(path(), [4; 32], WireEntryKind::Symlink)
-                .encode()
-                .unwrap();
-        for message in [&encoded, &symlink, &copy, &verification] {
-            for len in 0..message.len() {
-                assert!(WireMutation::decode(&message[..len]).is_err());
+    fn decoder_rejects_unknown_actions_truncation_and_trailing_data() {
+        for mutation in [
+            WireMutation::create_directory(path()),
+            WireMutation::replace_symlink(
+                path(),
+                WirePath::new(Bytes::from_static(b"target")).unwrap(),
+                Some([9; 32]),
+                Some((-10, 123)),
+            )
+            .unwrap(),
+            WireMutation::remove_file_like(path(), Some([7; 32])),
+            WireMutation::remove_directory(path(), None),
+            WireMutation::copy_file(path(), path(), [7; 32]),
+            WireMutation::verify_publication(path(), [4; 32], WireEntryKind::Symlink).unwrap(),
+        ] {
+            let encoded = mutation.encode().unwrap();
+            for end in 0..encoded.len() {
+                assert!(WireMutation::decode(&encoded[..end]).is_err());
             }
-            let mut trailing = message.to_vec();
+            let mut trailing = encoded.to_vec();
             trailing.push(0);
             assert!(WireMutation::decode(&trailing).is_err());
+            assert_eq!(
+                postcard::from_bytes::<WireMutation>(&encoded).unwrap(),
+                mutation
+            );
         }
-        let mut bad_nanos = symlink.to_vec();
-        let len = bad_nanos.len();
-        bad_nanos[len - 4..].copy_from_slice(&1_000_000_000_u32.to_be_bytes());
-        assert!(matches!(
-            WireMutation::decode(&bad_nanos),
-            Err(ProtocolError::InvalidField {
-                field: "modified_nanoseconds",
-                ..
-            })
-        ));
-        let mut flags = WireMutation::replace_symlink(
+        for tag in 6_u32..=255 {
+            let payload = postcard::to_allocvec(&tag).unwrap();
+            assert!(WireMutation::decode(&payload).is_err());
+            assert!(postcard::from_bytes::<WireMutation>(&payload).is_err());
+        }
+        let nanos =
+            postcard::to_allocvec(&(1_u32, None::<[u8; 32]>, Some((0_i64, 1_000_000_000_u32))))
+                .unwrap();
+        assert!(WireMutation::decode(&nanos).is_err());
+        assert_eq!(
+            postcard::from_bytes::<WireMutation>(&nanos).unwrap_err(),
+            postcard::Error::SerdeDeCustom
+        );
+        let directory = postcard::to_allocvec(&(5_u32, 1_u32)).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<WireMutation>(&directory).unwrap_err(),
+            postcard::Error::SerdeDeCustom
+        );
+        assert!(
+            WireMutation::verify_publication(path(), [0; 32], WireEntryKind::Directory).is_err()
+        );
+        assert!(WireMutation::replace_symlink(
             path(),
-            WirePath::new(Bytes::from_static(b"target")).unwrap(),
+            WirePath::new(Bytes::new()).unwrap(),
             None,
-            None,
+            Some((0, 1_000_000_000))
         )
-        .encode()
-        .unwrap()
-        .to_vec();
-        let len = flags.len();
-        for index in [len - 2, len - 1] {
-            flags[index] = 2;
-            assert!(WireMutation::decode(&flags).is_err());
-            flags[index] = 0;
+        .is_err());
+        for tag in 2_u8..=255 {
+            for payload in [
+                postcard::to_allocvec(&(
+                    1_u32,
+                    tag,
+                    [0_u8; 32],
+                    None::<(i64, u32)>,
+                    b"target".as_slice(),
+                    path().as_encoded(),
+                ))
+                .unwrap(),
+                postcard::to_allocvec(&(
+                    1_u32,
+                    None::<[u8; 32]>,
+                    tag,
+                    (0_i64, 0_u32),
+                    b"target".as_slice(),
+                    path().as_encoded(),
+                ))
+                .unwrap(),
+                postcard::to_allocvec(&(2_u32, tag, [0_u8; 32], path().as_encoded())).unwrap(),
+                postcard::to_allocvec(&(3_u32, tag, [0_u8; 32], path().as_encoded())).unwrap(),
+            ] {
+                assert!(WireMutation::decode(&payload).is_err());
+                assert!(postcard::from_bytes::<WireMutation>(&payload).is_err());
+            }
         }
-        let mut missing_copy_identity = copy[..copy.len() - 32].to_vec();
-        *missing_copy_identity.last_mut().unwrap() = 0;
+    }
+
+    #[test]
+    fn mutation_results_match_independent_typed_variants_and_exact_payloads() {
+        for (result, bytes) in [
+            (
+                WireMutationResult::DirectoryCreated([7; 32]),
+                postcard::to_allocvec(&(0_u32, [7_u8; 32])).unwrap(),
+            ),
+            (
+                WireMutationResult::Published {
+                    kind: WireEntryKind::Symlink,
+                    identity: [8; 32],
+                },
+                postcard::to_allocvec(&(1_u32, 2_u32, [8_u8; 32])).unwrap(),
+            ),
+            (
+                WireMutationResult::Removed(RemovalOutcome::Removed),
+                vec![2, 0],
+            ),
+            (
+                WireMutationResult::Removed(RemovalOutcome::AlreadyAbsent),
+                vec![2, 1],
+            ),
+            (
+                WireMutationResult::Removed(RemovalOutcome::RetainedNonempty),
+                vec![2, 2],
+            ),
+            (WireMutationResult::Copied, vec![3]),
+            (
+                WireMutationResult::Verified { binding: [9; 32] },
+                postcard::to_allocvec(&(4_u32, [9_u8; 32])).unwrap(),
+            ),
+        ] {
+            assert_eq!(result.encode().unwrap().as_ref(), bytes);
+            assert_eq!(WireMutationResult::decode(&bytes).unwrap(), result);
+            assert_eq!(
+                postcard::from_bytes::<WireMutationResult>(&bytes).unwrap(),
+                result
+            );
+            for end in 0..bytes.len() {
+                assert!(WireMutationResult::decode(&bytes[..end]).is_err());
+            }
+            let mut trailing = bytes;
+            trailing.push(0);
+            assert!(WireMutationResult::decode(&trailing).is_err());
+        }
+        for tag in 5_u32..=255 {
+            assert!(WireMutationResult::decode(&postcard::to_allocvec(&tag).unwrap()).is_err());
+        }
+        for tag in 3_u32..=255 {
+            for bytes in [
+                postcard::to_allocvec(&(2_u32, tag)).unwrap(),
+                postcard::to_allocvec(&(1_u32, tag, [0_u8; 32])).unwrap(),
+            ] {
+                assert!(WireMutationResult::decode(&bytes).is_err());
+                assert!(postcard::from_bytes::<WireMutationResult>(&bytes).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn independent_actions_preserve_both_paths_and_optional_observations() {
+        let path = path();
+        let source = RelativeWirePath::from_components([b"old\xff".as_slice()]).unwrap();
+        let target = WirePath::new(Bytes::from_static(b"../target\xff")).unwrap();
+        for (mutation, bytes) in [
+            (
+                WireMutation::create_directory(path.clone()),
+                postcard::to_allocvec(&(0_u32, path.as_encoded())).unwrap(),
+            ),
+            (
+                WireMutation::replace_symlink(path.clone(), target.clone(), None, None).unwrap(),
+                postcard::to_allocvec(&(
+                    1_u32,
+                    None::<[u8; 32]>,
+                    None::<(i64, u32)>,
+                    target.as_bytes(),
+                    path.as_encoded(),
+                ))
+                .unwrap(),
+            ),
+            (
+                WireMutation::replace_symlink(
+                    path.clone(),
+                    target.clone(),
+                    Some([7; 32]),
+                    Some((-1, 0)),
+                )
+                .unwrap(),
+                postcard::to_allocvec(&(
+                    1_u32,
+                    Some([7_u8; 32]),
+                    Some((-1_i64, 0_u32)),
+                    target.as_bytes(),
+                    path.as_encoded(),
+                ))
+                .unwrap(),
+            ),
+            (
+                WireMutation::remove_file_like(path.clone(), None),
+                postcard::to_allocvec(&(2_u32, None::<[u8; 32]>, path.as_encoded())).unwrap(),
+            ),
+            (
+                WireMutation::remove_file_like(path.clone(), Some([7; 32])),
+                postcard::to_allocvec(&(2_u32, Some([7_u8; 32]), path.as_encoded())).unwrap(),
+            ),
+            (
+                WireMutation::remove_directory(path.clone(), None),
+                postcard::to_allocvec(&(3_u32, None::<[u8; 32]>, path.as_encoded())).unwrap(),
+            ),
+            (
+                WireMutation::remove_directory(path.clone(), Some([8; 32])),
+                postcard::to_allocvec(&(3_u32, Some([8_u8; 32]), path.as_encoded())).unwrap(),
+            ),
+            (
+                WireMutation::copy_file(source.clone(), path.clone(), [9; 32]),
+                postcard::to_allocvec(&(4_u32, [9_u8; 32], source.as_encoded(), path.as_encoded()))
+                    .unwrap(),
+            ),
+            (
+                WireMutation::verify_publication(path.clone(), [4; 32], WireEntryKind::File)
+                    .unwrap(),
+                postcard::to_allocvec(&(5_u32, 0_u32, [4_u8; 32], path.as_encoded())).unwrap(),
+            ),
+            (
+                WireMutation::verify_publication(path.clone(), [5; 32], WireEntryKind::Symlink)
+                    .unwrap(),
+                postcard::to_allocvec(&(5_u32, 2_u32, [5_u8; 32], path.as_encoded())).unwrap(),
+            ),
+        ] {
+            assert_eq!(mutation.encode().unwrap().as_ref(), bytes);
+            assert_eq!(WireMutation::decode(&bytes).unwrap(), mutation);
+            assert_eq!(
+                postcard::from_bytes::<WireMutation>(&bytes).unwrap(),
+                mutation
+            );
+        }
+        // Empty targets remain opaque wire values; native interpretation owns
+        // whether the platform can create such a link.
+        let empty =
+            WireMutation::replace_symlink(path, WirePath::new(Bytes::new()).unwrap(), None, None)
+                .unwrap();
+        assert_eq!(
+            WireMutation::decode(&empty.encode().unwrap()).unwrap(),
+            empty
+        );
+    }
+
+    #[test]
+    fn exact_mutation_and_result_budgets_admit_the_largest_valid_shapes() {
+        let maximum = RelativeWirePath::from_components([
+            vec![255; 65_535],
+            vec![0; MAX_WIRE_PATH_BYTES - 65_535 - 6],
+        ])
+        .unwrap();
+        let symlink = WireMutation::replace_symlink(
+            maximum.clone(),
+            WirePath::new(vec![255; MAX_WIRE_PATH_BYTES]).unwrap(),
+            Some([255; 32]),
+            Some((i64::MIN, 999_999_999)),
+        )
+        .unwrap();
+        let bytes = symlink.encode().unwrap();
+        assert_eq!(bytes.len(), MAX_MUTATION_CONTROL_BYTES);
+        assert_eq!(WireMutation::decode(&bytes).unwrap(), symlink);
+        let copy = WireMutation::copy_file(maximum.clone(), maximum, [255; 32]);
+        assert_eq!(copy.encode().unwrap().len(), 2 * MAX_WIRE_PATH_BYTES + 39);
+        assert_eq!(WireMutation::decode(&copy.encode().unwrap()).unwrap(), copy);
+        let result = WireMutationResult::Published {
+            kind: WireEntryKind::Symlink,
+            identity: [255; 32],
+        };
+        let bytes = result.encode().unwrap();
+        assert_eq!(bytes.len(), MAX_MUTATION_RESULT_BYTES);
+        assert_eq!(WireMutationResult::decode(&bytes).unwrap(), result);
         assert!(matches!(
-            WireMutation::decode(&missing_copy_identity),
-            Err(ProtocolError::InvalidField {
-                field: "expected_identity",
-                ..
-            })
+            WireMutation::decode(&vec![255; MAX_MUTATION_CONTROL_BYTES + 1]),
+            Err(ProtocolError::PayloadTooLarge { .. })
         ));
-        let mut invalid_copy_flag = missing_copy_identity;
-        *invalid_copy_flag.last_mut().unwrap() = 2;
-        assert!(WireMutation::decode(&invalid_copy_flag).is_err());
-        let mut unknown = encoded.to_vec();
-        for kind in [6, u8::MAX] {
-            unknown[0] = kind;
-            assert!(matches!(
-                WireMutation::decode(&unknown),
-                Err(ProtocolError::InvalidField {
-                    field: "mutation_kind",
-                    ..
-                })
-            ));
+        assert!(matches!(
+            WireMutationResult::decode(&[255; MAX_MUTATION_RESULT_BYTES + 1]),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn path_and_target_field_bounds_precede_ownership_even_within_aggregate_budget() {
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(&2_u16.to_be_bytes());
+        for component in [vec![255; 65_535], vec![0; MAX_WIRE_PATH_BYTES - 65_535 - 5]] {
+            oversized.extend_from_slice(&u16::try_from(component.len()).unwrap().to_be_bytes());
+            oversized.extend_from_slice(&component);
         }
+        assert_eq!(oversized.len(), MAX_WIRE_PATH_BYTES + 1);
+        for raw in [
+            vec![0, 0],
+            vec![0, 1, 0, 0],
+            vec![0, 1, 0, 2, b'x'],
+            oversized,
+        ] {
+            for bytes in [
+                postcard::to_allocvec(&(0_u32, raw.as_slice())).unwrap(),
+                postcard::to_allocvec(&(4_u32, [0_u8; 32], raw.as_slice(), path().as_encoded()))
+                    .unwrap(),
+                postcard::to_allocvec(&(4_u32, [0_u8; 32], path().as_encoded(), raw.as_slice()))
+                    .unwrap(),
+            ] {
+                assert!(bytes.len() <= MAX_MUTATION_CONTROL_BYTES);
+                assert!(WireMutation::decode(&bytes).is_err());
+                assert_eq!(
+                    postcard::from_bytes::<WireMutation>(&bytes).unwrap_err(),
+                    postcard::Error::SerdeDeCustom
+                );
+            }
+        }
+        let target = vec![0; MAX_WIRE_PATH_BYTES + 1];
+        let bytes = postcard::to_allocvec(&(
+            1_u32,
+            None::<[u8; 32]>,
+            None::<(i64, u32)>,
+            target.as_slice(),
+            path().as_encoded(),
+        ))
+        .unwrap();
+        assert!(bytes.len() <= MAX_MUTATION_CONTROL_BYTES);
+        assert!(WireMutation::decode(&bytes).is_err());
+        assert_eq!(
+            postcard::from_bytes::<WireMutation>(&bytes).unwrap_err(),
+            postcard::Error::SerdeDeCustom
+        );
+        for mut prefix in [
+            postcard::to_allocvec(&0_u32).unwrap(),
+            postcard::to_allocvec(&(1_u32, None::<[u8; 32]>, None::<(i64, u32)>)).unwrap(),
+            postcard::to_allocvec(&(4_u32, [0_u8; 32])).unwrap(),
+        ] {
+            prefix.extend(postcard::to_allocvec(&usize::MAX).unwrap());
+            assert!(WireMutation::decode(&prefix).is_err());
+        }
+        let invalid = WireMutation {
+            path: path(),
+            action: WireMutationAction::ReplaceSymlink {
+                target: WirePath::new(Bytes::new()).unwrap(),
+                expected_identity: None,
+                modified: Some((0, 1_000_000_000)),
+            },
+        };
+        assert!(invalid.encode().is_err());
+        let invalid = WireMutation {
+            path: path(),
+            action: WireMutationAction::VerifyPublication {
+                kind: WireEntryKind::Directory,
+                identity: [0; 32],
+            },
+        };
+        assert!(invalid.encode().is_err());
     }
 
     proptest! {
         #[test]
+        fn mutation_scalar_and_native_path_values_round_trip(
+            identity in prop::option::of(any::<[u8;32]>()),
+            modified in prop::option::of((any::<i64>(),0_u32..1_000_000_000)),
+            components in prop::collection::vec(prop::collection::vec(any::<u8>(),1..64),1..8),
+            target in prop::collection::vec(any::<u8>(),0..1024),
+            choice in 0_u8..6,
+        ) {
+            let path = RelativeWirePath::from_components(components).unwrap();
+            let mutation = match choice {
+                0=>WireMutation::create_directory(path),
+                1=>WireMutation::replace_symlink(path,WirePath::new(target).unwrap(),identity,modified).unwrap(),
+                2=>WireMutation::remove_file_like(path,identity),
+                3=>WireMutation::remove_directory(path,identity),
+                4=>WireMutation::copy_file(path, self::path(),identity.unwrap_or([0;32])),
+                _=>WireMutation::verify_publication(path,identity.unwrap_or([0;32]),WireEntryKind::File).unwrap(),
+            };
+            let bytes = mutation.encode().unwrap();
+            prop_assert_eq!(WireMutation::decode(&bytes).unwrap(),mutation.clone());
+            prop_assert_eq!(postcard::from_bytes::<WireMutation>(&bytes).unwrap(),mutation);
+        }
+
+        #[test]
         fn arbitrary_mutation_payloads_never_panic(payload in prop::collection::vec(any::<u8>(), 0..4096)) {
             let _ = WireMutation::decode(&payload);
+            let _ = WireMutationResult::decode(&payload);
         }
     }
 }

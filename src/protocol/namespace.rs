@@ -1,16 +1,39 @@
-//! Parent-scoped destination namespace qualification in exact protocol 3.13.
-use super::codec::SliceReader;
-use super::{ProtocolError, RelativeWirePath, Result, WireNamespaceSemantics, MAX_WIRE_PATH_BYTES};
-use bytes::{BufMut, Bytes, BytesMut};
+//! Parent-scoped destination namespace qualification in the exact private protocol.
+use super::codec::{decode_control, encode_control};
+use super::{RelativeWirePath, Result, MAX_WIRE_PATH_BYTES};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+
+// Request variant, directory-parent variant, and a three-byte path length.
+const MAX_NAMESPACE_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 5;
+const MAX_NAMESPACE_RESULT_BYTES: usize = 3;
+
+/// One name-comparison axis reported for a containing destination parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NameFolding {
+    /// Names alias only when byte-identical.
+    Exact,
+    /// The axis folds distinct byte names together.
+    Folded,
+    /// The server could not determine this axis.
+    Unspecified,
+}
+
+/// Name-comparison axes returned by one parent qualification, not a tree profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireNamespaceSemantics {
+    pub case: NameFolding,
+    pub normalization: NameFolding,
+}
 
 /// Root is explicit: the relative path codec deliberately excludes empty paths.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireNamespaceParent {
     Root,
     Directory(RelativeWirePath),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireNamespaceRequest {
     Begin,
     Qualify(WireNamespaceParent),
@@ -22,97 +45,15 @@ pub enum WireNamespaceRequest {
 
 impl WireNamespaceRequest {
     pub fn encode(&self) -> Result<Bytes> {
-        let mut out = BytesMut::new();
-        match self {
-            Self::Begin => out.put_u8(0),
-            Self::Qualify(parent) | Self::QualifyBackup(parent) => {
-                out.put_u8(if matches!(self, Self::QualifyBackup(_)) {
-                    3
-                } else {
-                    1
-                });
-                match parent {
-                    WireNamespaceParent::Root => out.put_u8(0),
-                    WireNamespaceParent::Directory(path) => {
-                        out.put_u8(1);
-                        let bytes = path.as_encoded();
-                        out.put_u32(u32::try_from(bytes.len()).map_err(|_| {
-                            ProtocolError::InvalidMessage("namespace path length exceeds u32")
-                        })?);
-                        out.extend_from_slice(bytes);
-                    }
-                }
-            }
-            Self::ValidateBackupAddress(path) => {
-                out.put_u8(4);
-                let bytes = path.as_encoded();
-                out.put_u32(u32::try_from(bytes.len()).map_err(|_| {
-                    ProtocolError::InvalidMessage("namespace path length exceeds u32")
-                })?);
-                out.extend_from_slice(bytes);
-            }
-            Self::Seal => out.put_u8(2),
-        }
-        Ok(out.freeze())
+        encode_control(self, MAX_NAMESPACE_REQUEST_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let tag = reader.u8()?;
-        let value = match tag {
-            0 => Self::Begin,
-            1 | 3 => {
-                let parent = match reader.u8()? {
-                    0 => WireNamespaceParent::Root,
-                    1 => {
-                        let len = reader.u32()? as usize;
-                        if len > MAX_WIRE_PATH_BYTES {
-                            return Err(ProtocolError::PathTooLong {
-                                len,
-                                max: MAX_WIRE_PATH_BYTES,
-                            });
-                        }
-                        WireNamespaceParent::Directory(RelativeWirePath::decode(
-                            Bytes::copy_from_slice(reader.take(len)?),
-                        )?)
-                    }
-                    _ => {
-                        return Err(ProtocolError::InvalidMessage(
-                            "invalid namespace parent tag",
-                        ))
-                    }
-                };
-                if tag == 3 {
-                    Self::QualifyBackup(parent)
-                } else {
-                    Self::Qualify(parent)
-                }
-            }
-            4 => {
-                let len = reader.u32()? as usize;
-                if len > MAX_WIRE_PATH_BYTES {
-                    return Err(ProtocolError::PathTooLong {
-                        len,
-                        max: MAX_WIRE_PATH_BYTES,
-                    });
-                }
-                Self::ValidateBackupAddress(RelativeWirePath::decode(Bytes::copy_from_slice(
-                    reader.take(len)?,
-                ))?)
-            }
-            2 => Self::Seal,
-            _ => {
-                return Err(ProtocolError::InvalidMessage(
-                    "invalid namespace request tag",
-                ))
-            }
-        };
-        reader.finish()?;
-        Ok(value)
+        decode_control(payload, MAX_NAMESPACE_REQUEST_BYTES)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireNamespaceResult {
     Begun,
     Qualified(WireNamespaceSemantics),
@@ -121,36 +62,94 @@ pub enum WireNamespaceResult {
 }
 
 impl WireNamespaceResult {
-    pub fn encode(self) -> Bytes {
-        match self {
-            Self::Begun => Bytes::from_static(&[0]),
-            Self::Qualified(profile) => Bytes::copy_from_slice(&[1, profile.encode()]),
-            Self::Sealed => Bytes::from_static(&[2]),
-            Self::BackupAddressValidated => Bytes::from_static(&[3]),
-        }
+    pub fn encode(self) -> Result<Bytes> {
+        encode_control(&self, MAX_NAMESPACE_RESULT_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let value = match reader.u8()? {
-            0 => Self::Begun,
-            1 => Self::Qualified(WireNamespaceSemantics::decode(reader.u8()?)?),
-            2 => Self::Sealed,
-            3 => Self::BackupAddressValidated,
-            _ => {
-                return Err(ProtocolError::InvalidMessage(
-                    "invalid namespace result tag",
-                ))
-            }
-        };
-        reader.finish()?;
-        Ok(value)
+        decode_control(payload, MAX_NAMESPACE_RESULT_BYTES)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{ProtocolError, MAX_WIRE_COMPONENT_BYTES};
     use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn requests_use_independent_typed_postcard_variants() {
+        let path = RelativeWirePath::from_components([b"a".as_slice(), b"\xff"]).unwrap();
+        for (request, fixture) in [
+            (
+                WireNamespaceRequest::Begin,
+                postcard::to_allocvec(&0_u32).unwrap(),
+            ),
+            (
+                WireNamespaceRequest::Qualify(WireNamespaceParent::Root),
+                postcard::to_allocvec(&(1_u32, 0_u32)).unwrap(),
+            ),
+            (
+                WireNamespaceRequest::Qualify(WireNamespaceParent::Directory(path.clone())),
+                postcard::to_allocvec(&(1_u32, 1_u32, path.as_encoded())).unwrap(),
+            ),
+            (
+                WireNamespaceRequest::QualifyBackup(WireNamespaceParent::Root),
+                postcard::to_allocvec(&(2_u32, 0_u32)).unwrap(),
+            ),
+            (
+                WireNamespaceRequest::QualifyBackup(WireNamespaceParent::Directory(path.clone())),
+                postcard::to_allocvec(&(2_u32, 1_u32, path.as_encoded())).unwrap(),
+            ),
+            (
+                WireNamespaceRequest::ValidateBackupAddress(path.clone()),
+                postcard::to_allocvec(&(3_u32, path.as_encoded())).unwrap(),
+            ),
+            (
+                WireNamespaceRequest::Seal,
+                postcard::to_allocvec(&4_u32).unwrap(),
+            ),
+        ] {
+            assert_eq!(WireNamespaceRequest::decode(&fixture).unwrap(), request);
+            assert_eq!(request.encode().unwrap().as_ref(), fixture);
+        }
+    }
+
+    #[test]
+    fn replies_use_independent_typed_postcard_profiles() {
+        use super::super::NameFolding;
+        let axes = [
+            NameFolding::Exact,
+            NameFolding::Folded,
+            NameFolding::Unspecified,
+        ];
+        for case in 0_usize..3 {
+            for normalization in 0_usize..3 {
+                let fixture =
+                    postcard::to_allocvec(&(1_u32, case as u32, normalization as u32)).unwrap();
+                let reply = WireNamespaceResult::Qualified(WireNamespaceSemantics {
+                    case: axes[case],
+                    normalization: axes[normalization],
+                });
+                assert_eq!(WireNamespaceResult::decode(&fixture).unwrap(), reply);
+                assert_eq!(reply.encode().unwrap().as_ref(), fixture);
+                assert_eq!(fixture.len(), MAX_NAMESPACE_RESULT_BYTES);
+                assert_eq!(
+                    postcard::from_bytes::<WireNamespaceSemantics>(&fixture[1..]).unwrap(),
+                    WireNamespaceSemantics {
+                        case: axes[case],
+                        normalization: axes[normalization]
+                    }
+                );
+                for end in 0..fixture.len() {
+                    assert!(WireNamespaceResult::decode(&fixture[..end]).is_err());
+                }
+                let mut extra = fixture;
+                extra.push(0);
+                assert!(WireNamespaceResult::decode(&extra).is_err());
+            }
+        }
+    }
 
     #[test]
     fn requests_preserve_native_parent_and_require_complete_canonical_payloads() {
@@ -173,15 +172,136 @@ mod tests {
             trailing.push(0);
             assert!(WireNamespaceRequest::decode(&trailing).is_err());
         }
-        for payload in [&[4][..], &[3], &[1, 2], &[1, 1, 0, 0, 0, 2, 0, 0]] {
+        // Unknown request and parent variants, and an empty native component.
+        for payload in [&[5][..], &[3], &[1, 2], &[1, 1, 4, 0, 1, 0, 0]] {
             assert!(WireNamespaceRequest::decode(payload).is_err());
         }
-        let mut oversized = vec![1, 1];
-        oversized.extend_from_slice(&(MAX_WIRE_PATH_BYTES as u32 + 1).to_be_bytes());
+    }
+
+    #[test]
+    fn namespace_paths_and_aggregate_budgets_are_bounded() {
+        let first = vec![b'a'; MAX_WIRE_COMPONENT_BYTES];
+        let second = vec![255; MAX_WIRE_PATH_BYTES - 6 - first.len()];
+        let path =
+            RelativeWirePath::from_components([first.as_slice(), second.as_slice()]).unwrap();
+        for (request, expected_len) in [
+            (
+                WireNamespaceRequest::Qualify(WireNamespaceParent::Directory(path.clone())),
+                MAX_NAMESPACE_REQUEST_BYTES,
+            ),
+            (
+                WireNamespaceRequest::QualifyBackup(WireNamespaceParent::Directory(path.clone())),
+                MAX_NAMESPACE_REQUEST_BYTES,
+            ),
+            (
+                WireNamespaceRequest::ValidateBackupAddress(path),
+                MAX_NAMESPACE_REQUEST_BYTES - 1,
+            ),
+        ] {
+            let encoded = request.encode().unwrap();
+            assert_eq!(encoded.len(), expected_len);
+            assert_eq!(WireNamespaceRequest::decode(&encoded).unwrap(), request);
+        }
         assert!(matches!(
-            WireNamespaceRequest::decode(&oversized),
-            Err(ProtocolError::PathTooLong { .. })
+            WireNamespaceRequest::decode(&vec![255; MAX_NAMESPACE_REQUEST_BYTES + 1]),
+            Err(ProtocolError::PayloadTooLarge { .. })
         ));
+        assert!(matches!(
+            WireNamespaceResult::decode(&[255; MAX_NAMESPACE_RESULT_BYTES + 1]),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+
+        // A structurally complete native path exceeds its field bound while
+        // the backup-address envelope still fits the aggregate request budget.
+        let mut oversized_path = Vec::new();
+        oversized_path.extend_from_slice(&2_u16.to_be_bytes());
+        oversized_path.extend_from_slice(&(first.len() as u16).to_be_bytes());
+        oversized_path.extend_from_slice(&first);
+        oversized_path.extend_from_slice(&((second.len() + 1) as u16).to_be_bytes());
+        oversized_path.extend_from_slice(&second);
+        oversized_path.push(255);
+        let oversized = postcard::to_allocvec(&(3_u32, oversized_path.as_slice())).unwrap();
+        assert_eq!(oversized.len(), MAX_NAMESPACE_REQUEST_BYTES);
+        assert!(WireNamespaceRequest::decode(&oversized).is_err());
+        assert_eq!(
+            postcard::from_bytes::<WireNamespaceRequest>(&oversized),
+            Err(postcard::Error::SerdeDeCustom)
+        );
+        for raw_path in [b"".as_slice(), b"\0\0", b"\0\x01\0\0", b"\0\x01\0\x02a"] {
+            for payload in [
+                postcard::to_allocvec(&(1_u32, 1_u32, raw_path)).unwrap(),
+                postcard::to_allocvec(&(2_u32, 1_u32, raw_path)).unwrap(),
+                postcard::to_allocvec(&(3_u32, raw_path)).unwrap(),
+            ] {
+                assert!(WireNamespaceRequest::decode(&payload).is_err());
+                assert_eq!(
+                    postcard::from_bytes::<WireNamespaceRequest>(&payload),
+                    Err(postcard::Error::SerdeDeCustom)
+                );
+            }
+        }
+        for payload in [
+            postcard::to_allocvec(&(1_u32, 1_u32, usize::MAX)).unwrap(),
+            postcard::to_allocvec(&(2_u32, 1_u32, usize::MAX)).unwrap(),
+            postcard::to_allocvec(&(3_u32, usize::MAX)).unwrap(),
+        ] {
+            assert!(WireNamespaceRequest::decode(&payload).is_err());
+        }
+    }
+
+    #[test]
+    fn namespace_request_parent_result_and_both_axes_reject_unknown_variants() {
+        for tag in 2_u32..=255 {
+            for kind in [1_u32, 2_u32] {
+                let payload = postcard::to_allocvec(&(kind, tag)).unwrap();
+                assert!(WireNamespaceRequest::decode(&payload).is_err());
+                assert!(postcard::from_bytes::<WireNamespaceRequest>(&payload).is_err());
+            }
+        }
+        for tag in 3_u32..=255 {
+            for (case, normalization) in [(tag, 0_u32), (0_u32, tag)] {
+                let profile = postcard::to_allocvec(&(case, normalization)).unwrap();
+                assert!(postcard::from_bytes::<WireNamespaceSemantics>(&profile).is_err());
+                let reply = postcard::to_allocvec(&(1_u32, case, normalization)).unwrap();
+                assert!(WireNamespaceResult::decode(&reply).is_err());
+                assert!(postcard::from_bytes::<WireNamespaceResult>(&reply).is_err());
+            }
+        }
+        for tag in 4_u32..=255 {
+            let payload = postcard::to_allocvec(&tag).unwrap();
+            assert!(WireNamespaceResult::decode(&payload).is_err());
+            if tag >= 5 {
+                assert!(WireNamespaceRequest::decode(&payload).is_err());
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn namespace_native_components_round_trip(
+            kind in 0_usize..7,
+            components in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..1024), 1..17),
+        ) {
+            let path = RelativeWirePath::from_components(&components).unwrap();
+            let request = match kind {
+                0 => WireNamespaceRequest::Begin,
+                1 => WireNamespaceRequest::Qualify(WireNamespaceParent::Root),
+                2 => WireNamespaceRequest::Qualify(WireNamespaceParent::Directory(path)),
+                3 => WireNamespaceRequest::QualifyBackup(WireNamespaceParent::Root),
+                4 => WireNamespaceRequest::QualifyBackup(WireNamespaceParent::Directory(path)),
+                5 => WireNamespaceRequest::ValidateBackupAddress(path),
+                _ => WireNamespaceRequest::Seal,
+            };
+            let encoded = request.encode().unwrap();
+            prop_assert_eq!(WireNamespaceRequest::decode(&encoded).unwrap(), request.clone());
+            prop_assert_eq!(postcard::from_bytes::<WireNamespaceRequest>(&encoded).unwrap(), request);
+        }
+
+        #[test]
+        fn arbitrary_namespace_controls_never_panic(payload in prop::collection::vec(any::<u8>(), 0..4096)) {
+            let _ = WireNamespaceRequest::decode(&payload);
+            let _ = WireNamespaceResult::decode(&payload);
+        }
     }
 
     #[test]
@@ -196,11 +316,21 @@ mod tests {
             WireNamespaceResult::Sealed,
             WireNamespaceResult::BackupAddressValidated,
         ] {
-            let encoded = reply.encode();
+            let encoded = reply.encode().unwrap();
             assert_eq!(WireNamespaceResult::decode(&encoded).unwrap(), reply);
             for end in 0..encoded.len() {
                 assert!(WireNamespaceResult::decode(&encoded[..end]).is_err());
             }
+        }
+        for (reply, tag) in [
+            (WireNamespaceResult::Begun, 0_u32),
+            (WireNamespaceResult::Sealed, 2_u32),
+            (WireNamespaceResult::BackupAddressValidated, 3_u32),
+        ] {
+            assert_eq!(
+                reply.encode().unwrap().as_ref(),
+                postcard::to_allocvec(&tag).unwrap()
+            );
         }
         for payload in [&[4][..], &[1, 0xff], &[0, 0], &[2, 0], &[3, 0]] {
             assert!(WireNamespaceResult::decode(payload).is_err());

@@ -1,15 +1,13 @@
 //! Original SOURCE bindings outlive scanner continuations. Names and link
-//! literals live on disk; an authenticated radix shares ancestor records by key.
+//! literals live on disk; a checked private map shares ancestor records by key.
 //! Only scanner capture inserts records. Readers can only validate them.
 use super::*;
-use crate::authenticated_index::AuthenticatedIndex;
+use crate::engine::domain::SourceReference;
+use crate::scratch_index::ScratchIndex;
 use std::io;
 #[cfg(test)]
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
-
-#[cfg(all(test, target_os = "macos"))]
-use inventory::SourceExclusion;
 
 const MAX_TARGET: usize = 64 * 1024;
 const MAX_FOLLOW_LINKS: usize = 40;
@@ -27,94 +25,96 @@ const MAX_RECORD: usize = 32
     + 4
     + MAX_FOLLOW_STEPS * (1 + 4 + 64 + 32 + 4)
     + MAX_TARGET
-    + 4;
+    + 4
+    + 64;
 use super::local_source_effects::native_object::{object_key, NativeObjectKey};
 
 mod following;
 mod index_record;
+mod object_versions;
+#[cfg(test)]
+mod object_versions_tests;
 use following::{inspect_file, same_resolution, ResolutionRoot, ResolutionStep};
 use index_record::{Entry as CatalogueEntry, IndexRecord};
 pub(super) mod inventory;
 pub(super) mod operator;
 use inventory::SourceRootProtection;
 
+#[allow(clippy::unnecessary_cast)] // native libc widths differ.
+fn native_stat_binding(stat: &libc::stat) -> (u64, u64, u64) {
+    (
+        stat.st_dev as u64,
+        stat.st_ino as u64,
+        (stat.st_mode & libc::S_IFMT) as u64,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct NativeObservation {
     device: u64,
     inode: u64,
     kind: u64,
-    nlink: u64,
-    identity: [u8; 32],
+    version: [u8; 32],
 }
 impl NativeObservation {
     #[allow(clippy::unnecessary_cast)] // native libc widths differ.
     fn from_stat(stat: &libc::stat) -> Result<Self> {
-        let kind = match stat.st_mode & libc::S_IFMT {
-            libc::S_IFDIR => Some(EntryKind::Directory),
-            libc::S_IFREG => Some(EntryKind::File),
-            libc::S_IFLNK => Some(EntryKind::Symlink),
-            _ => None,
-        };
-        let identity = if let Some(kind) = kind {
-            *crate::endpoint::local_identity::stat_identity(stat, kind)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid source stat"))?
-                .as_bytes()
-        } else {
-            // Omitted special names still have real bindings. Recording them
-            // grants no transfer capability: semantic scanning rejects them
-            // only if selection policy actually includes them.
-            let mut hash = blake3::Hasher::new();
-            hash.update(b"sy/source-observation/special/v1\0");
-            for field in [
-                stat.st_dev as u64,
-                stat.st_ino as u64,
-                stat.st_mode as u64,
-                stat.st_nlink as u64,
-                stat.st_uid as u64,
-                stat.st_gid as u64,
-                stat.st_rdev as u64,
-            ] {
-                hash.update(&field.to_le_bytes());
-            }
-            for field in [
-                stat.st_size as i64,
-                stat.st_mtime as i64,
-                stat.st_mtime_nsec as i64,
-                stat.st_ctime as i64,
-                stat.st_ctime_nsec as i64,
-            ] {
-                hash.update(&field.to_le_bytes());
-            }
-            *hash.finalize().as_bytes()
-        };
+        // Strict native version evidence, distinct from binding equality.
+        // Original SOURCE records retain their first version; an actual directory
+        // metadata read separately compares its full opening/closing observations.
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"sy/source-observation/strict-version/v1\0");
+        for field in [
+            stat.st_mode as u64,
+            stat.st_nlink as u64,
+            stat.st_uid as u64,
+            stat.st_gid as u64,
+            stat.st_rdev as u64,
+        ] {
+            hash.update(&field.to_le_bytes());
+        }
+        for field in [
+            stat.st_size as i64,
+            stat.st_mtime as i64,
+            stat.st_mtime_nsec as i64,
+            stat.st_ctime as i64,
+            stat.st_ctime_nsec as i64,
+        ] {
+            hash.update(&field.to_le_bytes());
+        }
+        #[cfg(target_os = "macos")]
+        hash.update(&stat.st_flags.to_le_bytes());
+        let version = *hash.finalize().as_bytes();
+        let (device, inode, kind) = native_stat_binding(stat);
         Ok(Self {
-            device: stat.st_dev as u64,
-            inode: stat.st_ino as u64,
-            kind: (stat.st_mode & libc::S_IFMT) as u64,
-            nlink: stat.st_nlink as u64,
-            identity,
+            device,
+            inode,
+            kind,
+            version,
         })
+    }
+    fn same_binding_as_stat(self, stat: &libc::stat) -> bool {
+        (self.device, self.inode, self.kind) == native_stat_binding(stat)
     }
     fn same_binding(self, other: Self) -> bool {
         (self.device, self.inode, self.kind) == (other.device, other.inode, other.kind)
     }
     fn matches(self, other: Self, strict: bool) -> bool {
         self.same_binding(other)
-            && (!strict || self.kind == libc::S_IFDIR as u64 || self.identity == other.identity)
+            && (!strict || self.kind == libc::S_IFDIR as u64 || self.version == other.version)
     }
     fn encode(self, bytes: &mut Vec<u8>) {
-        for value in [self.device, self.inode, self.kind, self.nlink] {
+        for value in [self.device, self.inode, self.kind] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-        bytes.extend_from_slice(&self.identity);
+        bytes.extend_from_slice(&self.version);
     }
     fn decode(bytes: &mut &[u8]) -> io::Result<Self> {
         Ok(Self {
             device: u64::from_le_bytes(take(bytes)?),
             inode: u64::from_le_bytes(take(bytes)?),
             kind: u64::from_le_bytes(take(bytes)?),
-            nlink: u64::from_le_bytes(take(bytes)?),
-            identity: take(bytes)?,
+            version: take(bytes)?,
         })
     }
 }
@@ -144,7 +144,14 @@ struct TerminalBinding {
     object_key: Option<NativeObjectKey>,
 }
 
+#[derive(Clone, Copy)]
+enum BindingCheck {
+    Original(bool),
+    Input,
+}
+
 struct Observation {
+    objects: object_versions::ObjectIds,
     parent: [u8; 32],
     name: OsString,
     named: NativeObservation,
@@ -180,6 +187,7 @@ impl Observation {
                 bytes.extend_from_slice(target);
             }
         }
+        self.objects.encode(&mut bytes);
         bytes.extend_from_slice(&(self.resolution_start as u32).to_le_bytes());
         bytes.extend_from_slice(&(self.resolution.len() as u32).to_le_bytes());
         for step in &self.resolution {
@@ -221,6 +229,7 @@ impl Observation {
                 length as usize,
             )?)))
         };
+        let objects = object_versions::ObjectIds::decode(&mut bytes)?;
         let resolution_start = u32::from_le_bytes(take(&mut bytes)?) as usize;
         let count = u32::from_le_bytes(take(&mut bytes)?) as usize;
         if count > MAX_FOLLOW_STEPS || resolution_start > count {
@@ -230,10 +239,14 @@ impl Observation {
         for _ in 0..count {
             resolution.push(ResolutionStep::decode(&mut bytes)?);
         }
+        if !followed && objects.named != objects.effective {
+            return Err(invalid());
+        }
         if !bytes.is_empty() {
             return Err(invalid());
         }
         let observation = Self {
+            objects,
             parent,
             name,
             named,
@@ -248,6 +261,21 @@ impl Observation {
         observation.validate_resolution()?;
         Ok(observation)
     }
+    fn matches_input_binding(&self, current: &Self) -> bool {
+        self.parent == current.parent
+            && self.name == current.name
+            && self
+                .named
+                .matches(current.named, self.named.kind != libc::S_IFREG as u64)
+            && self.effective.same_binding(current.effective)
+            && self.object_key == current.object_key
+            && self.followed_object_key == current.followed_object_key
+            && self.followed == current.followed
+            && self.target == current.target
+            && self.resolution_start == current.resolution_start
+            && following::same_input_resolution(&self.resolution, &current.resolution)
+    }
+
     fn matches(&self, current: &Self, strict: bool) -> bool {
         self.parent == current.parent
             && self.name == current.name
@@ -341,23 +369,13 @@ impl SourceScanAttempt {
         catalogue.begin()?;
         let expected = match catalogue.selected {
             Some(key) => u64::from(catalogue.entry(key)?.is_some()),
-            None => catalogue
-                .count
-                .checked_sub(1)
-                .and_then(|count| count.checked_sub(catalogue.protected_count))
-                .ok_or_else(invalid)?,
+            None => catalogue.count.checked_sub(1).ok_or_else(invalid)?,
         };
         if !catalogue.scanning || catalogue.seen != expected {
             return Err(invalid().into());
         }
         if catalogue.selected.is_none() {
             catalogue.check_completed_traversal()?;
-            if catalogue.scope == Some(SourceRootProtection::Tree) {
-                let result = catalogue.census_protection_metadata(&self.rooted, &active);
-                if !catalogue.native_result(result)? {
-                    return Ok(());
-                }
-            }
         }
         if !active() {
             return Ok(());
@@ -385,7 +403,8 @@ impl Drop for SourceScanAttempt {
 }
 
 pub(super) struct Catalogue {
-    index: AuthenticatedIndex<{ index_record::RECORD_BYTES }>,
+    source_run: [u8; 32],
+    index: ScratchIndex<{ index_record::RECORD_BYTES }>,
     file: File,
     // Untrusted ordinal lookup candidates; only canonical index entries bind
     // original ordinals. One held descriptor, never one resident key per entry.
@@ -398,7 +417,6 @@ pub(super) struct Catalogue {
     lifetime: Arc<std::sync::Mutex<Option<PathBuf>>>,
     count: u64,
     // Original names captured only for exclusion, never emitted by the scanner.
-    protected_count: u64,
     seen: u64,
     epoch: u64,
     scanning: bool,
@@ -411,7 +429,8 @@ pub(super) struct Catalogue {
 impl Catalogue {
     fn empty() -> Result<Self> {
         Ok(Self {
-            index: AuthenticatedIndex::new()?,
+            source_run: crate::engine::scan_sort::scan_secret()?,
+            index: ScratchIndex::new()?,
             file: tempfile::tempfile()?,
             original_hints: tempfile::tempfile()?,
             end: 0,
@@ -420,7 +439,6 @@ impl Catalogue {
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifetime: Arc::new(std::sync::Mutex::new(None)),
             count: 0,
-            protected_count: 0,
             seen: 0,
             epoch: 0,
             scanning: false,
@@ -434,15 +452,17 @@ impl Catalogue {
     fn new(root: RawFd) -> Result<Self> {
         let mut catalogue = Self::empty()?;
         let native = NativeObservation::from_stat(&stat_fd(root)?)?;
+        let object_key = object_key(root, None)?;
         catalogue.insert(
             [0; 32],
             &Observation {
+                objects: object_versions::ObjectIds::root(root, native, object_key)?,
                 parent: [0; 32],
                 name: OsString::new(),
                 named: native,
                 effective: native,
                 followed: false,
-                object_key: object_key(root, None)?,
+                object_key,
                 followed_object_key: None,
                 target: None,
                 resolution_start: 0,
@@ -555,12 +575,7 @@ impl Catalogue {
         }
         Ok(Observation::decode(&bytes)?)
     }
-    fn append(
-        &mut self,
-        key: [u8; 32],
-        observation: &Observation,
-        original: Option<inventory::OriginalState>,
-    ) -> Result<()> {
+    fn write_observation(&self, observation: &Observation) -> Result<([u8; 48], u64)> {
         let bytes = observation.encode();
         if bytes.len() > MAX_RECORD {
             return Err(invalid().into());
@@ -574,17 +589,29 @@ impl Catalogue {
             .checked_add(bytes.len() as u64)
             .ok_or_else(invalid)?;
         self.file.write_all_at(&bytes, self.end)?;
-        if self.index.get_bytes(key)?.is_some() {
-            return Err(invalid().into());
-        }
-        self.set_index_record(
+        Ok((locator, end))
+    }
+    fn append_observation(&mut self, observation: &Observation) -> Result<[u8; 48]> {
+        let (locator, end) = self.write_observation(observation)?;
+        self.end = end;
+        Ok(locator)
+    }
+    fn append(
+        &mut self,
+        key: [u8; 32],
+        observation: &Observation,
+        original: Option<inventory::OriginalState>,
+    ) -> Result<()> {
+        let (locator, end) = self.write_observation(observation)?;
+        self.index.insert_bytes(
             key,
-            IndexRecord::Entry(CatalogueEntry { locator, original }),
+            IndexRecord::Entry(CatalogueEntry { locator, original }).encode(),
         )?;
         self.end = end;
         Ok(())
     }
     fn insert(&mut self, key: [u8; 32], observation: &Observation) -> Result<()> {
+        self.capture_object_versions(observation)?;
         let next_count = self.count.checked_add(1).ok_or_else(invalid)?;
         next_count.checked_mul(32).ok_or_else(invalid)?;
         self.check_original_hints()?;
@@ -699,6 +726,7 @@ fn inspect_with_stat(
     }
     Ok((
         Observation {
+            objects: object_versions::ObjectIds::default(),
             parent: path_key(path.parent().unwrap_or(Path::new(""))),
             name: name.to_os_string(),
             named,
@@ -825,7 +853,7 @@ impl RootedFs {
         }
     }
 
-    pub(super) fn is_source_authority(&self) -> bool {
+    pub(crate) fn is_source_authority(&self) -> bool {
         self.source_path_continuity
             || matches!(self.mutation_admission, RootedMutationAdmission::ReadOnly)
             || self
@@ -873,11 +901,6 @@ impl RootedFs {
             return Err(invalid().into());
         }
         if catalogue.scope.is_none() {
-            if scope == SourceRootProtection::Tree {
-                let root = catalogue.require(Path::new(""))?;
-                let fd = self.root_fd.as_raw_fd();
-                catalogue.capture_empty_directory(Path::new(""), fd, None, &root, &stat_fd(fd)?)?;
-            }
             catalogue.scope = Some(scope);
         }
         catalogue.selected = selected;
@@ -905,9 +928,7 @@ impl RootedFs {
         let root = catalogue.require(Path::new(""))?;
         if !root
             .effective
-            .same_binding(NativeObservation::from_stat(&stat_fd(
-                self.root_fd.as_raw_fd(),
-            )?)?)
+            .same_binding_as_stat(&stat_fd(self.root_fd.as_raw_fd())?)
         {
             return Err(RootedFsError::RootChanged(self.root_path.as_ref().clone()));
         }
@@ -931,19 +952,14 @@ impl RootedFs {
         let catalogue = owner.active()?;
         catalogue.begin()?;
         let ancestor = catalogue.require(path.parent().unwrap_or(Path::new("")))?;
-        if !ancestor
-            .effective
-            .same_binding(NativeObservation::from_stat(&stat_fd(parent)?)?)
-        {
+        if !ancestor.effective.same_binding_as_stat(&stat_fd(parent)?) {
             return Err(catalogue.changed(path.to_path_buf()));
         }
-        if catalogue
-            .selected
-            .is_some_and(|selected| selected != path_key(path))
-        {
+        let key = path_key(path);
+        if catalogue.selected.is_some_and(|selected| selected != key) {
             return Err(RootedFsError::SourceReferenceMismatch);
         }
-        let original = catalogue.get(path_key(path))?;
+        let original = catalogue.get(key)?;
         let terminal = catalogue.selected_terminal(self, path)?;
         let result = match terminal {
             Some(terminal) => {
@@ -954,19 +970,25 @@ impl RootedFs {
                         NativeObservation::from_stat(&terminal.stat)?,
                         terminal.object_key,
                     )
+                    .and_then(|mut observed| {
+                        observed.objects = object_versions::ObjectIds::capture(
+                            parent,
+                            &observed,
+                            Some(&terminal),
+                        )?;
+                        Ok(observed)
+                    })
                 } else {
-                    inspect(
+                    object_versions::inspect_captured(
                         ResolutionRoot::Held(self.root_fd.as_raw_fd()),
                         parent,
                         path,
                         false,
                     )
                 };
-                catalogue
-                    .original_link_result(self, path, result)
-                    .map(|observed| (observed, None))
+                catalogue.original_link_result(self, path, result)
             }
-            None => inspect_with_stat(
+            None => object_versions::inspect_captured(
                 ResolutionRoot::Catalogued {
                     rooted: self,
                     catalogue,
@@ -974,8 +996,7 @@ impl RootedFs {
                 parent,
                 path,
                 follow,
-            )
-            .map(|(observed, stat, _)| (observed, Some(stat))),
+            ),
         };
         let result = result.map_err(|error| match error {
             RootedFsError::SourceFollowUnsupported(_) if original.is_some() => {
@@ -983,7 +1004,7 @@ impl RootedFs {
             }
             error => error,
         });
-        let (observed, stat) = catalogue.native_result(result)?;
+        let observed = catalogue.native_result(result)?;
         if let Some(original) = original {
             if !original.matches(&observed, true) {
                 return Err(catalogue.changed(path.to_path_buf()));
@@ -994,21 +1015,12 @@ impl RootedFs {
             {
                 return Err(catalogue.changed(path.to_path_buf()));
             }
-            catalogue.insert(path_key(path), &observed)?;
-            if let Some(stat) = stat {
-                catalogue.capture_empty_directory(
-                    path,
-                    parent,
-                    path.file_name(),
-                    &observed,
-                    &stat,
-                )?;
-            }
+            catalogue.insert(key, &observed)?;
         }
         if !catalogue.scanning {
             return Err(invalid().into());
         }
-        let seen_key = inventory::state_key(b"seen", path_key(path));
+        let seen_key = inventory::state_key(b"seen", key);
         if catalogue.epoch_at(seen_key)? == Some(catalogue.epoch) {
             return Err(invalid().into());
         }
@@ -1017,37 +1029,85 @@ impl RootedFs {
         catalogue.healthy = true;
         Ok(())
     }
-    pub(crate) fn validate_source_reader_blocking(
-        &self,
-        path: &RelativePath,
-        file: &File,
-    ) -> Result<()> {
-        self.validate_source_observation_blocking(path)?;
+    pub(crate) fn changed_source_read(&self, path: &RelativePath) -> RootedFsError {
+        match self.source_observations.lock() {
+            Ok(mut owner) => match &mut *owner {
+                CatalogueState::Active(catalogue) => {
+                    catalogue.changed(path.as_path().to_path_buf())
+                }
+                CatalogueState::Unstarted => {
+                    RootedFsError::SourceBindingChanged(path.as_path().to_path_buf())
+                }
+                CatalogueState::Terminal => RootedFsError::SourceCatalogueTerminal,
+            },
+            Err(_) => RootedFsError::SourceCatalogueTerminal,
+        }
+    }
+
+    pub(crate) fn source_reference_blocking(&self, path: &RelativePath) -> Result<SourceReference> {
+        self.verify_source_root_path_blocking()?;
         let mut owner = self
             .source_observations
             .lock()
             .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
         if matches!(*owner, CatalogueState::Unstarted) {
-            return Ok(());
+            return Err(RootedFsError::SourceUnobserved(
+                path.as_path().to_path_buf(),
+            ));
         }
         let catalogue = owner.active()?;
         catalogue.begin()?;
-        let original = catalogue.require(path.as_path())?;
-        if !original.effective.matches(
-            NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)?,
-            true,
-        ) {
-            return Err(catalogue.changed(path.as_path().to_path_buf()));
+        let key = path_key(path.as_path());
+        let entry = catalogue
+            .entry(key)?
+            .ok_or_else(|| RootedFsError::SourceUnobserved(path.as_path().to_path_buf()))?;
+        let original = entry
+            .original
+            .ok_or(RootedFsError::SourceReferenceMismatch)?;
+        let (_, observation, _) = catalogue.original_at(original.ordinal)?;
+        if catalogue.original_path(key, &observation)? != path.as_path() {
+            return Err(invalid().into());
+        }
+        let reference = SourceReference::new(catalogue.source_run, original.ordinal);
+        catalogue.healthy = true;
+        Ok(reference)
+    }
+
+    pub(crate) fn validate_source_reader_reference_blocking(
+        &self,
+        reference: SourceReference,
+        file: &File,
+    ) -> Result<()> {
+        self.verify_source_root_path_blocking()?;
+        let mut owner = self
+            .source_observations
+            .lock()
+            .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
+        let catalogue = owner.active()?;
+        if reference.run() != &catalogue.source_run || reference.ordinal() >= catalogue.count {
+            return Err(RootedFsError::SourceReferenceMismatch);
+        }
+        if reference.ordinal() == 0 && catalogue.scope != Some(SourceRootProtection::Tree) {
+            return Err(RootedFsError::SourceReferenceMismatch);
+        }
+        catalogue.begin()?;
+        let (key, original, _) = catalogue.original_at(reference.ordinal())?;
+        let path = catalogue.original_path(key, &original)?;
+        let version = catalogue.original_data_version(&original, reference.ordinal())?;
+        let actual = NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)?;
+        // Directory binding checks ignore child timestamps. An actual requested
+        // directory preservation read must still use its captured version.
+        if !original.effective.same_binding(actual) || version != actual.version {
+            return Err(catalogue.changed(path));
         }
         catalogue.healthy = true;
         drop(owner);
-        self.validate_source_observation_blocking(path)
+        self.validate_source_binding_blocking(&path, true)
     }
-    /// A DATA observation does not authorize unlinking its followed name. Refuse
-    /// that unsupported combination during completed preflight, not after DEST
-    /// publication. This check grants neither completion nor unlink authority.
+    /// Check that the selected name has a supported unlink address. Following
+    /// FILE input is separate from selected LINK retirement; this readless
+    /// preflight supplies neither input completion nor removal authority.
     pub(crate) fn check_source_removal_support_blocking(&self, path: &RelativePath) -> Result<()> {
-        self.validate_catalogued_source_blocking(path)?;
         let mut owner = self
             .source_observations
             .lock()
@@ -1058,13 +1118,21 @@ impl RootedFs {
             return Err(RootedFsError::SourceInventoryIncomplete);
         }
         let original = catalogue.require(path.as_path())?;
+        let regular = original.effective.kind == libc::S_IFREG as u64;
+        let unsupported = original.followed && !regular;
         catalogue.healthy = true;
-        if original.followed {
-            Err(RootedFsError::SourceFollowRemovalUnsupported(
+        drop(owner);
+        if unsupported {
+            return Err(RootedFsError::SourceFollowRemovalUnsupported(
                 path.as_path().to_path_buf(),
-            ))
+            ));
+        }
+        if regular {
+            self.validate_source_input_binding_blocking(path)?;
+            let (parent, _) = self.open_parent_blocking(path.as_path())?;
+            self.verify_parent_binding_blocking(path.as_path(), &parent)
         } else {
-            Ok(())
+            self.validate_catalogued_source_blocking(path)
         }
     }
 
@@ -1124,6 +1192,15 @@ impl Catalogue {
         path: &Path,
         strict: bool,
     ) -> Result<Option<TerminalBinding>> {
+        self.native_binding(rooted, path, BindingCheck::Original(strict))
+    }
+
+    fn native_binding(
+        &mut self,
+        rooted: &RootedFs,
+        path: &Path,
+        check: BindingCheck,
+    ) -> Result<Option<TerminalBinding>> {
         let mut directory = rooted.root_fd.try_clone()?;
         let mut relative = PathBuf::new();
         let mut components = path.components().peekable();
@@ -1134,9 +1211,7 @@ impl Catalogue {
             let ancestor = self.require(&relative)?;
             if !ancestor
                 .effective
-                .same_binding(NativeObservation::from_stat(&stat_fd(
-                    directory.as_raw_fd(),
-                )?)?)
+                .same_binding_as_stat(&stat_fd(directory.as_raw_fd())?)
             {
                 return Err(RootedFsError::SourceBindingChanged(path.to_path_buf()));
             }
@@ -1146,7 +1221,7 @@ impl Catalogue {
                 if components.peek().is_some() {
                     return Err(RootedFsError::SourceFollowUnsupported(relative));
                 }
-                self.selected_terminal(rooted, &relative)?
+                self.selected_terminal_for_binding(rooted, &relative, check)?
             } else {
                 None
             };
@@ -1179,10 +1254,14 @@ impl Catalogue {
                     error => error,
                 })?
             };
-            // Own unlink continuation may change a file's ctime/nlink, never
-            // its original binding or any link literal/ancestor observation.
-            let exact = strict || original.named.kind == libc::S_IFLNK as u64;
-            if !original.matches(&observed, exact) {
+            let matches = match check {
+                BindingCheck::Original(strict) => original.matches(
+                    &observed,
+                    strict || original.named.kind == libc::S_IFLNK as u64,
+                ),
+                BindingCheck::Input => original.matches_input_binding(&observed),
+            };
+            if !matches {
                 return Err(RootedFsError::SourceBindingChanged(path.to_path_buf()));
             }
             if components.peek().is_none() {
@@ -1198,9 +1277,7 @@ impl Catalogue {
                 directory = open_dir_at(directory.as_raw_fd(), name)?;
                 if !original
                     .effective
-                    .same_binding(NativeObservation::from_stat(&stat_fd(
-                        directory.as_raw_fd(),
-                    )?)?)
+                    .same_binding_as_stat(&stat_fd(directory.as_raw_fd())?)
                 {
                     return Err(RootedFsError::SourceBindingChanged(path.to_path_buf()));
                 }

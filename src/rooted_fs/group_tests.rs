@@ -25,6 +25,38 @@ fn prepared_with_mode(rooted: &RootedFs, mode: u32) -> RootedStagedFile {
 }
 
 #[test]
+fn failed_group_adoption_reports_operation_and_cleanup_failure_without_publishing() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("first"), b"OLD").unwrap();
+    let rooted = RootedFs::open_blocking(root.path().into()).unwrap();
+    let old = rooted.path_identity_blocking(&relative("first")).unwrap();
+    let mut staged = prepared(&rooted);
+    let anchor = root
+        .path()
+        .join(&staged.namespace.staging_dir_name)
+        .join("contents");
+    let operation =
+        RootedFsError::StagingEntryChanged(staged.namespace.destination_path.clone()).to_string();
+    staged
+        .file_mut()
+        .set_permissions(std::fs::Permissions::from_mode(0o400))
+        .unwrap();
+    let result = staged.into_group_blocking();
+    assert!(
+        matches!(result, Err(RootedFsError::StagingOperationAbortFailed { operation: ref observed, ref abort })
+        if observed == &operation && abort.contains(&operation)),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(root.path().join("first")).unwrap(), b"OLD");
+    assert_eq!(
+        rooted.path_identity_blocking(&relative("first")).unwrap(),
+        old
+    );
+    assert_eq!(std::fs::read(anchor).unwrap(), b"group bytes");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+}
+
+#[test]
 fn group_publishes_two_members_from_original_anchor_and_retains_creator_fd() {
     for replace in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -758,7 +790,7 @@ async fn source_guarded_private_file_effects_recheck_private_binding_after_final
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn source_guarded_group_rechecks_nonrepresentative_members_before_shared_inode_effects() {
+async fn source_guarded_group_checks_all_members_at_finalization_not_each_publication() {
     for (action, skip) in [("link", 1), ("publish", 3), ("finish", 0), ("flags", 1)] {
         let source = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
@@ -823,14 +855,30 @@ async fn source_guarded_group_rechecks_nonrepresentative_members_before_shared_i
         let before = stat_fd(retained.as_raw_fd()).unwrap();
         resume.send(()).unwrap();
         let (result, cleanup) = work.await.unwrap();
-        assert!(result.is_err(), "{action}: missing all-member barrier");
+        let after = stat_fd(retained.as_raw_fd()).unwrap();
         if let Some(cleanup) = cleanup {
+            // Link creation may proceed at the independently qualified third
+            // name; the moved member sees only incidental nlink/ctime changes.
+            assert!(result.is_ok(), "{action}: {result:?}");
+            // At the publication pause, the third link already exists in
+            // private staging; the syscall makes it visible at the new name.
+            assert_eq!(
+                after.st_nlink,
+                before.st_nlink + u16::from(action == "link"),
+                "{action}"
+            );
+            assert_eq!(after.st_mode, before.st_mode, "{action}");
+            assert_eq!(after.st_flags, before.st_flags, "{action}");
+            assert_eq!(
+                std::fs::read(destination.path().join("third")).unwrap(),
+                b"group bytes"
+            );
             assert!(cleanup.is_err(), "{action}: shared anchor must be retained");
+        } else {
+            assert!(result.is_err(), "{action}: missing all-member barrier");
+            assert!(staging::same_observation(&before, &after), "{action}");
+            assert!(!destination.path().join("third").exists());
         }
-        assert!(
-            staging::same_observation(&before, &stat_fd(retained.as_raw_fd()).unwrap()),
-            "{action}"
-        );
         assert_eq!(
             std::fs::read(protected.join("other")).unwrap(),
             b"group bytes"
@@ -839,7 +887,6 @@ async fn source_guarded_group_rechecks_nonrepresentative_members_before_shared_i
             std::fs::read(destination.path().join("first")).unwrap(),
             b"group bytes"
         );
-        assert!(!destination.path().join("third").exists());
         assert_eq!(anchor_dir.exists(), action != "flags", "{action}");
     }
 }
@@ -847,15 +894,37 @@ async fn source_guarded_group_rechecks_nonrepresentative_members_before_shared_i
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn terminal_source_keeps_only_certified_group_cleanup_available() {
+    use crate::endpoint::source_root::SourceRoot;
+    use crate::engine::namespace::NamespaceQualification;
+    use crate::rooted_fs::local_source_effects::LocalSourceEffects;
+    use futures::TryStreamExt;
     for relocate_member in [false, true] {
         let source = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
         let original = source.path().join("original");
         std::fs::write(&original, b"SOURCE").unwrap();
         std::fs::create_dir(destination.path().join("nested")).unwrap();
-        let rooted =
-            source_guarded_destination_with_parents(source.path(), destination.path(), &["nested"])
-                .await;
+        // Retain the real SOURCE role so a failed data observation, rather than
+        // an unrelated namespace arrival, explicitly ends its run below.
+        let observed_source = SourceRoot::open(source.path().to_path_buf()).await.unwrap();
+        observed_source
+            .entries(Default::default())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let rooted = RootedFs::open(destination.path().to_path_buf())
+            .await
+            .unwrap();
+        let (mut rooted, namespace) = rooted.with_namespace_qualification().await.unwrap();
+        namespace
+            .qualify(crate::engine::namespace::NamespaceParent::Directory(
+                relative("nested"),
+            ))
+            .await
+            .unwrap();
+        namespace.seal().await.unwrap();
+        rooted.local_source_effects =
+            Some(LocalSourceEffects::seal(&observed_source).await.unwrap());
         let staged = prepared(&rooted);
         let anchor_dir = destination.path().join(&staged.namespace.staging_dir_name);
         let retained = staged.try_clone_file().unwrap();
@@ -879,6 +948,12 @@ async fn terminal_source_keeps_only_certified_group_cleanup_available() {
             .unwrap();
         }
         std::fs::write(&original, b"changed SOURCE").unwrap();
+        assert!(matches!(
+            observed_source
+                .rooted()
+                .validate_catalogued_source_blocking(&relative("original")),
+            Err(RootedFsError::SourceBindingChanged(_))
+        ));
         assert!(rooted
             .local_source_effects
             .as_ref()

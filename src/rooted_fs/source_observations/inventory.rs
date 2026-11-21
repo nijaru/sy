@@ -1,13 +1,13 @@
-//! Local original protection evidence, not byte, mutation or completion authority.
+//! Original traversal state and live LOCAL SOURCE-scope exclusion.
 //! Ordinal candidates come from a held disk tape; only the freshly authenticated
 //! canonical entry owns the ordinal binding. No second observation authority.
 use super::*;
-mod census;
-mod empty;
 #[cfg(test)]
 mod hints_tests;
-mod protection;
+mod native_scope;
 mod state;
+#[cfg(test)]
+mod test_support;
 pub(super) use state::OriginalState;
 #[cfg(test)]
 #[path = "inventory_tests.rs"]
@@ -22,16 +22,14 @@ pub(crate) enum SourceRootProtection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceDirectoryDisposition {
     Traversed,
-    /// Metadata-only census reached EOF; these entries are not sync candidates.
-    Protected,
     Opaque,
 }
 
-/// Additional namespace footprint; its object must also occur in the census
-/// candidates. These are requests for proof, never reusable effect permits.
+/// Additional native policy proof for a held footprint. An object key is not
+/// ancestry evidence, and a completed check is never a reusable effect permit.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::rooted_fs) enum SourceExclusion {
-    Objects,
+pub(in crate::rooted_fs) enum SourcePolicyCheck {
+    None,
     OperatorLinks(NativeObjectKey),
     DirectoryAncestors(NativeObjectKey),
 }
@@ -40,6 +38,7 @@ pub(in crate::rooted_fs) enum SourceExclusion {
 pub(crate) struct SourceInventory {
     rooted: RootedFs,
     count: u64,
+    native_domain: Option<[u8; 24]>,
 }
 
 pub(super) fn state_key(domain: &[u8], key: [u8; 32]) -> [u8; 32] {
@@ -138,20 +137,6 @@ impl Catalogue {
         self.decode_original(key, ordinal, entry)
     }
 
-    // In a native census the name is known first. Authenticate its canonical
-    // entry once, then check that its ordinal's candidate is this same key.
-    // The receipt lives only in this call; no observation/proof is cached.
-    fn original_named(&mut self, key: [u8; 32]) -> Result<Option<(Observation, OriginalState)>> {
-        let Some(entry) = self.entry(key)? else {
-            return Ok(None);
-        };
-        let state = entry.original.ok_or_else(invalid)?;
-        if self.original_hint(state.ordinal)? != key {
-            return Err(invalid().into());
-        }
-        let (_, observation, state) = self.decode_original(key, state.ordinal, entry)?;
-        Ok(Some((observation, state)))
-    }
     /// The caller has just authenticated the first record. Replay its parents
     /// freshly, without loading and decoding that same record a second time.
     pub(super) fn original_path(
@@ -193,43 +178,17 @@ impl Catalogue {
         Ok(names.into_iter().rev().collect())
     }
 
-    fn check_inventory_root(&mut self, rooted: &RootedFs) -> Result<()> {
+    fn check_inventory_root(&mut self, rooted: &RootedFs) -> Result<Observation> {
         let (_, root, _) = self.original_at(0)?;
         if !root
             .effective
-            .same_binding(NativeObservation::from_stat(&stat_fd(
-                rooted.root_fd.as_raw_fd(),
-            )?)?)
+            .same_binding_as_stat(&stat_fd(rooted.root_fd.as_raw_fd())?)
         {
             return Err(RootedFsError::RootChanged(
                 rooted.root_path.as_ref().clone(),
             ));
         }
-        Ok(())
-    }
-
-    pub(super) fn check_original_ordinal(
-        &mut self,
-        ordinal: u64,
-        key: [u8; 32],
-    ) -> Result<OriginalState> {
-        let state = self.original_state(key)?;
-        if state.ordinal != ordinal {
-            return Err(invalid().into());
-        }
-        Ok(state)
-    }
-
-    fn validate_original_records(&mut self, rooted: &RootedFs) -> Result<()> {
-        for ordinal in 0..self.count {
-            let (key, original, _) = self.original_at(ordinal)?;
-            let path = self.original_path(key, &original)?;
-            let result = self.validate_native_binding(rooted, &path, true);
-            self.native_result(result)?;
-            #[cfg(test)]
-            rooted.pause_mutation(PublicationPausePoint::AfterSourceValidation);
-        }
-        Ok(())
+        Ok(root)
     }
 }
 
@@ -248,18 +207,14 @@ impl RootedFs {
             catalogue.healthy = true;
             return Err(RootedFsError::SourceInventoryIncomplete);
         }
-        // Authenticate the exact original set before making a sealed view.
-        // This is bounded replay, not checksum adoption from scratch.
-        for ordinal in 0..catalogue.count {
-            let (key, original, _) = catalogue.original_at(ordinal)?;
-            catalogue.original_path(key, &original)?;
-        }
+        let native_domain = catalogue.qualify_native_domain()?;
         catalogue.sealed = true;
         let count = catalogue.count;
         catalogue.healthy = true;
         Ok(SourceInventory {
             rooted: self.clone(),
             count,
+            native_domain,
         })
     }
 
@@ -297,93 +252,15 @@ impl RootedFs {
 }
 
 impl SourceInventory {
-    /// Selected anchors are binding-only. Protect both a followed name's LINK
-    /// and its actual DATA object; neither key alone describes that selection.
-    pub(in crate::rooted_fs) fn selected_leaf_keys_blocking(
-        &self,
-    ) -> Result<Option<[NativeObjectKey; 2]>> {
-        let mut owner = self
-            .rooted
-            .source_observations
-            .lock()
-            .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
-        let catalogue = owner.active()?;
-        catalogue.begin()?;
-        if !catalogue.sealed
-            || !catalogue.completed
-            || catalogue.scanning
-            || catalogue.count != self.count
-        {
-            return Err(RootedFsError::SourceInventoryIncomplete);
-        }
-        let proof = if catalogue.scope == Some(SourceRootProtection::SelectedLeafAnchor)
-            && self.count == 2
-        {
-            let (_, root, _) = catalogue.original_at(0)?;
-            let (key, leaf, _) = catalogue.original_at(1)?;
-            if root.object_key != object_key(self.rooted.root_fd.as_raw_fd(), None)? {
-                return Err(catalogue.changed(PathBuf::new()));
-            }
-            let objects = if leaf.parent != [0; 32] || catalogue.selected != Some(key) {
-                None
-            } else if leaf.followed
-                && leaf.named.kind == libc::S_IFLNK as u64
-                && leaf.effective.kind == libc::S_IFREG as u64
-            {
-                // Replay the genuine original operator selection, not a scope
-                // flag or a target spelling. This cannot authorize descendants.
-                let path = catalogue.original_path(key, &leaf)?;
-                let terminal = catalogue
-                    .selected_terminal(&self.rooted, &path)?
-                    .ok_or_else(|| RootedFsError::SourceFollowUnsupported(path.clone()))?;
-                if terminal.object_key != leaf.followed_object_key {
-                    return Err(catalogue.changed(path));
-                }
-                leaf.object_key.zip(terminal.object_key)
-            } else if !leaf.followed
-                && (leaf.named.kind == libc::S_IFREG as u64
-                    || leaf.named.kind == libc::S_IFLNK as u64)
-            {
-                leaf.object_key.map(|object| (object, object))
-            } else {
-                None
-            };
-            match (root.object_key, objects) {
-                (Some(root), Some((named, effective)))
-                    if root.independent(named) && root.independent(effective) =>
-                {
-                    Some([named, effective])
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        catalogue.healthy = true;
-        Ok(proof)
-    }
-
     /// Exact count includes the root (TREE subtree or selected binding anchor).
     #[cfg(test)]
     pub(crate) fn record_count(&self) -> u64 {
         self.count
     }
 
-    /// One locked native-binding batch, not a reusable lease or snapshot.
-    pub(in crate::rooted_fs) fn validate_originals_blocking(&self) -> Result<()> {
-        self.with_original_batch(|c| c.validate_original_records(&self.rooted))
-    }
-
-    pub(in crate::rooted_fs) fn validate_preflight_scratch_blocking(&self) -> Result<()> {
-        self.validate_lifetime_blocking()?;
-        let root = File::from(self.rooted.root_fd.try_clone()?);
-        crate::engine::scan_sort::validate_scratch_root(&root, &tempfile::env::temp_dir())?;
-        Ok(())
-    }
-
     /// Allocation can record the current sealed owner, never an effect permit.
     pub(in crate::rooted_fs) fn validate_lifetime_blocking(&self) -> Result<()> {
-        self.with_original_batch(|c| c.check_original_ordinal(0, [0; 32]).map(|_| ()))
+        self.with_original_batch(|_, _| Ok(()))
     }
 
     /// Used only with independent evidence of exclusive FILE allocation after
@@ -393,31 +270,47 @@ impl SourceInventory {
         &self,
         creator: RawFd,
     ) -> Result<bool> {
-        self.with_original_batch(|c| {
-            c.check_original_ordinal(0, [0; 32])?;
+        self.with_original_batch(|c, root| {
             if c.scope != Some(SourceRootProtection::Tree) {
                 return Ok(false);
             }
-            let (_, root, _) = c.original_at(0)?;
             let Some(source) = root.object_key else {
                 return Ok(false);
             };
             if object_key(self.rooted.root_fd.as_raw_fd(), None)? != Some(source) {
                 return Ok(false);
             }
-            let Some(creator_key) = object_key(creator, None)? else {
+            let Some(creator_key) =
+                super::super::local_source_effects::native_object::effect_key(creator, None)?
+            else {
                 return Ok(false);
             };
-            super::super::local_source_effects::ancestry::excludes(creator, creator_key, source)
+            Ok(self
+                .excludes_tree_parent(source, creator, creator_key)?
+                .is_some())
         })
     }
 
     /// Both ordinary replay and native exclusion own the same original-address,
     /// ROOT, extent and run-state barriers. No partially checked catalogue is
     /// exposed as healthy, and the result cannot be reused as an effect lease.
+    /// The callback borrows only this opening ROOT; closing validation reads anew.
     fn with_original_batch<T>(
         &self,
-        validate: impl FnOnce(&mut Catalogue) -> Result<T>,
+        validate: impl FnOnce(&mut Catalogue, &Observation) -> Result<T>,
+    ) -> Result<T> {
+        self.with_original_batch_closing(validate, |owner, rooted, value| {
+            if rooted.source_path_continuity {
+                owner.validate_original_bindings(rooted)?;
+            }
+            Ok(value)
+        })
+    }
+
+    fn with_original_batch_closing<T>(
+        &self,
+        validate: impl FnOnce(&mut Catalogue, &Observation) -> Result<T>,
+        close: impl FnOnce(&mut CatalogueState, &RootedFs, T) -> Result<T>,
     ) -> Result<T> {
         let mut owner = self
             .rooted
@@ -426,21 +319,19 @@ impl SourceInventory {
             .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
         owner.active()?.begin()?;
         if self.rooted.source_path_continuity {
-            owner.validate_original_operator(&self.rooted)?;
+            owner.validate_original_bindings(&self.rooted)?;
         }
         let c = owner.active()?;
         if !c.sealed || c.scanning || !c.completed || c.count != self.count || self.count == 0 {
             return Err(RootedFsError::SourceInventoryIncomplete);
         }
         c.scope.ok_or_else(invalid)?;
-        c.check_inventory_root(&self.rooted)?;
-        let result = validate(c);
+        let root = c.check_inventory_root(&self.rooted)?;
+        let result = validate(c, &root);
         let value = c.native_result(result)?;
         c.check_scratch_extents()?;
         c.check_inventory_root(&self.rooted)?;
-        if self.rooted.source_path_continuity {
-            owner.validate_original_operator(&self.rooted)?;
-        }
+        let value = close(&mut owner, &self.rooted, value)?;
         let c = owner.active()?;
         c.check_run()?;
         c.healthy = true;

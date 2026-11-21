@@ -5,15 +5,13 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use sy::endpoint::local_entry_scan::local_entry_stream;
 use sy::engine::controller::SyncPlanExecutor;
 use sy::engine::domain::{ContentComparison, Entry, SyncOp};
+use sy::engine::executor::SyncExecutor;
 use sy::engine::planner::ExecutionPolicy;
 use sy::engine::scan::ScanRequest;
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
 use sy::engine::work::WorkResult;
-use sy::protocol::Operation;
-use sy::remote::push::RemotePushExecutor;
 use sy::remote::router::RouterConfig;
 use sy::remote::runtime::ClientRemoteSession;
-use sy::transfer::delta::BasisIndexLimits;
 
 async fn scan_file(entries: sy::engine::reconcile::EntryStream) -> Entry {
     entries.try_collect::<Vec<_>>().await.unwrap().remove(0)
@@ -61,11 +59,15 @@ async fn quick_unchanged_push_preserves_destination_bytes_and_removes_source_onl
             server_writer,
             RouterConfig::default(),
         ));
-        let client = ClientRemoteSession::connect(
+        let mut client = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination.path(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -81,14 +83,16 @@ async fn quick_unchanged_push_preserves_destination_bytes_and_removes_source_onl
             .unwrap();
         namespace.seal().await.unwrap();
         let scheduler = Scheduler::new(ResourceBudget::default()).unwrap();
-        let executor = RemotePushExecutor::new(
-            authority,
-            client.request_handle(),
+        let executor = SyncExecutor::new(
+            sy::endpoint::execution::EndpointPair::Push {
+                source: authority,
+                destination: client.request_handle(),
+            },
             scheduler,
-            BasisIndexLimits::default(),
         )
         .with_xattrs(true)
-        .with_remove_source_files(remove_source);
+        .with_remove_source_files(remove_source)
+        .unwrap();
         let work = executor
             .lower(
                 SyncOp::Unchanged {
@@ -109,12 +113,22 @@ async fn quick_unchanged_push_preserves_destination_bytes_and_removes_source_onl
                 .unwrap();
         assert_eq!(std::fs::read(&destination_path).unwrap(), payload);
         if remove_source && !equal_bytes {
-            assert!(matches!(
-                result,
-                Err(sy::remote::push::RemotePushError::Existing(
-                    sy::endpoint::existing::ExistingDestinationError::ContentMismatch(_)
-                ))
-            ));
+            // Metadata completed; separate strong retirement verification
+            // failed afterward, so this is not an unpublished SOURCE race.
+            assert!(
+                matches!(
+                    &result,
+                    Err(sy::engine::executor::ExecutionError::RetirementAfterCompletion {
+                        confirmed: WorkResult::Metadata,
+                        source,
+                    }) if matches!(source.as_ref(),
+                        sy::engine::executor::ExecutionError::Existing(
+                            sy::endpoint::existing::ExistingDestinationError::ContentMismatch(_)
+                        )
+                    )
+                ),
+                "{result:?}"
+            );
         } else {
             assert!(matches!(result, Ok(WorkResult::Metadata)), "{result:?}");
             assert!(
@@ -141,7 +155,11 @@ async fn quick_unchanged_push_preserves_destination_bytes_and_removes_source_onl
         if source_path.exists() {
             assert_eq!(std::fs::read(&source_path).unwrap(), b"source");
         }
-        server.abort();
-        let _ = server.await;
+        client.finish().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

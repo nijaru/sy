@@ -25,7 +25,6 @@ impl OriginalState {
         bytes[16] = match self.directory {
             SourceDirectoryDisposition::Opaque => 0,
             SourceDirectoryDisposition::Traversed => 1,
-            SourceDirectoryDisposition::Protected => 2,
         };
         bytes
     }
@@ -37,7 +36,6 @@ impl OriginalState {
             directory: match bytes[16] {
                 0 => SourceDirectoryDisposition::Opaque,
                 1 => SourceDirectoryDisposition::Traversed,
-                2 => SourceDirectoryDisposition::Protected,
                 _ => return Err(invalid().into()),
             },
         })

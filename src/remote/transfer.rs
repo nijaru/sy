@@ -1,4 +1,6 @@
-use crate::engine::domain::{Entry, EntryIdentity, EntryKind, RelativePath, Timestamp};
+#[cfg(test)]
+use crate::engine::domain::Timestamp;
+use crate::engine::domain::{Entry, EntryIdentity, EntryKind, RelativePath};
 use crate::engine::reconcile::BoxError;
 use crate::engine::work::TransferSummary;
 use crate::protocol::{
@@ -9,7 +11,6 @@ use crate::remote::path::{
     decode_relative_path, encode_relative_path, ensure_compatible_path_encoding, RemotePathError,
 };
 use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, StreamInbox};
-use crate::remote::source_file::{SourceCompletionError, SourceFile, SourceMetadataRequest};
 use crate::rooted_fs::{RootedFs, RootedFsError};
 use crate::transfer::delta::{match_delta, BasisIndex, DeltaMatchError, DeltaOp};
 use bytes::Bytes;
@@ -22,7 +23,7 @@ use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 pub(crate) const PRODUCER_QUEUE_DEPTH: usize = 8;
-pub(super) mod population;
+pub(crate) mod population;
 use population::{prepare_reconstruction, ReconstructionReceiver};
 #[cfg(test)]
 use population::{reconstruct_file, ReconstructionOp};
@@ -39,13 +40,12 @@ pub struct TransferPreservationRequest {
 pub struct TransferStreamPolicy {
     pub preservation: TransferPreservationRequest,
     pub compression: Option<crate::engine::compression::CompressionPolicy>,
-    pub final_flags: Option<u32>,
+    pub preserve_flags: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TransferMetadata {
-    pub unix_mode: Option<u32>,
-    pub modified: Option<Timestamp>,
+    pub intent: crate::endpoint::transfer::MetadataIntent,
     /// Complete xattr set applied to staging before commit when `-X` is on.
     pub xattrs: Option<Vec<(OsString, Vec<u8>)>>,
     /// Complete exacl-unified ACL text applied to staging before commit when
@@ -55,6 +55,8 @@ pub struct TransferMetadata {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteTransferError {
+    #[error("{0}")]
+    Group(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
 
@@ -133,6 +135,13 @@ pub enum RemoteTransferError {
 
     #[error("file transfer producer task failed: {0}")]
     ProducerJoin(String),
+
+    #[error("file transfer send failed ({operation}); native producer also failed ({producer})")]
+    SendAndProducerFailed {
+        #[source]
+        operation: Box<RemoteTransferError>,
+        producer: Box<RemoteTransferError>,
+    },
 
     #[error("file reconstruction worker failed: {0}")]
     ReconstructionJoin(String),
@@ -348,7 +357,7 @@ pub async fn request_file_transfer_with_policy(
         TransferStreamPolicy {
             preservation: TransferPreservationRequest::default(),
             compression,
-            final_flags: None,
+            preserve_flags: false,
         },
     )
     .await
@@ -364,55 +373,167 @@ pub async fn request_file_transfer_with_stream_policy(
     peer: PlatformOs,
     stream_policy: TransferStreamPolicy,
 ) -> Result<(TransferSummary, crate::rooted_fs::PublishedFileProof)> {
-    ensure_compatible_path_encoding(peer)?;
-    if !source.is_file() {
-        return Err(RemoteTransferError::InvalidSource);
-    }
-    let expected_identity = source
-        .identity
-        .ok_or(RemoteTransferError::MissingSourceIdentity)?;
-    let expected_size = source.size;
-    let encoded_path = encode_relative_path(destination.path.as_path())?;
-    let published_path = destination.path;
-    let basis_index = destination.delta_index;
-    let begin = match destination.expectation {
-        Some(expectation) => WireFileBegin::delta(encoded_path, expected_size, expectation),
-        None => WireFileBegin::whole(encoded_path, expected_size),
-    }
-    .with_metadata(
-        metadata.unix_mode,
-        metadata
-            .modified
-            .map(|value| (value.seconds(), value.nanoseconds())),
-    )?
-    .with_bsd_flags(stream_policy.final_flags);
-    let mut inbox = sender.open_stream()?;
-    let stream_id = inbox.stream_id();
-    let begin = Frame::new(
-        FrameKind::FileBegin,
-        FrameFlags::empty(),
-        stream_id,
-        begin.encode(),
-    )?;
+    prepare_file_transfer(
+        sender,
+        source_root,
+        source,
+        destination,
+        metadata,
+        peer,
+        stream_policy,
+    )
+    .await?
+    .publish()
+    .await
+    .map(|(summary, proof, _)| (summary, proof))
+}
 
+/// A verified remote DEST stage. The bulk SOURCE producer has already joined;
+/// only same-stream destination publication control remains.
+#[must_use = "a ready destination must be published or aborted"]
+pub(crate) struct PreparedRemoteFile {
+    sender: RouterSender,
+    inbox: StreamInbox,
+    path: RelativePath,
+    summary: TransferSummary,
+    copied_input: crate::endpoint::source_input::CopiedInput,
+}
+
+impl PreparedRemoteFile {
+    pub(crate) async fn into_group(
+        self,
+    ) -> crate::remote::group::Result<(
+        crate::remote::group::destination_client::DestinationGroup,
+        TransferSummary,
+        crate::endpoint::source_input::CopiedInput,
+    )> {
+        self.sender
+            .send(Frame::new(
+                FrameKind::FileGroup,
+                FrameFlags::empty(),
+                self.inbox.stream_id(),
+                Bytes::new(),
+            )?)
+            .await?;
+        Ok((
+            crate::remote::group::destination_client::DestinationGroup::adopted(
+                self.sender,
+                self.inbox,
+                self.summary,
+            ),
+            self.summary,
+            self.copied_input,
+        ))
+    }
+
+    pub(crate) async fn publish(
+        mut self,
+    ) -> Result<(
+        TransferSummary,
+        crate::rooted_fs::PublishedFileProof,
+        crate::endpoint::source_input::CopiedInput,
+    )> {
+        let stream_id = self.inbox.stream_id();
+        self.sender
+            .send(Frame::new(
+                FrameKind::FilePublish,
+                FrameFlags::empty(),
+                stream_id,
+                Bytes::new(),
+            )?)
+            .await?;
+        let ack = receive_ack(&mut self.inbox, stream_id).await?;
+        Ok((
+            self.summary,
+            crate::rooted_fs::PublishedFileProof {
+                path: self.path,
+                identity: EntryIdentity::from_bytes(ack.identity()),
+            },
+            self.copied_input,
+        ))
+    }
+
+    pub(crate) async fn abort(mut self) -> Result<()> {
+        let stream = self.inbox.stream_id();
+        self.sender
+            .send(Frame::new(
+                FrameKind::FileAbort,
+                FrameFlags::empty(),
+                stream,
+                Bytes::new(),
+            )?)
+            .await?;
+        receive_file_control(&mut self.inbox, stream, FrameKind::FileAborted, &[]).await?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn prepare_file_transfer(
+    sender: &RouterSender,
+    source_root: crate::endpoint::source_root::SourceRoot,
+    source: Entry,
+    destination: TransferDestination,
+    metadata: TransferMetadata,
+    peer: PlatformOs,
+    stream_policy: TransferStreamPolicy,
+) -> Result<PreparedRemoteFile> {
+    let capture = crate::endpoint::source_capture::SourceCapture::open_candidate(
+        source_root,
+        source,
+        crate::endpoint::source_capture::CaptureRequest {
+            preservation: crate::endpoint::io::PreservationRequest {
+                xattrs: stream_policy.preservation.xattrs,
+                acl: stream_policy.preservation.acls,
+            },
+            flags: stream_policy.preserve_flags,
+        },
+    )
+    .await?;
+    prepare_captured_file_transfer(sender, capture, destination, metadata, peer, stream_policy)
+        .await
+}
+
+pub(crate) async fn prepare_captured_file_transfer(
+    sender: &RouterSender,
+    capture: crate::endpoint::source_capture::SourceCapture,
+    destination: TransferDestination,
+    metadata: TransferMetadata,
+    peer: PlatformOs,
+    stream_policy: TransferStreamPolicy,
+) -> Result<PreparedRemoteFile> {
+    let expected_size = capture.metadata().size;
     let preservation_request = stream_policy.preservation;
     let compression = stream_policy.compression;
-    let (source, preservation) = tokio::task::spawn_blocking(move || {
-        let source = SourceFile::capture_blocking(
-            source_root.rooted(),
-            source.path,
-            expected_identity,
-            expected_size,
-        )?;
-        let (preservation, _) = source.read_metadata_blocking(SourceMetadataRequest {
-            xattrs: preservation_request.xattrs,
-            acls: preservation_request.acls,
-            bsd_flags: false,
-        })?;
-        Ok::<_, RemoteTransferError>((source, preservation))
-    })
-    .await
-    .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
+    let intent = metadata.intent;
+    let (source, preservation, payload, published_path, basis_index) =
+        tokio::task::spawn_blocking(move || {
+            ensure_compatible_path_encoding(peer)?;
+            let encoded_path = encode_relative_path(destination.path.as_path())?;
+            let begin = match destination.expectation {
+                Some(expectation) => WireFileBegin::delta(encoded_path, expected_size, expectation),
+                None => WireFileBegin::whole(encoded_path, expected_size),
+            };
+            let resolved = intent.resolve(capture.metadata())?;
+            let (source, preservation, flags) = capture.into_native_parts();
+            let begin = begin
+                .with_metadata(
+                    resolved.unix_mode,
+                    resolved
+                        .modified
+                        .map(|time| (time.seconds(), time.nanoseconds())),
+                )?
+                .with_bsd_flags(flags);
+            let payload = begin.encode()?;
+            Ok::<_, RemoteTransferError>((
+                source,
+                preservation,
+                payload,
+                destination.path,
+                destination.delta_index,
+            ))
+        })
+        .await
+        .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
     let mut metadata = metadata;
     if preservation_request.xattrs {
         metadata.xattrs = preservation.xattrs;
@@ -421,29 +542,36 @@ pub async fn request_file_transfer_with_stream_policy(
         metadata.acls = preservation.acl;
     }
 
-    let begun = sender.send(begin).await;
-    // Even a failed FileBegin releases the native owner on joined blocking work.
-    let (source, reader) = tokio::task::spawn_blocking(move || {
-        begun?;
-        let reader = source.clone_reader_blocking()?;
-        Ok::<_, RemoteTransferError>((source, reader))
+    let begun: Result<StreamInbox> = async {
+        let inbox = sender.open_stream()?;
+        sender
+            .send(Frame::new(
+                FrameKind::FileBegin,
+                FrameFlags::empty(),
+                inbox.stream_id(),
+                payload,
+            )?)
+            .await?;
+        Ok(inbox)
+    }
+    .await;
+    // Admission, framing and send failures all release the native owner on
+    // joined blocking work; encoding failures remain on the opening worker.
+    let (source, mut inbox) = tokio::task::spawn_blocking(move || {
+        let inbox = begun?;
+        Ok::<_, RemoteTransferError>((source, inbox))
     })
     .await
     .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
+    let stream_id = inbox.stream_id();
     let (producer_tx, producer_rx) = mpsc::channel(PRODUCER_QUEUE_DEPTH);
     let producer = tokio::task::spawn_blocking(move || {
-        produce_source(
-            reader,
-            expected_identity,
-            expected_size,
-            basis_index,
-            producer_tx,
-            compression,
-        )
+        produce_captured_source(source, expected_size, basis_index, producer_tx, compression)
     });
 
-    let streamed: Result<TransferSummary> = async {
-        let summary = send_produced_file(sender, stream_id, producer_rx, producer).await?;
+    let streamed = async {
+        let (summary, closed) =
+            send_produced_file(sender, stream_id, producer_rx, producer).await?;
         // Requested preservation shares the DATA owner and private transfer stream.
         if let Some(xattrs) = &metadata.xattrs {
             let entries = xattrs
@@ -472,72 +600,58 @@ pub async fn request_file_transfer_with_stream_policy(
                     FrameKind::FileAcls,
                     FrameFlags::empty(),
                     stream_id,
-                    payload.encode(),
+                    payload.encode()?,
                 )?)
                 .await?;
         }
-        Ok(summary)
+        Ok::<_, RemoteTransferError>((summary, closed))
     }
     .await;
-    let (source, summary) = tokio::task::spawn_blocking(move || {
-        let summary = streamed?;
-        source.validate_blocking()?;
-        Ok::<_, RemoteTransferError>((source, summary))
+    // send_produced_file joined the sole SOURCE owner. Capture completion and
+    // publication now depend only on captured bytes and destination state.
+    let (summary, closed) = streamed?;
+    sender
+        .send(Frame::new(
+            FrameKind::FileEnd,
+            FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
+            stream_id,
+            WireFileEnd::new(summary.file_size, summary.digest).encode()?,
+        )?)
+        .await?;
+    receive_file_control(&mut inbox, stream_id, FrameKind::FileReady, &[]).await?;
+    Ok(PreparedRemoteFile {
+        sender: sender.clone(),
+        inbox,
+        path: published_path,
+        summary,
+        copied_input: crate::endpoint::source_input::CopiedInput {
+            input: closed,
+            digest: summary.digest,
+        },
     })
-    .await
-    .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
-    let acknowledged: Result<_> = async {
-        sender
-            .send(Frame::new(
-                FrameKind::FileEnd,
-                FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
-                stream_id,
-                WireFileEnd::new(summary.file_size, summary.digest).encode(),
-            )?)
-            .await?;
-        receive_ack(&mut inbox, stream_id).await
-    }
-    .await;
-    // Retain the DATA owner through receipt. A later SOURCE failure cannot turn
-    // acknowledged publication into rollback or source-removal permission.
-    tokio::task::spawn_blocking(move || {
-        let ack = acknowledged?;
-        source
-            .validate_blocking()
-            .map_err(|source| io::Error::other(SourceCompletionError { source }))?;
-        Ok((
-            summary,
-            crate::rooted_fs::PublishedFileProof {
-                path: published_path,
-                identity: EntryIdentity::from_bytes(ack.identity()),
-            },
-        ))
-    })
-    .await
-    .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))?
 }
 
 /// Own the bounded producer queue and join its blocking worker on every send
 /// outcome. Closing the receiver before joining wakes a backpressured producer
 /// when the transport fails instead of leaving it detached.
-pub(super) async fn send_produced_file(
+pub(super) async fn send_produced_file<T>(
     sender: &RouterSender,
     stream_id: StreamId,
     producer_rx: mpsc::Receiver<ProducerItem>,
-    producer: tokio::task::JoinHandle<Result<TransferSummary>>,
-) -> Result<TransferSummary> {
+    producer: tokio::task::JoinHandle<Result<T>>,
+) -> Result<T> {
     send_produced_file_controlled(sender, stream_id, producer_rx, producer, None).await
 }
 
 /// A SOURCE fetch allows no peer frames between upload and completion. Retain
 /// and join the native producer even when a phase error/cancel interrupts send.
-pub(super) async fn send_produced_file_controlled(
+pub(super) async fn send_produced_file_controlled<T>(
     sender: &RouterSender,
     stream_id: StreamId,
     mut producer_rx: mpsc::Receiver<ProducerItem>,
-    producer: tokio::task::JoinHandle<Result<TransferSummary>>,
+    producer: tokio::task::JoinHandle<Result<T>>,
     control: Option<&mut StreamInbox>,
-) -> Result<TransferSummary> {
+) -> Result<T> {
     let sent: Result<()> = tokio::select! {
         biased;
         error = sender.closed() => Err(RemoteTransferError::Router(error)),
@@ -571,7 +685,7 @@ pub(super) async fn send_produced_file_controlled(
                         FrameKind::DeltaCopy,
                         FrameFlags::empty(),
                         stream_id,
-                        copy.encode(),
+                        copy.encode()?,
                     )?,
                 };
                 sender.send(frame).await?;
@@ -582,9 +696,16 @@ pub(super) async fn send_produced_file_controlled(
     drop(producer_rx);
     let produced = producer
         .await
-        .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))?;
-    sent?;
-    produced
+        .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))
+        .and_then(std::convert::identity);
+    match (sent, produced) {
+        (Ok(()), produced) => produced,
+        (Err(operation), Ok(_)) => Err(operation),
+        (Err(operation), Err(producer)) => Err(RemoteTransferError::SendAndProducerFailed {
+            operation: Box::new(operation),
+            producer: Box::new(producer),
+        }),
+    }
 }
 
 /// Decode the existing FileBegin before preparing native staging. Group owners
@@ -612,14 +733,15 @@ pub(super) fn decode_reconstruction_begin(
     Ok((begin, relative))
 }
 
-/// Reconstruct one peer-opened file stream beneath the root pinned when the v3
-/// session was opened. FileBegin may securely reopen a destination basis through
-/// that descriptor, but the session root pathname is never resolved again.
+/// Prepare one peer-opened file beneath the pinned destination root, then wait
+/// for explicit publication on that same admitted stream.
 pub async fn serve_incoming_file_rooted(
     rooted: RootedFs,
     incoming: IncomingStream,
     sender: &RouterSender,
     peer: PlatformOs,
+    group_scope: Option<crate::protocol::ResolvedOperand>,
+    acls_supported: bool,
 ) -> Result<TransferSummary> {
     let IncomingStream { first, mut inbox } = incoming;
     let stream_id = inbox.stream_id();
@@ -632,22 +754,108 @@ pub async fn serve_incoming_file_rooted(
             .await
             .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))??;
 
-    let mut receiver = ReconstructionReceiver::start(prepared, begin);
+    let mut receiver = ReconstructionReceiver::start(prepared, begin, acls_supported);
     let ready = receiver.receive(&mut inbox, require_file_end_flags).await?;
-    let admission = sender.publication_admission();
     let (summary, publication) =
-        tokio::task::spawn_blocking(move || ready.commit_blocking(&admission))
+        publish_ready_reconstruction(ready, &mut inbox, sender, peer, group_scope).await?;
+    if let Some(publication) = publication {
+        sender
+            .send(Frame::new(
+                FrameKind::Ack,
+                FrameFlags::empty(),
+                stream_id,
+                crate::protocol::WireFileAck::new(*publication.identity.as_bytes()).encode()?,
+            )?)
+            .await?;
+    }
+    Ok(summary)
+}
+
+async fn publish_ready_reconstruction(
+    ready: population::ReadyReconstruction,
+    inbox: &mut StreamInbox,
+    sender: &RouterSender,
+    peer: PlatformOs,
+    group_scope: Option<crate::protocol::ResolvedOperand>,
+) -> Result<(
+    TransferSummary,
+    Option<crate::rooted_fs::PublishedFileProof>,
+)> {
+    let stream_id = inbox.stream_id();
+    let requested = async {
+        sender
+            .send(Frame::new(
+                FrameKind::FileReady,
+                FrameFlags::empty(),
+                stream_id,
+                Bytes::new(),
+            )?)
+            .await?;
+        receive_file_control(
+            inbox,
+            stream_id,
+            FrameKind::FilePublish,
+            &[FrameKind::FileAbort, FrameKind::FileGroup],
+        )
+        .await
+    }
+    .await;
+    let requested = requested.and_then(|kind| {
+        if kind == FrameKind::FileGroup && group_scope.is_none() {
+            Err(RemoteTransferError::PreservationUnavailable {
+                feature: "hardlinks",
+            })
+        } else {
+            Ok(kind)
+        }
+    });
+    if requested
+        .as_ref()
+        .is_ok_and(|kind| *kind == FrameKind::FileAbort)
+    {
+        tokio::task::spawn_blocking(move || ready.abort_blocking())
             .await
             .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))??;
-    sender
-        .send(Frame::new(
-            FrameKind::Ack,
-            FrameFlags::empty(),
-            stream_id,
-            crate::protocol::WireFileAck::new(*publication.identity.as_bytes()).encode(),
-        )?)
-        .await?;
-    Ok(summary)
+        sender
+            .send(Frame::new(
+                FrameKind::FileAborted,
+                FrameFlags::empty(),
+                stream_id,
+                Bytes::new(),
+            )?)
+            .await?;
+        return Err(RemoteTransferError::FetchCancelled {
+            stream_id: stream_id.get(),
+        });
+    }
+    if let Err(operation) = requested {
+        let aborted = tokio::task::spawn_blocking(move || ready.abort_blocking())
+            .await
+            .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))
+            .and_then(|result| result);
+        return match aborted {
+            Ok(()) => Err(operation),
+            Err(abort) => Err(RemoteTransferError::ReconstructionAbortFailed {
+                operation: Box::new(operation),
+                abort: Box::new(abort),
+            }),
+        };
+    }
+    if let Some(scope) = group_scope.filter(|_| {
+        requested
+            .as_ref()
+            .is_ok_and(|kind| *kind == FrameKind::FileGroup)
+    }) {
+        return crate::remote::group::serve_prepared(ready, inbox, sender, peer, scope)
+            .await
+            .map(|summary| (summary, None))
+            .map_err(|error| RemoteTransferError::Group(Box::new(error)));
+    }
+    let admission = sender.publication_admission();
+    tokio::task::spawn_blocking(move || ready.commit_blocking(&admission))
+        .await
+        .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))?
+        .map(|(summary, proof)| (summary, Some(proof)))
 }
 
 #[cfg(test)]
@@ -658,20 +866,40 @@ async fn serve_incoming_file(
     peer: PlatformOs,
 ) -> Result<TransferSummary> {
     let rooted = RootedFs::open(root).await?;
-    serve_incoming_file_rooted(rooted, incoming, sender, peer).await
+    serve_incoming_file_rooted(rooted, incoming, sender, peer, None, cfg!(feature = "acl")).await
 }
 
-pub(super) fn produce_source(
-    mut file: File,
-    expected_identity: EntryIdentity,
+pub(super) fn produce_captured_source(
+    source: crate::endpoint::io::NativeSource,
+    expected_size: u64,
+    basis: Option<BasisIndex>,
+    sender: mpsc::Sender<ProducerItem>,
+    compression: Option<crate::engine::compression::CompressionPolicy>,
+) -> Result<(TransferSummary, crate::endpoint::source_input::ClosedInput)> {
+    let (source, produced) = source.read(|file| {
+        Ok(produce_file(
+            file,
+            expected_size,
+            basis,
+            sender,
+            compression,
+        ))
+    })?;
+    let summary = produced?;
+    let closed = source.finish()?;
+    Ok((summary, closed))
+}
+
+fn produce_file(
+    file: &std::fs::File,
     expected_size: u64,
     basis: Option<BasisIndex>,
     sender: mpsc::Sender<ProducerItem>,
     compression: Option<crate::engine::compression::CompressionPolicy>,
 ) -> Result<TransferSummary> {
-    validate_source(&file, expected_identity, expected_size)?;
+    let mut file = file;
     let summary = if let Some(basis) = basis {
-        let mut encoder = LiteralEncoder::new(compression.as_ref(), expected_size);
+        let mut encoder = LiteralEncoder::new(compression.as_ref(), expected_size)?;
         let delta = match_delta(&mut file, &basis, |op| {
             let item = match op {
                 DeltaOp::Literal(bytes) => encoder
@@ -699,7 +927,6 @@ pub(super) fn produce_source(
         produce_whole(&mut file, expected_size, sender, compression.as_ref())?
     };
 
-    validate_source(&file, expected_identity, expected_size)?;
     if summary.file_size != expected_size {
         return Err(RemoteTransferError::SourceChanged {
             expected_size,
@@ -709,16 +936,8 @@ pub(super) fn produce_source(
     Ok(summary)
 }
 
-/// Compress a bounded source chunk. Incompressible input can expand beyond
-/// the wire limit; the producer must then send the original bytes instead.
-fn compress_chunk(bytes: &[u8]) -> Result<Bytes> {
-    let compressed = zstd::bulk::compress(bytes, crate::engine::compression::ZSTD_FAST_LEVEL)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    Ok(Bytes::from(compressed))
-}
-
 pub(crate) fn produce_whole(
-    file: &mut File,
+    file: &mut impl Read,
     expected_size: u64,
     sender: mpsc::Sender<ProducerItem>,
     compression: Option<&crate::engine::compression::CompressionPolicy>,
@@ -727,7 +946,7 @@ pub(crate) fn produce_whole(
     let mut hasher = blake3::Hasher::new();
     let mut file_size = 0_u64;
 
-    let mut encoder = LiteralEncoder::new(compression, expected_size);
+    let mut encoder = LiteralEncoder::new(compression, expected_size)?;
 
     loop {
         let read = loop {
@@ -760,29 +979,40 @@ pub(crate) fn produce_whole(
     })
 }
 
-/// Whole-file chunks and delta literals share the same actual-payload policy.
-/// Auto samples the first literal, not a COPY or signature.
-struct LiteralEncoder {
+/// Probe every 32 literals (at most 8 MiB apart), including while sending raw.
+/// COPY instructions do not consume the literal window.
+const AUTO_SAMPLE_LITERALS: u8 = 32;
+
+struct AutoCompression {
     decision: crate::engine::compression::CompressionChoice,
-    first_chunk: bool,
-    expected_size: u64,
+    until_sample: u8,
+    window_bytes: u64,
+}
+
+/// Whole-file chunks and delta literals share the policy and reuse one codec
+/// context per admitted producer. Every chunk remains independently decodable.
+struct LiteralEncoder {
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    auto: Option<AutoCompression>,
 }
 
 impl LiteralEncoder {
     fn new(
         policy: Option<&crate::engine::compression::CompressionPolicy>,
         expected_size: u64,
-    ) -> Self {
-        use crate::engine::compression::{CompressionChoice, CompressionPolicy};
-        Self {
-            decision: if policy.is_some() {
-                CompressionChoice::ZstdFast
-            } else {
-                CompressionChoice::None
-            },
-            first_chunk: policy == Some(&CompressionPolicy::Auto),
-            expected_size,
-        }
+    ) -> Result<Self> {
+        use crate::engine::compression::{CompressionChoice, CompressionPolicy, ZSTD_FAST_LEVEL};
+        Ok(Self {
+            compressor: policy
+                .map(|_| zstd::bulk::Compressor::new(ZSTD_FAST_LEVEL))
+                .transpose()?,
+            auto: (policy == Some(&CompressionPolicy::Auto)).then_some(AutoCompression {
+                decision: CompressionChoice::None,
+                until_sample: 0,
+                window_bytes: expected_size
+                    .min(u64::from(AUTO_SAMPLE_LITERALS) * MAX_TRANSFER_DATA_SIZE as u64),
+            }),
+        })
     }
 
     fn encode(&mut self, bytes: Bytes) -> Result<ProducerItem> {
@@ -790,16 +1020,25 @@ impl LiteralEncoder {
             choose_for_min_elapsed, ByteRate, CompressionChoice, CompressionSample,
             CompressionTiming, DEFAULT_LINK_RATE_BYTES_PER_SEC,
         };
-        let compressed = if self.decision == CompressionChoice::ZstdFast {
-            Some(compress_chunk(&bytes)?)
-        } else {
-            None
+        let Some(compressor) = &mut self.compressor else {
+            return Ok(ProducerItem::Data(bytes));
         };
-        if self.first_chunk {
-            self.first_chunk = false;
-            let compressed = compressed
-                .as_ref()
-                .expect("Auto samples the first nonempty literal");
+        let sample_now = if let Some(auto) = &mut self.auto {
+            if auto.until_sample == 0 {
+                auto.until_sample = AUTO_SAMPLE_LITERALS - 1;
+                true
+            } else {
+                auto.until_sample -= 1;
+                if auto.decision == CompressionChoice::None {
+                    return Ok(ProducerItem::Data(bytes));
+                }
+                false
+            }
+        } else {
+            false
+        };
+        let compressed = compressor.compress(&bytes)?;
+        if let Some(auto) = self.auto.as_mut().filter(|_| sample_now) {
             let sample = CompressionSample::new(bytes.len() as u64, compressed.len() as u64)
                 .expect("literal is nonempty");
             // Initial codec-rate estimates, not host throughput measurements.
@@ -810,17 +1049,19 @@ impl LiteralEncoder {
                 std::num::NonZeroU32::new(MAX_TRANSFER_DATA_SIZE as u32)
                     .expect("chunk size is non-zero"),
             );
-            self.decision = choose_for_min_elapsed(self.expected_size, sample, timing);
+            auto.decision = choose_for_min_elapsed(auto.window_bytes, sample, timing);
         }
-        Ok(match compressed {
-            Some(compressed)
-                if self.decision == CompressionChoice::ZstdFast
-                    && compressed.len() < bytes.len() =>
-            {
-                ProducerItem::CompressedData(compressed)
-            }
-            _ => ProducerItem::Data(bytes),
-        })
+        // Even when the window favors zstd, never send an expanded chunk.
+        if compressed.len() < bytes.len()
+            && self
+                .auto
+                .as_ref()
+                .is_none_or(|auto| auto.decision == CompressionChoice::ZstdFast)
+        {
+            Ok(ProducerItem::CompressedData(Bytes::from(compressed)))
+        } else {
+            Ok(ProducerItem::Data(bytes))
+        }
     }
 }
 
@@ -876,6 +1117,37 @@ fn validate_basis(
 fn opened_identity(metadata: &std::fs::Metadata) -> Result<EntryIdentity> {
     crate::endpoint::local_identity::metadata_identity(metadata, EntryKind::File)
         .ok_or(RemoteTransferError::MissingOpenedIdentity)
+}
+
+async fn receive_file_control(
+    inbox: &mut StreamInbox,
+    stream_id: StreamId,
+    expected: FrameKind,
+    alternatives: &[FrameKind],
+) -> Result<FrameKind> {
+    let routed = inbox
+        .recv()
+        .await?
+        .ok_or(RemoteTransferError::UnexpectedStreamEnd {
+            stream_id: stream_id.get(),
+        })?;
+    let frame = routed.frame();
+    require_stream(frame, stream_id)?;
+    require_empty_flags(frame)?;
+    if frame.kind() != expected && !alternatives.contains(&frame.kind()) {
+        return Err(RemoteTransferError::UnexpectedFrame {
+            expected,
+            actual: frame.kind(),
+        });
+    }
+    if !frame.payload().is_empty() {
+        return Err(ProtocolError::InvalidField {
+            field: "file_control",
+            reason: "expected empty payload",
+        }
+        .into());
+    }
+    Ok(frame.kind())
 }
 
 pub(crate) async fn receive_ack(
@@ -935,12 +1207,13 @@ fn require_file_end_flags(frame: &Frame) -> Result<()> {
 
 #[cfg(all(test, unix))]
 mod population_tests;
+#[cfg(all(test, unix))]
+mod publication_tests;
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::engine::rolling::WeakChecksum;
-    use crate::protocol::Operation;
     use crate::remote::data::DataChunk;
     use crate::remote::router::{FrameRouter, RouterConfig, RouterRole};
     use crate::remote::{client_handshake, server_handshake};
@@ -980,6 +1253,49 @@ mod tests {
             })
             .collect::<Vec<_>>();
         BasisIndex::new(block_size as u32, blocks, BasisIndexLimits::default()).unwrap()
+    }
+
+    #[test]
+    fn auto_compression_reconsiders_raw_and_compressed_windows() {
+        use crate::engine::compression::CompressionPolicy;
+
+        // Input shorter than a zstd header must be sent raw; a full repeated
+        // chunk is large enough for the model to choose compression.
+        let raw = Bytes::from_static(b"raw");
+        let repeat = Bytes::from(vec![b'x'; MAX_TRANSFER_DATA_SIZE]);
+        let mut encoder = LiteralEncoder::new(Some(&CompressionPolicy::Auto), u64::MAX).unwrap();
+
+        assert!(matches!(
+            encoder.encode(raw.clone()).unwrap(),
+            ProducerItem::Data(_)
+        ));
+        for _ in 1..AUTO_SAMPLE_LITERALS {
+            assert!(matches!(
+                encoder.encode(repeat.clone()).unwrap(),
+                ProducerItem::Data(_)
+            ));
+        }
+        let ProducerItem::CompressedData(encoded) = encoder.encode(repeat.clone()).unwrap() else {
+            panic!("next probe must re-enable compression");
+        };
+        assert_eq!(
+            zstd::bulk::decompress(&encoded, MAX_TRANSFER_DATA_SIZE).unwrap(),
+            repeat
+        );
+        for _ in 1..AUTO_SAMPLE_LITERALS {
+            assert!(matches!(
+                encoder.encode(raw.clone()).unwrap(),
+                ProducerItem::Data(_)
+            ));
+        }
+        assert!(matches!(
+            encoder.encode(raw).unwrap(),
+            ProducerItem::Data(_)
+        ));
+        assert!(matches!(
+            encoder.encode(repeat).unwrap(),
+            ProducerItem::Data(_)
+        ));
     }
 
     #[test]
@@ -1033,6 +1349,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn producer_join_preserves_transport_and_native_source_failures() {
+        use std::time::Duration;
+        for transport_failed in [false, true] {
+            for failure in ["none", "source", "panic"] {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("file");
+                std::fs::write(&path, b"").unwrap();
+                let source =
+                    crate::endpoint::source_root::SourceRoot::open(directory.path().to_path_buf())
+                        .await
+                        .unwrap();
+                let candidate = source
+                    .entries(Default::default())
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let input = crate::endpoint::source_capture::SourceCapture::open_candidate(
+                    source,
+                    candidate,
+                    Default::default(),
+                )
+                .await
+                .unwrap()
+                .into_native_parts()
+                .0;
+                let (io, _peer) = tokio::io::duplex(4096);
+                let (reader, writer) = tokio::io::split(io);
+                let mut router =
+                    FrameRouter::start(reader, writer, RouterRole::Client, RouterConfig::default())
+                        .unwrap();
+                let sender = router.sender();
+                let inbox = sender.open_stream().unwrap();
+                let (tx, rx) = mpsc::channel(PRODUCER_QUEUE_DEPTH);
+                let (entered, waiting) = tokio::sync::oneshot::channel();
+                let (release, released) = std::sync::mpsc::channel();
+                let producer = tokio::task::spawn_blocking(move || {
+                    entered.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(5)).unwrap();
+                    if failure == "panic" {
+                        panic!("injected SOURCE producer panic");
+                    }
+                    produce_captured_source(input, 0, None, tx, None)
+                });
+                waiting.await.unwrap();
+                if failure == "source" {
+                    std::fs::write(&path, b"foreign").unwrap();
+                }
+                if transport_failed {
+                    sender.fail(std::sync::Arc::new(
+                        crate::remote::router::RouterError::SessionFailed(
+                            "injected transport stop".into(),
+                        ),
+                    ));
+                }
+                let mut sending =
+                    Box::pin(send_produced_file(&sender, inbox.stream_id(), rx, producer));
+                let early = tokio::time::timeout(Duration::from_millis(20), &mut sending).await;
+                let returned_early = early.is_ok();
+                release.send(()).unwrap();
+                let result = match early {
+                    Ok(result) => result,
+                    Err(_) => tokio::time::timeout(Duration::from_secs(5), sending)
+                        .await
+                        .unwrap(),
+                };
+                let _ = router.shutdown().await;
+                assert!(
+                    !returned_early,
+                    "sender returned without joining its native producer"
+                );
+                if !transport_failed && failure == "none" {
+                    let (summary, closed) = result.unwrap();
+                    assert_eq!(summary.digest, *blake3::hash(b"").as_bytes());
+                    assert!(closed.version.is_some());
+                } else {
+                    let error = result.unwrap_err();
+                    if transport_failed && failure != "none" {
+                        assert!(matches!(
+                            error,
+                            RemoteTransferError::SendAndProducerFailed { .. }
+                        ));
+                    }
+                    let error = error.to_string();
+                    if transport_failed {
+                        assert!(
+                            error.contains("injected transport stop"),
+                            "lost transport failure: {error}"
+                        );
+                    }
+                    let native_error = match failure {
+                        "source" => Some("Source changed during transfer"),
+                        "panic" => Some("injected SOURCE producer panic"),
+                        _ => None,
+                    };
+                    if let Some(native_error) = native_error {
+                        assert!(
+                            error.contains(native_error),
+                            "lost native producer failure: {error}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn file_ack_rejects_malformed_proofs_and_flags_on_the_router_path() {
         for (flags, payload) in [
             (FrameFlags::empty(), Bytes::new()),
@@ -1057,7 +1481,8 @@ mod tests {
                         FrameFlags::empty(),
                         id,
                         WireFileBegin::whole(encode_relative_path(Path::new("file")).unwrap(), 0)
-                            .encode(),
+                            .encode()
+                            .unwrap(),
                     )
                     .unwrap(),
                 )
@@ -1112,6 +1537,8 @@ mod tests {
                     incoming,
                     &server_router.sender(),
                     crate::protocol::Platform::current().os,
+                    None,
+                    cfg!(feature = "acl"),
                 )
                 .await
             });
@@ -1126,7 +1553,8 @@ mod tests {
                         FrameFlags::empty(),
                         id,
                         WireFileBegin::delta(path, (MAX_TRANSFER_DATA_SIZE * 32) as u64, basis)
-                            .encode(),
+                            .encode()
+                            .unwrap(),
                     )
                     .unwrap(),
                 )
@@ -1157,7 +1585,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn selected_followed_source_stream_retains_owner_through_publication_receipt() {
+    async fn selected_followed_source_capture_is_independent_of_later_publication() {
         use crate::endpoint::source_root::SourceRoot;
         use crate::rooted_fs::operand::{BoundSource, SourceShape};
         for late_change in [false, true] {
@@ -1234,23 +1662,26 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-                let mut receiver = ReconstructionReceiver::start(prepared, begin);
+                let mut receiver =
+                    ReconstructionReceiver::start(prepared, begin, cfg!(feature = "acl"));
                 let ready = receiver
                     .receive(&mut inbox, require_file_end_flags)
                     .await
                     .unwrap();
-                let admission = sender.publication_admission();
-                let (summary, publication) = tokio::task::spawn_blocking(move || {
-                    let result = ready.commit_blocking(&admission)?;
-                    if late_change {
-                        // External SOURCE change after real DEST commit but before ACK.
-                        std::fs::write(raced_target, b"changed DATA")?;
-                    }
-                    Ok::<_, RemoteTransferError>(result)
-                })
+                if late_change {
+                    // SOURCE changes after verified capture, before publication.
+                    std::fs::write(raced_target, b"changed DATA").unwrap();
+                }
+                let (summary, publication) = publish_ready_reconstruction(
+                    ready,
+                    &mut inbox,
+                    &sender,
+                    opened.client.platform.os,
+                    None,
+                )
                 .await
-                .unwrap()
                 .unwrap();
+                let publication = publication.unwrap();
                 sender
                     .send(
                         Frame::new(
@@ -1258,7 +1689,8 @@ mod tests {
                             FrameFlags::empty(),
                             stream_id,
                             crate::protocol::WireFileAck::new(*publication.identity.as_bytes())
-                                .encode(),
+                                .encode()
+                                .unwrap(),
                         )
                         .unwrap(),
                     )
@@ -1269,8 +1701,12 @@ mod tests {
             let session = client_handshake(
                 &mut client_reader,
                 &mut client_writer,
-                Operation::Push,
-                destination.path(),
+                &crate::remote::operand::SessionQuery::Destination {
+                    path: destination.path(),
+                    source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview: false,
+                    intent: Default::default(),
+                },
             )
             .await
             .unwrap();
@@ -1297,21 +1733,12 @@ mod tests {
                 },
             )
             .await;
+            let (summary, publication) = result.unwrap();
+            assert_eq!(summary, server.await.unwrap());
+            assert_eq!(publication.path, RelativePath::new("copied").unwrap());
             if late_change {
-                let Err(RemoteTransferError::Io(error)) = result else {
-                    panic!("expected committed SOURCE completion error: {result:?}")
-                };
-                assert!(error
-                    .get_ref()
-                    .unwrap()
-                    .downcast_ref::<SourceCompletionError>()
-                    .is_some());
-                server.await.unwrap();
                 assert_eq!(std::fs::read(&target).unwrap(), b"changed DATA");
             } else {
-                let (summary, publication) = result.unwrap();
-                assert_eq!(summary, server.await.unwrap());
-                assert_eq!(publication.path, RelativePath::new("copied").unwrap());
                 assert_eq!([stamp(&selected), stamp(&target)], originals);
             }
             assert_eq!(std::fs::read_link(&selected).unwrap(), target);
@@ -1334,6 +1761,12 @@ mod tests {
         let data = vec![0x5a_u8; MAX_TRANSFER_DATA_SIZE * 2 + 17];
         std::fs::write(source_root.path().join("file.bin"), &data).unwrap();
         std::fs::write(destination_root.path().join("file.bin"), b"old").unwrap();
+        let modified = Timestamp::new(1_600_000_030, 0).unwrap();
+        filetime::set_file_mtime(
+            source_root.path().join("file.bin"),
+            filetime::FileTime::from_unix_time(modified.seconds(), modified.nanoseconds()),
+        )
+        .unwrap();
         let authority =
             crate::endpoint::source_root::SourceRoot::open(source_root.path().to_path_buf())
                 .await
@@ -1370,8 +1803,12 @@ mod tests {
         let session = client_handshake(
             &mut client_reader,
             &mut client_writer,
-            Operation::Push,
-            destination_root.path(),
+            &crate::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
         )
         .await
         .unwrap();
@@ -1382,7 +1819,6 @@ mod tests {
             RouterConfig::default(),
         )
         .unwrap();
-        let modified = Timestamp::new(1_600_000_030, 0).unwrap();
         let destination = file_entry(destination_root.path(), "file.bin");
         let destination_expectation =
             WireFileBasis::new(destination.size, *destination.identity.unwrap().as_bytes());
@@ -1392,8 +1828,10 @@ mod tests {
             source,
             TransferDestination::whole(destination.path, destination_expectation),
             TransferMetadata {
-                unix_mode: Some(0o640),
-                modified: Some(modified),
+                intent: crate::endpoint::transfer::MetadataIntent {
+                    mode: crate::endpoint::transfer::ModeIntent::Exact(0o640),
+                    preserve_times: true,
+                },
                 xattrs: None,
                 acls: None,
             },
@@ -1463,8 +1901,12 @@ mod tests {
         let session = client_handshake(
             &mut client_reader,
             &mut client_writer,
-            Operation::Push,
-            destination_root.path(),
+            &crate::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
         )
         .await
         .unwrap();

@@ -91,7 +91,7 @@ fn deletion_backups_are_admitted_even_without_an_updated_file() {
 }
 
 #[test]
-fn deletion_backup_source_alias_refuses_before_earlier_publication() {
+fn deletion_backup_replaces_source_alias_with_an_independent_inode() {
     use std::os::unix::fs::MetadataExt;
     let fixture = tempfile::tempdir().unwrap();
     let source = fixture.path().join("source");
@@ -102,11 +102,25 @@ fn deletion_backup_source_alias_refuses_before_earlier_publication() {
     }
     std::fs::write(source.join("a-new"), b"new bytes").unwrap();
     std::fs::write(source.join("protected"), b"original SOURCE").unwrap();
+    xattr::set(
+        source.join("protected"),
+        "user.sy-backup-alias",
+        b"preserved",
+    )
+    .unwrap();
     std::fs::write(destination.join("z-stale"), b"retired bytes").unwrap();
     std::fs::hard_link(source.join("protected"), backup.join("z-stale~")).unwrap();
     let identity = |path: &Path| {
         let stat = std::fs::metadata(path).unwrap();
-        (stat.ino(), stat.nlink(), stat.ctime(), stat.ctime_nsec())
+        (
+            stat.dev(),
+            stat.ino(),
+            stat.mode(),
+            stat.uid(),
+            stat.gid(),
+            stat.mtime(),
+            stat.mtime_nsec(),
+        )
     };
     let before = identity(&source.join("protected"));
     let output = sync(
@@ -115,20 +129,34 @@ fn deletion_backup_source_alias_refuses_before_earlier_publication() {
         &backup,
         &["--delete", "--force-delete", "--exclude=protected"],
     );
-    assert!(!output.status.success());
     assert!(
-        !destination.join("a-new").exists(),
-        "failed complete admission published earlier work"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        std::fs::read(destination.join("z-stale")).unwrap(),
+        std::fs::read(destination.join("a-new")).unwrap(),
+        b"new bytes"
+    );
+    assert!(!destination.join("z-stale").exists());
+    assert_eq!(
+        std::fs::read(backup.join("z-stale~")).unwrap(),
         b"retired bytes"
     );
+    // Retiring a separate hardlink changes nlink/ctime, not SOURCE bytes or
+    // preservation. The replacement backup must no longer share its inode.
     assert_eq!(identity(&source.join("protected")), before);
-    assert_eq!(identity(&backup.join("z-stale~")), before);
+    assert_ne!(
+        std::fs::metadata(backup.join("z-stale~")).unwrap().ino(),
+        before.1
+    );
     assert_eq!(
         std::fs::read(source.join("protected")).unwrap(),
         b"original SOURCE"
+    );
+    assert_eq!(
+        xattr::get(source.join("protected"), "user.sy-backup-alias").unwrap(),
+        Some(b"preserved".to_vec())
     );
 }
 

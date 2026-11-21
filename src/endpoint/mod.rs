@@ -1,11 +1,25 @@
 #![allow(dead_code)]
+pub(crate) mod connected;
+pub mod destination;
+pub(crate) mod destination_group;
+pub mod execution;
 pub mod existing;
 pub mod io;
 pub mod local;
 pub mod local_entry_scan;
 pub(crate) mod local_identity;
+mod native_source;
+pub(crate) mod source_input;
+pub(crate) use native_source::FileVersion;
 pub(crate) mod publication;
 pub mod receipt;
+pub mod source;
+pub(crate) mod source_candidates;
+pub mod source_capture;
+pub(crate) mod source_identity;
+pub(crate) mod source_link;
+pub(crate) mod source_metadata;
+mod source_reader;
 pub mod source_root;
 pub mod transfer;
 
@@ -15,7 +29,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub use io::{BoxReader, ExpectedDestination, PendingPublication, StagedWriter};
+pub use io::{ExpectedDestination, PendingPublication, StagedWriter};
 #[allow(unused_imports)]
 pub use receipt::{PublishedDestinationReceipt, VerifiedExistingDestinationReceipt};
 
@@ -104,7 +118,7 @@ impl Default for Capabilities {
 }
 
 impl Capabilities {
-    /// Translate negotiated v3 wire flags into endpoint semantics once, at
+    /// Translate negotiated wire flags into endpoint semantics once, at
     /// the protocol boundary. Transfer and executor code must not depend on
     /// wire-level capability bits.
     pub fn from_negotiated_wire(
@@ -200,36 +214,50 @@ pub trait Endpoint: Send + Sync {
 
     /// Open a regular file for a same-host native transfer. Implementations
     /// must resolve the path through their rooted authority and return the
-    /// held file descriptor; transfer code validates its identity before and
-    /// after copying. `None` selects the generic streaming path.
-    async fn open_native_file(&self, _path: &Path) -> Result<Option<std::fs::File>> {
+    /// owned input, with its metadata/version captured on the opening worker
+    /// before returning. `None` selects the generic streaming path.
+    async fn open_native_file(&self, _path: &Path) -> Result<Option<io::NativeSource>> {
         Ok(None)
     }
 
     /// Open a transfer source while following symlinks according to the
     /// caller's explicit copy-links policy. Implementations must return the
-    /// held target file so bytes and preservation can share its identity.
-    async fn open_native_file_following(&self, _path: &Path) -> Result<Option<std::fs::File>> {
+    /// owned target input so bytes and preservation share its captured version.
+    async fn open_native_file_following(&self, _path: &Path) -> Result<Option<io::NativeSource>> {
         Ok(None)
     }
 
-    /// Read requested preservation from the held file that will supply the
-    /// transfer bytes. Endpoints that cannot bind metadata reads to that file
-    /// must refuse rather than silently reopening the visible path.
-    async fn read_open_file_preservation(
+    /// Open a read-only native destination basis for a delta strategy. Unlike
+    /// SOURCE capture, its version is the expected destination observation;
+    /// the strategy must validate that observation around its basis reads.
+    async fn open_native_basis(&self, _path: &Path) -> Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
+    /// Acquire one actual input. Metadata and requested preservation share the
+    /// opening version of its byte handle, including when production is paced.
+    async fn capture_file(
         &self,
         path: &Path,
-        _file: &std::fs::File,
-        request: io::PreservationRequest,
-    ) -> Result<io::Preservation> {
-        if request.xattrs || request.acl {
-            return Err(SyncError::Config(format!(
-                "{:?} endpoint cannot bind requested preservation to an open source file",
+        follow_symlinks: bool,
+        request: source_capture::CaptureRequest,
+    ) -> Result<source_capture::SourceCapture> {
+        let input = if follow_symlinks {
+            self.open_native_file_following(path).await?
+        } else {
+            self.open_native_file(path).await?
+        };
+        let input = input.ok_or_else(|| {
+            SyncError::Config(format!(
+                "{:?} endpoint cannot capture metadata and bytes from one actual input",
                 self.endpoint_type()
-            )));
-        }
-        let _ = path;
-        Ok(io::Preservation::default())
+            ))
+        })?;
+        tokio::task::spawn_blocking(move || {
+            source_capture::SourceCapture::capture_blocking(input, request)
+        })
+        .await
+        .map_err(|error| SyncError::Io(std::io::Error::other(error)))?
     }
 
     /// Check whether a held native file exposes useful sparse extents. This
@@ -297,15 +325,6 @@ pub trait Endpoint: Send + Sync {
     async fn write_bsd_flags(&self, path: &Path, _flags: u32) -> Result<()> {
         Err(SyncError::Config(format!(
             "{:?} endpoint cannot write BSD flags for {}",
-            self.endpoint_type(),
-            path.display()
-        )))
-    }
-
-    /// Open a file for incremental reads.
-    async fn open_reader(&self, path: &Path) -> Result<BoxReader> {
-        Err(SyncError::Config(format!(
-            "{:?} endpoint does not implement streaming reads for {}",
             self.endpoint_type(),
             path.display()
         )))

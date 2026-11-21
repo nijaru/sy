@@ -1,15 +1,15 @@
-//! Directory-only observation-bound preservation RPCs on Metadata streams.
+//! Destination-only directory finalization; SOURCE uses closed metadata capture.
 use super::metadata::{RemoteMetadataError, Result};
 use crate::engine::domain::{EntryIdentity, RelativePath, Timestamp};
 use crate::protocol::{
-    Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, WireAcl, WireDirectoryAction,
-    WireDirectoryMetadata, WireDirectoryPreservation, WireXattr, WireXattrResult,
+    Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, WireAcl, WireDirectoryMetadata,
+    WireDirectoryPreservation, WireXattr, WireXattrResult,
 };
 use crate::remote::path::{
     decode_relative_path, encode_relative_path, ensure_compatible_path_encoding,
 };
 use crate::remote::router::{IncomingStream, RouterSender};
-use crate::rooted_fs::{DirectoryPreservation, DirectoryPreservationRequest, RootedFs};
+use crate::rooted_fs::{DirectoryPreservation, RootedFs};
 use bytes::Bytes;
 
 fn to_wire(value: &DirectoryPreservation) -> Result<WireDirectoryPreservation> {
@@ -73,18 +73,11 @@ fn from_wire(value: WireDirectoryPreservation) -> Result<DirectoryPreservation> 
 }
 async fn request(
     sender: &RouterSender,
-    path: &RelativePath,
-    expected: EntryIdentity,
-    action: WireDirectoryAction,
+    request: WireDirectoryMetadata,
     peer: PlatformOs,
-) -> Result<Bytes> {
+) -> Result<()> {
     ensure_compatible_path_encoding(peer)?;
-    let reading = matches!(action, WireDirectoryAction::Read { .. });
-    let request = WireDirectoryMetadata {
-        path: encode_relative_path(path.as_path())?,
-        identity: *expected.as_bytes(),
-        action,
-    };
+    let payload = request.encode()?;
     let mut inbox = sender.open_stream()?;
     let id = inbox.stream_id();
     sender
@@ -92,7 +85,7 @@ async fn request(
             FrameKind::Metadata,
             FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
             id,
-            request.encode()?,
+            payload,
         )?)
         .await?;
     let routed = inbox
@@ -105,42 +98,11 @@ async fn request(
     if frame.stream_id() != id
         || frame.kind() != FrameKind::Ack
         || !frame.flags().is_empty()
-        || (!reading && !frame.payload().is_empty())
+        || !frame.payload().is_empty()
     {
         return Err(RemoteMetadataError::InvalidAck);
     }
-    Ok(frame.payload().clone())
-}
-pub async fn read(
-    sender: &RouterSender,
-    path: &RelativePath,
-    expected: EntryIdentity,
-    policy: DirectoryPreservationRequest,
-    peer: PlatformOs,
-) -> Result<DirectoryPreservation> {
-    let bytes = request(
-        sender,
-        path,
-        expected,
-        WireDirectoryAction::Read {
-            xattrs: policy.xattrs,
-            acl: policy.acl,
-            flags: policy.bsd_flags,
-        },
-        peer,
-    )
-    .await?;
-    let preservation = WireDirectoryPreservation::decode(&bytes)?;
-    if preservation.xattrs.is_some() != policy.xattrs
-        || preservation.acl.is_some() != policy.acl
-        || preservation.flags.is_some() != policy.bsd_flags
-    {
-        return Err(ProtocolError::InvalidMessage(
-            "directory read omitted or added preservation fields",
-        )
-        .into());
-    }
-    from_wire(preservation)
+    Ok(())
 }
 pub async fn finalize(
     sender: &RouterSender,
@@ -153,17 +115,16 @@ pub async fn finalize(
 ) -> Result<()> {
     request(
         sender,
-        path,
-        expected,
-        WireDirectoryAction::Finalize {
+        WireDirectoryMetadata {
+            path: encode_relative_path(path.as_path())?,
+            identity: *expected.as_bytes(),
             mode,
-            modified: modified.map(|value| (value.seconds(), value.nanoseconds())),
+            modified,
             preservation: to_wire(preservation)?,
         },
         peer,
     )
-    .await?;
-    Ok(())
+    .await
 }
 pub async fn serve(
     rooted: RootedFs,
@@ -181,46 +142,41 @@ pub async fn serve(
     let id = frame.stream_id();
     let request = WireDirectoryMetadata::decode(frame.payload())?;
     let path = decode_relative_path(request.path, peer)?;
+    if request
+        .modified
+        .is_some_and(|time| time.to_system_time().is_none())
+    {
+        return Err(
+            ProtocolError::InvalidMessage("directory timestamp exceeds native range").into(),
+        );
+    }
     let expected = EntryIdentity::from_bytes(request.identity);
+    let preservation = from_wire(request.preservation)?;
     drop(incoming);
-    let result = tokio::task::spawn_blocking(move || -> Result<Bytes> {
-        match request.action {
-            WireDirectoryAction::Read { xattrs, acl, flags } => {
-                let value = rooted.read_directory_preservation_blocking(
-                    &path,
-                    expected,
-                    DirectoryPreservationRequest {
-                        xattrs,
-                        acl,
-                        bsd_flags: flags,
-                    },
-                )?;
-                Ok(to_wire(&value)?.encode()?)
-            }
-            WireDirectoryAction::Finalize {
-                mode,
-                modified,
-                preservation,
-            } => {
-                let modified = modified
-                    .map(|(s, n)| Timestamp::new(s, n))
-                    .transpose()
-                    .map_err(|_| ProtocolError::InvalidMessage("directory timestamp"))?;
-                rooted.finalize_directory_blocking(
-                    &path,
-                    expected,
-                    mode,
-                    modified,
-                    &from_wire(preservation)?,
-                )?;
-                Ok(Bytes::new())
-            }
-        }
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        rooted.verify_root_path_blocking()?;
+        rooted.finalize_directory_blocking(
+            &path,
+            expected,
+            request.mode,
+            request.modified,
+            &preservation,
+        )?;
+        crate::endpoint::local::verify_committed_root(
+            &rooted,
+            &rooted.root_path().join(path.as_path()),
+        )?;
+        Ok(())
     })
     .await
     .map_err(|error| RemoteMetadataError::Worker(error.to_string()))??;
     sender
-        .send(Frame::new(FrameKind::Ack, FrameFlags::empty(), id, result)?)
+        .send(Frame::new(
+            FrameKind::Ack,
+            FrameFlags::empty(),
+            id,
+            Bytes::new(),
+        )?)
         .await?;
     Ok(())
 }

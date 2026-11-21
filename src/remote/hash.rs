@@ -106,6 +106,7 @@ pub(crate) async fn request_existing_fingerprint(
         *identity.as_bytes(),
         preservation,
     );
+    let payload = request.encode()?;
     let mut inbox = sender.open_stream()?;
     let stream_id = inbox.stream_id();
     sender
@@ -113,7 +114,7 @@ pub(crate) async fn request_existing_fingerprint(
             FrameKind::HashRequest,
             FrameFlags::FINAL,
             stream_id,
-            request.encode()?,
+            payload,
         )?)
         .await?;
 
@@ -141,6 +142,8 @@ pub(crate) async fn request_existing_fingerprint(
         content: result.digest(),
         preservation: result.preservation(),
         binding: result.binding(),
+        // A remote DEST fingerprint is not local SOURCE-version authority.
+        version: None,
     };
     drop(routed);
     sender
@@ -193,7 +196,7 @@ pub async fn serve_incoming_hash_rooted(
             FrameKind::HashResult,
             FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
             stream_id,
-            result.encode(),
+            result.encode()?,
         )?)
         .await?;
     receive_ack(&mut inbox, stream_id).await

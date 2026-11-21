@@ -28,19 +28,16 @@ async fn destination(path: &Path) -> operand::DestinationRoot {
 }
 
 #[tokio::test]
-async fn late_backup_overlap_cannot_admit_an_earlier_pending_root() {
+async fn failed_backup_declaration_cannot_admit_an_earlier_pending_root() {
     let fixture = tempfile::tempdir().unwrap();
     let src = fixture.path().join("source");
-    let back = fixture.path().join("backup");
     std::fs::create_dir(&src).unwrap();
-    std::fs::create_dir(&back).unwrap();
     std::fs::write(src.join("original"), b"SOURCE").unwrap();
-    std::fs::hard_link(src.join("original"), back.join("old")).unwrap();
     let (_, effects) = source(&src).await;
     let root = destination(&fixture.path().join("missing/root"))
         .await
         .with_local_source_effects(effects.clone());
-    let backup = backup::BackupRoot::capture(back.clone()).await;
+    let backup = backup::BackupRoot::capture(src.clone()).await;
     let (namespace, entries) = backup.prepare().await.unwrap();
     entries.try_collect::<Vec<_>>().await.unwrap();
     namespace.seal().await.unwrap();
@@ -55,27 +52,57 @@ async fn late_backup_overlap_cannot_admit_an_earlier_pending_root() {
         )
         .await
         .unwrap();
-    batch
-        .declare(
-            EffectRoot::Backup,
-            RelativePath::new("old").unwrap(),
-            SourceEffectKind::LeafPublication,
-        )
-        .await
-        .unwrap();
-    assert!(matches!(batch.finish().await,
-        Err(RootedFsError::SourceEffectUnqualified(path)) if path == Path::new("old")));
+    assert!(matches!(batch.declare(
+        EffectRoot::Backup,
+        RelativePath::new("original").unwrap(),
+        SourceEffectKind::LeafPublication,
+    ).await, Err(RootedFsError::SourceEffectUnqualified(path)) if path == Path::new("original")));
+    assert!(batch.finish().await.is_err());
     assert!(matches!(
         root.acquire_local().await,
         Err(RootedFsError::SourceEffectUnqualified(_))
     ));
     assert!(!fixture.path().join("missing").exists());
     assert_eq!(std::fs::read(src.join("original")).unwrap(), b"SOURCE");
-    assert_eq!(std::fs::read(back.join("old")).unwrap(), b"SOURCE");
 }
 
 #[tokio::test]
-async fn shared_census_checks_late_directory_and_operator_link_footprints() {
+async fn completed_declarations_admit_only_the_original_pending_root() {
+    let fixture = tempfile::tempdir().unwrap();
+    let src = fixture.path().join("source");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("original"), b"SOURCE").unwrap();
+    let (_, effects) = source(&src).await;
+    let path = fixture.path().join("missing/root");
+    let root = destination(&path)
+        .await
+        .with_local_source_effects(effects.clone());
+    let batch = EffectPreflight::new(&effects, &root, None).await.unwrap();
+    batch
+        .declare(
+            EffectRoot::Main,
+            RelativePath::new("new").unwrap(),
+            SourceEffectKind::LeafPublication,
+        )
+        .await
+        .unwrap();
+    assert!(!path.exists());
+    let unrelated_batch = EffectPreflight::new(&effects, &root, None).await.unwrap();
+    assert!(
+        matches!(
+            unrelated_batch.finish().await,
+            Err(RootedFsError::SourceEffectUnqualified(_))
+        ),
+        "another batch with the same SOURCE cannot complete this declaration prefix"
+    );
+    batch.finish().await.unwrap();
+    root.acquire_local().await.unwrap();
+    assert!(path.is_dir());
+    assert_eq!(std::fs::read(src.join("original")).unwrap(), b"SOURCE");
+}
+
+#[tokio::test]
+async fn declarations_check_directory_policy_and_operator_links_directly() {
     for operator_link in [false, true] {
         let fixture = tempfile::tempdir().unwrap();
         let ancestor = fixture.path().join("ancestor");
@@ -100,83 +127,55 @@ async fn shared_census_checks_late_directory_and_operator_link_footprints() {
         } else {
             ("ancestor", SourceEffectKind::DirectoryPolicy)
         };
-        batch
-            .declare(EffectRoot::Main, RelativePath::new(path).unwrap(), kind)
-            .await
-            .unwrap();
-        assert!(matches!(batch.finish().await,
-            Err(RootedFsError::SourceEffectUnqualified(changed)) if changed == Path::new(path)));
+        assert!(
+            matches!(batch.declare(EffectRoot::Main, RelativePath::new(path).unwrap(), kind).await,
+            Err(RootedFsError::SourceEffectUnqualified(changed)) if changed == Path::new(path))
+        );
+        assert!(batch.finish().await.is_err());
         assert!(!fixture.path().join("safe").exists());
         assert_eq!(std::fs::read(src.join("original")).unwrap(), b"SOURCE");
-        effects.validate_originals_blocking().unwrap();
+        effects.inventory.check_all_fixture_bindings().unwrap();
     }
 }
 
 #[tokio::test]
-async fn destination_replay_preserves_source_priority_without_poisoning_healthy_source() {
-    for change_source in [false, true] {
-        let fixture = tempfile::tempdir().unwrap();
-        let src = fixture.path().join("source");
-        let dst = fixture.path().join("destination");
-        std::fs::create_dir(&src).unwrap();
-        std::fs::create_dir(&dst).unwrap();
-        std::fs::write(src.join("original"), b"SOURCE").unwrap();
-        std::fs::write(dst.join("old"), b"OLD").unwrap();
-        std::fs::write(dst.join("foreign"), b"foreign").unwrap();
-        let (source, effects) = source(&src).await;
-        let root = destination(&dst).await;
-        let batch = EffectPreflight::new(&effects, &root, None).await.unwrap();
-        batch
-            .declare(
-                EffectRoot::Main,
-                RelativePath::new("old").unwrap(),
-                SourceEffectKind::LeafPublication,
-            )
-            .await
-            .unwrap();
-        let (reached, wait) = tokio::sync::oneshot::channel();
-        let (resume, resumed) = std::sync::mpsc::channel();
-        source.rooted().pause_mutation_at(
-            0,
-            PublicationPause {
-                point: PublicationPausePoint::AfterSourceCensus,
-                reached,
-                resume: resumed,
-            },
-        );
-        let worker = tokio::spawn(batch.finish());
-        wait.await.unwrap();
-        std::fs::rename(dst.join("foreign"), dst.join("old")).unwrap();
-        if change_source {
-            std::fs::write(src.join("original"), b"changed SOURCE").unwrap();
-        }
-        resume.send(()).unwrap();
-        let error = worker.await.unwrap().unwrap_err();
-        if change_source {
-            assert!(
-                matches!(error, RootedFsError::SourceBindingChanged(_)),
-                "{error}"
-            );
-        } else {
-            assert!(
-                matches!(error, RootedFsError::DestinationChanged(_)),
-                "{error}"
-            );
-            effects.validate_originals_blocking().unwrap();
-            let retry = EffectPreflight::new(&effects, &root, None).await.unwrap();
-            retry
-                .declare(
-                    EffectRoot::Main,
-                    RelativePath::new("old").unwrap(),
-                    SourceEffectKind::LeafPublication,
-                )
-                .await
-                .unwrap();
-            retry.finish().await.unwrap();
-        }
-        assert_eq!(std::fs::read(dst.join("old")).unwrap(), b"foreign");
-        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1);
-    }
+async fn completed_preflight_cannot_lease_an_independent_parent_after_relocation() {
+    let fixture = tempfile::tempdir().unwrap();
+    let src = fixture.path().join("source");
+    let dst = fixture.path().join("destination");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&dst).unwrap();
+    std::fs::write(src.join("original"), b"SOURCE").unwrap();
+    let (source, effects) = source(&src).await;
+    let root = destination(&dst).await;
+    let parent = File::open(&dst).unwrap();
+    let batch = EffectPreflight::new(&effects, &root, None).await.unwrap();
+    batch
+        .declare(
+            EffectRoot::Main,
+            RelativePath::new("new").unwrap(),
+            SourceEffectKind::LeafPublication,
+        )
+        .await
+        .unwrap();
+    batch.finish().await.unwrap();
+    std::fs::rename(&dst, src.join("relocated")).unwrap();
+    assert!(matches!(
+        effects.admit_native_effect_blocking(SourceEffect {
+            kind: SourceEffectKind::LeafPublication,
+            parent: parent.as_raw_fd(),
+            name: OsStr::new("new"),
+            object: None,
+            path: Path::new("new"),
+        }),
+        Err(RootedFsError::SourceEffectUnqualified(_))
+    ));
+    source
+        .rooted()
+        .validate_catalogued_source_blocking(&RelativePath::new("original").unwrap())
+        .unwrap();
+    assert_eq!(std::fs::read_dir(src.join("relocated")).unwrap().count(), 0);
+    assert_eq!(std::fs::read(src.join("original")).unwrap(), b"SOURCE");
 }
 
 #[tokio::test]
@@ -206,7 +205,7 @@ async fn cancellation_after_collection_is_terminal_and_admits_no_root() {
     ));
     cancelled.store(false, Ordering::Release);
     assert!(matches!(
-        effects.validate_originals_blocking(),
+        effects.inventory.check_all_fixture_bindings(),
         Err(RootedFsError::SourceCatalogueTerminal)
     ));
     assert!(root.acquire_local().await.is_err());

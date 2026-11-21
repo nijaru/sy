@@ -4,12 +4,11 @@ use futures::TryStreamExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use sy::engine::controller::SyncPlanExecutor;
 use sy::engine::domain::{ContentComparison, SyncOp};
+use sy::engine::executor::SyncExecutor;
 use sy::engine::planner::ExecutionPolicy;
 use sy::engine::scan::ScanRequest;
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
 use sy::engine::work::WorkResult;
-use sy::remote::local_executor::LocalSyncExecutor;
-use sy::remote::pull::RemotePullExecutor;
 use sy::remote::router::RouterConfig;
 use sy::remote::runtime::ClientRemoteSession;
 
@@ -86,8 +85,11 @@ async fn quick_unchanged_local_and_pull_preservation_keeps_destination_payload_a
             let client = ClientRemoteSession::connect(
                 reader,
                 writer,
-                sy::protocol::Operation::Pull,
-                source.path(),
+                sy::remote::operand::SessionQuery::Source {
+                    path: source.path(),
+                    contents: true,
+                    intent: Default::default(),
+                },
                 RouterConfig::default(),
             )
             .await
@@ -95,10 +97,11 @@ async fn quick_unchanged_local_and_pull_preservation_keeps_destination_payload_a
             let mut remote_entries = client.request_handle().scan(request).await.unwrap();
             while remote_entries.try_next().await.unwrap().is_some() {}
             remote_entries.close().await.unwrap();
-            let executor = RemotePullExecutor::new(
-                destination.path().into(),
-                client.request_handle(),
-                client.sender(),
+            let executor = SyncExecutor::new(
+                sy::endpoint::execution::EndpointPair::Pull {
+                    source: client.request_handle(),
+                    destination: destination.path().to_path_buf().into(),
+                },
                 scheduler,
             )
             .with_xattrs(true)
@@ -106,10 +109,10 @@ async fn quick_unchanged_local_and_pull_preservation_keeps_destination_payload_a
             let work = executor.lower(operation, policy).unwrap().unwrap();
             assert!(matches!(
                 work.action(),
-                sy::remote::pull::RemotePullAction::ApplyMetadata {
-                    unix_mode: Some(0o640),
+                sy::engine::action::Action::ApplyMetadata {
+                    policy,
                     ..
-                }
+                } if policy.preserve_permissions
             ));
             assert!(work.resources().buffered_bytes > 0);
             let result =
@@ -121,21 +124,27 @@ async fn quick_unchanged_local_and_pull_preservation_keeps_destination_payload_a
             let _closed = server.await.unwrap();
             result.map_err(|error| error.to_string())
         } else {
-            let executor = LocalSyncExecutor::new(
-                authority,
-                sy::endpoint::local::LocalEndpoint::new(destination.path().into()),
+            let executor = SyncExecutor::new(
+                sy::endpoint::execution::EndpointPair::Local {
+                    source: authority,
+                    destination: (sy::endpoint::local::LocalEndpoint::new(
+                        destination.path().into(),
+                    ))
+                    .into(),
+                },
                 scheduler,
             )
             .with_xattrs(true)
             .with_bsd_flags(cfg!(target_os = "macos"))
-            .with_remove_source_files(remove_source);
+            .with_remove_source_files(remove_source)
+            .unwrap();
             let work = executor.lower(operation, policy).unwrap().unwrap();
             assert!(matches!(
                 work.action(),
-                sy::remote::local_executor::LocalSyncAction::ApplyMetadata {
-                    unix_mode: Some(0o640),
+                sy::engine::action::Action::ApplyMetadata {
+                    policy,
                     ..
-                }
+                } if policy.preserve_permissions
             ));
             assert!(work.resources().buffered_bytes > 0);
             let result =

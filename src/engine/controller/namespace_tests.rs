@@ -198,7 +198,7 @@ async fn content_wrapper_seals_only_after_native_scan_completion() {
 }
 
 #[tokio::test]
-async fn failed_qualification_and_scan_drain_never_seal_partial_set() {
+async fn unordered_discovery_closes_producer_and_never_qualifies() {
     let source = EntryStream::spawn_blocking(1, move |sender| {
         while sender.blocking_send(Ok(file("a", 1))).is_ok() {}
         Err(Box::new(std::io::Error::other("injected scan drain failure")) as BoxError)
@@ -219,8 +219,9 @@ async fn failed_qualification_and_scan_drain_never_seal_partial_set() {
     .await;
     assert!(
         matches!(result, Err(ControllerError::PreflightDrain { operation, .. })
-        if matches!(*operation, ControllerError::Namespace(NamespacePreflightError::Io(_))))
+        if matches!(*operation, ControllerError::Reconcile(EngineError::Endpoint { side: crate::engine::reconcile::Side::Source, .. })))
     );
+    assert!(qualification.parents.lock().unwrap().is_empty());
     assert_eq!(qualification.seals.load(Ordering::Relaxed), 0);
 }
 

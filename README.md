@@ -47,11 +47,11 @@ sy user@host:/remote /local
 ## Features
 
 - **Parallel** — bounded concurrent transfers, `-j N` to tune
-- **Delta sync** — only transfers changed blocks for large files
+- **Delta sync** — can reuse matching destination blocks on large SSH transfers
 - **COW updates** — descriptor-bound reflink patching on Linux Btrfs/XFS;
   macOS currently uses native whole-file copying
 - **rsync-compatible flags** — `--delete`, `--exclude`, `--compress`, `-i`, etc.
-- **SSH sync** — custom v3 protocol over SSH stdin/stdout (`sy __serve`)
+- **SSH sync** — private v4.0 protocol over SSH stdin/stdout (`sy __serve`)
 - **Integrity** — BLAKE3-verified transfers; race-checked, staged atomic commits
 
 ## Usage
@@ -159,6 +159,11 @@ category under a shared 64 KiB detail budget. Error messages are capped at
 `files_only_in_dest_count`, and `errors_count` fields are the totals; their
 corresponding arrays contain examples, not necessarily every finding.
 
+`--json` emits sampled `planning` events during source discovery, destination
+discovery, and comparison. `entries_seen` counts observations in that phase;
+it is not the final count or a percentage. In human output, `--perf` shows
+these samples on stderr unless quiet output is requested.
+
 JSON paths are strings when valid Unicode. Otherwise they use
 `{"encoding":"unix_bytes","bytes":[...]}` on Unix, or
 `{"encoding":"windows_utf16","units":[...]}` on Windows, preserving the
@@ -171,12 +176,17 @@ Linux and macOS are the sync platforms exercised by CI. Windows is compile-check
 only; synchronization is not supported there yet because native race-safe file
 identity and root-confined filesystem operations are not implemented.
 
+The table describes the 0.5 development implementation, not a release or
+cross-platform qualification claim. Local sync can still refuse writes on
+filesystems or in containers where it cannot check source/destination namespace
+identity. See the [release gates](docs/architecture-0.5.md#05-release-gates).
+
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Local sync | Stable | Staged atomic commits, race-checked |
-| SSH push | Stable | v3 protocol over `ssh host sy __serve` |
-| SSH pull | Stable | Whole-file fetch with staged verification |
-| Delta sync (push) | Stable | Rolling weak checksums + BLAKE3 strong block signatures |
+| Local sync | Supported | Staged atomic regular-file replacement with binding checks |
+| SSH push | Supported | Private v4.0 protocol over `ssh host sy __serve` |
+| SSH pull | Supported | Whole-file and delta fetch with staged verification |
+| Delta sync (SSH) | Supported | Rolling weak checksums + BLAKE3 strong block signatures |
 | Filters (--exclude/--include) | Stable | rsync-style patterns, `--filter`, templates |
 | Delete mode (--delete) | Supported | Local/push/pull, with source-ignore protection and `--max-delete` safety threshold |
 | Compression (-z) | Stable | zstd, auto/always/never |
@@ -190,7 +200,7 @@ identity and root-confined filesystem operations are not implemented.
 | --update / --existing | Stable | Comparison modes for selective sync |
 | --ignore-times / --ignore-existing | Stable | Force transfer / skip existing |
 | --verify | Stable | Staged verification (`after`/`only`) |
-| Directory type transitions | Limited | Local/push file or symlink over an empty directory uses atomic exchange; nonempty replacements, directory over file/symlink, and pull directory transitions are refused in preflight |
+| Directory type transitions | Limited | A file or symlink can replace an empty directory in tree sync where native exchange is supported. Selected-leaf directory targets, nonempty directory replacement, and directory over file/symlink are refused. |
 | Bidirectional sync (bisync) | Removed | Not part of 0.5 |
 | S3/GCS endpoints | Planned | Not part of 0.5 (local and SSH sync engine focus) |
 
@@ -238,15 +248,20 @@ needing only metadata retain destination bytes; a private staged replacement
 isolates changes from outside aliases. Fully matching linked groups stay
 unchanged. Excluded and policy-skipped names are not members to coalesce.
 
-SSH peers must support the same exact protocol version, currently v3.12.
+SSH peers must support the same exact private protocol version, currently v4.0.
 Group declarations and final acknowledgements bind all selected names; a lost
 final acknowledgement does not authorize source removal.
 
-Outside `-H` group replacement, needed metadata writes to shared regular
-files are refused: an alias may belong to the source, even an excluded file.
-Matching requested state needs no write. Observation checks are not snapshots
-or atomic compare-and-swap; earlier published members remain if a later member
-fails. Source removal waits for verified completion of every selected member.
+Ordinary metadata-only updates isolate shared destination files in fresh inodes,
+retaining OLD destination bytes rather than copying SOURCE bytes. Unrequested OLD
+metadata is retained. `-X` mirrors native xattrs before mode and explicit `-A`, so
+it can replace or remove Linux access ACLs too. An incompatible final ACL/mode
+request fails rather than silently changing the intended mode. Qualified
+single-link files may use non-atomic in-place setters; matching state avoids setters.
+
+Observation checks are not snapshots or atomic compare-and-swap; earlier published
+members remain if a later member fails. Source removal waits for verified
+completion of every selected member.
 
 Deletion backups apply to regular files only. Symlink targets are never copied.
 A backup is staged and identity-checked before publication; failure leaves the
@@ -256,8 +271,11 @@ mutation are not an atomic compare-and-swap.
 
 ## Benchmarks
 
-No validated performance comparison is available yet for the 0.5 engine.
-The CLI harness compares archive-style copies of caller-owned files. It checks
+The CLI harness compares archive-style copies of caller-owned files. A first
+0.5 development run on Linux/Btrfs was faster than rsync 3.5.2 for one large
+file, but much slower for a tree of 1,000 small files. Small-file overhead is
+still a release blocker; do not assume these results generalize to other
+filesystems or SSH. It checks
 exact destination trees outside timing and reports unchanged samples only when
 public transfer evidence proves zero file payload. Rates count logical file
 bytes, not wire traffic.

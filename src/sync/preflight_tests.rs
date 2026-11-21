@@ -3,9 +3,10 @@
 //! filesystem handlers remain real. No SSH process or network is involved.
 use super::{scanner::ScanOptions, SyncConfig};
 use crate::protocol::{
-    read_frame, write_frame, CapabilitySet, Frame, FrameKind, Operation, SessionReady,
+    read_frame, write_frame, CapabilitySet, Frame, FrameKind, ProtocolError, SessionReady,
 };
-use crate::remote::runtime::ClientRemoteSession;
+use crate::remote::operand::SessionQuery;
+use crate::remote::runtime::{ClientRemoteSession, RemoteSessionError};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
@@ -23,12 +24,11 @@ fn observation(path: &Path) -> (u64, u32, i64, i64, i64, i64) {
 }
 
 async fn limited_peer(
-    operation: Operation,
-    root: &Path,
+    query: SessionQuery<'_>,
     unavailable: CapabilitySet,
 ) -> (
-    ClientRemoteSession,
-    tokio::task::JoinHandle<()>,
+    crate::remote::runtime::Result<ClientRemoteSession>,
+    tokio::task::JoinHandle<crate::remote::serve::Result<()>>,
     tokio::task::JoinHandle<()>,
 ) {
     let (client_io, relay_client) = tokio::io::duplex(64 * 1024);
@@ -37,7 +37,6 @@ async fn limited_peer(
     let server = tokio::spawn(async move {
         crate::remote::serve::serve_transport(server_reader, server_writer, Default::default())
             .await
-            .unwrap();
     });
     let relay = tokio::spawn(async move {
         let (mut client_reader, mut client_writer) = tokio::io::split(relay_client);
@@ -52,12 +51,19 @@ async fn limited_peer(
             let hello = read_frame(&mut server_reader).await.unwrap();
             assert_eq!(hello.kind(), FrameKind::ServerHello);
             write_frame(&mut client_writer, &hello).await.unwrap();
-            let frame = read_frame(&mut server_reader).await.unwrap();
-            assert_eq!(frame.kind(), FrameKind::SessionReady);
-            let mut ready = SessionReady::decode(frame.payload()).unwrap();
-            ready.capabilities.remove(unavailable);
-            let frame = Frame::control(FrameKind::SessionReady, ready.encode().unwrap()).unwrap();
-            write_frame(&mut client_writer, &frame).await.unwrap();
+            match read_frame(&mut server_reader).await {
+                Ok(frame) => {
+                    assert_eq!(frame.kind(), FrameKind::SessionReady);
+                    let mut ready = SessionReady::decode(frame.payload()).unwrap();
+                    ready.capabilities.remove(unavailable);
+                    let frame =
+                        Frame::control(FrameKind::SessionReady, ready.encode().unwrap()).unwrap();
+                    write_frame(&mut client_writer, &frame).await.unwrap();
+                }
+                // A known unsupported minimum can end the handshake before Open.
+                Err(ProtocolError::CleanEof) => {}
+                Err(error) => panic!("unexpected relay failure: {error}"),
+            }
             tokio::io::copy(&mut server_reader, &mut client_writer)
                 .await
                 .unwrap();
@@ -66,9 +72,7 @@ async fn limited_peer(
         tokio::join!(requests, responses);
     });
     let (reader, writer) = tokio::io::split(client_io);
-    let client = ClientRemoteSession::connect(reader, writer, operation, root, Default::default())
-        .await
-        .unwrap();
+    let client = ClientRemoteSession::connect(reader, writer, query, Default::default()).await;
     (client, server, relay)
 }
 
@@ -84,16 +88,17 @@ async fn pending_push_namespace_preflight_preserves_preview_and_admits_creation(
             std::fs::write(source.join("directory/file"), b"SOURCE payload").unwrap();
             let mut config = SyncConfig::test_default();
             config.dry_run = dry_run;
-            let (mut client, server, relay) = limited_peer(
-                if dry_run {
-                    Operation::PreviewPush
-                } else {
-                    Operation::Push
+            let (client, server, relay) = limited_peer(
+                SessionQuery::Destination {
+                    path: &destination,
+                    source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview: dry_run,
+                    intent: super::policy::session_intent(&config),
                 },
-                &destination,
                 CapabilitySet::empty(),
             )
             .await;
+            let mut client = client.unwrap();
             super::push::execute_with_handle(
                 &source,
                 &destination,
@@ -104,7 +109,7 @@ async fn pending_push_namespace_preflight_preserves_preview_and_admits_creation(
             .await
             .unwrap();
             client.finish().await.unwrap();
-            server.await.unwrap();
+            server.await.unwrap().unwrap();
             relay.await.unwrap();
             if dry_run {
                 assert!(!missing.exists());
@@ -167,45 +172,56 @@ async fn remote_preservation_admission_precedes_directory_root_and_backup_effect
                     config.preserve.acls = unavailable == CapabilitySet::ACL;
                     config.preserve.hardlinks = unavailable == CapabilitySet::HARDLINK;
                     config.preserve.flags = unavailable == CapabilitySet::BSD_FLAGS;
-                    let (mut client, server, relay) = limited_peer(
+                    let (client, server, relay) = limited_peer(
                         if pull {
-                            Operation::Pull
+                            SessionQuery::Source {
+                                path: &source,
+                                contents: true,
+                                intent: super::policy::session_intent(&config),
+                            }
                         } else {
-                            Operation::Push
+                            SessionQuery::Destination {
+                                path: &destination,
+                                source: crate::rooted_fs::operand::SourceShape::Directory {
+                                    basename: None,
+                                },
+                                preview: false,
+                                intent: super::policy::session_intent(&config),
+                            }
                         },
-                        if pull { &source } else { &destination },
                         unavailable,
                     )
                     .await;
-                    let result = if pull {
-                        super::pull::execute_with_handle(
-                            &source,
-                            &destination,
-                            client.request_handle(),
-                            client.sender(),
-                            &config,
-                            ScanOptions::default(),
-                        )
-                        .await
-                    } else {
-                        super::push::execute_with_handle(
-                            &source,
-                            &destination,
-                            client.request_handle(),
-                            &config,
-                            ScanOptions::default(),
-                        )
-                        .await
+                    let error = match client {
+                        Ok(mut client) => {
+                            let _ = client.shutdown().await;
+                            None
+                        }
+                        Err(error) => Some(error),
                     };
-                    // Refusal occurs with no producer or mutation stream left
-                    // running; ordinary session finish must still drain.
-                    client.finish().await.unwrap();
-                    server.await.unwrap();
+                    let server_result = server.await.unwrap();
                     relay.await.unwrap();
-                    let error = result.unwrap_err();
+                    let known_missing = super::policy::session_intent(&config)
+                        .preservation
+                        .missing_feature(&crate::endpoint::Capabilities::local())
+                        .is_some();
+                    if known_missing {
+                        assert!(matches!(
+                            server_result,
+                            Err(crate::remote::serve::ServeError::Session(
+                                RemoteSessionError::Control(crate::remote::RemoteError::Protocol(
+                                    ProtocolError::CleanEof
+                                ))
+                            ))
+                        ));
+                    } else {
+                        server_result.unwrap();
+                    }
                     assert!(
-                        error.to_string().contains(feature),
-                        "pull={pull} pending={pending}: {error}"
+                        matches!(error, Some(RemoteSessionError::Control(
+                            crate::remote::RemoteError::PreservationUnavailable { feature: missing }
+                        )) if missing == feature),
+                        "pull={pull} pending={pending}: {error:?}"
                     );
                     if pending {
                         assert!(

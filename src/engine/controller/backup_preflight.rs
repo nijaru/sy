@@ -6,6 +6,8 @@ use futures::StreamExt;
 struct Declarations<'a> {
     preflight: &'a NamespacePreflight<'a>,
     main: NamespaceCollisionDetector,
+    retained_backups: crate::engine::delete_plan::BackupRetention,
+    deletion_enabled: bool,
     external: Option<(
         NamespaceCollisionDetector,
         crate::rooted_fs::DestinationNamespace,
@@ -21,9 +23,26 @@ impl Declarations<'_> {
             .destination(&path)
             .map_err(|error| ControllerError::backend("backup address", error))?;
         match address {
-            BackupAddress::Main(path) => {
-                self.main.record(&path, backup.qualification).await?;
-                backup.qualification.validate_backup_address(path).await?;
+            BackupAddress::Main(output) => {
+                if output == path {
+                    return Err(ControllerError::backend(
+                        "backup address",
+                        crate::rooted_fs::RootedFsError::BackupAliasesSource(
+                            output.as_path().to_path_buf(),
+                        ),
+                    ));
+                }
+                self.main.record(&output, backup.qualification).await?;
+                backup
+                    .qualification
+                    .validate_backup_address(output.clone())
+                    .await?;
+                if self.deletion_enabled {
+                    self.retained_backups
+                        .record(output)
+                        .await
+                        .map_err(DeletePlanError::from)?;
+                }
             }
             BackupAddress::FixedRoot(path) => {
                 if self.external.is_none() {
@@ -79,6 +98,8 @@ pub(super) async fn complete(
     let declarations = tokio::sync::Mutex::new(Declarations {
         preflight,
         main: detector,
+        retained_backups: crate::engine::delete_plan::BackupRetention::default(),
+        deletion_enabled: plan.delete.is_some(),
         external: None,
     });
     plan.validate_operations(|operation| {
@@ -130,6 +151,10 @@ pub(super) async fn complete(
             .await?;
     }
     let declarations = declarations.into_inner();
+    if let Some(delete) = &mut plan.delete {
+        delete.retain_backups(declarations.retained_backups).await?;
+        delete.enforce_policy()?;
+    }
     declarations.main.finish().await?;
     if let Some((detector, qualification)) = declarations.external {
         detector.finish().await?;
@@ -160,6 +185,77 @@ mod tests {
             size,
             Timestamp::UNIX_EPOCH,
         )
+    }
+
+    #[tokio::test]
+    async fn backup_outputs_are_retained_before_count_limits_and_preview_replay() {
+        let qualification = FixedNamespaceQualification(NamespaceSemantics::BYTE_EXACT);
+        let policy = crate::engine::backup::BackupPolicy::in_root(None, "~".into());
+        let mut plan = preflight_sync(
+            entries(vec![file("keep", 2)]),
+            entries(vec![
+                file("keep", 1),
+                file("keep~", 1),
+                Entry::directory(RelativePath::new("stale").unwrap(), Timestamp::UNIX_EPOCH),
+                file("stale/child", 1),
+                file("stale/child~", 1),
+            ]),
+            ComparisonPolicy::default(),
+            Some(DeletePolicy {
+                limit: crate::engine::delete_plan::DeleteLimit::Count(1),
+                force: false,
+            }),
+            NamespacePreflight::new(&qualification).with_backup(BackupNamespace {
+                policy: &policy,
+                qualification: &qualification,
+                external: None,
+                potential_hardlinks: false,
+            }),
+            |_| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.delete_candidates(), 1);
+        let delete = plan.delete.as_mut().unwrap();
+        for _ in 0..2 {
+            let mut paths = Vec::new();
+            delete
+                .validate_actions(|action| {
+                    paths.push(action.path);
+                    futures::future::ready(Ok::<_, ControllerError>(()))
+                })
+                .await
+                .unwrap();
+            assert_eq!(paths, vec![RelativePath::new("stale/child").unwrap()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_cannot_reserve_away_its_own_deletion_input() {
+        let qualification = FixedNamespaceQualification(NamespaceSemantics::BYTE_EXACT);
+        let policy = crate::engine::backup::BackupPolicy::in_root(None, String::new());
+        let result = preflight_sync(
+            entries(vec![]),
+            entries(vec![file("old", 1)]),
+            ComparisonPolicy::default(),
+            Some(DeletePolicy {
+                limit: crate::engine::delete_plan::DeleteLimit::Unlimited,
+                force: false,
+            }),
+            NamespacePreflight::new(&qualification).with_backup(BackupNamespace {
+                policy: &policy,
+                qualification: &qualification,
+                external: None,
+                potential_hardlinks: false,
+            }),
+            |_| true,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ControllerError::Backend { phase: "backup address", source })
+            if matches!(source.downcast_ref::<crate::rooted_fs::RootedFsError>(),
+                Some(crate::rooted_fs::RootedFsError::BackupAliasesSource(path)) if path == std::path::Path::new("old")))
+        );
     }
 
     #[tokio::test]

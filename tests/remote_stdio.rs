@@ -1,4 +1,4 @@
-//! Regression tests for the v3 stdio transport boundary.
+//! Regression tests for the agent stdio transport boundary.
 //!
 //! In-memory router/protocol tests use `tokio::io::duplex`, an unbuffered
 //! pipe. Real `sy __serve` sessions instead write to process stdio, where
@@ -15,7 +15,6 @@ use futures::StreamExt;
 use tokio::process::Command;
 
 use sy::engine::scan::ScanRequest;
-use sy::protocol::Operation;
 use sy::remote::runtime::ClientRemoteSession;
 
 fn sy_bin() -> String {
@@ -50,8 +49,12 @@ async fn stdio_scan_completes_over_line_buffered_pipe() {
     let session = ClientRemoteSession::connect(
         child_stdout,
         child_stdin,
-        Operation::Push,
-        root.path(),
+        sy::remote::operand::SessionQuery::Destination {
+            path: root.path(),
+            source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+            preview: false,
+            intent: Default::default(),
+        },
         Default::default(),
     )
     .await
@@ -95,6 +98,140 @@ async fn stdio_scan_completes_over_line_buffered_pipe() {
         .unwrap();
 }
 
+/// A one-frame client queue cannot buffer even one bulk stream. Independent
+/// consumers must drain both fetches while a small hash RPC makes progress.
+#[cfg(unix)]
+#[tokio::test]
+async fn constrained_stdio_queues_allow_concurrent_fetches_and_hash() {
+    use sy::endpoint::{io::ExpectedDestination, local::LocalEndpoint, Endpoint};
+    use sy::remote::{
+        fetch::{acknowledge_fetch, fetch_file, FetchPolicy},
+        router::RouterConfig,
+    };
+
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let endpoint = LocalEndpoint::new(destination.path().to_path_buf());
+    const FILE_BYTES: usize = 4 * 1024 * 1024;
+    let first = vec![b'a'; FILE_BYTES];
+    let second = vec![b'b'; FILE_BYTES];
+    let small = b"independent hash request";
+    for (name, bytes) in [
+        ("alpha", first.as_slice()),
+        ("beta", second.as_slice()),
+        ("small", small.as_slice()),
+    ] {
+        std::fs::write(source.path().join(name), bytes).unwrap();
+    }
+    let mut child = Command::new(sy_bin())
+        .arg("__serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let reader = child.stdout.take().unwrap();
+    let writer = child.stdin.take().unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut session = ClientRemoteSession::connect(
+            reader,
+            writer,
+            sy::remote::operand::SessionQuery::Source {
+                path: source.path(),
+                contents: true,
+                intent: Default::default(),
+            },
+            RouterConfig {
+                max_active_streams: 3,
+                max_inbound_frames: 1,
+                max_outbound_frames: 1,
+                max_inbound_bytes: sy::protocol::MAX_FRAME_PAYLOAD as u64,
+                max_outbound_bytes: sy::protocol::MAX_FRAME_PAYLOAD as u64,
+                idle_timeout: Some(Duration::from_secs(10)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut scan = Box::pin(session.scan(ScanRequest::default()).await.unwrap());
+        let mut entries = Vec::new();
+        while let Some(entry) = scan.next().await {
+            entries.push(entry.unwrap());
+        }
+        drop(scan);
+        assert_eq!(entries.len(), 3);
+        let entry = |name: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.path.as_path() == std::path::Path::new(name))
+                .unwrap()
+        };
+        let fetch = |name: &'static str, bytes: &[u8]| {
+            let digest = blake3::hash(bytes);
+            let session = &session;
+            let endpoint = &endpoint;
+            async move {
+                let entry = entry(name);
+                let writer = endpoint
+                    .begin_write(entry.path.as_path(), ExpectedDestination::Absent)
+                    .await
+                    .unwrap();
+                let sender = session.sender();
+                let limiter = std::sync::Arc::new(std::sync::Mutex::new(
+                    sy::sync::ratelimit::RateLimiter::new(2 * 1024 * 1024),
+                ));
+                let (capture, mut writer) = fetch_file(
+                    &sender,
+                    entry,
+                    session.server().platform.os,
+                    writer,
+                    FetchPolicy {
+                        compression: None,
+                        rate_limiter: Some(&limiter),
+                        preservation: Default::default(),
+                        capabilities: session.capabilities(),
+                    },
+                )
+                .await
+                .unwrap();
+                acknowledge_fetch(&sender, capture.payload.stream_id)
+                    .await
+                    .unwrap();
+                assert_eq!(capture.payload.summary.digest, *digest.as_bytes());
+                assert_eq!(writer.staged_hash().await.unwrap(), Some(digest));
+                writer.abort().await.unwrap();
+            }
+        };
+        let hash = async {
+            // Observe both real writers before issuing the third request so
+            // its success cannot come from running ahead of bulk traffic.
+            loop {
+                let partial = std::fs::read_dir(destination.path())
+                    .unwrap()
+                    .filter(|stage| {
+                        std::fs::metadata(stage.as_ref().unwrap().path().join("contents"))
+                            .is_ok_and(|stat| (1..FILE_BYTES as u64).contains(&stat.len()))
+                    })
+                    .count();
+                if partial == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                session.content_hash(entry("small")).await.unwrap(),
+                *blake3::hash(small).as_bytes()
+            );
+        };
+        tokio::join!(fetch("alpha", &first), fetch("beta", &second), hash);
+        assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 0);
+        session.finish().await.unwrap();
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .expect("real-pipe session stalled under a one-frame queue budget");
+}
+
 /// After a completed session, the client drops its transport handles (the
 /// usual way an SSH client ends a push: the `sy` process closes stdin). The
 /// agent must observe clean EOF at a frame boundary, finish remaining
@@ -121,8 +258,12 @@ async fn stdio_agent_exits_zero_on_clean_eof() {
     let session = ClientRemoteSession::connect(
         child_stdout,
         child_stdin,
-        Operation::Push,
-        root.path(),
+        sy::remote::operand::SessionQuery::Destination {
+            path: root.path(),
+            source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+            preview: false,
+            intent: Default::default(),
+        },
         Default::default(),
     )
     .await

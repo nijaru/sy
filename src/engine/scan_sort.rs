@@ -124,7 +124,7 @@ impl RunKey {
     }
 }
 
-/// Only constructed from native writes or an authenticated continuation.
+/// Written by this scan or restored from its checked private continuation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RunCursor {
     key: RunKey,
@@ -609,7 +609,7 @@ fn validate_name(bytes: &[u8]) -> io::Result<OsString> {
 }
 // Kernel randomness, never public scratch names/IDs. Functional Windows
 // synchronization is outside the rooted engine's supported contract.
-fn scan_secret() -> io::Result<[u8; 32]> {
+pub(crate) fn scan_secret() -> io::Result<[u8; 32]> {
     #[cfg(unix)]
     {
         let mut secret = [0; 32];

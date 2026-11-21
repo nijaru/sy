@@ -1,19 +1,20 @@
 pub mod acl;
 pub mod bsdflags;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "capabilities_tests.rs"]
+mod capabilities_tests;
 mod data;
 pub(crate) mod delta_pull;
 pub mod fetch;
 pub(crate) mod group;
 pub mod hash;
-pub mod local_executor;
 mod namespace;
 pub use namespace::NamespaceRpcError;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod intent_tests;
 pub mod operand;
 pub mod path;
 pub mod preservation;
-pub mod pull;
-pub mod pull_lower;
-pub mod push;
 
 pub mod router;
 pub mod runtime;
@@ -22,6 +23,8 @@ pub mod serve;
 pub mod signature;
 pub(crate) mod source_file;
 pub mod source_ignore;
+#[cfg(all(test, target_os = "macos"))]
+mod source_metadata_tests;
 #[cfg(feature = "ssh")]
 pub mod ssh;
 pub mod transfer;
@@ -30,8 +33,8 @@ pub mod xattr;
 use crate::endpoint::Capabilities as EndpointCapabilities;
 use crate::protocol::{
     negotiate_version, read_frame, write_frame, CapabilitySet, ClientHello, Frame, FrameKind,
-    Operation, Platform, PlatformOs, ProtocolError, ServerHello, SessionOpen, SessionReady,
-    VersionRange, WirePath, SUPPORTED_VERSIONS,
+    Operation, Platform, PlatformOs, ProtocolError, ServerHello, SessionIntent, SessionOpen,
+    SessionReady, VersionRange, WirePath, SUPPORTED_VERSIONS,
 };
 use crate::rooted_fs::{RootedFs, RootedFsError};
 use std::ffi::OsString;
@@ -69,6 +72,12 @@ pub enum RemoteError {
     #[error("invalid remote root: {0}")]
     InvalidRoot(&'static str),
 
+    #[error("session requires unavailable {feature} preservation")]
+    PreservationUnavailable { feature: &'static str },
+
+    #[error("remote SOURCE symlink following is not implemented")]
+    SourceFollowingUnsupported,
+
     #[error("cannot encode a remote root for target platform {0:?}")]
     UnsupportedTargetPlatform(PlatformOs),
 }
@@ -91,35 +100,19 @@ enum SessionRoot {
 #[derive(Debug, Clone)]
 struct OpenedServerSession {
     client: ClientHello,
-    version: crate::protocol::ProtocolVersion,
     operation: Operation,
+    intent: SessionIntent,
     root: PathBuf,
     rooted: SessionRoot,
     ready: SessionReady,
 }
 
-/// Perform the v3 client control-plane handshake over an already-connected
+/// Perform the client control-plane handshake over an already-connected
 /// transport. No file data is exchanged here.
-#[cfg(test)]
 async fn client_handshake<R, W>(
     reader: &mut R,
     writer: &mut W,
-    operation: Operation,
-    root: &Path,
-) -> Result<ClientSession>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    client_operand_handshake(reader, writer, operation, root, None).await
-}
-
-async fn client_operand_handshake<R, W>(
-    reader: &mut R,
-    writer: &mut W,
-    operation: Operation,
-    root: &Path,
-    operand: Option<&operand::RemoteOperand>,
+    query: &operand::SessionQuery<'_>,
 ) -> Result<ClientSession>
 where
     R: AsyncRead + Unpin,
@@ -141,11 +134,12 @@ where
     let server = ServerHello::decode(frame.payload())?;
     negotiate_version(versions, VersionRange::exact(server.version))?;
 
-    let root = encode_target_root(root, server.platform.os)?;
-    let mut open = SessionOpen::new(operation, root);
-    if let Some(operand) = operand {
-        open.operand = operand.encode(server.platform.os)?;
-    }
+    validate_session_intent(
+        query.operation(),
+        query.intent(),
+        &EndpointCapabilities::from_negotiated_wire(negotiated_capabilities(&hello, &server), 0),
+    )?;
+    let open = query.encode(server.platform.os)?;
     let frame = Frame::control(FrameKind::SessionOpen, open.encode()?)?;
     write_frame(writer, &frame).await?;
     writer.flush().await?;
@@ -154,8 +148,14 @@ where
     expect_control(&frame, FrameKind::SessionReady)?;
     let ready = SessionReady::decode(frame.payload())?;
     ready.validate_for(&open)?;
+    if !negotiated_capabilities(&hello, &server).contains(ready.capabilities) {
+        return Err(
+            ProtocolError::InvalidMessage("session capabilities exceed negotiation").into(),
+        );
+    }
     let capabilities =
         EndpointCapabilities::from_negotiated_wire(ready.capabilities, ready.modtime_precision_ns);
+    validate_session_intent(open.operation, open.intent, &capabilities)?;
 
     Ok(ClientSession {
         server,
@@ -164,7 +164,7 @@ where
     })
 }
 
-/// Perform the server half of the v3 control-plane handshake and pin the
+/// Perform the server control-plane handshake and pin the
 /// requested local root. The data plane starts only after this returns.
 async fn server_handshake<R, W>(reader: &mut R, writer: &mut W) -> Result<OpenedServerSession>
 where
@@ -189,6 +189,12 @@ where
     let frame = read_frame(reader).await?;
     expect_control(&frame, FrameKind::SessionOpen)?;
     let open = SessionOpen::decode(frame.payload())?;
+    let capabilities = negotiated_capabilities(&client, &server);
+    validate_session_intent(
+        open.operation,
+        open.intent,
+        &EndpointCapabilities::from_negotiated_wire(capabilities, 0),
+    )?;
     let path = expand_tilde(decode_native_root(open.path)?);
     let (rooted, resolved, source_shape) = match open.operand {
         crate::protocol::OperandRequest::Source { contents } => {
@@ -232,7 +238,6 @@ where
         SessionRoot::Pending(pending) => pending.path().to_path_buf(),
     };
 
-    let capabilities = negotiated_capabilities(client.capabilities);
     // Native stat timestamp fields do not certify filesystem timestamp precision.
     let modtime_precision_ns = 0;
     let mut ready = SessionReady::new(capabilities, modtime_precision_ns);
@@ -245,12 +250,26 @@ where
 
     Ok(OpenedServerSession {
         client,
-        version,
         operation: open.operation,
+        intent: open.intent,
         root,
         rooted,
         ready,
     })
+}
+
+pub(crate) fn validate_session_intent(
+    operation: Operation,
+    intent: SessionIntent,
+    capabilities: &EndpointCapabilities,
+) -> Result<()> {
+    if operation == Operation::Pull && intent.follow_source_symlinks {
+        return Err(RemoteError::SourceFollowingUnsupported);
+    }
+    if let Some(feature) = intent.preservation.missing_feature(capabilities) {
+        return Err(RemoteError::PreservationUnavailable { feature });
+    }
+    Ok(())
 }
 
 fn expect_control(frame: &Frame, expected: FrameKind) -> Result<()> {
@@ -276,15 +295,13 @@ fn expect_control(frame: &Frame, expected: FrameKind) -> Result<()> {
 }
 
 fn process_capabilities() -> CapabilitySet {
-    // Advertise only behavior that the negotiated v3 runtime actually owns.
-    // Endpoint-local filesystem capabilities become negotiable only when their
-    // corresponding v3 operations exist.
+    // Advertise protocol operations, not merely endpoint-local capabilities.
     let mut capabilities =
         CapabilitySet::BLAKE3 | CapabilitySet::RAW_PATHS | CapabilitySet::MULTIPLEXING;
     let os = Platform::current().os;
 
     // Rolling-signature basis reads are advertised only where RootedFs can
-    // enforce held-directory-FD confinement and the v3 path encoding has been
+    // enforce held-directory-FD confinement and the native path encoding has been
     // validated. Linux and macOS are the supported cross-OS family for 0.5.
     if supports_rolling_signatures(os) {
         capabilities.insert(CapabilitySet::ROLLING_SIGNATURES | CapabilitySet::DELTA_PULL);
@@ -326,8 +343,17 @@ fn process_capabilities() -> CapabilitySet {
     capabilities
 }
 
-fn negotiated_capabilities(peer: CapabilitySet) -> CapabilitySet {
-    process_capabilities() & peer
+fn negotiated_capabilities(client: &ClientHello, server: &ServerHello) -> CapabilitySet {
+    let mut capabilities = client.capabilities & server.capabilities;
+    // A common text codec does not translate POSIX UID/GID entries into
+    // macOS UUID principals (or ordered allow/deny ACEs into POSIX policy).
+    if !matches!(
+        (client.platform.os, server.platform.os),
+        (PlatformOs::Linux, PlatformOs::Linux) | (PlatformOs::Macos, PlatformOs::Macos)
+    ) {
+        capabilities.remove(CapabilitySet::ACL);
+    }
+    capabilities
 }
 
 const fn supports_rolling_signatures(os: PlatformOs) -> bool {
@@ -519,8 +545,12 @@ mod tests {
         let client = client_handshake(
             &mut client_reader,
             &mut client_writer,
-            Operation::Push,
-            root.path(),
+            &crate::remote::operand::SessionQuery::Destination {
+                path: root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
         )
         .await
         .unwrap();
@@ -610,7 +640,11 @@ mod tests {
         );
 
         let peer = CapabilitySet::BLAKE3 | CapabilitySet::MULTIPLEXING;
-        assert_eq!(negotiated_capabilities(peer), peer);
+        let client =
+            ClientHello::new(SUPPORTED_VERSIONS, peer, Platform::current(), "client").unwrap();
+        let server =
+            ServerHello::new(SUPPORTED_VERSIONS.max, local, Platform::current(), "server").unwrap();
+        assert_eq!(negotiated_capabilities(&client, &server), peer);
     }
 
     #[test]
@@ -676,8 +710,12 @@ mod tests {
         client_handshake(
             &mut client_reader,
             &mut client_writer,
-            Operation::Push,
-            &root,
+            &crate::remote::operand::SessionQuery::Destination {
+                path: &root,
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
         )
         .await
         .unwrap();
@@ -690,7 +728,10 @@ mod tests {
     async fn incompatible_client_is_rejected_before_root_creation() {
         let parent = tempfile::TempDir::new().unwrap();
         let root = parent.path().join("must-not-be-created");
-        let old = VersionRange::exact(crate::protocol::PROTOCOL_V3_12);
+        let old = VersionRange::exact(crate::protocol::ProtocolVersion {
+            major: 3,
+            minor: 13,
+        });
         let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (mut reader, mut writer) = tokio::io::split(server_io);
         let hello =
@@ -702,10 +743,14 @@ mod tests {
         .await
         .unwrap();
         // Even a pipelined root-mutating request must not get past negotiation.
-        let open = SessionOpen::new(
-            Operation::Push,
-            encode_target_root(&root, Platform::current().os).unwrap(),
-        );
+        let open = SessionOpen {
+            operation: Operation::Push,
+            path: encode_target_root(&root, Platform::current().os).unwrap(),
+            operand: crate::protocol::OperandRequest::Destination {
+                source: crate::protocol::SourceShape::Directory { basename: None },
+            },
+            intent: Default::default(),
+        };
         write_frame(
             &mut client_io,
             &Frame::control(FrameKind::SessionOpen, open.encode().unwrap()).unwrap(),
@@ -734,7 +779,10 @@ mod tests {
                 SUPPORTED_VERSIONS
             );
             let response = ServerHello::new(
-                crate::protocol::PROTOCOL_V3_12,
+                crate::protocol::ProtocolVersion {
+                    major: 3,
+                    minor: 13,
+                },
                 process_capabilities(),
                 Platform::current(),
                 "old",
@@ -755,8 +803,12 @@ mod tests {
         let result = client_handshake(
             &mut client_reader,
             &mut client_writer,
-            Operation::Push,
-            root.path(),
+            &crate::remote::operand::SessionQuery::Destination {
+                path: root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
         )
         .await;
         drop(client_reader);
@@ -769,6 +821,179 @@ mod tests {
             ))
         ));
         assert_eq!(received, 0);
+    }
+
+    #[tokio::test]
+    async fn obsolete_fixed_width_client_cannot_reach_operand_binding() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let root = parent.path().join("must-not-be-bound");
+        for (major, minor) in [(3_u16, 13_u16), (4, 0)] {
+            let version = [major.to_be_bytes(), minor.to_be_bytes()].concat();
+            let mut payload = version.repeat(2);
+            payload.extend_from_slice(&0_u64.to_be_bytes());
+            payload.extend_from_slice(&[1, 2, 0, 1, b'x']);
+            let (mut peer, server_io) = tokio::io::duplex(4096);
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            write_frame(
+                &mut peer,
+                &Frame::control(FrameKind::ClientHello, payload).unwrap(),
+            )
+            .await
+            .unwrap();
+            let open = SessionOpen {
+                operation: Operation::Push,
+                path: encode_target_root(&root, Platform::current().os).unwrap(),
+                operand: crate::protocol::OperandRequest::Destination {
+                    source: crate::protocol::SourceShape::Directory { basename: None },
+                },
+                intent: Default::default(),
+            };
+            write_frame(
+                &mut peer,
+                &Frame::control(FrameKind::SessionOpen, open.encode().unwrap()).unwrap(),
+            )
+            .await
+            .unwrap();
+            let error = server_handshake(&mut reader, &mut writer)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, RemoteError::Protocol(_)),
+                "obsolete {major}.{minor} reached beyond schema negotiation: {error:?}"
+            );
+            assert!(!root.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_session_fields_are_rejected_before_operand_binding() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let root = parent.path().join("must-not-be-bound");
+        let wire_root = encode_target_root(&root, Platform::current().os).unwrap();
+        let path = wire_root.as_bytes();
+        let oversized = vec![b'x'; crate::protocol::MAX_WIRE_PATH_BYTES + 1];
+        let mut huge_root = vec![0];
+        huge_root.extend(postcard::to_allocvec(&u64::MAX).unwrap());
+        for payload in [
+            postcard::to_allocvec(&(3_u8, path, 1_u8, 0_u8, 0_u8)).unwrap(),
+            postcard::to_allocvec(&(0_u8, path, 0_u8, true)).unwrap(),
+            postcard::to_allocvec(&(1_u8, path, 1_u8, 1_u8, b"name".as_slice())).unwrap(),
+            postcard::to_allocvec(&(0_u8, path, 1_u8, 2_u8)).unwrap(),
+            postcard::to_allocvec(&(0_u8, oversized.as_slice(), 1_u8, 0_u8, 0_u8)).unwrap(),
+            postcard::to_allocvec(&(0_u8, path, 1_u8, 1_u8, oversized.as_slice())).unwrap(),
+            postcard::to_allocvec(&(0_u8, path, 1_u8, 0_u8, 1_u8, oversized.as_slice())).unwrap(),
+            huge_root,
+        ] {
+            let mut payload = payload;
+            payload.extend_from_slice(&[0; 5]);
+            let (mut peer, server_io) = tokio::io::duplex(4096);
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let server =
+                tokio::spawn(async move { server_handshake(&mut reader, &mut writer).await });
+            let hello = ClientHello::new(
+                SUPPORTED_VERSIONS,
+                process_capabilities(),
+                Platform::current(),
+                "peer",
+            )
+            .unwrap();
+            write_frame(
+                &mut peer,
+                &Frame::control(FrameKind::ClientHello, hello.encode().unwrap()).unwrap(),
+            )
+            .await
+            .unwrap();
+            let hello = read_frame(&mut peer).await.unwrap();
+            ServerHello::decode(hello.payload()).unwrap();
+            write_frame(
+                &mut peer,
+                &Frame::control(FrameKind::SessionOpen, payload).unwrap(),
+            )
+            .await
+            .unwrap();
+            drop(peer);
+            let result = server.await.unwrap();
+            assert!(
+                matches!(result, Err(RemoteError::Protocol(_))),
+                "malformed control reached native binding: {result:?}"
+            );
+            assert!(!root.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_frame_roles_are_checked_before_operand_binding_or_disclosure() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let root = parent.path().join("must-not-be-bound");
+        for kind in [FrameKind::ServerHello, FrameKind::SessionOpen] {
+            let (mut peer, server_io) = tokio::io::duplex(4096);
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let hello = ClientHello::new(
+                SUPPORTED_VERSIONS,
+                process_capabilities(),
+                Platform::current(),
+                "peer",
+            )
+            .unwrap();
+            write_frame(
+                &mut peer,
+                &Frame::control(kind, hello.encode().unwrap()).unwrap(),
+            )
+            .await
+            .unwrap();
+            let error = server_handshake(&mut reader, &mut writer)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, RemoteError::UnexpectedFrame { expected: FrameKind::ClientHello, actual } if actual == kind)
+            );
+            assert!(!root.exists());
+        }
+        for kind in [FrameKind::ClientHello, FrameKind::SessionReady] {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let (mut client_reader, mut client_writer) = tokio::io::split(client_io);
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let peer = tokio::spawn(async move {
+                let request = read_frame(&mut reader).await.unwrap();
+                ClientHello::decode(request.payload()).unwrap();
+                let hello = ServerHello::new(
+                    SUPPORTED_VERSIONS.max,
+                    process_capabilities(),
+                    Platform::current(),
+                    "peer",
+                )
+                .unwrap();
+                write_frame(
+                    &mut writer,
+                    &Frame::control(kind, hello.encode().unwrap()).unwrap(),
+                )
+                .await
+                .unwrap();
+                writer.flush().await.unwrap();
+                use tokio::io::AsyncReadExt;
+                let mut byte = [0];
+                reader.read(&mut byte).await.unwrap()
+            });
+            let result = client_handshake(
+                &mut client_reader,
+                &mut client_writer,
+                &crate::remote::operand::SessionQuery::Destination {
+                    path: &root,
+                    source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview: false,
+                    intent: Default::default(),
+                },
+            )
+            .await;
+            drop(client_reader);
+            drop(client_writer);
+            let received = peer.await.unwrap();
+            assert!(
+                matches!(result, Err(RemoteError::UnexpectedFrame { expected: FrameKind::ServerHello, actual }) if actual == kind)
+            );
+            assert_eq!(received, 0, "root operand escaped negotiation");
+            assert!(!root.exists());
+        }
     }
 
     #[tokio::test]

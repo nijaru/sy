@@ -1,10 +1,9 @@
 use super::*;
 use crate::endpoint::local::LocalEndpoint;
 use crate::endpoint::source_root::SourceRoot;
+use crate::engine::executor::SyncExecutor;
 use crate::engine::scan::{EntryMetadataRequest, ScanRequest};
 use crate::engine::scheduler::{ResourceBudget, Scheduler};
-use crate::protocol::Operation;
-use crate::remote::local_executor::LocalSyncExecutor;
 use crate::remote::runtime::ClientRemoteSession;
 use crate::rooted_fs::{PublicationPause, PublicationPausePoint};
 use std::time::Duration;
@@ -13,7 +12,7 @@ use std::time::Duration;
 // Either cutoff releases it, so a run-only cutoff deterministically exposes the
 // bug: B can still issue a real remote backup and transfer during owned drain.
 struct HoldSecondPushWorker {
-    inner: crate::remote::push::RemotePushExecutor,
+    inner: crate::engine::executor::SyncExecutor,
     queued: tokio::sync::Notify,
     cutoff: tokio::sync::Notify,
     completed: std::sync::atomic::AtomicUsize,
@@ -21,8 +20,8 @@ struct HoldSecondPushWorker {
 }
 
 impl SyncPlanExecutor for HoldSecondPushWorker {
-    type Action = crate::remote::push::RemotePushAction;
-    type Error = crate::remote::push::RemotePushError;
+    type Action = crate::engine::action::Action;
+    type Error = crate::engine::executor::ExecutionError;
 
     fn close_mutation_admission(&self) {
         self.inner.close_mutation_admission();
@@ -46,8 +45,7 @@ impl SyncPlanExecutor for HoldSecondPushWorker {
         &self,
         item: WorkItem<Self::Action>,
     ) -> std::result::Result<WorkResult, Self::Error> {
-        let crate::remote::push::RemotePushAction::TransferFile { source, .. } = item.action()
-        else {
+        let crate::engine::action::Action::TransferFile { source, .. } = item.action() else {
             panic!("expected file worker");
         };
         if source.path.as_path() == std::path::Path::new("a") {
@@ -61,7 +59,10 @@ impl SyncPlanExecutor for HoldSecondPushWorker {
         self.completed.fetch_add(1, Ordering::Release);
         result
     }
-    async fn execute_delete(&self, action: DeleteAction) -> std::result::Result<(), Self::Error> {
+    async fn execute_delete(
+        &self,
+        action: DeleteAction,
+    ) -> std::result::Result<crate::engine::domain::RemovalOutcome, Self::Error> {
         self.inner.execute_delete(action).await
     }
     async fn execute_finalize(
@@ -113,8 +114,12 @@ async fn routed_push_source_failure_cuts_off_and_joins_waiting_operation() {
     let client = ClientRemoteSession::connect(
         reader,
         writer,
-        Operation::Push,
-        destination_dir.path(),
+        crate::remote::operand::SessionQuery::Destination {
+            path: destination_dir.path(),
+            source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+            preview: false,
+            intent: Default::default(),
+        },
         Default::default(),
     )
     .await
@@ -140,17 +145,18 @@ async fn routed_push_source_failure_cuts_off_and_joins_waiting_operation() {
     // A has no OLD destination or backup RPC. Its changed size fails the real
     // original SOURCE validation before FileBegin; B's SOURCE remains valid.
     std::fs::write(source_dir.path().join("a"), b"changed source a").unwrap();
-    let inner = crate::remote::push::RemotePushExecutor::new(
-        source,
-        remote,
+    let inner = crate::engine::executor::SyncExecutor::new(
+        crate::endpoint::execution::EndpointPair::Push {
+            source,
+            destination: remote,
+        },
         Scheduler::new(ResourceBudget::default()).unwrap(),
-        Default::default(),
     )
     .with_remove_source_files(true)
-    .with_backup(Some(crate::remote::push::RemoteBackupPlan {
-        suffix: "~".into(),
-        dir: None,
-    }));
+    .unwrap()
+    .with_backup(Some(crate::engine::backup::FileBackup::connected(
+        crate::engine::backup::BackupPolicy::in_root(None, "~".into()),
+    )));
     let controller = SyncController::new(
         HoldSecondPushWorker {
             inner,
@@ -188,18 +194,21 @@ async fn routed_push_source_failure_cuts_off_and_joins_waiting_operation() {
     let ControllerError::JoinedOperations { operation, sibling } = error else {
         panic!("lost waiting worker's operation failure: {error:?}");
     };
-    assert!(matches!(*sibling, ControllerError::Backend { source, .. }
-        if matches!(source.downcast_ref::<crate::remote::push::RemotePushError>(),
-            Some(crate::remote::push::RemotePushError::Remote(
-                crate::remote::runtime::RemoteSessionError::Mutation(_))))));
+    assert!(
+        matches!(&*sibling, ControllerError::Backend { source, .. }
+        if matches!(source.downcast_ref::<crate::engine::executor::ExecutionError>(),
+            Some(crate::engine::executor::ExecutionError::File(
+                crate::engine::file::FileError::Rooted(crate::rooted_fs::RootedFsError::CommitCancelled))))),
+        "lost waiting operation's mutation failure: {sibling:?}"
+    );
     let ControllerError::Backend { source, .. } = *operation else {
         panic!("lost original SOURCE failure: {operation:?}");
     };
     assert!(
         matches!(
-            source.downcast_ref::<crate::remote::push::RemotePushError>(),
-            Some(crate::remote::push::RemotePushError::Remote(
-                crate::remote::runtime::RemoteSessionError::Transfer(
+            source.downcast_ref::<crate::engine::executor::ExecutionError>(),
+            Some(crate::engine::executor::ExecutionError::File(
+                crate::engine::file::FileError::Transfer(
                     crate::remote::transfer::RemoteTransferError::RootedFs(
                         crate::rooted_fs::RootedFsError::SourceBindingChanged(path)
                     )
@@ -241,8 +250,12 @@ async fn routed_push_inline_failure_closes_session_but_success_keeps_it_reusable
         let client = ClientRemoteSession::connect(
             reader,
             writer,
-            Operation::Push,
-            destination_dir.path(),
+            crate::remote::operand::SessionQuery::Destination {
+                path: destination_dir.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             Default::default(),
         )
         .await
@@ -272,13 +285,15 @@ async fn routed_push_inline_failure_closes_session_but_success_keeps_it_reusable
             std::fs::write(source_dir.path().join("parent"), b"changed kind").unwrap();
         }
         let controller = SyncController::new(
-            crate::remote::push::RemotePushExecutor::new(
-                source,
-                remote.clone(),
+            crate::engine::executor::SyncExecutor::new(
+                crate::endpoint::execution::EndpointPair::Push {
+                    source,
+                    destination: remote.clone(),
+                },
                 Scheduler::new(ResourceBudget::default()).unwrap(),
-                Default::default(),
             )
-            .with_remove_source_files(true),
+            .with_remove_source_files(true)
+            .unwrap(),
             NonZeroUsize::new(2).unwrap(),
         );
         let result = tokio::time::timeout(Duration::from_secs(5), controller.execute(plan))
@@ -390,8 +405,14 @@ async fn local_and_push_source_cutoff_joins_and_reports_confirmed_unlinks() {
                 let client = ClientRemoteSession::connect(
                     reader,
                     writer,
-                    Operation::Push,
-                    destination_dir.path(),
+                    crate::remote::operand::SessionQuery::Destination {
+                        path: destination_dir.path(),
+                        source: crate::rooted_fs::operand::SourceShape::Directory {
+                            basename: None,
+                        },
+                        preview: false,
+                        intent: Default::default(),
+                    },
                     Default::default(),
                 )
                 .await
@@ -413,13 +434,15 @@ async fn local_and_push_source_cutoff_joins_and_reports_confirmed_unlinks() {
                 if grouped {
                     plan.seal_hardlink_membership().await.unwrap();
                 }
-                let executor = crate::remote::push::RemotePushExecutor::new(
-                    source.clone(),
-                    remote,
+                let executor = crate::engine::executor::SyncExecutor::new(
+                    crate::endpoint::execution::EndpointPair::Push {
+                        source: source.clone(),
+                        destination: remote,
+                    },
                     scheduler,
-                    Default::default(),
                 )
                 .with_remove_source_files(true)
+                .unwrap()
                 .with_hardlinks(grouped);
                 let controller = SyncController::new(executor, NonZeroUsize::new(1).unwrap());
                 let result = cancel_removal(&controller, plan, reached_rx, resume_tx).await;
@@ -454,9 +477,16 @@ async fn local_and_push_source_cutoff_joins_and_reports_confirmed_unlinks() {
                 if grouped {
                     plan.seal_hardlink_membership().await.unwrap();
                 }
-                let executor = LocalSyncExecutor::new(source.clone(), destination, scheduler)
-                    .with_remove_source_files(true)
-                    .with_hardlinks(grouped);
+                let executor = SyncExecutor::new(
+                    crate::endpoint::execution::EndpointPair::Local {
+                        source: source.clone(),
+                        destination: (destination).into(),
+                    },
+                    scheduler,
+                )
+                .with_remove_source_files(true)
+                .unwrap()
+                .with_hardlinks(grouped);
                 let controller = SyncController::new(executor, NonZeroUsize::new(1).unwrap());
                 cancel_removal(&controller, plan, reached_rx, resume_tx).await
             };
@@ -537,8 +567,14 @@ async fn local_and_push_late_destination_races_preserve_candidates_and_run_count
                 let client = ClientRemoteSession::connect(
                     reader,
                     writer,
-                    Operation::Push,
-                    destination_dir.path(),
+                    crate::remote::operand::SessionQuery::Destination {
+                        path: destination_dir.path(),
+                        source: crate::rooted_fs::operand::SourceShape::Directory {
+                            basename: None,
+                        },
+                        preview: false,
+                        intent: Default::default(),
+                    },
                     Default::default(),
                 )
                 .await
@@ -557,13 +593,15 @@ async fn local_and_push_late_destination_races_preserve_candidates_and_run_count
                 .unwrap();
                 drop(namespace);
                 plan.seal_hardlink_membership().await.unwrap();
-                let executor = crate::remote::push::RemotePushExecutor::new(
-                    source.clone(),
-                    remote,
+                let executor = crate::engine::executor::SyncExecutor::new(
+                    crate::endpoint::execution::EndpointPair::Push {
+                        source: source.clone(),
+                        destination: remote,
+                    },
                     scheduler,
-                    Default::default(),
                 )
                 .with_remove_source_files(true)
+                .unwrap()
                 .with_hardlinks(true);
                 let controller = SyncController::new(executor, NonZeroUsize::new(1).unwrap());
                 let error = race_later_destination(
@@ -608,9 +646,16 @@ async fn local_and_push_late_destination_races_preserve_candidates_and_run_count
                 .await
                 .unwrap();
                 plan.seal_hardlink_membership().await.unwrap();
-                let executor = LocalSyncExecutor::new(source.clone(), destination, scheduler)
-                    .with_remove_source_files(true)
-                    .with_hardlinks(true);
+                let executor = SyncExecutor::new(
+                    crate::endpoint::execution::EndpointPair::Local {
+                        source: source.clone(),
+                        destination: (destination).into(),
+                    },
+                    scheduler,
+                )
+                .with_remove_source_files(true)
+                .unwrap()
+                .with_hardlinks(true);
                 let controller = SyncController::new(executor, NonZeroUsize::new(1).unwrap());
                 race_later_destination(
                     &controller,
@@ -629,15 +674,15 @@ async fn local_and_push_late_destination_races_preserve_candidates_and_run_count
                 panic!("expected removal failure: {error:?}");
             };
             let io = if push {
-                let Some(crate::remote::push::RemotePushError::SourceRemoval(_, io)) =
-                    backend.downcast_ref::<crate::remote::push::RemotePushError>()
+                let Some(crate::engine::executor::ExecutionError::SourceRemoval(_, io)) =
+                    backend.downcast_ref::<crate::engine::executor::ExecutionError>()
                 else {
                     panic!("lost PUSH removal report: {error:?}");
                 };
                 io
             } else {
-                let Some(crate::remote::local_executor::LocalSyncError::Source(_, io)) =
-                    backend.downcast_ref::<crate::remote::local_executor::LocalSyncError>()
+                let Some(crate::engine::executor::ExecutionError::SourceRemoval(_, io)) =
+                    backend.downcast_ref::<crate::engine::executor::ExecutionError>()
                 else {
                     panic!("lost LOCAL removal report: {error:?}");
                 };
@@ -702,7 +747,10 @@ impl<E: SyncPlanExecutor> SyncPlanExecutor for SignalCompletedDrain<E> {
     ) -> std::result::Result<WorkResult, Self::Error> {
         self.inner.execute(item).await
     }
-    async fn execute_delete(&self, action: DeleteAction) -> std::result::Result<(), Self::Error> {
+    async fn execute_delete(
+        &self,
+        action: DeleteAction,
+    ) -> std::result::Result<crate::engine::domain::RemovalOutcome, Self::Error> {
         self.inner.execute_delete(action).await
     }
     async fn execute_finalize(
@@ -769,12 +817,15 @@ async fn completed_worker_and_ready_interrupt_preserve_confirmed_removal_count()
         .await
         .unwrap();
         let (completed, ready) = tokio::sync::oneshot::channel();
-        let inner = LocalSyncExecutor::new(
-            source,
-            destination,
+        let inner = SyncExecutor::new(
+            crate::endpoint::execution::EndpointPair::Local {
+                source,
+                destination: (destination).into(),
+            },
             Scheduler::new(ResourceBudget::default()).unwrap(),
         )
-        .with_remove_source_files(true);
+        .with_remove_source_files(true)
+        .unwrap();
         let controller = SyncController::new(
             SignalCompletedDrain {
                 inner,

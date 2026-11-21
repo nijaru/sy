@@ -14,6 +14,7 @@ type Entries = Pin<Box<dyn Stream<Item = Result<Entry, BoxError>> + Send>>;
 pub struct EntryStream {
     entries: Option<Entries>,
     worker: Option<JoinHandle<Result<(), BoxError>>>,
+    captured: bool,
 }
 
 impl EntryStream {
@@ -21,7 +22,36 @@ impl EntryStream {
         Self {
             entries: Some(Box::pin(stream)),
             worker: None,
+            captured: false,
         }
+    }
+
+    pub(super) fn captured(
+        stream: impl Stream<Item = Result<Entry, BoxError>> + Send + 'static,
+    ) -> Self {
+        Self {
+            captured: true,
+            ..Self::new(stream)
+        }
+    }
+
+    /// Finish discovery before comparison can issue additional endpoint work.
+    /// Already captured remote input reuses its scratch instead of copying it.
+    pub(crate) async fn capture(
+        &mut self,
+        mut observe: impl FnMut(&Entry),
+    ) -> Result<(), BoxError> {
+        if self.captured {
+            return Ok(());
+        }
+        let mut capture = super::discovery::EntryCapture::new().await?;
+        while let Some(entry) = self.next().await {
+            let entry = entry?;
+            capture.append(&entry).await?;
+            observe(&entry);
+        }
+        *self = capture.seal().await?;
+        Ok(())
     }
 
     pub(crate) fn spawn_blocking(
@@ -38,6 +68,7 @@ impl EntryStream {
         Self {
             entries: Some(Box::pin(stream)),
             worker: Some(worker),
+            captured: false,
         }
     }
 

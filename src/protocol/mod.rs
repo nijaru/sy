@@ -2,20 +2,23 @@ mod acl;
 mod bsdflags;
 mod codec;
 mod directory;
-pub use directory::{
-    WireDirectoryAction, WireDirectoryMetadata, WireDirectoryPreservation, DIRECTORY_FINALIZE,
-    DIRECTORY_READ,
-};
+pub use directory::{WireDirectoryMetadata, WireDirectoryPreservation, DIRECTORY_FINALIZE};
 mod entry;
 mod fetch;
+mod file_metadata;
 mod frame;
 mod group;
 mod handshake;
 mod hash;
+mod link_capture;
 mod metadata;
+pub(crate) use link_capture::{WireLinkCapture, WireLinkCaptureResult, LINK_CAPTURE};
+mod metadata_capture;
+pub(crate) use metadata_capture::{
+    WireMetadataCapture, WireMetadataCaptureResult, WireMetadataKind, METADATA_CAPTURE,
+};
 mod mutation;
 mod namespace;
-mod observation;
 mod path;
 mod scan;
 mod session;
@@ -29,6 +32,7 @@ pub use acl::{WireAcl, WireAclResult, MAX_ACL_TEXT_BYTES};
 pub use bsdflags::WireBsdFlagsResult;
 pub use entry::{WireEntry, WireEntryKind};
 pub use fetch::{WireDeltaFetchRequest, WireFetchCompression, WireFileFetchRequest};
+pub use file_metadata::WireFileMetadata;
 pub use frame::{
     read_frame, read_frame_or_eof, write_frame, Frame, FrameFlags, FrameKind, ReadFrame, StreamId,
     MAX_FRAME_PAYLOAD,
@@ -38,15 +42,16 @@ pub use group::{
 };
 pub use handshake::{
     negotiate_version, CapabilitySet, ClientHello, Platform, PlatformArch, PlatformOs,
-    ProtocolVersion, ServerHello, VersionRange, PROTOCOL_V3, PROTOCOL_V3_1, PROTOCOL_V3_10,
-    PROTOCOL_V3_11, PROTOCOL_V3_12, PROTOCOL_V3_13, PROTOCOL_V3_2, PROTOCOL_V3_3, PROTOCOL_V3_4,
-    PROTOCOL_V3_5, PROTOCOL_V3_6, PROTOCOL_V3_7, PROTOCOL_V3_8, PROTOCOL_V3_9, SUPPORTED_VERSIONS,
+    ProtocolVersion, ServerHello, VersionRange, PROTOCOL_V4, SUPPORTED_VERSIONS,
 };
 pub use hash::{WireHashRequest, WireHashResult, HASH_DIGEST_LEN, HASH_IDENTITY_LEN};
 pub use metadata::{WireMetadata, WireMetadataTarget};
-pub use mutation::{WireMutation, WireMutationKind};
-pub use namespace::{WireNamespaceParent, WireNamespaceRequest, WireNamespaceResult};
-pub use observation::{WireObservationRead, OBSERVATION_READ};
+pub use mutation::WireMutation;
+pub(crate) use mutation::{WireMutationAction, WireMutationResult};
+pub use namespace::{
+    NameFolding, WireNamespaceParent, WireNamespaceRequest, WireNamespaceResult,
+    WireNamespaceSemantics,
+};
 pub use path::{
     RelativeWirePath, WirePath, MAX_WIRE_COMPONENTS, MAX_WIRE_COMPONENT_BYTES, MAX_WIRE_PATH_BYTES,
 };
@@ -55,7 +60,7 @@ mod acquire;
 pub use acquire::AcquireRoot;
 mod operand;
 pub use operand::{OperandRequest, ResolvedOperand, SourceShape};
-pub use session::{NameFolding, Operation, SessionOpen, SessionReady, WireNamespaceSemantics};
+pub use session::{Operation, PreservationRequest, SessionIntent, SessionOpen, SessionReady};
 pub use signature::{
     SignatureBlockSize, WireSignature, WireSignatureEnd, WireSignatureRequest,
     MAX_SIGNATURE_BLOCK_SIZE, MIN_SIGNATURE_BLOCK_SIZE, STRONG_SIGNATURE_LEN,

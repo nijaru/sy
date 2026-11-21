@@ -29,7 +29,7 @@ use crate::transfer::delta::{
 use futures::StreamExt;
 use std::path::Path;
 
-/// Cloneable v3 request authority for one already-negotiated remote session.
+/// Cloneable request authority for one already-negotiated remote session.
 ///
 /// This deliberately does not own the frame router, incoming-stream receiver,
 /// transport, or SSH child. `ClientRemoteSession` remains the sole lifecycle
@@ -49,13 +49,18 @@ pub struct ClientRemoteHandle {
 /// The cell serializes acquisition; an interrupted attempt closes the session
 /// rather than retrying against a possibly acquired but unacknowledged root.
 pub(super) struct ClientRootBinding {
+    intent: crate::protocol::SessionIntent,
     initial: crate::protocol::SessionReady,
     acquired: tokio::sync::OnceCell<crate::protocol::SessionReady>,
 }
 
 impl ClientRootBinding {
-    pub(super) fn new(initial: crate::protocol::SessionReady) -> Self {
+    pub(super) fn new(
+        initial: crate::protocol::SessionReady,
+        intent: crate::protocol::SessionIntent,
+    ) -> Self {
         Self {
+            intent,
             initial,
             acquired: tokio::sync::OnceCell::new(),
         }
@@ -208,6 +213,22 @@ impl ClientRemoteHandle {
         }
         let ready = crate::protocol::SessionReady::decode(frame.payload())
             .map_err(crate::remote::RemoteError::from)?;
+        crate::remote::validate_session_intent(
+            self.operation,
+            self.binding.intent,
+            &EndpointCapabilities::from_negotiated_wire(
+                ready.capabilities,
+                ready.modtime_precision_ns,
+            ),
+        )?;
+        if ready.capabilities != self.binding.initial.capabilities {
+            return Err(crate::remote::RemoteError::Protocol(
+                crate::protocol::ProtocolError::InvalidMessage(
+                    "acquisition changed session capabilities",
+                ),
+            )
+            .into());
+        }
         if ready.pending
             || ready.resolved != self.binding.initial.resolved
             || ready.source_shape != self.binding.initial.source_shape
@@ -226,6 +247,20 @@ impl ClientRemoteHandle {
         self.operation
     }
 
+    pub fn intent(&self) -> crate::protocol::SessionIntent {
+        self.binding.intent
+    }
+
+    pub(crate) fn require_pull(&self, kind: FrameKind) -> Result<()> {
+        if self.operation != Operation::Pull {
+            return Err(RemoteSessionError::OperationMismatch {
+                operation: self.operation,
+                kind,
+            });
+        }
+        Ok(())
+    }
+
     pub const fn peer_platform(&self) -> PlatformOs {
         self.peer
     }
@@ -238,22 +273,6 @@ impl ClientRemoteHandle {
         &self.capabilities
     }
 
-    /// Admit mandatory preservation against actual source and destination
-    /// capabilities immediately after negotiation, before scanning or effects.
-    pub fn admit_preservation(
-        &self,
-        local: &EndpointCapabilities,
-        request: crate::remote::preservation::PreservationRequest,
-    ) -> Result<()> {
-        let (source, destination) = match self.operation {
-            Operation::Push | Operation::PreviewPush => (local, &self.capabilities),
-            Operation::Pull => (&self.capabilities, local),
-        };
-        request.validate(source)?;
-        request.validate(destination)?;
-        Ok(())
-    }
-
     /// The session's frame router sender. Executors open fetch streams
     /// directly; request helpers wrap it for standard RPCs.
     pub fn sender(&self) -> crate::remote::router::RouterSender {
@@ -262,6 +281,23 @@ impl ClientRemoteHandle {
 
     pub async fn scan(&self, request: ScanRequest) -> crate::remote::scan::Result<EntryStream> {
         request_scan(&self.sender, request, self.peer).await
+    }
+
+    /// Observe entries as the remote discovery spool accepts them, not on replay.
+    pub async fn scan_observed(
+        &self,
+        request: ScanRequest,
+        selected: Option<RelativePath>,
+        observe: impl FnMut(&Entry),
+    ) -> crate::remote::scan::Result<EntryStream> {
+        crate::remote::scan::request_observed_scan(
+            &self.sender,
+            request,
+            selected,
+            self.peer,
+            observe,
+        )
+        .await
     }
 
     /// Metadata for one physical name; directories are returned without children.
@@ -414,7 +450,7 @@ impl ClientRemoteHandle {
             TransferStreamPolicy {
                 preservation: TransferPreservationRequest::default(),
                 compression,
-                final_flags: None,
+                preserve_flags: false,
             },
         )
         .await
@@ -430,10 +466,10 @@ impl ClientRemoteHandle {
         stream_policy: TransferStreamPolicy,
     ) -> Result<(TransferSummary, crate::rooted_fs::PublishedFileProof)> {
         self.require_push(FrameKind::FileBegin)?;
-        crate::remote::preservation::PreservationRequest {
+        crate::protocol::PreservationRequest {
             xattrs: stream_policy.preservation.xattrs,
             acls: stream_policy.preservation.acls,
-            flags: stream_policy.final_flags.is_some(),
+            flags: stream_policy.preserve_flags,
             ..Default::default()
         }
         .validate(&self.capabilities)?;
@@ -467,7 +503,7 @@ impl ClientRemoteHandle {
         &self,
         path: &RelativePath,
         identity: EntryIdentity,
-    ) -> Result<()> {
+    ) -> Result<[u8; 32]> {
         self.require_push(FrameKind::Mutation)?;
         super::mutation::request_verify_destination(
             &self.sender,
@@ -486,26 +522,6 @@ impl ClientRemoteHandle {
     ) -> Result<EntryIdentity> {
         self.require_push(FrameKind::Metadata)?;
         request_metadata(&self.sender, metadata, self.peer)
-            .await
-            .map_err(Into::into)
-    }
-
-    pub(crate) async fn validate_observation(
-        &self,
-        entry: &crate::engine::domain::Entry,
-    ) -> Result<()> {
-        super::metadata::request_observation(&self.sender, entry, self.peer)
-            .await
-            .map_err(Into::into)
-    }
-
-    pub async fn read_directory_preservation(
-        &self,
-        path: &RelativePath,
-        expected: EntryIdentity,
-        request: crate::rooted_fs::DirectoryPreservationRequest,
-    ) -> Result<crate::rooted_fs::DirectoryPreservation> {
-        super::directory::read(&self.sender, path, expected, request, self.peer)
             .await
             .map_err(Into::into)
     }
@@ -564,7 +580,7 @@ impl ClientRemoteHandle {
         path: &RelativePath,
         is_directory: bool,
         expected_identity: Option<EntryIdentity>,
-    ) -> Result<()> {
+    ) -> Result<crate::engine::domain::RemovalOutcome> {
         self.require_push(FrameKind::Mutation)?;
         request_remove(
             &self.sender,
@@ -611,7 +627,7 @@ impl ClientRemoteHandle {
             .map_err(Into::into)
     }
 
-    fn require_push(&self, kind: FrameKind) -> Result<()> {
+    pub(crate) fn require_push(&self, kind: FrameKind) -> Result<()> {
         if self.operation == Operation::Push {
             Ok(())
         } else {

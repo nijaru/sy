@@ -182,20 +182,20 @@ pub async fn request_signatures(
     ensure_compatible_path_encoding(peer)?;
     let block_size = choose_signature_block_size(file_size);
     let block_size_wire = SignatureBlockSize::new(block_size)?;
-    let inbox = sender.open_stream()?;
-    let stream_id = inbox.stream_id();
-
     let request = WireSignatureRequest {
         path: encode_relative_path(path.as_path())?,
         block_size: block_size_wire,
         expected_identity: *expected_identity.as_bytes(),
     };
+    let payload = request.encode()?;
+    let inbox = sender.open_stream()?;
+    let stream_id = inbox.stream_id();
     sender
         .send(Frame::new(
             FrameKind::SignatureRequest,
             FrameFlags::empty(),
             stream_id,
-            request.encode(),
+            payload,
         )?)
         .await?;
 
@@ -212,7 +212,7 @@ pub async fn request_signatures(
 }
 
 /// Serve one peer-opened destination signature request beneath a root that was
-/// pinned when the v3 session was opened. No request-time root pathname lookup
+/// pinned when the session was opened. No request-time root pathname lookup
 /// is performed.
 pub async fn serve_incoming_signatures_rooted(
     rooted: RootedFs,
@@ -246,7 +246,7 @@ pub async fn serve_incoming_signatures_rooted(
             FrameKind::SignatureEnd,
             FrameFlags::ACK_REQUIRED,
             stream_id,
-            end.encode(),
+            end.encode()?,
         )?)
         .await?;
     receive_signature_ack(&mut inbox, stream_id).await
@@ -270,7 +270,7 @@ async fn send_produced_signatures(
                         FrameKind::Signature,
                         FrameFlags::empty(),
                         stream_id,
-                        signature.encode(),
+                        signature.encode()?,
                     )?)
                     .await?;
             }
@@ -603,7 +603,7 @@ fn require_signature_end_flags(frame: &Frame) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Operation, Platform};
+    use crate::protocol::Platform;
     use crate::remote::router::{FrameRouter, RouterConfig, RouterRole};
     use crate::remote::{client_handshake, server_handshake};
     use std::path::PathBuf;
@@ -714,8 +714,12 @@ mod tests {
         let session = client_handshake(
             &mut client_reader,
             &mut client_writer,
-            Operation::Push,
-            root.path(),
+            &crate::remote::operand::SessionQuery::Destination {
+                path: root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
         )
         .await
         .unwrap();

@@ -1,24 +1,63 @@
 //! Native/wire operand boundary; classification belongs to the session owner.
 use super::{decode_native_root, encode_target_root, RemoteError, Result};
 use crate::engine::domain::RelativePath;
-use crate::protocol::{OperandRequest, PlatformOs, SourceShape as WireShape, WirePath};
+use crate::protocol::{
+    OperandRequest, Operation, PlatformOs, SessionIntent, SessionOpen, SourceShape as WireShape,
+    WirePath,
+};
 use crate::rooted_fs::operand::SourceShape;
+use std::path::Path;
 
 #[derive(Debug, Clone)]
-pub enum RemoteOperand {
-    Source { contents: bool },
-    Destination { source: SourceShape },
+pub enum SessionQuery<'a> {
+    Source {
+        path: &'a Path,
+        contents: bool,
+        intent: SessionIntent,
+    },
+    Destination {
+        path: &'a Path,
+        source: SourceShape,
+        preview: bool,
+        intent: SessionIntent,
+    },
 }
 
-impl RemoteOperand {
-    pub(super) fn encode(&self, peer: PlatformOs) -> Result<OperandRequest> {
-        Ok(match self {
-            Self::Source { contents } => OperandRequest::Source {
-                contents: *contents,
-            },
-            Self::Destination { source } => OperandRequest::Destination {
-                source: encode_shape(source, peer)?,
-            },
+impl SessionQuery<'_> {
+    pub const fn operation(&self) -> Operation {
+        match self {
+            Self::Source { .. } => Operation::Pull,
+            Self::Destination { preview: false, .. } => Operation::Push,
+            Self::Destination { preview: true, .. } => Operation::PreviewPush,
+        }
+    }
+
+    pub const fn intent(&self) -> SessionIntent {
+        match self {
+            Self::Source { intent, .. } | Self::Destination { intent, .. } => *intent,
+        }
+    }
+
+    pub(super) fn encode(&self, peer: PlatformOs) -> Result<SessionOpen> {
+        let (path, operand) = match self {
+            Self::Source { path, contents, .. } => (
+                *path,
+                OperandRequest::Source {
+                    contents: *contents,
+                },
+            ),
+            Self::Destination { path, source, .. } => (
+                *path,
+                OperandRequest::Destination {
+                    source: encode_shape(source, peer)?,
+                },
+            ),
+        };
+        Ok(SessionOpen {
+            operation: self.operation(),
+            path: encode_target_root(path, peer)?,
+            operand,
+            intent: self.intent(),
         })
     }
 }
@@ -71,7 +110,6 @@ pub(super) fn native_shape(shape: &SourceShape) -> Result<WireShape> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::protocol::Operation;
     use crate::remote::router::RouterConfig;
     use crate::remote::runtime::ClientRemoteSession;
     use futures::TryStreamExt;
@@ -93,12 +131,13 @@ mod tests {
                 server_writer,
                 RouterConfig::default(),
             ));
-            let mut client = ClientRemoteSession::connect_operand(
+            let mut client = ClientRemoteSession::connect(
                 reader,
                 writer,
-                Operation::Push,
-                &destination,
-                &RemoteOperand::Destination {
+                crate::remote::operand::SessionQuery::Destination {
+                    path: &destination,
+                    preview: false,
+                    intent: Default::default(),
                     source: SourceShape::Leaf { name: name.clone() },
                 },
                 RouterConfig::default(),

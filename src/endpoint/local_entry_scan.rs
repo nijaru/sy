@@ -339,62 +339,9 @@ fn metadata_timestamp(
             path: path.to_path_buf(),
             source,
         })?;
-    system_time_to_timestamp(path, modified)
-}
-
-#[cfg(not(unix))]
-fn system_time_to_timestamp(
-    path: &Path,
-    time: std::time::SystemTime,
-) -> Result<Timestamp, LocalScanError> {
-    use std::time::UNIX_EPOCH;
-
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => {
-            let seconds =
-                i64::try_from(duration.as_secs()).map_err(|_| LocalScanError::TimestampRange {
-                    path: path.to_path_buf(),
-                })?;
-            Timestamp::new(seconds, duration.subsec_nanos()).map_err(|source| {
-                LocalScanError::Timestamp {
-                    path: path.to_path_buf(),
-                    source,
-                }
-            })
-        }
-        Err(before_epoch) => {
-            let duration = before_epoch.duration();
-            let seconds =
-                i64::try_from(duration.as_secs()).map_err(|_| LocalScanError::TimestampRange {
-                    path: path.to_path_buf(),
-                })?;
-            let nanos = duration.subsec_nanos();
-            let (seconds, nanos) = if nanos == 0 {
-                (
-                    seconds
-                        .checked_neg()
-                        .ok_or_else(|| LocalScanError::TimestampRange {
-                            path: path.to_path_buf(),
-                        })?,
-                    0,
-                )
-            } else {
-                (
-                    seconds
-                        .checked_neg()
-                        .and_then(|value| value.checked_sub(1))
-                        .ok_or_else(|| LocalScanError::TimestampRange {
-                            path: path.to_path_buf(),
-                        })?,
-                    1_000_000_000 - nanos,
-                )
-            };
-            Timestamp::new(seconds, nanos).map_err(|source| LocalScanError::Timestamp {
-                path: path.to_path_buf(),
-                source,
-            })
-        }
-    }
+    Timestamp::from_system_time(modified).ok_or_else(|| LocalScanError::TimestampRange {
+        path: path.to_path_buf(),
+    })
 }
 
 #[cfg(unix)]

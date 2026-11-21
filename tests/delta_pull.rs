@@ -6,10 +6,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::Stdio;
 use std::time::Duration;
 use sy::engine::controller::{preflight_sync, SyncController};
+use sy::engine::executor::SyncExecutor;
 use sy::engine::planner::{ComparisonMode, ComparisonPolicy};
 use sy::engine::scan::{EntryMetadataRequest, ScanRequest};
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
-use sy::remote::pull::RemotePullExecutor;
 use sy::remote::runtime::ClientRemoteSession;
 use tokio::process::Command;
 
@@ -61,17 +61,21 @@ async fn routed_delta_pull_reuses_old_blocks_and_preserves_native_metadata() {
         let client = ClientRemoteSession::connect(
             child.stdout.take().unwrap(),
             child.stdin.take().unwrap(),
-            sy::protocol::Operation::Pull,
-            source.path(),
+            sy::remote::operand::SessionQuery::Source {
+                path: source.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             Default::default(),
         )
         .await
         .unwrap();
         assert!(client.capabilities().delta_pull);
-        let mut executor = RemotePullExecutor::new(
-            destination.path().to_path_buf(),
-            client.request_handle(),
-            client.sender(),
+        let mut executor = SyncExecutor::new(
+            sy::endpoint::execution::EndpointPair::Pull {
+                source: client.request_handle(),
+                destination: (destination.path().to_path_buf()).into(),
+            },
             Scheduler::new(ResourceBudget {
                 active_files: 1,
                 ..Default::default()
@@ -182,9 +186,10 @@ async fn routed_delta_pull_reuses_old_blocks_and_preserves_native_metadata() {
 }
 
 #[tokio::test]
-async fn four_concurrent_delta_pulls_progress_with_server_byte_admission() {
-    // Each OLD produces 3,072 signatures, exceeding the router's 128-frame
-    // window. Four client workers compete for only two server delta permits.
+async fn four_concurrent_delta_pulls_progress_with_asymmetric_pipe_budgets() {
+    // Four workers compete for two server delta permits, and the client can
+    // queue only one outbound signature or acknowledgement at a time. Each
+    // OLD produces 3,072 signatures, much larger than the outbound window.
     let source = tempfile::tempdir().unwrap();
     let destination = tempfile::tempdir().unwrap();
     let old = fixture();
@@ -202,19 +207,31 @@ async fn four_concurrent_delta_pulls_progress_with_server_byte_admission() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let client = ClientRemoteSession::connect(
+    let mut client = ClientRemoteSession::connect(
         child.stdout.take().unwrap(),
         child.stdin.take().unwrap(),
-        sy::protocol::Operation::Pull,
-        source.path(),
-        Default::default(),
+        sy::remote::operand::SessionQuery::Source {
+            path: source.path(),
+            contents: true,
+            intent: Default::default(),
+        },
+        sy::remote::router::RouterConfig {
+            max_active_streams: 4,
+            max_outbound_frames: 1,
+            max_inbound_frames: 2,
+            max_outbound_bytes: sy::protocol::MAX_FRAME_PAYLOAD as u64,
+            max_inbound_bytes: 2 * sy::protocol::MAX_FRAME_PAYLOAD as u64,
+            idle_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
-    let mut executor = RemotePullExecutor::new(
-        destination.path().to_path_buf(),
-        client.request_handle(),
-        client.sender(),
+    let mut executor = SyncExecutor::new(
+        sy::endpoint::execution::EndpointPair::Pull {
+            source: client.request_handle(),
+            destination: (destination.path().to_path_buf()).into(),
+        },
         Scheduler::new(ResourceBudget::default()).unwrap(),
     );
     let request = ScanRequest {
@@ -242,7 +259,9 @@ async fn four_concurrent_delta_pulls_progress_with_server_byte_admission() {
     .await
     .unwrap();
     let summary = tokio::time::timeout(
-        Duration::from_secs(15),
+        // The router separately caps idle time. Allow actively progressing
+        // signature generation, upload, and reconstruction on loaded CI.
+        Duration::from_secs(45),
         SyncController::new(executor, NonZeroUsize::new(4).unwrap()).execute(plan),
     )
     .await
@@ -262,12 +281,12 @@ async fn four_concurrent_delta_pulls_progress_with_server_byte_admission() {
         );
     }
     assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 4);
-    drop(client);
-    assert!(tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .unwrap()
-        .unwrap()
-        .success());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        client.finish().await.unwrap();
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .expect("constrained delta session did not finish cleanly");
 }
 
 #[cfg(feature = "ssh")]

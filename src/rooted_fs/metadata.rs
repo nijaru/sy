@@ -76,6 +76,17 @@ impl MetadataPreservation<'_> {
         if let Some(xattrs) = self.xattrs {
             use xattr::FileExt;
             for (name, value) in xattrs {
+                // -X runs before mode. Linux chmod canonicalizes its native
+                // access-ACL xattr; compare that resulting state so a satisfied
+                // request does not rewrite the ACL and churn ctime every run.
+                #[cfg(target_os = "linux")]
+                let projected = if self.acl.is_none() && name == "system.posix_acl_access" {
+                    unix_mode.and_then(|mode| access_acl_after_mode(value, mode))
+                } else {
+                    None
+                };
+                #[cfg(target_os = "linux")]
+                let value = projected.as_deref().unwrap_or(value);
                 if !bounded_xattrs::value_matches(file, name, value)? {
                     return Ok(false);
                 }
@@ -100,12 +111,8 @@ impl MetadataPreservation<'_> {
             }
         }
         #[cfg(target_os = "macos")]
-        if self
-            .bsd_flags
-            .is_some_and(|flags| flags != current.st_flags)
-        {
-            return Ok(false);
-        }
+        return Ok(self.bsd_flags.is_none_or(|flags| flags == current.st_flags));
+        #[cfg(not(target_os = "macos"))]
         Ok(true)
     }
 
@@ -133,6 +140,39 @@ impl MetadataPreservation<'_> {
         }
         Ok(())
     }
+}
+
+/// Linux UAPI v2 (posix_acl_xattr.h), following __posix_acl_chmod_masq:
+/// owner/other and mask (or owning group without a mask) follow mode. Named
+/// permissions/IDs remain untouched. This projects comparison, not validation;
+/// malformed requests still reach the kernel setter and cannot become NoOps.
+#[cfg(target_os = "linux")]
+fn access_acl_after_mode(value: &[u8], mode: u32) -> Option<Vec<u8>> {
+    let (entries, remainder) = value.strip_prefix(&2_u32.to_le_bytes())?.as_chunks::<8>();
+    if entries.is_empty() || !remainder.is_empty() {
+        return None;
+    }
+    let tag = |entry: &[u8; 8]| u16::from_le_bytes([entry[0], entry[1]]);
+    if entries.iter().any(|entry| {
+        !matches!(tag(entry), 1 | 2 | 4 | 8 | 16 | 32)
+            || u16::from_le_bytes([entry[2], entry[3]]) > 7
+    }) {
+        // In particular, never erase invalid permission bits while projecting.
+        return None;
+    }
+    let has_mask = entries.iter().any(|entry| tag(entry) == 16);
+    let mut projected = value.to_vec();
+    for entry in projected[4..].as_chunks_mut::<8>().0 {
+        let permissions = match tag(entry) {
+            1 => (mode >> 6) & 7,
+            16 => (mode >> 3) & 7,
+            4 if !has_mask => (mode >> 3) & 7,
+            32 => mode & 7,
+            _ => continue,
+        };
+        entry[2..4].copy_from_slice(&(permissions as u16).to_le_bytes());
+    }
+    Some(projected)
 }
 
 /// Apply a validated exact set through the held inode. Required removals are
@@ -210,6 +250,7 @@ impl RootedFs {
     fn observed_basic_metadata_matches_blocking(
         &self,
         relative: &RelativePath,
+        kind: EntryKind,
         expected: EntryIdentity,
         unix_mode: Option<u32>,
         modified: Option<Timestamp>,
@@ -218,8 +259,10 @@ impl RootedFs {
         let observe = || {
             stat_at_optional(parent.as_raw_fd(), &leaf)?
                 .filter(|current| {
-                    current.st_mode & libc::S_IFMT == libc::S_IFREG
-                        && identity_from_stat(current) == Some(expected)
+                    matches!(
+                        (kind, current.st_mode & libc::S_IFMT),
+                        (EntryKind::File, libc::S_IFREG) | (EntryKind::Symlink, libc::S_IFLNK)
+                    ) && identity_from_stat(current) == Some(expected)
                 })
                 .ok_or_else(|| RootedFsError::DestinationChanged(relative.as_path().to_path_buf()))
         };
@@ -235,7 +278,7 @@ impl RootedFs {
             ));
         }
         self.verify_parent_binding_blocking(relative.as_path(), &parent)?;
-        if self.path_identity_blocking(relative)? != Some((EntryKind::File, expected)) {
+        if self.path_identity_blocking(relative)? != Some((kind, expected)) {
             return Err(RootedFsError::DestinationChanged(
                 relative.as_path().to_path_buf(),
             ));
@@ -245,7 +288,7 @@ impl RootedFs {
 
     /// Compare without setters before deciding whether a shared group needs
     /// isolation. The original expected identity remains authoritative.
-    pub(crate) fn observed_file_preservation_matches_blocking(
+    pub(crate) fn observed_destination_preservation_matches_blocking(
         &self,
         relative: &RelativePath,
         expected: EntryIdentity,
@@ -255,6 +298,7 @@ impl RootedFs {
     ) -> Result<bool> {
         #[cfg(unix)]
         {
+            self.require_writable()?;
             preservation.validate()?;
             modified.map(modified_timespecs).transpose()?;
             if preservation.basic_only() {
@@ -262,30 +306,59 @@ impl RootedFs {
                     .retirement
                     .lock()
                     .map_err(|_| std::io::Error::other("retirement authority lock poisoned"))?;
-                let expected = if self.is_source_authority() {
-                    expected
-                } else {
-                    lineage.resolve(expected)?
-                };
+                let expected = lineage.resolve(expected)?;
                 return self.observed_basic_metadata_matches_blocking(
-                    relative, expected, unix_mode, modified,
+                    relative,
+                    EntryKind::File,
+                    expected,
+                    unix_mode,
+                    modified,
                 );
             }
-            self.read_observed_metadata_blocking(relative, EntryKind::File, expected, |file| {
-                if !preservation.matches(file, unix_mode, modified)? {
-                    return Ok(false);
-                }
-                // Matching state is an admitted no-effect operation. Compare
-                // again through the SAME original descriptor after admission.
-                let _permits = self.admit_validated_observation_blocking(None)?;
-                preservation.matches(file, unix_mode, modified)
-            })
+            self.read_observed_destination_metadata_blocking(
+                relative,
+                EntryKind::File,
+                expected,
+                |file| {
+                    if !preservation.matches(file, unix_mode, modified)? {
+                        return Ok(false);
+                    }
+                    // Matching state is an admitted no-effect operation. Compare
+                    // again through the SAME original descriptor after admission.
+                    let _permits = self.admit_validated_observation_blocking(None)?;
+                    preservation.matches(file, unix_mode, modified)
+                },
+            )
         }
         #[cfg(not(unix))]
         {
             let _ = (relative, expected, unix_mode, modified, preservation);
             Err(RootedFsError::UnsupportedPlatform)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_basic_metadata_observation_blocking(&self, relative: &Path) -> Result<File> {
+        let (parent, leaf) = self.open_parent_blocking(relative)?;
+        let leaf = component_cstring(&leaf)?;
+        // SAFETY: parent is held and leaf is one live NUL-terminated component.
+        // O_PATH acquires no payload reader; O_NOFOLLOW pins the actual leaf.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                leaf.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: successful openat returned one new owned descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        if !file.metadata()?.is_file() {
+            return Err(RootedFsError::NotRegularFile(relative.to_path_buf()));
+        }
+        Ok(file)
     }
 
     /// Validate the scanned destination and apply every requested field through
@@ -328,6 +401,11 @@ impl RootedFs {
                 }
                 if unix_mode.is_some() {
                     return Err(RootedFsError::UnsupportedSymlinkMode);
+                }
+                if self.observed_basic_metadata_matches_blocking(
+                    relative, kind, expected, None, modified,
+                )? {
+                    return Ok(expected);
                 }
                 let (parent, leaf) = self.open_parent_blocking(relative.as_path())?;
                 ensure_symlink_at(parent.as_raw_fd(), &leaf, relative.as_path())?;
@@ -415,12 +493,25 @@ impl RootedFs {
             if kind == EntryKind::File
                 && preservation.basic_only()
                 && self.observed_basic_metadata_matches_blocking(
-                    relative, expected, unix_mode, modified,
+                    relative, kind, expected, unix_mode, modified,
                 )?
             {
                 return Ok(expected);
             }
-            let file = self.open_xattr_entry_blocking(relative.as_path(), kind)?;
+            let file = match self.open_xattr_entry_blocking(relative.as_path(), kind) {
+                #[cfg(target_os = "linux")]
+                Err(RootedFsError::Io(error))
+                    if error.kind() == std::io::ErrorKind::PermissionDenied
+                        && kind == EntryKind::File
+                        && preservation.basic_only() =>
+                {
+                    // An owner's basic setters need metadata authority, not
+                    // OLD payload read permission. Keep the same expected OLD
+                    // identity and all admission/binding checks below.
+                    self.open_basic_metadata_observation_blocking(relative.as_path())?
+                }
+                result => result?,
+            };
             if identity_from_stat(&stat_fd(file.as_raw_fd())?) != Some(expected) {
                 return Err(RootedFsError::DestinationChanged(
                     relative.as_path().to_path_buf(),

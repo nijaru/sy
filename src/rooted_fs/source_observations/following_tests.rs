@@ -286,15 +286,13 @@ async fn sibling_chain_discovery_must_match_physical_intermediate_in_either_orde
         attempt.finish(true, || true).unwrap();
         let inventory = rooted.seal_source_inventory_blocking().unwrap();
         assert_eq!(inventory.record_count(), 5);
-        assert!(
-            matches!(
-                inventory.excludes_objects_blocking(&[], SourceExclusion::Objects),
-                Err(RootedFsError::SourceBindingChanged(_))
-            ),
-            "equal DATA does not reconcile contradictory intermediate LINK originals"
-        );
+
         assert!(matches!(
-            inventory.validate_originals_blocking(),
+            inventory.check_all_fixture_bindings(),
+            Err(RootedFsError::SourceBindingChanged(_))
+        ));
+        assert!(matches!(
+            inventory.check_all_fixture_bindings(),
             Err(RootedFsError::SourceRaceCutoff)
         ));
     }

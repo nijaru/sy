@@ -1,6 +1,79 @@
 #![cfg(unix)]
 
 #[test]
+fn retained_group_removal_independently_verifies_source_and_completed_destination() {
+    for (equal, no_op) in [(true, false), (true, true), (false, false), (false, true)] {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        let destination = fixture.path().join("destination");
+        let outside = fixture.path().join("unselected");
+        for root in [&source, &destination, &outside] {
+            std::fs::create_dir(root).unwrap();
+        }
+        file(&source.join("a"), b"source", 0o640, 1_600_000_000);
+        std::fs::hard_link(source.join("a"), source.join("b")).unwrap();
+        std::fs::hard_link(source.join("a"), outside.join("source-alias")).unwrap();
+        let payload: &[u8] = if equal { b"source" } else { b"target" };
+        file(
+            &destination.join("a"),
+            payload,
+            if no_op { 0o640 } else { 0o600 },
+            1_600_000_000,
+        );
+        std::fs::hard_link(destination.join("a"), destination.join("b")).unwrap();
+        let source_before = observe(&source.join("a"));
+        let old_before = observe(&destination.join("a"));
+        run(
+            &source,
+            &destination,
+            fixture.path(),
+            &["--backup", "-p", "-t", "--remove-source-files"],
+        );
+        for name in ["a", "b"] {
+            assert_eq!(std::fs::read(destination.join(name)).unwrap(), payload);
+            assert_eq!(observe(&destination.join(name)).5, 0o640);
+            assert_eq!(source.join(name).exists(), !equal);
+            let backup = destination.join(format!("{name}~"));
+            assert_eq!(backup.exists(), !no_op);
+            if !no_op {
+                assert_eq!(std::fs::read(backup).unwrap(), payload);
+            }
+        }
+        let a = observe(&destination.join("a"));
+        let b = observe(&destination.join("b"));
+        assert_eq!((a.0, a.1), (b.0, b.1));
+        if no_op {
+            assert_eq!(a, old_before);
+        } else {
+            assert_ne!(a.1, old_before.1);
+        }
+        assert_eq!(
+            std::fs::read(outside.join("source-alias")).unwrap(),
+            b"source"
+        );
+        let retained = observe(&outside.join("source-alias"));
+        assert_eq!(
+            (retained.0, retained.1, retained.5, retained.6, retained.7),
+            (
+                source_before.0,
+                source_before.1,
+                source_before.5,
+                source_before.6,
+                source_before.7
+            )
+        );
+        assert_eq!(retained.2, if equal { 1 } else { 3 });
+        if !equal {
+            assert_eq!(retained, source_before);
+        }
+        assert_eq!(
+            std::fs::read_dir(destination).unwrap().count(),
+            if no_op { 2 } else { 4 }
+        );
+    }
+}
+
+#[test]
 fn sparse_group_uses_logical_length_not_written_extent_bytes() {
     use std::io::{Seek, SeekFrom, Write};
     let fixture = tempfile::tempdir().unwrap();
@@ -74,14 +147,10 @@ fn file(path: &Path, bytes: &[u8], mode: u32, seconds: i64) {
 }
 
 #[test]
-fn representative_metadata_and_source_bytes_repair_quick_equal_topology() {
+fn rebuilt_quick_equal_topology_uses_source_bytes_and_new_file_metadata() {
     // Separate equal-sized OLD files formerly bypassed -H entirely. A missing
     // first member formerly conflicted with the other member's retained bytes.
-    for (missing_first, preserve_mode, mode) in [
-        (false, false, 0o600),
-        (false, true, 0o640),
-        (true, false, 0o640),
-    ] {
+    for (missing_first, preserve_mode) in [(false, false), (false, true), (true, false)] {
         let fixture = tempfile::tempdir().unwrap();
         let source = fixture.path().join("source");
         let destination = fixture.path().join("destination");
@@ -104,12 +173,72 @@ fn representative_metadata_and_source_bytes_repair_quick_equal_topology() {
         let a = observe(&destination.join("a"));
         let b = observe(&destination.join("b"));
         assert_eq!((a.0, a.1), (b.0, b.1));
-        assert_eq!((a.2, a.5), (2, mode));
+        assert_eq!((a.2, a.5), (2, 0o640));
         for name in ["a", "b"] {
             assert_eq!(std::fs::read(destination.join(name)).unwrap(), b"NEW!");
         }
         assert_eq!(observe(&source.join("a")), before);
     }
+}
+
+#[test]
+fn adding_a_missing_group_member_uses_new_file_metadata_not_first_old_defaults() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    for directory in [&source, &destination] {
+        std::fs::create_dir(directory).unwrap();
+    }
+    file(&source.join("a"), b"DATA", 0o750, 1_600_000_000);
+    std::fs::hard_link(source.join("a"), source.join("z")).unwrap();
+    // The first selected member is quick-equal, but its private OLD defaults
+    // cannot become the policy of the fresh inode needed by the missing member.
+    file(&destination.join("a"), b"DATA", 0o600, 1_600_000_000);
+    xattr::set(destination.join("a"), "user.sy-old-group", b"OLD-only").unwrap();
+    let outside = fixture.path().join("outside");
+    std::fs::hard_link(destination.join("a"), &outside).unwrap();
+    let source_before = observe(&source.join("a"));
+    let old_before = observe(&outside);
+    run(&source, &destination, fixture.path(), &["-t"]);
+    let a = observe(&destination.join("a"));
+    let z = observe(&destination.join("z"));
+    assert_eq!((a.0, a.1), (z.0, z.1));
+    assert_ne!((a.0, a.1), (source_before.0, source_before.1));
+    assert_ne!((a.0, a.1), (old_before.0, old_before.1));
+    assert_eq!((a.2, a.5, a.6, a.7), (2, 0o750, 1_600_000_000, 0));
+    for name in ["a", "z"] {
+        assert_eq!(std::fs::read(destination.join(name)).unwrap(), b"DATA");
+        assert_eq!(
+            xattr::get(destination.join(name), "user.sy-old-group").unwrap(),
+            None
+        );
+    }
+    assert_eq!(observe(&source.join("a")), source_before);
+    assert_eq!(observe(&source.join("z")), source_before);
+    let outside_after = observe(&outside);
+    assert_eq!(
+        (
+            outside_after.0,
+            outside_after.1,
+            outside_after.2,
+            outside_after.5,
+            outside_after.6,
+            outside_after.7
+        ),
+        (
+            old_before.0,
+            old_before.1,
+            1,
+            old_before.5,
+            old_before.6,
+            old_before.7
+        )
+    );
+    assert_eq!(std::fs::read(&outside).unwrap(), b"DATA");
+    assert_eq!(
+        xattr::get(&outside, "user.sy-old-group").unwrap(),
+        Some(b"OLD-only".to_vec())
+    );
 }
 
 #[test]

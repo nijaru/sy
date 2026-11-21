@@ -99,18 +99,26 @@ fn physical_address(root: RawFd) -> Result<OsString> {
     Ok(OsStr::from_bytes(bytes.to_bytes()).to_os_string())
 }
 
-/// Additional ancestor predicate, never a substitute for complete original
-/// object exclusion. Only the native FD-derived ROOT prefix is inspected.
-#[cfg(target_os = "macos")]
+/// One known ancestor predicate over the complete qualified physical chain.
+/// Object equality alone never supplies that chain or its native-root proof.
 pub(in crate::rooted_fs) fn excludes(
     root: RawFd,
     expected: NativeObjectKey,
     candidate: NativeObjectKey,
 ) -> Result<bool> {
-    if expected.0[..24] != candidate.0[..24]
-        || object_key(root, None)? != Some(expected)
-        || !unique_directory_parents(root)?
-    {
+    if expected.0[..24] != candidate.0[..24] {
+        return Ok(false);
+    }
+    excludes_matching(root, expected, |ancestor| Ok(ancestor == candidate))
+}
+
+#[cfg(target_os = "macos")]
+pub(in crate::rooted_fs) fn excludes_matching(
+    root: RawFd,
+    expected: NativeObjectKey,
+    mut protected: impl FnMut(NativeObjectKey) -> Result<bool>,
+) -> Result<bool> {
+    if object_key(root, None)? != Some(expected) || !unique_directory_parents(root)? {
         return Ok(false);
     }
     let address = physical_address(root)?;
@@ -148,7 +156,7 @@ pub(in crate::rooted_fs) fn excludes(
                 // A partial chain is not a negative ancestry certificate.
                 return Ok(false);
             }
-            found |= current.object == candidate;
+            found |= protected(current.object)?;
             parent = Some(current.object);
         } else if parent.is_some() {
             return Ok(false);
@@ -196,7 +204,18 @@ mod tests {
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(in crate::rooted_fs) use linux::excludes;
+pub(in crate::rooted_fs) use linux::{
+    excludes_matching, excludes_tree_effect, outside_shared_tree,
+};
+#[cfg(target_os = "macos")]
+mod mounts_macos;
+#[cfg(target_os = "macos")]
+pub(in crate::rooted_fs) use mounts_macos::single_view;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(in crate::rooted_fs) fn single_view(_root: RawFd, _expected: NativeObjectKey) -> Result<bool> {
+    Ok(false)
+}
 #[cfg(target_os = "linux")]
 pub(super) use linux::unique_directory_parents;
 
@@ -206,10 +225,10 @@ pub(super) fn unique_directory_parents(_fd: RawFd) -> Result<bool> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(in crate::rooted_fs) fn excludes(
+pub(in crate::rooted_fs) fn excludes_matching(
     _root: RawFd,
     _expected: NativeObjectKey,
-    _candidate: NativeObjectKey,
+    _protected: impl FnMut(NativeObjectKey) -> Result<bool>,
 ) -> Result<bool> {
     Ok(false)
 }

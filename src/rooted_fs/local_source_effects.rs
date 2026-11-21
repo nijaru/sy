@@ -1,12 +1,13 @@
 //! LOCAL exclusion admission through original SOURCE and held native effects.
 use super::*;
-use source_observations::inventory::{SourceExclusion, SourceInventory};
+use source_observations::inventory::{SourceInventory, SourcePolicyCheck};
 pub(super) mod ancestry;
 mod empty_directory;
 mod footprint;
+pub(super) mod namespace_binding;
 pub(super) mod native_object;
 pub(crate) mod preflight;
-use native_object::object_key;
+use native_object::{effect_key, object_key};
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod private_file_tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -15,9 +16,10 @@ mod symlink_tests;
 #[path = "local_source_effects_tests.rs"]
 mod tests;
 
-/// Directory retirement is nonrecursive and requires a genuinely empty OLD.
-/// A leaf publication includes OLD inode retirement; group link deltas require
-/// the actual named regular FD, never a declaration-only grant.
+/// Directory publication requires a genuinely empty OLD. Namespace retirement
+/// only attempts nonrecursive rmdir; emptiness is decided by the syscall, not
+/// assumed during preflight. Group link deltas require the actual named regular
+/// FD, never a declaration-only grant.
 #[derive(Clone, Copy)]
 pub enum SourceEffectKind {
     LeafPublication,
@@ -31,6 +33,8 @@ pub enum SourceEffectKind {
     /// Only target directory mtime/ctime, never access or inheritance policy.
     DirectoryTimestamp,
     LinkCountChange,
+    /// Genuine staged-group creator; the caller owns its exact link topology.
+    OwnedLinkCountChange,
     NamespaceRetirement,
     Unknown,
 }
@@ -60,6 +64,7 @@ pub(super) struct PrivateCreationReceipt {
 #[derive(Clone)]
 pub struct LocalSourceEffects {
     inventory: Arc<SourceInventory>,
+    pub(super) activity: Arc<source_activity::Activity>,
 }
 
 impl LocalSourceEffects {
@@ -69,18 +74,20 @@ impl LocalSourceEffects {
         tokio::task::spawn_blocking(move || {
             let effects = Self {
                 inventory: Arc::new(rooted.seal_source_inventory_blocking()?),
+                activity: Arc::clone(&rooted.source_activity),
             };
-            effects.validate_originals_blocking()?;
+            effects.validate_lifetime_blocking()?;
             Ok(effects)
         })
         .await
         .map_err(|error| RootedFsError::Worker(error.to_string()))?
     }
 
-    pub(super) fn validate_originals_blocking(&self) -> Result<()> {
-        self.inventory
-            .validate_originals_blocking()
-            .map_err(source_error)
+    pub(super) fn exclude_native_reads_blocking(
+        &self,
+        file: Arc<File>,
+    ) -> Result<source_activity::WriteLease> {
+        self.activity.write(file)
     }
 
     pub(super) fn validate_lifetime_blocking(&self) -> Result<()> {
@@ -105,8 +112,7 @@ impl LocalSourceEffects {
         let preflight = preflight::EffectPreflight::new(self, destination, None).await?;
         preflight
             .declare(preflight::EffectRoot::Main, path, kind)
-            .await?;
-        preflight.finish().await
+            .await
     }
 
     pub(super) fn admit_native_effect_blocking(&self, effect: SourceEffect<'_>) -> Result<()> {
@@ -120,10 +126,7 @@ impl LocalSourceEffects {
         let footprint = match effect.capture_footprint() {
             Ok(footprint) => footprint,
             Err(error) => {
-                // Even an unsupported destination footprint must not hide a
-                // changed SOURCE. Qualified footprints validate all originals
-                // in the fresh exact census instead of walking them twice more.
-                self.validate_originals_blocking()?;
+                self.validate_lifetime_blocking()?;
                 return Err(error);
             }
         };
@@ -138,7 +141,12 @@ impl LocalSourceEffects {
     ) -> Result<()> {
         let independent = self
             .inventory
-            .excludes_objects_blocking(&footprint.candidates, footprint.additional)
+            .excludes_native_effect_blocking(
+                effect.parent,
+                effect.name,
+                &footprint.objects,
+                footprint.additional,
+            )
             .map_err(source_error)?;
         if !independent {
             return Err(RootedFsError::SourceEffectUnqualified(
@@ -149,16 +157,6 @@ impl LocalSourceEffects {
             directory.verify(effect)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn complete_root_declarations(
-        &self,
-        destination: &operand::DestinationRoot,
-    ) -> Result<()> {
-        match destination {
-            operand::DestinationRoot::Present(_) => Ok(()),
-            operand::DestinationRoot::Pending(pending) => pending.complete_source_effects(self),
-        }
     }
 
     pub(super) fn same_source(&self, other: &Self) -> bool {
@@ -178,7 +176,7 @@ impl PrivateCreationAdmission {
     pub(super) fn verify_parent_blocking(&self, parent: RawFd, path: &Path) -> Result<()> {
         match self {
             Self::Unguarded => Ok(()),
-            Self::Qualified(receipt) if object_key(parent, None)? == Some(receipt.parent) => Ok(()),
+            Self::Qualified(receipt) if effect_key(parent, None)? == Some(receipt.parent) => Ok(()),
             Self::Qualified(_) => Err(RootedFsError::SourceEffectUnqualified(path.to_path_buf())),
         }
     }

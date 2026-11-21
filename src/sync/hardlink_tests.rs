@@ -112,7 +112,7 @@ impl SourceRootSwap {
             for name in ["first", "second"] {
                 let path = root.join(name);
                 assert_eq!(std::fs::read(&path).unwrap(), b"source bytes");
-                let observed = crate::endpoint::local_identity::metadata_identity(
+                let observed = crate::endpoint::source_identity::metadata_identity(
                     &std::fs::metadata(path).unwrap(),
                     crate::engine::domain::EntryKind::File,
                 )
@@ -133,8 +133,8 @@ pub(super) fn is_original_root_change(error: &(dyn std::error::Error + 'static))
             _ => false,
         };
     }
-    if let Some(crate::remote::local_executor::LocalSyncError::Endpoint(error)) =
-        error.downcast_ref::<crate::remote::local_executor::LocalSyncError>()
+    if let Some(crate::engine::executor::ExecutionError::Endpoint(error)) =
+        error.downcast_ref::<crate::engine::executor::ExecutionError>()
     {
         return is_original_root_change(error);
     }
@@ -145,31 +145,24 @@ pub(super) fn is_original_root_change(error: &(dyn std::error::Error + 'static))
             _ => false,
         };
     }
-    if let Some(crate::remote::local_executor::LocalSyncError::Existing(
+    if let Some(crate::engine::executor::ExecutionError::Existing(
         crate::endpoint::existing::ExistingDestinationError::Rooted(error),
-    )) = error.downcast_ref::<crate::remote::local_executor::LocalSyncError>()
+    )) = error.downcast_ref::<crate::engine::executor::ExecutionError>()
     {
         return is_original_root_change(error);
     }
-    if let Some(crate::remote::local_executor::LocalSyncError::Rooted(error)) =
-        error.downcast_ref::<crate::remote::local_executor::LocalSyncError>()
+    if let Some(crate::engine::executor::ExecutionError::Rooted(error)) =
+        error.downcast_ref::<crate::engine::executor::ExecutionError>()
     {
         return is_original_root_change(error);
     }
-    if let Some(crate::remote::push::RemotePushError::Directory(error)) =
-        error.downcast_ref::<crate::remote::push::RemotePushError>()
+    if let Some(crate::engine::executor::ExecutionError::SourceRemoval(_, error)) =
+        error.downcast_ref::<crate::engine::executor::ExecutionError>()
     {
         return is_original_root_change(error);
     }
-    if let Some(
-        crate::remote::local_executor::LocalSyncError::Destination(_, error)
-        | crate::remote::local_executor::LocalSyncError::Source(_, error),
-    ) = error.downcast_ref::<crate::remote::local_executor::LocalSyncError>()
-    {
-        return is_original_root_change(error);
-    }
-    if let Some(crate::remote::push::RemotePushError::Remote(error)) =
-        error.downcast_ref::<crate::remote::push::RemotePushError>()
+    if let Some(crate::engine::executor::ExecutionError::Remote(error)) =
+        error.downcast_ref::<crate::engine::executor::ExecutionError>()
     {
         return is_original_root_change(error);
     }
@@ -255,7 +248,7 @@ impl<E: crate::engine::controller::SyncPlanExecutor> crate::engine::controller::
     async fn execute_delete(
         &self,
         action: crate::engine::delete_plan::DeleteAction,
-    ) -> std::result::Result<(), Self::Error> {
+    ) -> std::result::Result<sy::engine::domain::RemovalOutcome, Self::Error> {
         self.inner.execute_delete(action).await
     }
     async fn execute_finalize(
@@ -306,8 +299,19 @@ pub(super) async fn remote_session(
     let client = sy::remote::runtime::ClientRemoteSession::connect(
         reader,
         writer,
-        operation,
-        root,
+        match operation {
+            sy::protocol::Operation::Pull => sy::remote::operand::SessionQuery::Source {
+                path: root,
+                contents: true,
+                intent: Default::default(),
+            },
+            operation => sy::remote::operand::SessionQuery::Destination {
+                path: root,
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: operation == sy::protocol::Operation::PreviewPush,
+                intent: Default::default(),
+            },
+        },
         Default::default(),
     )
     .await

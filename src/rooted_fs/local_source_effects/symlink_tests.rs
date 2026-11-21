@@ -89,8 +89,9 @@ async fn private_symlink_metadata_rechecks_creator_binding_and_source_aliases() 
     ignore = "requires Linux 6.12+ and TMPDIR on native ext2/3/4 or Btrfs"
 )]
 #[tokio::test]
-async fn symlink_creation_cannot_adopt_foreign_entries_before_its_first_observation() {
-    for source_alias in [false, true] {
+async fn symlink_creation_refuses_mismatched_targets_and_multiply_linked_substitutions() {
+    for race in ["foreign-target", "source-alias"] {
+        let source_alias = race == "source-alias";
         let fixture = tempfile::tempdir().unwrap();
         let source_path = fixture.path().join("source");
         let destination_path = fixture.path().join("destination");
@@ -143,15 +144,21 @@ async fn symlink_creation_cannot_adopt_foreign_entries_before_its_first_observat
             .unwrap()
             .path();
         let staged = private.join("contents");
-        std::fs::rename(&foreign, &staged).unwrap();
+        if race == "source-alias" {
+            std::fs::remove_file(&staged).unwrap();
+            std::fs::hard_link(&foreign, &staged).unwrap();
+        } else {
+            std::fs::rename(&foreign, &staged).unwrap();
+        }
         let before = stat_fd(held.as_raw_fd()).unwrap();
         resume.send(()).unwrap();
-        assert!(work.await.unwrap().is_err());
+        let outcome = work.await.unwrap();
         let after = stat_fd(held.as_raw_fd()).unwrap();
         assert!(
             staging::same_observation(&before, &after),
-            "foreign SOURCE was changed or unlinked"
+            "race={race}: foreign SOURCE was changed or unlinked ({outcome:?})"
         );
+        assert!(outcome.is_err(), "race={race}");
         assert_eq!(
             std::fs::read_link(&staged).unwrap(),
             Path::new(if source_alias {

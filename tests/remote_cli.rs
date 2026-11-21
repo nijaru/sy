@@ -297,7 +297,12 @@ async fn acl_only_refresh_uses_native_mode_in_every_direction() {
             exacl::Perm::READ,
             exacl::Flag::empty(),
         ));
-        for (name, destination_mode) in [("different-mode", 0o600), ("equal-mode", 0o640)] {
+        let cases = [
+            ("different-mode", 0o640, 0o600),
+            ("equal-mode", 0o640, 0o640),
+            ("special-bits", 0o4640, 0o2640),
+        ];
+        for (name, source_mode, destination_mode) in cases {
             let source_file = source.join(name);
             let destination_file = destination.join(name);
             // Quick equality deliberately does not imply equal bytes. ACL-only
@@ -305,6 +310,8 @@ async fn acl_only_refresh_uses_native_mode_in_every_direction() {
             std::fs::write(&source_file, b"source").unwrap();
             std::fs::write(&destination_file, b"target").unwrap();
             exacl::setfacl(&[&source_file], &entries, None).unwrap();
+            std::fs::set_permissions(&source_file, std::fs::Permissions::from_mode(source_mode))
+                .unwrap();
             std::fs::set_permissions(
                 &destination_file,
                 std::fs::Permissions::from_mode(destination_mode),
@@ -318,8 +325,7 @@ async fn acl_only_refresh_uses_native_mode_in_every_direction() {
                 .unwrap();
             }
         }
-        let before = ["different-mode", "equal-mode"]
-            .map(|name| std::fs::metadata(destination.join(name)).unwrap());
+        let before = cases.map(|(name, ..)| std::fs::metadata(destination.join(name)).unwrap());
         let remote = |path: &std::path::Path| {
             let mut operand = OsString::from("test-peer:");
             operand.push(path);
@@ -337,17 +343,308 @@ async fn acl_only_refresh_uses_native_mode_in_every_direction() {
             destination.as_os_str().to_owned()
         };
         copy(&source_operand, &destination_operand, &["-A"], &search_path).await;
-        for (name, before) in ["different-mode", "equal-mode"].into_iter().zip(before) {
+        for ((name, source_mode, _), before) in cases.into_iter().zip(before) {
             let file = destination.join(name);
             let after = std::fs::metadata(&file).unwrap();
             assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
-            assert_eq!(after.mode() & 0o7777, 0o640);
+            assert_eq!(after.mode() & 0o7777, source_mode);
             assert_eq!(std::fs::read(&file).unwrap(), b"target");
             assert_eq!(
                 exacl::getfacl(&file, None).unwrap(),
                 exacl::getfacl(source.join(name), None).unwrap()
             );
             assert_eq!(std::fs::read(source.join(name)).unwrap(), b"source");
+            assert_eq!(
+                std::fs::metadata(source.join(name)).unwrap().mode() & 0o7777,
+                source_mode
+            );
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "acl"))]
+#[tokio::test]
+async fn acl_permissions_cover_data_retained_groups_and_directory_finalization() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    for direction in ["local", "push", "pull"] {
+        for explicit_permissions in [false, true] {
+            let scope = fixture
+                .path()
+                .join(format!("{direction}-{explicit_permissions}"));
+            let source = scope.join("source");
+            let destination = scope.join("destination");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::create_dir(&destination).unwrap();
+            for (name, bytes) in [
+                ("update", b"source payload".as_slice()),
+                ("create", b"new".as_slice()),
+                ("shared", b"source".as_slice()),
+                ("group-a", b"source".as_slice()),
+            ] {
+                std::fs::write(source.join(name), bytes).unwrap();
+            }
+            std::fs::hard_link(source.join("group-a"), source.join("group-b")).unwrap();
+            std::fs::create_dir(source.join("directory")).unwrap();
+            std::fs::write(source.join("directory/child"), b"child").unwrap();
+            let mut entries = exacl::from_mode(0o640);
+            entries.push(exacl::AclEntry::allow_user(
+                "12345",
+                exacl::Perm::READ | exacl::Perm::WRITE,
+                exacl::Flag::empty(),
+            ));
+            entries.push(exacl::AclEntry::allow_mask(
+                exacl::Perm::READ,
+                exacl::Flag::empty(),
+            ));
+            for name in ["update", "create", "shared", "group-a", "directory/child"] {
+                let path = source.join(name);
+                exacl::setfacl(&[&path], &entries, None).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o4640)).unwrap();
+            }
+            let mut directory_entries = exacl::from_mode(0o750);
+            directory_entries.push(exacl::AclEntry::allow_user(
+                "12345",
+                exacl::Perm::READ | exacl::Perm::EXECUTE,
+                exacl::Flag::empty(),
+            ));
+            directory_entries.push(exacl::AclEntry::allow_mask(
+                exacl::Perm::READ | exacl::Perm::EXECUTE,
+                exacl::Flag::empty(),
+            ));
+            exacl::setfacl(&[&source.join("directory")], &directory_entries, None).unwrap();
+            std::fs::set_permissions(
+                source.join("directory"),
+                std::fs::Permissions::from_mode(0o2750),
+            )
+            .unwrap();
+            for (name, bytes) in [
+                ("update", b"old".as_slice()),
+                ("shared", b"target"),
+                ("group-a", b"target"),
+            ] {
+                let path = destination.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o2600)).unwrap();
+                xattr::set(&path, "user.retained", b"OLD metadata").unwrap();
+            }
+            std::fs::hard_link(destination.join("group-a"), destination.join("group-b")).unwrap();
+            let outside_shared = scope.join("outside-shared");
+            let outside_group = scope.join("outside-group");
+            std::fs::hard_link(destination.join("shared"), &outside_shared).unwrap();
+            std::fs::hard_link(destination.join("group-a"), &outside_group).unwrap();
+            std::fs::create_dir(destination.join("directory")).unwrap();
+            std::fs::set_permissions(
+                destination.join("directory"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+            let names = [
+                "update",
+                "create",
+                "shared",
+                "group-a",
+                "group-b",
+                "directory",
+                "directory/child",
+            ];
+            for name in names {
+                for root in [&source, &destination] {
+                    let path = root.join(name);
+                    if path.exists() {
+                        filetime::set_file_mtime(
+                            path,
+                            filetime::FileTime::from_unix_time(1_600_000_000, 123),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            let source_before = names.map(|name| std::fs::metadata(source.join(name)).unwrap());
+            let (mut source_operand, destination_operand) = if direction == "local" {
+                (
+                    source.as_os_str().to_owned(),
+                    destination.as_os_str().to_owned(),
+                )
+            } else {
+                operands(&source, &destination, direction == "pull")
+            };
+            source_operand.push("/");
+            let flags = if explicit_permissions {
+                vec!["-p", "-A", "-H"]
+            } else {
+                vec!["-A", "-H"]
+            };
+            copy(&source_operand, &destination_operand, &flags, &search_path).await;
+            for ((name, before), expected_bytes) in names.into_iter().zip(source_before).zip([
+                Some(b"source payload".as_slice()),
+                Some(b"new"),
+                Some(b"target"),
+                Some(b"target"),
+                Some(b"target"),
+                None,
+                Some(b"child"),
+            ]) {
+                let source_file = source.join(name);
+                let destination_file = destination.join(name);
+                let source_after = std::fs::metadata(&source_file).unwrap();
+                let destination_after = std::fs::metadata(&destination_file).unwrap();
+                assert_eq!(
+                    (
+                        source_after.dev(),
+                        source_after.ino(),
+                        source_after.mode(),
+                        source_after.nlink(),
+                        source_after.ctime(),
+                        source_after.ctime_nsec()
+                    ),
+                    (
+                        before.dev(),
+                        before.ino(),
+                        before.mode(),
+                        before.nlink(),
+                        before.ctime(),
+                        before.ctime_nsec()
+                    ),
+                    "SOURCE changed: {direction}: {name}"
+                );
+                assert_eq!(
+                    destination_after.mode() & 0o7777,
+                    before.mode() & 0o7777,
+                    "{direction}: {name}"
+                );
+                assert_eq!(
+                    exacl::getfacl(&destination_file, None).unwrap(),
+                    exacl::getfacl(&source_file, None).unwrap(),
+                    "{direction}: {name}"
+                );
+                if let Some(bytes) = expected_bytes {
+                    assert_eq!(
+                        std::fs::read(&destination_file).unwrap(),
+                        bytes,
+                        "{direction}: {name}"
+                    );
+                }
+            }
+            let group_a = std::fs::metadata(destination.join("group-a")).unwrap();
+            let group_b = std::fs::metadata(destination.join("group-b")).unwrap();
+            assert_eq!(
+                (group_a.dev(), group_a.ino(), group_a.nlink()),
+                (group_b.dev(), group_b.ino(), 2)
+            );
+            for (name, outside) in [("shared", outside_shared), ("group-a", outside_group)] {
+                let old = std::fs::metadata(&outside).unwrap();
+                let new = std::fs::metadata(destination.join(name)).unwrap();
+                assert_ne!((old.dev(), old.ino()), (new.dev(), new.ino()));
+                assert_eq!(old.mode() & 0o7777, 0o2600);
+                assert_eq!(std::fs::read(&outside).unwrap(), b"target");
+                assert_eq!(
+                    xattr::get(destination.join(name), "user.retained").unwrap(),
+                    Some(b"OLD metadata".to_vec())
+                );
+            }
+            // Satisfied metadata and group topology must not churn inode/ctime.
+            let retained = ["shared", "group-a", "group-b"];
+            let before = retained.map(|name| std::fs::metadata(destination.join(name)).unwrap());
+            copy(&source_operand, &destination_operand, &flags, &search_path).await;
+            for (name, before) in retained.into_iter().zip(before) {
+                let after = std::fs::metadata(destination.join(name)).unwrap();
+                assert_eq!(
+                    (after.dev(), after.ino(), after.ctime(), after.ctime_nsec()),
+                    (
+                        before.dev(),
+                        before.ino(),
+                        before.ctime(),
+                        before.ctime_nsec()
+                    ),
+                    "{direction}: repeated {name}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn planned_backup_outputs_survive_mirror_deletion_in_every_direction() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    for direction in ["local", "push", "pull"] {
+        for layout in ["same-parent", "redirected", "redundant"] {
+            let redirected = layout != "same-parent";
+            let directory = if layout == "redundant" {
+                "backups//./nested"
+            } else {
+                "backups"
+            };
+            let scope = fixture.path().join(format!("{direction}-{layout}"));
+            let source = scope.join("source");
+            let destination = scope.join("destination");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::create_dir_all(destination.join("old")).unwrap();
+            std::fs::write(source.join("keep"), b"new source bytes").unwrap();
+            std::fs::write(destination.join("keep"), b"old").unwrap();
+            std::fs::write(destination.join("old/child"), b"deleted old bytes").unwrap();
+            let backup = if redirected {
+                destination.join(directory)
+            } else {
+                destination.clone()
+            };
+            std::fs::create_dir_all(&backup).unwrap();
+            std::fs::write(backup.join("keep~"), b"previous backup").unwrap();
+            let (mut source_operand, destination_operand) = if direction == "local" {
+                (
+                    source.as_os_str().to_owned(),
+                    destination.as_os_str().to_owned(),
+                )
+            } else {
+                operands(&source, &destination, direction == "pull")
+            };
+            source_operand.push("/");
+            let mut flags = vec![
+                "--backup",
+                "--delete",
+                if redirected {
+                    "--max-delete=2"
+                } else {
+                    "--max-delete=1"
+                },
+            ];
+            if redirected {
+                flags.push(if layout == "redundant" {
+                    "--backup-dir=backups//./nested"
+                } else {
+                    "--backup-dir=backups"
+                });
+            }
+            flags.push("--dry-run");
+            copy(&source_operand, &destination_operand, &flags, &search_path).await;
+            assert_eq!(
+                std::fs::read(destination.join("old/child")).unwrap(),
+                b"deleted old bytes"
+            );
+            assert_eq!(
+                std::fs::read(backup.join("keep~")).unwrap(),
+                b"previous backup"
+            );
+            flags.pop();
+            copy(&source_operand, &destination_operand, &flags, &search_path).await;
+            assert_eq!(
+                std::fs::read(destination.join("keep")).unwrap(),
+                b"new source bytes"
+            );
+            assert_eq!(std::fs::read(backup.join("keep~")).unwrap(), b"old");
+            assert_eq!(
+                std::fs::read(backup.join("old/child~")).unwrap(),
+                b"deleted old bytes"
+            );
+            assert!(!destination.join("old/child").exists());
+            assert_eq!(destination.join("old").exists(), !redirected);
+            assert_eq!(
+                std::fs::read(source.join("keep")).unwrap(),
+                b"new source bytes"
+            );
         }
     }
 }
@@ -862,7 +1159,7 @@ async fn unreadable_selected_destination_is_replaced_without_old_payload_reads()
         let old_size = if pull {
             3
         } else {
-            sy::remote::push::DEFAULT_REMOTE_DELTA_MIN_SIZE as usize
+            sy::engine::file::DEFAULT_DELTA_MIN_SIZE as usize
         };
         let payload = vec![b'n'; old_size + 1];
         std::fs::write(&source, &payload).unwrap();
@@ -903,12 +1200,193 @@ async fn unreadable_selected_destination_is_replaced_without_old_payload_reads()
     }
 }
 
+async fn namespace_publication_reports(json: bool) {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    for (direction, pull) in [("local", None), ("push", Some(false)), ("pull", Some(true))] {
+        let scope = fixture.path().join(direction);
+        let source = scope.join("source");
+        let destination = scope.join("destination");
+        std::fs::create_dir_all(source.join("empty")).unwrap();
+        std::os::unix::fs::symlink("first", source.join("link")).unwrap();
+        let (mut source_arg, destination_arg) = match pull {
+            Some(pull) => operands(&source, &destination, pull),
+            None => (
+                source.as_os_str().to_owned(),
+                destination.as_os_str().to_owned(),
+            ),
+        };
+        source_arg.push("/");
+        let mut flags = vec!["-a", "--itemize-changes"];
+        if json {
+            flags.push("--json");
+        }
+        let parse_events = |output: &std::process::Output| -> Vec<serde_json::Value> {
+            std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        let created = copy(&source_arg, &destination_arg, &flags, &search_path).await;
+        if json {
+            let events = parse_events(&created);
+            for path in ["empty", "link"] {
+                let publications: Vec<_> = events
+                    .iter()
+                    .filter(|event| event["type"] == "create" && event["path"] == path)
+                    .collect();
+                assert_eq!(publications.len(), 1, "{direction}: {events:?}");
+                assert_eq!(publications[0]["size"], 0);
+                assert_eq!(publications[0]["bytes_transferred"], 0);
+            }
+            assert!(!String::from_utf8_lossy(&created.stderr)
+                .lines()
+                .any(|line| line.starts_with('>')));
+        } else {
+            let stderr = String::from_utf8_lossy(&created.stderr);
+            for expected in [">d+++++++++ empty", ">L+++++++++ link"] {
+                assert!(
+                    stderr.lines().any(|line| line == expected),
+                    "{direction}: {stderr}"
+                );
+                assert!(!String::from_utf8_lossy(&created.stdout).contains(expected));
+            }
+        }
+        assert!(std::fs::symlink_metadata(destination.join("empty"))
+            .unwrap()
+            .is_dir());
+        assert_eq!(
+            std::fs::read_dir(destination.join("empty"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(std::fs::symlink_metadata(destination.join("link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_link(destination.join("link")).unwrap(),
+            std::path::Path::new("first")
+        );
+
+        std::fs::remove_file(source.join("link")).unwrap();
+        std::os::unix::fs::symlink("second", source.join("link")).unwrap();
+        let assert_updated = |updated: &std::process::Output| {
+            if json {
+                let events = parse_events(updated);
+                assert_eq!(events[0]["type"], "start");
+                let locate = |phase: &str| {
+                    events
+                        .iter()
+                        .position(|event| event["type"] == "planning" && event["phase"] == phase)
+                        .unwrap_or_else(|| panic!("{direction}: missing {phase}: {events:?}"))
+                };
+                let comparison = locate("comparison");
+                for phase in ["source_discovery", "destination_discovery"] {
+                    let discovery = locate(phase);
+                    assert!(discovery < comparison, "{direction}: {events:?}");
+                    assert_eq!(events[discovery]["entries_seen"], 1);
+                    assert!(events[discovery]["path"].is_string());
+                    assert!(events[discovery].get("total").is_none());
+                }
+                assert!(
+                    comparison
+                        < events
+                            .iter()
+                            .position(|event| event["type"] == "update")
+                            .unwrap()
+                );
+                let publications: Vec<_> = events
+                    .iter()
+                    .filter(|event| event["type"] == "update" && event["path"] == "link")
+                    .collect();
+                assert_eq!(publications.len(), 1, "{direction}: {events:?}");
+                assert_eq!(publications[0]["size"], 0);
+                assert_eq!(publications[0]["bytes_transferred"], 0);
+                assert_eq!(publications[0]["delta_used"], false);
+                assert!(!events.iter().any(|event| event["type"] == "create"));
+            } else {
+                let stderr = String::from_utf8_lossy(&updated.stderr);
+                assert!(
+                    stderr.lines().any(|line| line == ">L......... link"),
+                    "{direction}: {stderr}"
+                );
+                assert!(!stderr.lines().any(|line| line.starts_with(">L+")));
+            }
+        };
+        let updated = copy(&source_arg, &destination_arg, &flags, &search_path).await;
+        assert_updated(&updated);
+        assert_eq!(
+            std::fs::read_link(destination.join("link")).unwrap(),
+            std::path::Path::new("second")
+        );
+        std::fs::remove_file(destination.join("link")).unwrap();
+        std::fs::write(destination.join("link"), b"OLD regular file").unwrap();
+        let replaced_file = copy(&source_arg, &destination_arg, &flags, &search_path).await;
+        assert_updated(&replaced_file);
+        assert_eq!(
+            std::fs::read_link(destination.join("link")).unwrap(),
+            std::path::Path::new("second")
+        );
+        let stamp = || {
+            let meta = std::fs::symlink_metadata(destination.join("link")).unwrap();
+            (
+                meta.dev(),
+                meta.ino(),
+                meta.nlink(),
+                meta.mode(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            )
+        };
+        let before = stamp();
+        let unchanged = copy(&source_arg, &destination_arg, &flags, &search_path).await;
+        assert_eq!(stamp(), before, "unchanged link was mutated in {direction}");
+        if json {
+            let events = parse_events(&unchanged);
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event["type"].as_str(),
+                    Some("create" | "update" | "delete")
+                )),
+                "{direction}: {events:?}"
+            );
+        } else {
+            assert!(!String::from_utf8_lossy(&unchanged.stderr)
+                .lines()
+                .any(|line| line.starts_with('>') || line.starts_with("*deleting")));
+        }
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read_link(source.join("link")).unwrap(),
+            std::path::Path::new("second")
+        );
+        assert!(source.join("empty").is_dir());
+    }
+}
+
+#[tokio::test]
+async fn namespace_publications_emit_kind_correct_itemization() {
+    namespace_publication_reports(false).await;
+}
+
+#[tokio::test]
+async fn namespace_publications_emit_json_events() {
+    namespace_publication_reports(true).await;
+}
+
 fn ssh_path(root: &std::path::Path) -> OsString {
     let bin = root.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let ssh = bin.join("ssh");
     // Only transport is substituted; paths remain real protocol data.
-    std::fs::write(&ssh, b"#!/bin/sh\n[ \"$#\" -eq 3 ] && [ \"$1\" = test-peer ] && [ \"$2\" = sy ] && [ \"$3\" = __serve ] || exit 91\nprintf 'launch\\n' >> \"$SY_TEST_SSH_LOG\"\nexec \"$SY_TEST_AGENT\" __serve\n").unwrap();
+    std::fs::write(&ssh, b"#!/bin/sh\n[ \"$#\" -eq 5 ] && [ \"$1\" = -T ] && [ \"$2\" = -- ] && [ \"$3\" = test-peer ] && [ \"$4\" = sy ] && [ \"$5\" = __serve ] || exit 91\nprintf 'launch\\n' >> \"$SY_TEST_SSH_LOG\"\nexec \"$SY_TEST_AGENT\" __serve\n").unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut search_path = vec![bin];
     search_path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
@@ -945,7 +1423,7 @@ async fn run_copy(
     command
         .args([source, destination])
         .args(flags)
-        .args(["--quiet", "--no-hooks"])
+        .arg("--no-hooks")
         .env("PATH", search_path)
         .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
         .env("SY_TEST_SSH_LOG", &log)

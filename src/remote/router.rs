@@ -119,6 +119,12 @@ pub enum RouterError {
     #[error("transport task failed: {0}")]
     TaskFailed(String),
 
+    #[error("transport reader failed ({reader}); transport writer failed ({writer})")]
+    TransportFailures {
+        reader: SharedRouterError,
+        writer: SharedRouterError,
+    },
+
     #[error("transport {0} actor stopped before session termination")]
     ActorStopped(&'static str),
 
@@ -267,7 +273,10 @@ impl RouterSender {
                 "outbound",
             ) => capacity.map_err(Arc::new)?,
         };
-        let (written, completion) = if frame.kind() == FrameKind::Ack {
+        let (written, completion) = if matches!(
+            frame.kind(),
+            FrameKind::Ack | FrameKind::GroupResult | FrameKind::FileAborted
+        ) {
             let (written, completion) = oneshot::channel();
             (Some(written), Some(completion))
         } else {
@@ -471,8 +480,13 @@ impl RouterTasks {
             join(&mut self.reader, &mut self.reader_result),
             join(&mut self.writer, &mut self.writer_result),
         );
-        reader?;
-        writer
+        match (reader, writer) {
+            (Err(reader), Err(writer)) if !Arc::ptr_eq(&reader, &writer) => {
+                Err(Arc::new(RouterError::TransportFailures { reader, writer }))
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
     }
 }
 
@@ -1044,6 +1058,34 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn shutdown_reports_both_actor_failures_without_rejoining_consumed_handles() {
+        let mut router = FrameRouter::start(
+            tokio::io::empty(),
+            tokio::io::sink(),
+            RouterRole::Client,
+            RouterConfig::default(),
+        )
+        .unwrap();
+        // Cancel both real actor tasks before either is first polled. Joining
+        // them must retain both failures, not only the reader's cancellation.
+        router.tasks().abort();
+        let first = router.shutdown().await.unwrap_err();
+        let repeated = router.shutdown().await.unwrap_err();
+        assert!(matches!(router.tasks.reader_result, Some(Err(_))));
+        assert!(matches!(router.tasks.writer_result, Some(Err(_))));
+        let rendered = first.to_string();
+        assert!(
+            rendered.contains("reader"),
+            "missing reader failure: {rendered}"
+        );
+        assert!(
+            rendered.contains("writer"),
+            "missing writer failure: {rendered}"
+        );
+        assert_eq!(rendered, repeated.to_string());
+    }
+
     /// The peer can read an Ack while its writer is still awaiting flush.
     /// Hold that flush until the reader has observed peer EOF, then complete
     /// (or fail) it. This interleaving must not invent an EOF handler failure.
@@ -1531,50 +1573,54 @@ mod tests {
 
     #[tokio::test]
     async fn interrupted_or_failed_write_and_flush_drop_transport_and_wake_ack() {
-        for (flush, fail) in [(false, false), (true, false), (false, true), (true, true)] {
-            let (reached_tx, reached_rx) = oneshot::channel();
-            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (reader, _peer) = tokio::io::duplex(4096);
-            let mut router = FrameRouter::start(
-                reader,
-                StallingWriter {
-                    flush,
-                    fail,
-                    first_write: true,
-                    reached: Some(reached_tx),
-                    dropped: Arc::clone(&dropped),
-                },
-                RouterRole::Client,
-                RouterConfig::default(),
-            )
-            .unwrap();
-            let sender = router.sender();
-            let inbox = sender.open_stream().unwrap();
-            let ack = tokio::spawn(async move {
-                sender
-                    .send(frame(FrameKind::Ack, inbox.stream_id(), b"ok"))
+        for kind in [
+            FrameKind::Ack,
+            FrameKind::GroupResult,
+            FrameKind::FileAborted,
+        ] {
+            for (flush, fail) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (reached_tx, reached_rx) = oneshot::channel();
+                let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let (reader, _peer) = tokio::io::duplex(4096);
+                let mut router = FrameRouter::start(
+                    reader,
+                    StallingWriter {
+                        flush,
+                        fail,
+                        first_write: true,
+                        reached: Some(reached_tx),
+                        dropped: Arc::clone(&dropped),
+                    },
+                    RouterRole::Client,
+                    RouterConfig::default(),
+                )
+                .unwrap();
+                let sender = router.sender();
+                let inbox = sender.open_stream().unwrap();
+                let ack = tokio::spawn(async move {
+                    sender.send(frame(kind, inbox.stream_id(), b"ok")).await
+                });
+                tokio::time::timeout(Duration::from_secs(1), reached_rx)
                     .await
-            });
-            tokio::time::timeout(Duration::from_secs(1), reached_rx)
-                .await
-                .unwrap()
-                .unwrap();
-            let result = tokio::time::timeout(Duration::from_secs(1), router.shutdown())
-                .await
-                .unwrap();
-            assert_eq!(result.is_err(), fail);
-            assert!(
-                dropped.load(Ordering::SeqCst),
-                "interrupted transport must be dropped"
-            );
-            let error = ack.await.unwrap().unwrap_err();
-            if fail {
-                assert!(matches!(
-                    *error,
-                    RouterError::Protocol(crate::protocol::ProtocolError::Io(_))
-                ));
-            } else {
-                assert!(matches!(*error, RouterError::ShuttingDown));
+                    .unwrap()
+                    .unwrap();
+                let result = tokio::time::timeout(Duration::from_secs(1), router.shutdown())
+                    .await
+                    .unwrap();
+                assert_eq!(result.is_err(), fail);
+                assert!(
+                    dropped.load(Ordering::SeqCst),
+                    "interrupted transport must be dropped"
+                );
+                let error = ack.await.unwrap().unwrap_err();
+                if fail {
+                    assert!(matches!(
+                        *error,
+                        RouterError::Protocol(crate::protocol::ProtocolError::Io(_))
+                    ));
+                } else {
+                    assert!(matches!(*error, RouterError::ShuttingDown));
+                }
             }
         }
     }

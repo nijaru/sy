@@ -1,7 +1,11 @@
 //! Pin a genuine current-thread procfs FD link, not a pathname impersonation.
 use super::*;
 
-pub(super) struct ProcAddress(File);
+pub(super) struct ProcAddress {
+    link: File,
+    thread: OwnedFd,
+    mount: u64,
+}
 
 fn stat(fd: RawFd) -> Result<Option<libc::statx>> {
     let mut value = MaybeUninit::<libc::statx>::zeroed();
@@ -84,7 +88,7 @@ impl ProcAddress {
         }
         drop(own);
         let mut cursor = proc;
-        for name in expected.split('/').chain(std::iter::once("fd")) {
+        for name in expected.split('/') {
             cursor =
                 source_observations::operator::directory_at(cursor.as_raw_fd(), OsStr::new(name))?;
             if stat(cursor.as_raw_fd())?.is_none_or(|value| value.stx_mnt_id != root.stx_mnt_id) {
@@ -93,15 +97,48 @@ impl ProcAddress {
                 return Ok(None);
             }
         }
-        let link = open_symlink_at(cursor.as_raw_fd(), OsStr::new(&fd.to_string()))?;
+        let descriptors =
+            source_observations::operator::directory_at(cursor.as_raw_fd(), OsStr::new("fd"))?;
+        if stat(descriptors.as_raw_fd())?.is_none_or(|value| value.stx_mnt_id != root.stx_mnt_id) {
+            return Ok(None);
+        }
+        let link = open_symlink_at(descriptors.as_raw_fd(), OsStr::new(&fd.to_string()))?;
         if stat(link.as_raw_fd())?.is_none_or(|value| value.stx_mnt_id != root.stx_mnt_id) {
             return Ok(None);
         }
-        Ok(Some(Self(link)))
+        Ok(Some(Self {
+            link,
+            thread: cursor,
+            mount: root.stx_mnt_id,
+        }))
+    }
+
+    pub(super) fn mountinfo(&self) -> Result<Option<File>> {
+        // SAFETY: thread is held and mountinfo is a terminated literal. The
+        // no-follow open cannot substitute a symlink for the procfs record.
+        let fd = unsafe {
+            libc::openat(
+                self.thread.as_raw_fd(),
+                c"mountinfo".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: successful openat returned a new owned descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        if stat(file.as_raw_fd())?.is_none_or(|value| {
+            value.stx_mnt_id != self.mount
+                || u32::from(value.stx_mode) & libc::S_IFMT != libc::S_IFREG
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(file))
     }
 
     pub(super) fn read(&self) -> Result<Option<OsString>> {
-        let Some(address) = read_link(self.0.as_raw_fd())? else {
+        let Some(address) = read_link(self.link.as_raw_fd())? else {
             return Ok(None);
         };
         let bytes = address.as_bytes();

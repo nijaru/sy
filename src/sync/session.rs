@@ -459,6 +459,7 @@ impl SyncSession {
         }
     }
 
+    #[cfg(feature = "ssh")]
     async fn streaming_push(&self) -> Result<SyncStats> {
         let (host, user, dest_root) = match &self.dest {
             EndpointPair::Ssh {
@@ -492,6 +493,11 @@ impl SyncSession {
         }
         attempt.finish();
         result
+    }
+
+    #[cfg(not(feature = "ssh"))]
+    async fn streaming_push(&self) -> Result<SyncStats> {
+        Err(SyncError::Config("SSH support is disabled".to_string()))
     }
 
     async fn streaming_pull(&self) -> Result<SyncStats> {
@@ -591,6 +597,30 @@ mod tests {
         )
     }
 
+    #[cfg(not(feature = "ssh"))]
+    #[tokio::test]
+    async fn disabled_ssh_refuses_both_directions_before_operand_access() {
+        let fixture = TempDir::new().unwrap();
+        let missing = fixture.path().join("missing");
+        let push = push_session(&missing, test_config());
+        let pull = SyncSession::new(
+            EndpointPair::Ssh {
+                host: "must-not-connect.invalid".into(),
+                user: None,
+                operand: missing.clone(),
+            },
+            EndpointPair::Local(Box::new(LocalEndpoint::new(missing.clone()))),
+            test_config(),
+        );
+        for session in [push, pull] {
+            let error = session.sync().await.unwrap_err();
+            assert!(
+                matches!(error, SyncError::Config(message) if message == "SSH support is disabled")
+            );
+        }
+        assert!(!missing.exists());
+    }
+
     fn assert_source_root_changed(error: SyncError, path: &Path) {
         let SyncError::Io(error) = error else {
             panic!("expected typed original SOURCE error, got {error:?}")
@@ -604,7 +634,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "ssh"))]
     #[tokio::test]
     async fn repeated_push_rejects_foreign_operator_before_connection() {
         use futures::TryStreamExt;

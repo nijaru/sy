@@ -1,16 +1,23 @@
-use super::codec::SliceReader;
-use super::{ProtocolError, RelativeWirePath, Result};
-use bitflags::bitflags;
-use bytes::{BufMut, Bytes, BytesMut};
+use super::codec::{decode_control, encode_control};
+use super::{ProtocolError, RelativeWirePath, Result, MAX_WIRE_PATH_BYTES};
+use bytes::Bytes;
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const TRANSFER_DIGEST_LEN: usize = 32;
 pub const TRANSFER_BASIS_IDENTITY_LEN: usize = 32;
 pub const MAX_TRANSFER_DATA_SIZE: usize = 256 * 1024;
 pub const MAX_DELTA_COPY_SIZE: u32 = 1024 * 1024;
 
+const MAX_FILE_ACK_BYTES: usize = 32;
+// Path prefix, size, optional basis, mode, timestamp and BSD flags.
+const MAX_FILE_BEGIN_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 10 + 43 + 6 + 16 + 6;
+const MAX_DELTA_COPY_BYTES: usize = 10 + 3;
+const MAX_FILE_END_BYTES: usize = 10 + TRANSFER_DIGEST_LEN;
+
 /// Successful file publication ACK: identity of the original held staged inode
 /// after publication, cleanup and required finalization. Fixed size and typed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireFileAck {
     identity: [u8; 32],
 }
@@ -19,33 +26,21 @@ impl WireFileAck {
     pub const fn new(identity: [u8; 32]) -> Self {
         Self { identity }
     }
+
     pub const fn identity(self) -> [u8; 32] {
         self.identity
     }
-    pub fn encode(self) -> Bytes {
-        Bytes::copy_from_slice(&self.identity)
+
+    pub fn encode(self) -> Result<Bytes> {
+        encode_control(&self, MAX_FILE_ACK_BYTES)
     }
+
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let identity = reader.array::<32>()?;
-        reader.finish()?;
-        Ok(Self { identity })
+        decode_control(payload, MAX_FILE_ACK_BYTES)
     }
 }
 
-const WHOLE_FILE_MODE: u8 = 0;
-const DELTA_FILE_MODE: u8 = 1;
-
-bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct FileMetadataFields: u8 {
-        const UNIX_MODE = 1 << 0;
-        const MODIFIED = 1 << 1;
-        const BSD_FLAGS = 1 << 2;
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireFileBasis {
     file_size: u64,
     identity: [u8; TRANSFER_BASIS_IDENTITY_LEN],
@@ -68,36 +63,36 @@ impl WireFileBasis {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WireFileBegin {
-    pub path: RelativeWirePath,
     file_size: u64,
     basis: Option<WireFileBasis>,
     unix_mode: Option<u32>,
     modified: Option<(i64, u32)>,
     bsd_flags: Option<u32>,
+    pub path: RelativeWirePath,
 }
 
 impl WireFileBegin {
     pub const fn whole(path: RelativeWirePath, file_size: u64) -> Self {
         Self {
-            path,
             file_size,
             basis: None,
             unix_mode: None,
             modified: None,
             bsd_flags: None,
+            path,
         }
     }
 
     pub const fn delta(path: RelativeWirePath, file_size: u64, basis: WireFileBasis) -> Self {
         Self {
-            path,
             file_size,
             basis: Some(basis),
             unix_mode: None,
             modified: None,
             bsd_flags: None,
+            path,
         }
     }
 
@@ -137,95 +132,62 @@ impl WireFileBegin {
         self.modified
     }
 
-    pub fn encode(&self) -> Bytes {
-        let basis_len = self.basis.map_or(0, |_| 8 + TRANSFER_BASIS_IDENTITY_LEN);
-        let metadata_len = usize::from(self.unix_mode.is_some()) * 4
-            + usize::from(self.modified.is_some()) * 12
-            + usize::from(self.bsd_flags.is_some()) * 4;
-        let mut out = BytesMut::with_capacity(
-            2 + 8 + basis_len + metadata_len + self.path.as_encoded().len(),
-        );
-        out.put_u8(if self.basis.is_some() {
-            DELTA_FILE_MODE
-        } else {
-            WHOLE_FILE_MODE
-        });
-        out.put_u8(self.metadata_fields().bits());
-        out.put_u64(self.file_size);
-        if let Some(basis) = self.basis {
-            out.put_u64(basis.file_size);
-            out.extend_from_slice(&basis.identity);
-        }
-        if let Some(mode) = self.unix_mode {
-            out.put_u32(mode);
-        }
-        if let Some((seconds, nanoseconds)) = self.modified {
-            out.put_i64(seconds);
-            out.put_u32(nanoseconds);
-        }
-        if let Some(flags) = self.bsd_flags {
-            out.put_u32(flags);
-        }
-        out.extend_from_slice(self.path.as_encoded());
-        out.freeze()
+    pub fn encode(&self) -> Result<Bytes> {
+        encode_control(self, MAX_FILE_BEGIN_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let mode = reader.u8()?;
-        let raw_metadata_fields = reader.u8()?;
-        let metadata_fields = FileMetadataFields::from_bits(raw_metadata_fields).ok_or(
-            ProtocolError::InvalidField {
-                field: "file_begin_metadata_fields",
-                reason: "unknown metadata field bits",
-            },
-        )?;
-        let file_size = reader.u64()?;
-        let basis = match mode {
-            WHOLE_FILE_MODE => None,
-            DELTA_FILE_MODE => Some(WireFileBasis::new(
-                reader.u64()?,
-                reader.array::<TRANSFER_BASIS_IDENTITY_LEN>()?,
-            )),
-            _ => {
-                return Err(ProtocolError::InvalidField {
-                    field: "file_begin_mode",
-                    reason: "unknown transfer mode",
-                });
-            }
-        };
-        let unix_mode = metadata_fields
-            .contains(FileMetadataFields::UNIX_MODE)
-            .then(|| reader.u32())
-            .transpose()?;
-        let modified = if metadata_fields.contains(FileMetadataFields::MODIFIED) {
-            Some((reader.i64()?, reader.u32()?))
-        } else {
-            None
-        };
-        validate_modified(modified)?;
-        let bsd_flags = metadata_fields
-            .contains(FileMetadataFields::BSD_FLAGS)
-            .then(|| reader.u32())
-            .transpose()?;
-        let path = RelativeWirePath::decode(Bytes::copy_from_slice(reader.take_remaining()?))?;
-        reader.finish()?;
-        Ok(Self {
-            path,
-            file_size,
-            basis,
-            unix_mode,
-            modified,
-            bsd_flags,
-        })
+        decode_control(payload, MAX_FILE_BEGIN_BYTES)
     }
+}
 
-    fn metadata_fields(&self) -> FileMetadataFields {
-        let mut fields = FileMetadataFields::empty();
-        fields.set(FileMetadataFields::UNIX_MODE, self.unix_mode.is_some());
-        fields.set(FileMetadataFields::MODIFIED, self.modified.is_some());
-        fields.set(FileMetadataFields::BSD_FLAGS, self.bsd_flags.is_some());
-        fields
+impl<'de> Deserialize<'de> for WireFileBegin {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct BeginVisitor;
+
+        impl<'de> Visitor<'de> for BeginVisitor {
+            type Value = WireFileBegin;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded file begin")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let file_size = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let basis = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                let unix_mode = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                let modified = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(3, &self))?;
+                // Refuse invalid metadata before owning the bounded path.
+                validate_modified(modified).map_err(A::Error::custom)?;
+                let bsd_flags = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(4, &self))?;
+                let path = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(5, &self))?;
+                Ok(WireFileBegin {
+                    file_size,
+                    basis,
+                    unix_mode,
+                    modified,
+                    bsd_flags,
+                    path,
+                })
+            }
+        }
+
+        deserializer.deserialize_tuple(6, BeginVisitor)
     }
 }
 
@@ -240,7 +202,8 @@ impl WireData {
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        Self::new(Bytes::copy_from_slice(payload))
+        validate_data_len(payload.len())?;
+        Ok(Self(Bytes::copy_from_slice(payload)))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -252,7 +215,7 @@ impl WireData {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct WireDeltaCopy {
     basis_offset: u64,
     len: u32,
@@ -298,23 +261,23 @@ impl WireDeltaCopy {
             })
     }
 
-    pub fn encode(self) -> Bytes {
-        let mut out = BytesMut::with_capacity(12);
-        out.put_u64(self.basis_offset);
-        out.put_u32(self.len);
-        out.freeze()
+    pub fn encode(self) -> Result<Bytes> {
+        encode_control(&self, MAX_DELTA_COPY_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let basis_offset = reader.u64()?;
-        let len = reader.u32()?;
-        reader.finish()?;
-        Self::new(basis_offset, len)
+        decode_control(payload, MAX_DELTA_COPY_BYTES)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl<'de> Deserialize<'de> for WireDeltaCopy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let (basis_offset, len) = <(u64, u32)>::deserialize(deserializer)?;
+        Self::new(basis_offset, len).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireFileEnd {
     file_size: u64,
     digest: [u8; TRANSFER_DIGEST_LEN],
@@ -333,19 +296,12 @@ impl WireFileEnd {
         self.digest
     }
 
-    pub fn encode(self) -> Bytes {
-        let mut out = BytesMut::with_capacity(8 + TRANSFER_DIGEST_LEN);
-        out.put_u64(self.file_size);
-        out.extend_from_slice(&self.digest);
-        out.freeze()
+    pub fn encode(self) -> Result<Bytes> {
+        encode_control(&self, MAX_FILE_END_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let file_size = reader.u64()?;
-        let digest = reader.array::<TRANSFER_DIGEST_LEN>()?;
-        reader.finish()?;
-        Ok(Self::new(file_size, digest))
+        decode_control(payload, MAX_FILE_END_BYTES)
     }
 }
 
@@ -378,118 +334,292 @@ fn validate_data_len(len: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn publication_ack_has_an_exact_bounded_identity_payload() {
-        let ack = WireFileAck::new([7; 32]);
-        assert_eq!(WireFileAck::decode(&ack.encode()).unwrap(), ack);
-        for length in [0, 1, 31, 33, 1024] {
-            assert!(WireFileAck::decode(&vec![7; length]).is_err());
-        }
-    }
-
-    #[test]
-    fn file_begin_preserves_flags_and_rejects_truncated_optional_fields() {
-        let path = RelativeWirePath::from_components([b"file".as_slice()]).unwrap();
-        let begin = WireFileBegin::whole(path, 10).with_bsd_flags(Some(1));
-        assert_eq!(WireFileBegin::decode(&begin.encode()).unwrap(), begin);
-        for length in 0..14 {
-            assert!(WireFileBegin::decode(&begin.encode()[..length]).is_err());
-        }
-    }
     use proptest::prelude::*;
 
     fn path() -> RelativeWirePath {
-        RelativeWirePath::from_components([b"dir".as_slice(), b"file.bin".as_slice()]).unwrap()
+        RelativeWirePath::from_components([b"f\xff".as_slice()]).unwrap()
     }
 
-    #[test]
-    fn file_begin_round_trips_whole_and_delta_modes() {
-        let whole = WireFileBegin::whole(path(), 123);
-        assert_eq!(WireFileBegin::decode(&whole.encode()).unwrap(), whole);
-        assert_eq!(whole.basis(), None);
-        assert_eq!(whole.unix_mode(), None);
-        assert_eq!(whole.modified(), None);
-
-        let basis = WireFileBasis::new(456, [0x5a; TRANSFER_BASIS_IDENTITY_LEN]);
-        let delta = WireFileBegin::delta(path(), 123, basis);
-        assert_eq!(WireFileBegin::decode(&delta.encode()).unwrap(), delta);
-        assert_eq!(delta.basis(), Some(basis));
-    }
-
-    #[test]
-    fn file_begin_round_trips_requested_metadata() {
-        let begin = WireFileBegin::whole(path(), 123)
-            .with_metadata(Some(0o100640), Some((-1, 999_999_999)))
-            .unwrap();
-        let decoded = WireFileBegin::decode(&begin.encode()).unwrap();
-        assert_eq!(decoded, begin);
-        assert_eq!(decoded.unix_mode(), Some(0o100640));
-        assert_eq!(decoded.modified(), Some((-1, 999_999_999)));
-        assert!(WireFileBegin::whole(path(), 1)
-            .with_metadata(None, Some((0, 1_000_000_000)))
-            .is_err());
-    }
-
-    #[test]
-    fn file_begin_rejects_unknown_mode_and_truncation() {
-        let encoded = WireFileBegin::whole(path(), 123).encode();
-        for len in 0..encoded.len() {
-            assert!(WireFileBegin::decode(&encoded[..len]).is_err());
+    fn reject_prefixes_and_tail<T: std::fmt::Debug>(
+        payload: &[u8],
+        decode: fn(&[u8]) -> Result<T>,
+    ) {
+        for len in 0..payload.len() {
+            assert!(decode(&payload[..len]).is_err(), "accepted prefix {len}");
         }
-
-        let mut invalid = encoded.to_vec();
-        invalid[0] = u8::MAX;
-        assert!(matches!(
-            WireFileBegin::decode(&invalid),
-            Err(ProtocolError::InvalidField {
-                field: "file_begin_mode",
-                ..
-            })
-        ));
-
-        let mut invalid_fields = encoded.to_vec();
-        invalid_fields[1] = u8::MAX;
-        assert!(matches!(
-            WireFileBegin::decode(&invalid_fields),
-            Err(ProtocolError::InvalidField {
-                field: "file_begin_metadata_fields",
-                ..
-            })
-        ));
+        let mut trailing = payload.to_vec();
+        trailing.push(0);
+        assert!(decode(&trailing).is_err());
     }
 
     #[test]
-    fn data_chunk_enforces_transfer_bound() {
-        assert!(WireData::new(Bytes::new()).is_err());
-        assert!(WireData::new(vec![0_u8; MAX_TRANSFER_DATA_SIZE]).is_ok());
-        assert!(matches!(
-            WireData::new(vec![0_u8; MAX_TRANSFER_DATA_SIZE + 1]),
-            Err(ProtocolError::PayloadTooLarge { .. })
-        ));
+    fn file_begin_uses_typed_postcard_fields() {
+        let path = path();
+        let begin = WireFileBegin::delta(path.clone(), 123, WireFileBasis::new(456, [7; 32]))
+            .with_metadata(Some(0o100640), Some((-1, 999_999_999)))
+            .unwrap()
+            .with_bsd_flags(Some(0));
+        let fixture = postcard::to_allocvec(&(
+            123_u64,
+            Some((456_u64, [7_u8; 32])),
+            Some(0o100640_u32),
+            Some((-1_i64, 999_999_999_u32)),
+            Some(0_u32),
+            path.as_encoded(),
+        ))
+        .unwrap();
+        assert_eq!(WireFileBegin::decode(&fixture).unwrap(), begin);
+        assert_eq!(begin.encode().unwrap().as_ref(), fixture);
+        reject_prefixes_and_tail(&fixture, WireFileBegin::decode);
     }
 
     #[test]
-    fn delta_copy_round_trip_and_range_validation() {
+    fn delta_copy_uses_typed_postcard_fields() {
         let copy = WireDeltaCopy::new(4096, 8192).unwrap();
-        assert_eq!(WireDeltaCopy::decode(&copy.encode()).unwrap(), copy);
+        let fixture = postcard::to_allocvec(&(4096_u64, 8192_u32)).unwrap();
+        assert_eq!(WireDeltaCopy::decode(&fixture).unwrap(), copy);
+        assert_eq!(copy.encode().unwrap().as_ref(), fixture);
+        assert_eq!(copy.basis_offset(), 4096);
+        assert_eq!(copy.copy_len(), 8192);
         assert_eq!(copy.end().unwrap(), 12_288);
-        assert!(WireDeltaCopy::new(0, 0).is_err());
-        assert!(WireDeltaCopy::new(0, MAX_DELTA_COPY_SIZE + 1).is_err());
-        assert!(WireDeltaCopy::new(u64::MAX, 1).is_err());
-
-        let mut trailing = copy.encode().to_vec();
-        trailing.push(0);
-        assert!(WireDeltaCopy::decode(&trailing).is_err());
+        reject_prefixes_and_tail(&fixture, WireDeltaCopy::decode);
     }
 
     #[test]
-    fn file_end_round_trip_and_exact_length() {
-        let end = WireFileEnd::new(123, [0xa5; TRANSFER_DIGEST_LEN]);
-        assert_eq!(WireFileEnd::decode(&end.encode()).unwrap(), end);
-        let mut trailing = end.encode().to_vec();
-        trailing.push(0);
-        assert!(WireFileEnd::decode(&trailing).is_err());
+    fn file_end_uses_typed_postcard_fields() {
+        let end = WireFileEnd::new(123, [0xa5; 32]);
+        let fixture = postcard::to_allocvec(&(123_u64, [0xa5_u8; 32])).unwrap();
+        assert_eq!(WireFileEnd::decode(&fixture).unwrap(), end);
+        assert_eq!(end.encode().unwrap().as_ref(), fixture);
+        assert_eq!(end.file_size(), 123);
+        assert_eq!(end.digest(), [0xa5; 32]);
+        reject_prefixes_and_tail(&fixture, WireFileEnd::decode);
+    }
+
+    #[test]
+    fn publication_ack_uses_typed_postcard_fields() {
+        let ack = WireFileAck::new([7; 32]);
+        let fixture = postcard::to_allocvec(&([7_u8; 32],)).unwrap();
+        assert_eq!(WireFileAck::decode(&fixture).unwrap(), ack);
+        assert_eq!(ack.encode().unwrap().as_ref(), fixture);
+        assert_eq!(ack.identity(), [7; 32]);
+        reject_prefixes_and_tail(&fixture, WireFileAck::decode);
+    }
+
+    #[test]
+    fn file_begin_preserves_optional_metadata_and_basis() {
+        for basis in [None, Some(WireFileBasis::new(0, [0; 32]))] {
+            for mode in [None, Some(0), Some(0o100640), Some(u32::MAX)] {
+                for modified in [None, Some((0, 0)), Some((i64::MIN, 999_999_999))] {
+                    for flags in [None, Some(0), Some(u32::MAX)] {
+                        let begin = match basis {
+                            None => WireFileBegin::whole(path(), 123),
+                            Some(basis) => WireFileBegin::delta(path(), 123, basis),
+                        }
+                        .with_metadata(mode, modified)
+                        .unwrap()
+                        .with_bsd_flags(flags);
+                        let encoded = begin.encode().unwrap();
+                        let decoded = WireFileBegin::decode(&encoded).unwrap();
+                        assert_eq!(decoded, begin);
+                        assert_eq!(decoded.file_size(), 123);
+                        assert_eq!(decoded.basis(), basis);
+                        assert_eq!(decoded.unix_mode(), mode);
+                        assert_eq!(decoded.modified(), modified);
+                        assert_eq!(decoded.bsd_flags(), flags);
+                        reject_prefixes_and_tail(&encoded, WireFileBegin::decode);
+                        if let Some(basis) = basis {
+                            assert_eq!(basis.file_size(), 0);
+                            assert_eq!(basis.identity(), [0; 32]);
+                        }
+                    }
+                }
+            }
+        }
+        let begin = WireFileBegin::whole(path(), 0)
+            .with_metadata(Some(1), Some((2, 3)))
+            .unwrap()
+            .with_bsd_flags(Some(4))
+            .with_metadata(None, None)
+            .unwrap()
+            .with_bsd_flags(None);
+        assert_eq!(begin, WireFileBegin::whole(path(), 0));
+    }
+
+    #[test]
+    fn file_begin_rejects_invalid_metadata_before_owning_the_path() {
+        for nanos in [1_000_000_000, u32::MAX] {
+            assert!(WireFileBegin::whole(path(), 0)
+                .with_metadata(None, Some((0, nanos)))
+                .is_err());
+            let prefix = postcard::to_allocvec(&(
+                0_u64,
+                None::<(u64, [u8; 32])>,
+                None::<u32>,
+                Some((0_i64, nanos)),
+            ))
+            .unwrap();
+            // No flags or path bytes follow: semantic refusal must precede
+            // deserializing either remaining field, not merely hit truncation.
+            assert_eq!(
+                postcard::from_bytes::<WireFileBegin>(&prefix).unwrap_err(),
+                postcard::Error::SerdeDeCustom
+            );
+            let fixture = postcard::to_allocvec(&(
+                0_u64,
+                None::<(u64, [u8; 32])>,
+                None::<u32>,
+                Some((0_i64, nanos)),
+                None::<u32>,
+                path().as_encoded(),
+            ))
+            .unwrap();
+            assert!(WireFileBegin::decode(&fixture).is_err());
+            assert!(postcard::from_bytes::<WireFileBegin>(&fixture).is_err());
+        }
+        let encoded = WireFileBegin::whole(path(), 0).encode().unwrap();
+        // Each absent optional field has its own discriminant, not a bitmask.
+        for index in 1..=4 {
+            for value in 2..=u8::MAX {
+                let mut invalid = encoded.to_vec();
+                invalid[index] = value;
+                assert!(WireFileBegin::decode(&invalid).is_err());
+                assert!(postcard::from_bytes::<WireFileBegin>(&invalid).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn transfer_controls_enforce_field_and_aggregate_budgets() {
+        let maximum_path = RelativeWirePath::from_components([
+            vec![b'x'; 65_535],
+            vec![b'y'; MAX_WIRE_PATH_BYTES - 65_535 - 6],
+        ])
+        .unwrap();
+        assert_eq!(maximum_path.as_encoded().len(), MAX_WIRE_PATH_BYTES);
+        let maximum = WireFileBegin::delta(
+            maximum_path,
+            u64::MAX,
+            WireFileBasis::new(u64::MAX, [255; 32]),
+        )
+        .with_metadata(Some(u32::MAX), Some((i64::MIN, 999_999_999)))
+        .unwrap()
+        .with_bsd_flags(Some(u32::MAX));
+        let encoded = maximum.encode().unwrap();
+        assert_eq!(encoded.len(), MAX_FILE_BEGIN_BYTES);
+        assert_eq!(WireFileBegin::decode(&encoded).unwrap(), maximum);
+
+        for malformed in [
+            vec![0, 0],
+            vec![0, 1, 0, 0],
+            vec![0, 1, 0, 1],
+            vec![0, 1, 0, 1, b'x', 0],
+            vec![0; MAX_WIRE_PATH_BYTES + 1],
+        ] {
+            let fixture = postcard::to_allocvec(&(
+                0_u64,
+                None::<(u64, [u8; 32])>,
+                None::<u32>,
+                None::<(i64, u32)>,
+                None::<u32>,
+                malformed.as_slice(),
+            ))
+            .unwrap();
+            assert!(fixture.len() < MAX_FILE_BEGIN_BYTES);
+            assert!(WireFileBegin::decode(&fixture).is_err());
+        }
+        let mut huge_claim = vec![0; 5];
+        huge_claim.extend(postcard::to_allocvec(&u64::MAX).unwrap());
+        assert!(WireFileBegin::decode(&huge_claim).is_err());
+        assert!(matches!(
+            WireFileBegin::decode(&vec![255; MAX_FILE_BEGIN_BYTES + 1]),
+            Err(ProtocolError::PayloadTooLarge {
+                max: MAX_FILE_BEGIN_BYTES,
+                ..
+            })
+        ));
+
+        let copy = WireDeltaCopy::new(
+            u64::MAX - u64::from(MAX_DELTA_COPY_SIZE),
+            MAX_DELTA_COPY_SIZE,
+        )
+        .unwrap();
+        assert_eq!(copy.encode().unwrap().len(), MAX_DELTA_COPY_BYTES);
+        assert_eq!(
+            WireDeltaCopy::decode(&copy.encode().unwrap()).unwrap(),
+            copy
+        );
+        assert_eq!(copy.end().unwrap(), u64::MAX);
+        assert!(matches!(
+            WireDeltaCopy::decode(&[255; MAX_DELTA_COPY_BYTES + 1]),
+            Err(ProtocolError::PayloadTooLarge {
+                max: MAX_DELTA_COPY_BYTES,
+                ..
+            })
+        ));
+        let end = WireFileEnd::new(u64::MAX, [255; 32]);
+        assert_eq!(end.encode().unwrap().len(), MAX_FILE_END_BYTES);
+        assert_eq!(WireFileEnd::decode(&end.encode().unwrap()).unwrap(), end);
+        assert!(matches!(
+            WireFileEnd::decode(&[255; MAX_FILE_END_BYTES + 1]),
+            Err(ProtocolError::PayloadTooLarge {
+                max: MAX_FILE_END_BYTES,
+                ..
+            })
+        ));
+        assert_eq!(
+            WireFileAck::new([255; 32]).encode().unwrap().len(),
+            MAX_FILE_ACK_BYTES
+        );
+        assert!(matches!(
+            WireFileAck::decode(&[255; MAX_FILE_ACK_BYTES + 1]),
+            Err(ProtocolError::PayloadTooLarge {
+                max: MAX_FILE_ACK_BYTES,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn delta_copy_invariants_hold_through_direct_deserialization() {
+        for (offset, len) in [
+            (0, 0),
+            (0, MAX_DELTA_COPY_SIZE + 1),
+            (0, u32::MAX),
+            (u64::MAX, 1),
+            (u64::MAX - 1, 2),
+        ] {
+            let fixture = postcard::to_allocvec(&(offset, len)).unwrap();
+            assert!(WireDeltaCopy::new(offset, len).is_err());
+            assert!(WireDeltaCopy::decode(&fixture).is_err());
+            assert!(postcard::from_bytes::<WireDeltaCopy>(&fixture).is_err());
+        }
+        for (offset, len) in [(0, 1), (0, MAX_DELTA_COPY_SIZE), (u64::MAX - 1, 1)] {
+            let fixture = postcard::to_allocvec(&(offset, len)).unwrap();
+            let expected = WireDeltaCopy::new(offset, len).unwrap();
+            assert_eq!(WireDeltaCopy::decode(&fixture).unwrap(), expected);
+            assert_eq!(
+                postcard::from_bytes::<WireDeltaCopy>(&fixture).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn data_chunks_remain_raw_bounded_and_nonempty() {
+        for len in [0, 1, MAX_TRANSFER_DATA_SIZE, MAX_TRANSFER_DATA_SIZE + 1] {
+            let bytes = vec![255; len];
+            let decoded = WireData::decode(&bytes);
+            let constructed = WireData::new(bytes.clone());
+            if (1..=MAX_TRANSFER_DATA_SIZE).contains(&len) {
+                let decoded = decoded.unwrap();
+                assert_eq!(decoded.as_bytes(), bytes);
+                assert_eq!(decoded.into_bytes(), constructed.unwrap().into_bytes());
+            } else {
+                assert!(decoded.is_err());
+                assert!(constructed.is_err());
+            }
+        }
     }
 
     proptest! {
@@ -499,6 +629,27 @@ mod tests {
             let _ = WireData::decode(&payload);
             let _ = WireDeltaCopy::decode(&payload);
             let _ = WireFileEnd::decode(&payload);
+            let _ = WireFileAck::decode(&payload);
+        }
+
+        #[test]
+        fn transfer_scalar_boundaries_round_trip(
+            size in any::<u64>(), basis_size in any::<u64>(), identity in any::<[u8; 32]>(),
+            mode in prop::option::of(any::<u32>()), seconds in any::<i64>(),
+            nanos in 0..1_000_000_000_u32, flags in prop::option::of(any::<u32>()),
+            len in 1..=MAX_DELTA_COPY_SIZE, offset_seed in any::<u64>(),
+        ) {
+            let begin = WireFileBegin::delta(path(), size, WireFileBasis::new(basis_size, identity))
+                .with_metadata(mode, Some((seconds, nanos))).unwrap().with_bsd_flags(flags);
+            prop_assert_eq!(WireFileBegin::decode(&begin.encode().unwrap()).unwrap(), begin);
+            let end = WireFileEnd::new(size, identity);
+            prop_assert_eq!(WireFileEnd::decode(&end.encode().unwrap()).unwrap(), end);
+            let ack = WireFileAck::new(identity);
+            prop_assert_eq!(WireFileAck::decode(&ack.encode().unwrap()).unwrap(), ack);
+            let offset = offset_seed.min(u64::MAX - u64::from(len));
+            let copy = WireDeltaCopy::new(offset, len).unwrap();
+            prop_assert_eq!(WireDeltaCopy::decode(&copy.encode().unwrap()).unwrap(), copy);
+            prop_assert_eq!(copy.end().unwrap(), offset + u64::from(len));
         }
     }
 }

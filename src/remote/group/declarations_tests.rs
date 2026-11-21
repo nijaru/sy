@@ -56,6 +56,34 @@ fn bad_ordinals_duplicate_paths_and_wrong_seals_poison_declarations() {
 }
 
 #[test]
+fn replay_rejects_oversized_member_within_owned_extent() {
+    let members = [0_u8, 1].map(|index| WireGroupMember {
+        ordinal: u64::from(index),
+        path: crate::protocol::RelativeWirePath::from_components([
+            vec![b'a'; 65_535],
+            vec![b'b' + index; crate::protocol::MAX_WIRE_PATH_BYTES - 65_535 - 6],
+        ])
+        .unwrap(),
+        observation: None,
+    });
+    let mut declarations = Declarations::new().unwrap();
+    for member in &members {
+        declarations.append(member).unwrap();
+    }
+    declarations.seal(seal(&members)).unwrap();
+    let mut cursor = declarations.cursor().unwrap();
+    let length = u32::try_from(WireGroupMember::MAX_ENCODED_BYTES + 1).unwrap();
+    assert!(4 + u64::from(length) + 32 < declarations.end);
+    declarations.file.seek(SeekFrom::Start(0)).unwrap();
+    declarations.file.write_all(&length.to_be_bytes()).unwrap();
+    assert!(matches!(
+        declarations.next(&mut cursor),
+        Err(DeclarationError::Invalid("record length"))
+    ));
+    assert!(declarations.cursor().is_err());
+}
+
+#[test]
 fn changed_records_and_extents_cannot_become_completion() {
     // The journal's data-integrity envelope protects against substituted paths,
     // not just count changes. Tests live beside the owner to corrupt its file.

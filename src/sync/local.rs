@@ -2,7 +2,7 @@
 //!
 //! Uses the shared controller pipeline — shared preflight (one reconcile pass,
 //! single-pass `DeleteTracker`), bounded concurrent execution, reverse-order
-//! deletes, journal-owned finalize — with `LocalSyncExecutor` on both sides.
+//! deletes, journal-owned finalize — with `SyncExecutor` on both sides.
 //! Native fast paths (clonefile, reflink+patch, sparse copy) live in the
 //! transfer layer.
 
@@ -18,9 +18,9 @@ use sy::engine::controller::{
     preflight_sync_scoped_with_content, preview_sync, ControllerError, SyncController, SyncSummary,
 };
 use sy::engine::domain::{Entry, SyncScope};
+use sy::engine::executor::SyncExecutor;
 use sy::engine::reconcile::OrderedReconciler;
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
-use sy::remote::local_executor::LocalSyncExecutor;
 
 #[cfg(test)]
 async fn run(
@@ -101,17 +101,16 @@ async fn run_with_authorities(
         Some(authority) => destination_endpoint.with_destination_authority(authority),
         None => destination_endpoint,
     };
+    let selected_destination = match &scope {
+        SyncScope::SelectedLeaf { destination, .. } => Some(destination.clone()),
+        SyncScope::Tree => None,
+    };
     let source_root = source_authority.path();
     // The retained FD owns native destination authority. This operator address
     // must still name that root at local execution/completion boundaries.
     let destination_root_owned = destination_endpoint.root().to_path_buf();
     let destination_root = destination_root_owned.as_path();
-    let reporter = std::sync::Arc::new(sy::sync::output::SyncReporter::new(
-        config.itemize_changes,
-        config.json,
-        config.quiet,
-        config.perf,
-    ));
+    let reporter = sync_reporter(config);
     let scan_started = Instant::now();
     reporter.start(source_root, destination_root);
 
@@ -198,7 +197,8 @@ async fn run_with_authorities(
         let source_authority = source_authority.clone();
         let destination_endpoint = destination_endpoint.clone();
         preflight_sync_scoped_with_content(
-            OrderedReconciler::with_scope(source, destination, scope.clone()),
+            OrderedReconciler::with_scope(source, destination, scope.clone())
+                .with_progress(reporter.planning_observer()),
             comparison_policy(config),
             delete_policy(&config.delete),
             preflight,
@@ -306,23 +306,47 @@ async fn run_with_authorities(
         .await?;
 
     #[cfg(unix)]
-    let effect_destination = destination_endpoint.destination_authority().await?.clone();
-    let executor = LocalSyncExecutor::new(source_authority, destination_endpoint, scheduler)
-        .with_backup(
-            config.backup.is_some(),
-            backup_dir(config, destination_root),
-            config.suffix.clone(),
-        )
-        .with_backup_root(backup_namespace.as_ref().and_then(|(_, root)| root.clone()))
-        .with_follow_symlinks(config.preserve.symlink_mode == SymlinkMode::Follow)
-        .with_rate_limiter(rate_limiter)
-        .with_remove_source_files(config.remove_source_files)
-        .with_verify_on_write(config.verify_on_write)
-        .with_hardlinks(config.preserve.hardlinks)
-        .with_xattrs(config.preserve.xattrs)
-        .with_acls(config.preserve.acls)
-        .with_bsd_flags(config.preserve.flags)
-        .with_reporter(Some(reporter.clone()));
+    let effect_destination = destination_endpoint
+        .destination_authority()
+        .await
+        .map_err(map_io)?
+        .clone();
+    let executor = SyncExecutor::new(
+        sy::endpoint::execution::EndpointPair::Local {
+            source: source_authority,
+            destination: sy::endpoint::execution::NativeDestination::new(
+                destination_endpoint,
+                selected_destination,
+            ),
+        },
+        scheduler,
+    )
+    .with_backup(
+        config
+            .backup
+            .is_some()
+            .then(|| {
+                sy::engine::backup::FileBackup::local(
+                    destination_root,
+                    backup_dir(config, destination_root).as_deref(),
+                    config.suffix.clone(),
+                    backup_namespace.as_ref().and_then(|(_, root)| root.clone()),
+                )
+            })
+            .transpose()
+            .map_err(map_io)?,
+    )
+    .with_follow_symlinks(config.preserve.symlink_mode == SymlinkMode::Follow)
+    .map_err(map_io)?
+    .with_rate_limiter(rate_limiter)
+    .with_remove_source_files(config.remove_source_files)
+    .map_err(map_io)?
+    .with_verify_on_write(config.verify_on_write)
+    .with_hardlinks(config.preserve.hardlinks)
+    .with_xattrs(config.preserve.xattrs)
+    .with_acls(config.preserve.acls)
+    .with_bsd_flags(config.preserve.flags)
+    .with_reporter(Some(reporter.clone()));
 
     #[cfg(unix)]
     {
@@ -390,13 +414,19 @@ pub(super) fn is_drained_source_race(error: &SyncError) -> bool {
 }
 
 fn controller_source_race(error: &ControllerError) -> bool {
-    // Only explicitly joined operation results may coalesce. Drain failures,
+    // A completed sibling does not change the cause of failure. Drain errors,
     // committed failures and arbitrary source chains remain opaque and fatal.
-    if let ControllerError::JoinedOperations { operation, sibling } = error {
-        return controller_source_race(operation) && controller_source_race(sibling);
+    match error {
+        ControllerError::JoinedOperations { operation, sibling } => {
+            return controller_source_race(operation) && controller_source_race(sibling);
+        }
+        ControllerError::CompletedDuringDrain { operation, .. } => {
+            return controller_source_race(operation);
+        }
+        _ => {}
     }
+    use sy::engine::executor::ExecutionError;
     use sy::engine::reconcile::{EngineError, Side};
-    use sy::remote::local_executor::LocalSyncError;
     use sy::rooted_fs::RootedFsError;
     let rooted = |error: &RootedFsError| {
         matches!(
@@ -412,10 +442,16 @@ fn controller_source_race(error: &ControllerError) -> bool {
         ControllerError::Backend {
             phase: "execution" | "hardlink group",
             source,
-        } => match source.downcast_ref::<LocalSyncError>() {
-            Some(LocalSyncError::Endpoint(SyncError::SourceChanged { .. })) => true,
-            Some(LocalSyncError::Rooted(error)) => rooted(error),
-            Some(LocalSyncError::Endpoint(SyncError::Io(io))) => io
+        } => match source.downcast_ref::<ExecutionError>() {
+            Some(ExecutionError::Endpoint(SyncError::SourceChanged { .. })) => true,
+            Some(ExecutionError::File(error)) => error.is_source_change(),
+            Some(ExecutionError::GroupOperation(error)) => error.is_source_change(),
+            Some(ExecutionError::Metadata(error)) => error.is_source_change(),
+            Some(ExecutionError::Link(error)) => error.is_source_change(),
+            Some(ExecutionError::Directory(error)) => error.is_source_change(),
+            Some(ExecutionError::Delete(error)) => error.is_source_change(),
+            Some(ExecutionError::Rooted(error)) => rooted(error),
+            Some(ExecutionError::Endpoint(SyncError::Io(io))) => io
                 .get_ref()
                 .and_then(|cause| cause.downcast_ref::<RootedFsError>())
                 .is_some_and(rooted),
@@ -451,18 +487,29 @@ mod tests {
 
     #[test]
     fn source_retry_allowlist_accepts_only_pure_joined_races_and_source_roles() {
+        use sy::engine::executor::ExecutionError;
         use sy::engine::reconcile::{EngineError, Side};
-        use sy::remote::local_executor::LocalSyncError;
         use sy::rooted_fs::RootedFsError;
         let race = || {
             ControllerError::backend(
                 "execution",
-                LocalSyncError::Endpoint(SyncError::SourceChanged {
+                ExecutionError::Endpoint(SyncError::SourceChanged {
                     path: "file".into(),
                 }),
             )
         };
         assert!(is_drained_source_race(&map_controller_error(race())));
+        let failed_cleanup = SyncError::OperationAndCleanup {
+            operation: Box::new(map_controller_error(race())),
+            cleanup: std::io::Error::other("SSH drain failure").into(),
+        };
+        assert!(!is_drained_source_race(&failed_cleanup));
+        let rendered = failed_cleanup.to_string();
+        assert!(
+            rendered.contains("Source changed during transfer"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("SSH drain failure"), "{rendered}");
         let scan = |side| {
             ControllerError::Reconcile(EngineError::Endpoint {
                 side,
@@ -480,10 +527,23 @@ mod tests {
                 ControllerError::backend("LOCAL SOURCE preflight", error)
             )));
         }
+        for error in [
+            RootedFsError::SourceBindingChanged("file".into()),
+            RootedFsError::SourceRaceCutoff,
+        ] {
+            assert!(is_drained_source_race(&map_controller_error(
+                ControllerError::backend(
+                    "execution",
+                    ExecutionError::Delete(sy::engine::delete::DeleteError::Destination(
+                        sy::endpoint::destination::DestinationError::Rooted(error)
+                    ))
+                )
+            )));
+        }
         let cutoff = || {
             ControllerError::backend(
                 "execution",
-                LocalSyncError::Rooted(RootedFsError::SourceRaceCutoff),
+                ExecutionError::Rooted(RootedFsError::SourceRaceCutoff),
             )
         };
         for (operation, sibling) in [(race(), cutoff()), (cutoff(), race())] {
@@ -496,6 +556,19 @@ mod tests {
         }
         let fatal = [
             scan(Side::Destination),
+            ControllerError::backend(
+                "execution",
+                ExecutionError::RetirementAfterCompletion {
+                    confirmed: sy::engine::work::WorkResult::Metadata,
+                    source: Box::new(ExecutionError::Rooted(RootedFsError::SourceRaceCutoff)),
+                },
+            ),
+            ControllerError::backend(
+                "hardlink group",
+                ExecutionError::GroupRetirement(Box::new(ExecutionError::Rooted(
+                    RootedFsError::SourceBindingChanged("file".into()),
+                ))),
+            ),
             ControllerError::backend(
                 "LOCAL SOURCE preflight",
                 RootedFsError::Io(std::io::Error::new(
@@ -513,7 +586,26 @@ mod tests {
             ),
             ControllerError::backend(
                 "execution",
-                LocalSyncError::Rooted(RootedFsError::SourceCatalogueTerminal),
+                ExecutionError::Rooted(RootedFsError::SourceCatalogueTerminal),
+            ),
+            ControllerError::backend(
+                "execution",
+                ExecutionError::Delete(sy::engine::delete::DeleteError::Destination(
+                    sy::endpoint::destination::DestinationError::Rooted(
+                        RootedFsError::RootChanged("root".into()),
+                    ),
+                )),
+            ),
+            ControllerError::backend(
+                "execution",
+                ExecutionError::Delete(sy::engine::delete::DeleteError::Destination(
+                    sy::endpoint::destination::DestinationError::Local(
+                        SyncError::StagingAbortFailed {
+                            operation: "source race".into(),
+                            abort: "native abort".into(),
+                        },
+                    ),
+                )),
             ),
             ControllerError::Cancelled { removed_sources: 0 },
             ControllerError::OwnedDrain {
@@ -526,37 +618,37 @@ mod tests {
             },
             ControllerError::backend(
                 "source-removal drain",
-                LocalSyncError::Endpoint(SyncError::SourceChanged {
+                ExecutionError::Endpoint(SyncError::SourceChanged {
                     path: "file".into(),
                 }),
             ),
             ControllerError::backend(
                 "execution",
-                LocalSyncError::Endpoint(SyncError::StagingAbortFailed {
+                ExecutionError::Endpoint(SyncError::StagingAbortFailed {
                     operation: "source race".into(),
                     abort: "native abort".into(),
                 }),
             ),
             ControllerError::backend(
                 "execution",
-                LocalSyncError::Endpoint(SyncError::CommittedFinalizationFailed {
+                ExecutionError::Endpoint(SyncError::CommittedFinalizationFailed {
                     path: "file".into(),
                     reason: "source race".into(),
                 }),
             ),
             ControllerError::backend(
                 "execution",
-                LocalSyncError::Rooted(RootedFsError::RootChanged("root".into())),
+                ExecutionError::Rooted(RootedFsError::RootChanged("root".into())),
             ),
             ControllerError::backend(
                 "execution",
-                LocalSyncError::Rooted(RootedFsError::Io(
+                ExecutionError::Rooted(RootedFsError::Io(
                     std::io::ErrorKind::PermissionDenied.into(),
                 )),
             ),
             ControllerError::backend(
                 "execution",
-                LocalSyncError::Existing(
+                ExecutionError::Existing(
                     sy::endpoint::existing::ExistingDestinationError::ObservationChanged(
                         sy::engine::domain::RelativePath::new("file").unwrap(),
                     ),
@@ -893,13 +985,19 @@ mod tests {
         for (preserve_hardlinks, after_publication) in [(false, false), (true, false), (true, true)]
         {
             let mut fixture = SourceRootSwap::new().await;
-            let inner = LocalSyncExecutor::new(
-                fixture.source.clone(),
-                sy::endpoint::local::LocalEndpoint::new(fixture.destination.path().into()),
+            let inner = SyncExecutor::new(
+                sy::endpoint::execution::EndpointPair::Local {
+                    source: fixture.source.clone(),
+                    destination: (sy::endpoint::local::LocalEndpoint::new(
+                        fixture.destination.path().into(),
+                    ))
+                    .into(),
+                },
                 Scheduler::new(ResourceBudget::default()).unwrap(),
             )
             .with_hardlinks(preserve_hardlinks)
-            .with_remove_source_files(true);
+            .with_remove_source_files(true)
+            .unwrap();
             if !after_publication {
                 fixture.swap();
             }

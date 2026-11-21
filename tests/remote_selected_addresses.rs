@@ -12,13 +12,12 @@ use sy::endpoint::local_entry_scan::selected_leaf_stream;
 use sy::engine::controller::{preflight_sync_scoped_with_content, SyncController, SyncPlan};
 use sy::engine::delete_plan::{DeleteLimit, DeletePolicy};
 use sy::engine::domain::{RelativePath, SyncOp, SyncScope};
+use sy::engine::executor::SyncExecutor;
 use sy::engine::planner::{ComparisonMode, ComparisonPolicy};
 use sy::engine::reconcile::OrderedReconciler;
 use sy::engine::scan::ScanRequest;
 use sy::engine::scheduler::Scheduler;
 use sy::protocol::Operation;
-use sy::remote::pull::RemotePullExecutor;
-use sy::remote::push::{RemoteBackupPlan, RemotePushExecutor};
 use sy::remote::runtime::ClientRemoteSession;
 
 #[derive(Clone, Copy, Debug)]
@@ -236,15 +235,30 @@ async fn selected_address_matrix(push: bool) {
         let client = ClientRemoteSession::connect(
             reader,
             writer,
-            if push {
+            match if push {
                 Operation::Push
             } else {
                 Operation::Pull
-            },
-            if push {
-                destination.path()
-            } else {
-                source.path()
+            } {
+                sy::protocol::Operation::Pull => sy::remote::operand::SessionQuery::Source {
+                    path: if push {
+                        destination.path()
+                    } else {
+                        source.path()
+                    },
+                    contents: true,
+                    intent: Default::default(),
+                },
+                operation => sy::remote::operand::SessionQuery::Destination {
+                    path: if push {
+                        destination.path()
+                    } else {
+                        source.path()
+                    },
+                    source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview: operation == sy::protocol::Operation::PreviewPush,
+                    intent: Default::default(),
+                },
             },
             Default::default(),
         )
@@ -262,19 +276,20 @@ async fn selected_address_matrix(push: bool) {
                 .await
                 .unwrap();
             namespace.seal().await.unwrap();
-            let executor = RemotePushExecutor::new(
-                authority,
-                client.request_handle(),
+            let executor = SyncExecutor::new(
+                sy::endpoint::execution::EndpointPair::Push {
+                    source: authority,
+                    destination: client.request_handle(),
+                },
                 scheduler,
-                Default::default(),
             )
             .with_delta_min_size(1)
             .with_xattrs(case.preserves_xattrs())
             .with_remove_source_files(case.removes())
-            .with_backup(Some(RemoteBackupPlan {
-                suffix: "~".into(),
-                dir: None,
-            }));
+            .unwrap()
+            .with_backup(Some(sy::engine::backup::FileBackup::connected(
+                sy::engine::backup::BackupPolicy::in_root(None, "~".into()),
+            )));
             SyncController::new(executor, NonZeroUsize::new(2).unwrap())
                 .execute(plan)
                 .await
@@ -301,16 +316,18 @@ async fn selected_address_matrix(push: bool) {
                 .unwrap();
             namespace.seal().await.unwrap();
             binding.root = root;
-            let executor = RemotePullExecutor::new(
-                destination.path().into(),
-                client.request_handle(),
-                client.sender(),
+            let executor = SyncExecutor::new(
+                sy::endpoint::execution::EndpointPair::Pull {
+                    source: client.request_handle(),
+                    destination: (binding).into(),
+                },
                 scheduler,
             )
-            .with_destination_binding(binding)
             .with_xattrs(case.preserves_xattrs())
-            .with_backup_enabled(true)
-            .with_backup_suffix("~".into());
+            .with_backup(Some(
+                sy::engine::backup::FileBackup::local(destination.path(), None, "~".into(), None)
+                    .unwrap(),
+            ));
             SyncController::new(executor, NonZeroUsize::new(2).unwrap())
                 .execute(plan)
                 .await
@@ -476,15 +493,30 @@ async fn selected_hardlink_member_uses_physical_source_and_renamed_destination()
         let client = ClientRemoteSession::connect(
             reader,
             writer,
-            if push {
+            match if push {
                 Operation::Push
             } else {
                 Operation::Pull
-            },
-            if push {
-                destination.path()
-            } else {
-                source.path()
+            } {
+                sy::protocol::Operation::Pull => sy::remote::operand::SessionQuery::Source {
+                    path: if push {
+                        destination.path()
+                    } else {
+                        source.path()
+                    },
+                    contents: true,
+                    intent: Default::default(),
+                },
+                operation => sy::remote::operand::SessionQuery::Destination {
+                    path: if push {
+                        destination.path()
+                    } else {
+                        source.path()
+                    },
+                    source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview: operation == sy::protocol::Operation::PreviewPush,
+                    intent: Default::default(),
+                },
             },
             Default::default(),
         )
@@ -504,14 +536,16 @@ async fn selected_hardlink_member_uses_physical_source_and_renamed_destination()
                     .unwrap();
                 namespace.seal().await.unwrap();
                 SyncController::new(
-                    RemotePushExecutor::new(
-                        authority,
-                        client.request_handle(),
+                    SyncExecutor::new(
+                        sy::endpoint::execution::EndpointPair::Push {
+                            source: authority,
+                            destination: client.request_handle(),
+                        },
                         scheduler,
-                        Default::default(),
                     )
                     .with_hardlinks(true)
-                    .with_remove_source_files(true),
+                    .with_remove_source_files(true)
+                    .unwrap(),
                     NonZeroUsize::new(2).unwrap(),
                 )
                 .execute(plan)
@@ -527,10 +561,11 @@ async fn selected_hardlink_member_uses_physical_source_and_renamed_destination()
                     .await
                     .unwrap();
                 SyncController::new(
-                    RemotePullExecutor::new(
-                        destination.path().into(),
-                        client.request_handle(),
-                        client.sender(),
+                    SyncExecutor::new(
+                        sy::endpoint::execution::EndpointPair::Pull {
+                            source: client.request_handle(),
+                            destination: destination.path().to_path_buf().into(),
+                        },
                         scheduler,
                     )
                     .with_hardlinks(true),

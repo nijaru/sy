@@ -1,9 +1,29 @@
-use super::codec::SliceReader;
 use super::{ProtocolError, Result};
 use bitflags::bitflags;
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
 const MAX_BUILD_ID_BYTES: usize = 128;
+// Four u16 varints, one u64 varint, two platform bytes and a string length.
+const MAX_HELLO_BYTES: usize = MAX_BUILD_ID_BYTES + 12 + 10 + 2 + 2;
+
+#[derive(Serialize, Deserialize)]
+struct EncodedClientHello<'a> {
+    versions: [[u16; 2]; 2],
+    capabilities: u64,
+    platform: [u8; 2],
+    #[serde(borrow)]
+    build_id: &'a str,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EncodedServerHello<'a> {
+    version: [u16; 2],
+    capabilities: u64,
+    platform: [u8; 2],
+    #[serde(borrow)]
+    build_id: &'a str,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProtocolVersion {
@@ -11,71 +31,10 @@ pub struct ProtocolVersion {
     pub minor: u16,
 }
 
-pub const PROTOCOL_V3: ProtocolVersion = ProtocolVersion { major: 3, minor: 0 };
+pub const PROTOCOL_V4: ProtocolVersion = ProtocolVersion { major: 4, minor: 0 };
 
-/// Adds root-scoped destination namespace semantics to `SessionReady`.
-///
-/// Protocol 3.1 adds root-scoped destination namespace semantics to
-/// `SessionReady`; a 3.0 peer omits that field.
-pub const PROTOCOL_V3_1: ProtocolVersion = ProtocolVersion { major: 3, minor: 1 };
-
-/// Adds stream-bound source preservation metadata to pull file fetches.
-pub const PROTOCOL_V3_2: ProtocolVersion = ProtocolVersion { major: 3, minor: 2 };
-
-/// Clean-v3 contract with publication-proof acknowledgements, file flags,
-/// and observation-bound preservation reads. Earlier minors are incompatible.
-pub const PROTOCOL_V3_3: ProtocolVersion = ProtocolVersion { major: 3, minor: 3 };
-
-/// Adds one observed-inode preservation mutation and an identity acknowledgement.
-/// Even 3.3 peers lack this authority contract and must fail before opening roots.
-pub const PROTOCOL_V3_4: ProtocolVersion = ProtocolVersion { major: 3, minor: 4 };
-
-/// Binds signature requests and responses to an explicit observed basis identity.
-pub const PROTOCOL_V3_5: ProtocolVersion = ProtocolVersion { major: 3, minor: 5 };
-
-/// Destination preview sessions can observe absence without creating a root.
-pub const PROTOCOL_V3_6: ProtocolVersion = ProtocolVersion { major: 3, minor: 6 };
-
-/// Adds cheap observation-bound reads for scalar source metadata validation.
-pub const PROTOCOL_V3_7: ProtocolVersion = ProtocolVersion { major: 3, minor: 7 };
-
-/// Preserves typed None/Auto/Always compression policy on pull fetch requests.
-/// The former boolean request layout is incompatible.
-pub const PROTOCOL_V3_8: ProtocolVersion = ProtocolVersion { major: 3, minor: 8 };
-
-/// Adds explicit Tree/Entry selection to metadata scan requests.
-/// The former fixed six-byte scan request layout is incompatible.
-pub const PROTOCOL_V3_9: ProtocolVersion = ProtocolVersion { major: 3, minor: 9 };
-
-/// Both runtime handshake entrypoints must use this exact range before opening roots.
-pub const SUPPORTED_VERSIONS: VersionRange = VersionRange::exact(PROTOCOL_V3_13);
-
-/// Typed operand binding and deferred destination-root acquisition.
-/// The former root-only SessionOpen/SessionReady layouts are incompatible.
-pub const PROTOCOL_V3_10: ProtocolVersion = ProtocolVersion {
-    major: 3,
-    minor: 10,
-};
-
-/// Sealed whole-group declarations, source leases and original-creator proofs.
-/// Per-member representative publication is not a compatible group lifecycle.
-pub const PROTOCOL_V3_11: ProtocolVersion = ProtocolVersion {
-    major: 3,
-    minor: 11,
-};
-
-/// Mandatory read-only source ignore queries for pull deletion protection.
-/// Earlier minors, including 3.11, are incompatible.
-pub const PROTOCOL_V3_12: ProtocolVersion = ProtocolVersion {
-    major: 3,
-    minor: 12,
-};
-
-/// Read-only streaming delta PULL with client-owned OLD signatures.
-pub const PROTOCOL_V3_13: ProtocolVersion = ProtocolVersion {
-    major: 3,
-    minor: 13,
-};
+/// Both handshake entrypoints reject other schemas before opening operands.
+pub const SUPPORTED_VERSIONS: VersionRange = VersionRange::exact(PROTOCOL_V4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VersionRange {
@@ -134,6 +93,23 @@ bitflags! {
         const ZSTD = 1 << 14;
         /// Read-only delta generation from uploaded bounded OLD signatures.
         const DELTA_PULL = 1 << 15;
+    }
+}
+
+impl Serialize for CapabilitySet {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.bits().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CapabilitySet {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Ok(Self::from_bits_retain(u64::deserialize(deserializer)?))
     }
 }
 
@@ -207,16 +183,15 @@ impl Platform {
         }
     }
 
-    fn encode_into(self, out: &mut BytesMut) {
-        out.put_u8(self.os.encode());
-        out.put_u8(self.arch.encode());
+    fn to_wire(self) -> [u8; 2] {
+        [self.os.encode(), self.arch.encode()]
     }
 
-    fn decode_from(reader: &mut SliceReader<'_>) -> Result<Self> {
-        Ok(Self {
-            os: PlatformOs::decode(reader.u8()?),
-            arch: PlatformArch::decode(reader.u8()?),
-        })
+    fn from_wire([os, arch]: [u8; 2]) -> Self {
+        Self {
+            os: PlatformOs::decode(os),
+            arch: PlatformArch::decode(arch),
+        }
     }
 }
 
@@ -273,6 +248,7 @@ impl ClientHello {
         platform: Platform,
         build_id: impl Into<String>,
     ) -> Result<Self> {
+        let versions = VersionRange::new(versions.min, versions.max)?;
         let build_id = build_id.into();
         validate_build_id(&build_id)?;
         Ok(Self {
@@ -284,34 +260,39 @@ impl ClientHello {
     }
 
     pub fn encode(&self) -> Result<Bytes> {
+        VersionRange::new(self.versions.min, self.versions.max)?;
         validate_build_id(&self.build_id)?;
-        let build = self.build_id.as_bytes();
-        let build_len = u16::try_from(build.len()).map_err(|_| ProtocolError::InvalidField {
-            field: "build_id",
-            reason: "build identifier length exceeds u16",
-        })?;
-
-        let mut out = BytesMut::with_capacity(20 + build.len());
-        put_version(&mut out, self.versions.min);
-        put_version(&mut out, self.versions.max);
-        out.put_u64(self.capabilities.bits());
-        self.platform.encode_into(&mut out);
-        out.put_u16(build_len);
-        out.extend_from_slice(build);
-        Ok(out.freeze())
+        encode_hello(&EncodedClientHello {
+            versions: [
+                [self.versions.min.major, self.versions.min.minor],
+                [self.versions.max.major, self.versions.max.minor],
+            ],
+            capabilities: self.capabilities.bits(),
+            platform: self.platform.to_wire(),
+            build_id: &self.build_id,
+        })
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let min = read_version(&mut reader)?;
-        let max = read_version(&mut reader)?;
-        let versions = VersionRange::new(min, max)?;
-        let capabilities = CapabilitySet::from_bits_retain(reader.u64()?);
-        let platform = Platform::decode_from(&mut reader)?;
-        let build_id = read_build_id(&mut reader)?;
-        reader.finish()?;
-
-        Self::new(versions, capabilities, platform, build_id)
+        let encoded: EncodedClientHello<'_> = decode_hello(payload)?;
+        let [[min_major, min_minor], [max_major, max_minor]] = encoded.versions;
+        let versions = VersionRange::new(
+            ProtocolVersion {
+                major: min_major,
+                minor: min_minor,
+            },
+            ProtocolVersion {
+                major: max_major,
+                minor: max_minor,
+            },
+        )?;
+        validate_build_id(encoded.build_id)?;
+        Ok(Self {
+            versions,
+            capabilities: CapabilitySet::from_bits_retain(encoded.capabilities),
+            platform: Platform::from_wire(encoded.platform),
+            build_id: encoded.build_id.to_owned(),
+        })
     }
 }
 
@@ -342,30 +323,24 @@ impl ServerHello {
 
     pub fn encode(&self) -> Result<Bytes> {
         validate_build_id(&self.build_id)?;
-        let build = self.build_id.as_bytes();
-        let build_len = u16::try_from(build.len()).map_err(|_| ProtocolError::InvalidField {
-            field: "build_id",
-            reason: "build identifier length exceeds u16",
-        })?;
-
-        let mut out = BytesMut::with_capacity(16 + build.len());
-        put_version(&mut out, self.version);
-        out.put_u64(self.capabilities.bits());
-        self.platform.encode_into(&mut out);
-        out.put_u16(build_len);
-        out.extend_from_slice(build);
-        Ok(out.freeze())
+        encode_hello(&EncodedServerHello {
+            version: [self.version.major, self.version.minor],
+            capabilities: self.capabilities.bits(),
+            platform: self.platform.to_wire(),
+            build_id: &self.build_id,
+        })
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let version = read_version(&mut reader)?;
-        let capabilities = CapabilitySet::from_bits_retain(reader.u64()?);
-        let platform = Platform::decode_from(&mut reader)?;
-        let build_id = read_build_id(&mut reader)?;
-        reader.finish()?;
-
-        Self::new(version, capabilities, platform, build_id)
+        let encoded: EncodedServerHello<'_> = decode_hello(payload)?;
+        let [major, minor] = encoded.version;
+        validate_build_id(encoded.build_id)?;
+        Ok(Self {
+            version: ProtocolVersion { major, minor },
+            capabilities: CapabilitySet::from_bits_retain(encoded.capabilities),
+            platform: Platform::from_wire(encoded.platform),
+            build_id: encoded.build_id.to_owned(),
+        })
     }
 }
 
@@ -385,34 +360,26 @@ fn validate_build_id(build_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_build_id(reader: &mut SliceReader<'_>) -> Result<String> {
-    let build_len = reader.u16()? as usize;
-    if build_len > MAX_BUILD_ID_BYTES {
-        return Err(ProtocolError::InvalidField {
-            field: "build_id",
-            reason: "build identifier exceeds maximum length",
+fn encode_hello(hello: &impl Serialize) -> Result<Bytes> {
+    let mut buffer = [0; MAX_HELLO_BYTES];
+    let bytes = postcard::to_slice(hello, &mut buffer)
+        .map_err(|_| ProtocolError::InvalidMessage("cannot encode hello"))?;
+    Ok(Bytes::copy_from_slice(bytes))
+}
+
+fn decode_hello<'a, T: Deserialize<'a>>(payload: &'a [u8]) -> Result<T> {
+    if payload.len() > MAX_HELLO_BYTES {
+        return Err(ProtocolError::PayloadTooLarge {
+            len: payload.len(),
+            max: MAX_HELLO_BYTES,
         });
     }
-    let build_id = std::str::from_utf8(reader.take(build_len)?)
-        .map_err(|_| ProtocolError::InvalidField {
-            field: "build_id",
-            reason: "build identifier is not UTF-8",
-        })?
-        .to_owned();
-    validate_build_id(&build_id)?;
-    Ok(build_id)
-}
-
-fn put_version(out: &mut BytesMut, version: ProtocolVersion) {
-    out.put_u16(version.major);
-    out.put_u16(version.minor);
-}
-
-fn read_version(reader: &mut SliceReader<'_>) -> Result<ProtocolVersion> {
-    Ok(ProtocolVersion {
-        major: reader.u16()?,
-        minor: reader.u16()?,
-    })
+    let (hello, tail) = postcard::take_from_bytes(payload)
+        .map_err(|_| ProtocolError::InvalidMessage("invalid hello"))?;
+    if !tail.is_empty() {
+        return Err(ProtocolError::InvalidMessage("trailing hello data"));
+    }
+    Ok(hello)
 }
 
 #[cfg(test)]
@@ -447,8 +414,11 @@ mod tests {
 
     #[test]
     fn version_negotiation_rejects_disjoint_ranges() {
-        let client = VersionRange::exact(PROTOCOL_V3);
-        let server = VersionRange::exact(ProtocolVersion { major: 4, minor: 0 });
+        let client = VersionRange::exact(PROTOCOL_V4);
+        let server = VersionRange::exact(ProtocolVersion {
+            major: 3,
+            minor: 13,
+        });
         assert!(matches!(
             negotiate_version(client, server),
             Err(ProtocolError::NoCompatibleVersion { .. })
@@ -456,13 +426,14 @@ mod tests {
     }
 
     #[test]
-    fn current_wire_contract_rejects_previous_minor() {
-        assert_eq!(SUPPORTED_VERSIONS, VersionRange::exact(PROTOCOL_V3_13));
+    fn current_wire_contract_rejects_v3() {
+        assert_eq!(SUPPORTED_VERSIONS, VersionRange::exact(PROTOCOL_V4));
         assert_eq!(
             negotiate_version(SUPPORTED_VERSIONS, SUPPORTED_VERSIONS).unwrap(),
-            PROTOCOL_V3_13
+            PROTOCOL_V4
         );
-        for previous in [PROTOCOL_V3_8, PROTOCOL_V3_11, PROTOCOL_V3_12] {
+        for minor in 0..=13 {
+            let previous = ProtocolVersion { major: 3, minor };
             let previous = VersionRange::exact(previous);
             for (client, server) in [
                 (previous, SUPPORTED_VERSIONS),
@@ -479,7 +450,7 @@ mod tests {
     #[test]
     fn client_hello_round_trip_includes_client_platform() {
         let hello = ClientHello::new(
-            VersionRange::exact(PROTOCOL_V3),
+            VersionRange::exact(PROTOCOL_V4),
             capabilities(),
             Platform {
                 os: PlatformOs::Macos,
@@ -495,7 +466,7 @@ mod tests {
     #[test]
     fn server_hello_round_trip() {
         let hello = ServerHello::new(
-            PROTOCOL_V3,
+            PROTOCOL_V4,
             capabilities(),
             Platform {
                 os: PlatformOs::Linux,
@@ -511,28 +482,194 @@ mod tests {
     #[test]
     fn decode_rejects_truncation_and_trailing_data() {
         let hello = ClientHello::new(
-            VersionRange::exact(PROTOCOL_V3),
+            VersionRange::exact(PROTOCOL_V4),
             capabilities(),
             Platform::current(),
             "build",
         )
         .unwrap();
-        let encoded = hello.encode().unwrap();
-
-        for len in 0..encoded.len() {
-            assert!(ClientHello::decode(&encoded[..len]).is_err());
+        let server =
+            ServerHello::new(PROTOCOL_V4, capabilities(), Platform::current(), "build").unwrap();
+        for (client, encoded) in [
+            (true, hello.encode().unwrap()),
+            (false, server.encode().unwrap()),
+        ] {
+            let decode = |payload: &[u8]| {
+                if client {
+                    ClientHello::decode(payload).map(|_| ())
+                } else {
+                    ServerHello::decode(payload).map(|_| ())
+                }
+            };
+            for len in 0..encoded.len() {
+                assert!(decode(&encoded[..len]).is_err());
+            }
+            let mut trailing = encoded.to_vec();
+            trailing.push(0);
+            assert!(decode(&trailing).is_err());
         }
+    }
 
-        let mut trailing = encoded.to_vec();
-        trailing.push(0);
-        assert!(ClientHello::decode(&trailing).is_err());
+    #[test]
+    fn hellos_use_the_typed_postcard_schema() {
+        let platform = Platform {
+            os: PlatformOs::Linux,
+            arch: PlatformArch::Aarch64,
+        };
+        let client =
+            ClientHello::new(SUPPORTED_VERSIONS, capabilities(), platform, "build").unwrap();
+        let client_payload = postcard::to_allocvec(&(
+            [[4_u16, 0], [4_u16, 0]],
+            capabilities().bits(),
+            [1_u8, 2],
+            "build",
+        ))
+        .unwrap();
+        assert_eq!(client.encode().unwrap().as_ref(), client_payload);
+        assert_eq!(ClientHello::decode(&client_payload).unwrap(), client);
+
+        let server = ServerHello::new(PROTOCOL_V4, capabilities(), platform, "build").unwrap();
+        let server_payload =
+            postcard::to_allocvec(&([4_u16, 0], capabilities().bits(), [1_u8, 2], "build"))
+                .unwrap();
+        assert_eq!(server.encode().unwrap().as_ref(), server_payload);
+        assert_eq!(ServerHello::decode(&server_payload).unwrap(), server);
+    }
+
+    #[test]
+    fn hello_primitive_extremes_fit_the_derived_field_budget() {
+        let version = ProtocolVersion {
+            major: u16::MAX,
+            minor: u16::MAX,
+        };
+        let platform = Platform {
+            os: PlatformOs::Other(255),
+            arch: PlatformArch::Other(255),
+        };
+        let build = "é".repeat(64);
+        let capabilities = CapabilitySet::from_bits_retain(u64::MAX);
+        let client =
+            ClientHello::new(VersionRange::exact(version), capabilities, platform, &build).unwrap();
+        let server = ServerHello::new(version, capabilities, platform, &build).unwrap();
+        let client_payload = client.encode().unwrap();
+        let server_payload = server.encode().unwrap();
+        assert_eq!(client_payload.len(), 154);
+        assert_eq!(server_payload.len(), 148);
+        assert_eq!(ClientHello::decode(&client_payload).unwrap(), client);
+        assert_eq!(ServerHello::decode(&server_payload).unwrap(), server);
+    }
+
+    #[test]
+    fn hello_payloads_are_bounded_before_deserialization() {
+        let oversized = vec![0; 155];
+        for result in [
+            ClientHello::decode(&oversized).map(|_| ()),
+            ServerHello::decode(&oversized).map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(ProtocolError::PayloadTooLarge { len: 155, max: 154 })
+            ));
+        }
+    }
+
+    #[test]
+    fn build_fields_and_varints_are_validated_without_owned_decoding() {
+        for client in [true, false] {
+            let encode = |build: &str| {
+                if client {
+                    postcard::to_allocvec(&([[4_u16, 0]; 2], 0_u64, [1_u8, 2], build)).unwrap()
+                } else {
+                    postcard::to_allocvec(&([4_u16, 0], 0_u64, [1_u8, 2], build)).unwrap()
+                }
+            };
+            let decode = |payload: &[u8]| {
+                if client {
+                    ClientHello::decode(payload).map(|_| ())
+                } else {
+                    ServerHello::decode(payload).map(|_| ())
+                }
+            };
+            for build in [String::new(), "x".repeat(129)] {
+                assert!(matches!(
+                    decode(&encode(&build)),
+                    Err(ProtocolError::InvalidField {
+                        field: "build_id",
+                        ..
+                    })
+                ));
+            }
+            let mut invalid_utf8 = encode("x");
+            *invalid_utf8.last_mut().unwrap() = 255;
+            assert!(decode(&invalid_utf8).is_err());
+
+            let mut huge_length = encode("");
+            assert_eq!(huge_length.pop(), Some(0));
+            huge_length.extend(postcard::to_allocvec(&u64::MAX).unwrap());
+            assert!(decode(&huge_length).is_err());
+
+            let valid = encode("build");
+            let mut overflow = postcard::to_allocvec(&u32::MAX).unwrap();
+            overflow.extend_from_slice(&valid[1..]);
+            assert!(decode(&overflow).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_version_ranges_are_never_emitted() {
+        let invalid = VersionRange {
+            min: ProtocolVersion { major: 4, minor: 1 },
+            max: PROTOCOL_V4,
+        };
+        assert!(ClientHello::new(invalid, capabilities(), Platform::current(), "build").is_err());
+        let mut client = ClientHello::new(
+            SUPPORTED_VERSIONS,
+            capabilities(),
+            Platform::current(),
+            "build",
+        )
+        .unwrap();
+        client.versions = invalid;
+        assert!(client.encode().is_err());
+        let payload =
+            postcard::to_allocvec(&([[4_u16, 1], [4_u16, 0]], 0_u64, [1_u8, 2], "build")).unwrap();
+        assert!(matches!(
+            ClientHello::decode(&payload),
+            Err(ProtocolError::InvalidField {
+                field: "version_range",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn previous_fixed_width_hellos_cannot_negotiate_the_supported_schema() {
+        for (major, minor) in [(3_u16, 13_u16), (4, 0)] {
+            let version = [major.to_be_bytes(), minor.to_be_bytes()].concat();
+            let mut server = version.clone();
+            server.extend_from_slice(&0_u64.to_be_bytes());
+            server.extend_from_slice(&[1, 2, 0, 1, b'x']);
+            let mut client = version;
+            client.extend_from_slice(&server);
+            if let Ok(client) = ClientHello::decode(&client) {
+                // Byte layouts can overlap; decoded versions still must pass
+                // the exact-schema gate before any operand is interpreted.
+                assert!(negotiate_version(client.versions, SUPPORTED_VERSIONS).is_err());
+            }
+            if let Ok(server) = ServerHello::decode(&server) {
+                assert!(
+                    negotiate_version(VersionRange::exact(server.version), SUPPORTED_VERSIONS)
+                        .is_err()
+                );
+            }
+        }
     }
 
     #[test]
     fn unknown_capability_bits_are_forward_compatible() {
         let capabilities = CapabilitySet::from_bits_retain(1_u64 << 63);
         let hello =
-            ServerHello::new(PROTOCOL_V3, capabilities, Platform::current(), "future").unwrap();
+            ServerHello::new(PROTOCOL_V4, capabilities, Platform::current(), "future").unwrap();
         let decoded = ServerHello::decode(&hello.encode().unwrap()).unwrap();
         assert_eq!(decoded.capabilities.bits(), 1_u64 << 63);
     }

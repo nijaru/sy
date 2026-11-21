@@ -1,19 +1,19 @@
 //! Mandatory preservation admission, shared by both endpoint roles and directions.
 use crate::endpoint::Capabilities;
+use crate::protocol::PreservationRequest;
 use crate::remote::transfer::RemoteTransferError;
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PreservationRequest {
-    pub xattrs: bool,
-    pub acls: bool,
-    pub hardlinks: bool,
-    pub flags: bool,
-}
 
 impl PreservationRequest {
     /// Each endpoint must implement the requested semantics. An empty source
     /// tree or a plan without file transfers does not waive a mandatory request.
     pub fn validate(self, capabilities: &Capabilities) -> Result<(), RemoteTransferError> {
+        match self.missing_feature(capabilities) {
+            Some(feature) => Err(RemoteTransferError::PreservationUnavailable { feature }),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn missing_feature(self, capabilities: &Capabilities) -> Option<&'static str> {
         for (requested, supported, feature) in [
             (self.xattrs, capabilities.preserve_xattrs, "xattrs"),
             (self.acls, capabilities.preserve_acls, "ACLs"),
@@ -21,10 +21,10 @@ impl PreservationRequest {
             (self.flags, capabilities.preserve_flags, "BSD flags"),
         ] {
             if requested && !supported {
-                return Err(RemoteTransferError::PreservationUnavailable { feature });
+                return Some(feature);
             }
         }
-        Ok(())
+        None
     }
 }
 

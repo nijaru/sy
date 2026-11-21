@@ -8,7 +8,7 @@ use crate::engine::domain::{Entry, RelativePath};
 use crate::rooted_fs::{RootedFs, RootedFsError};
 use std::io::Read;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FingerprintOptions {
     pub permissions: bool,
     pub times: bool,
@@ -40,19 +40,6 @@ impl FingerprintOptions {
             | (self.acls as u8) << 3
             | (self.bsd_flags as u8) << 4
     }
-
-    pub(crate) fn from_bits(bits: u8) -> Result<Self> {
-        if bits & !31 != 0 {
-            return Err(ExistingDestinationError::InvalidSelection);
-        }
-        Ok(Self {
-            permissions: bits & 1 != 0,
-            times: bits & 2 != 0,
-            xattrs: bits & 4 != 0,
-            acls: bits & 8 != 0,
-            bsd_flags: bits & 16 != 0,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,10 +47,13 @@ pub struct ExistingFingerprint {
     pub content: [u8; 32],
     pub preservation: [u8; 32],
     pub binding: [u8; 32],
+    pub(crate) version: Option<[u8; 32]>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExistingDestinationError {
+    #[error(transparent)]
+    Input(#[from] crate::error::SyncError),
     #[error(transparent)]
     Rooted(#[from] RootedFsError),
     #[error(transparent)]
@@ -93,7 +83,9 @@ pub(crate) async fn observed_flags(
     let expected = source
         .identity
         .ok_or_else(|| ExistingDestinationError::MissingObservation(source.path.clone()))?;
+    let capture = root.rooted().admit_source_capture().await?;
     tokio::task::spawn_blocking(move || {
+        let _capture = capture;
         root.validate_blocking()?;
         let value =
             root.rooted()
@@ -110,7 +102,9 @@ pub(crate) async fn observed_xattrs(
     root: super::source_root::SourceRoot,
     source: Entry,
 ) -> Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+    let capture = root.rooted().admit_source_capture().await?;
     tokio::task::spawn_blocking(move || {
+        let _capture = capture;
         root.validate_blocking()?;
         let value = observed_xattrs_blocking(&root.rooted(), &source)?;
         root.validate_blocking()?;
@@ -124,7 +118,9 @@ pub(crate) async fn observed_acl(
     root: super::source_root::SourceRoot,
     source: Entry,
 ) -> Result<Option<String>> {
+    let capture = root.rooted().admit_source_capture().await?;
     tokio::task::spawn_blocking(move || {
+        let _capture = capture;
         root.validate_blocking()?;
         let value = observed_acl_blocking(&root.rooted(), &source)?;
         root.validate_blocking()?;
@@ -139,9 +135,13 @@ pub(crate) async fn fingerprint(
     entry: Entry,
     options: FingerprintOptions,
 ) -> Result<ExistingFingerprint> {
-    tokio::task::spawn_blocking(move || fingerprint_blocking(&rooted, &entry, options))
-        .await
-        .map_err(|error| ExistingDestinationError::Worker(error.to_string()))?
+    let capture = rooted.admit_source_capture().await?;
+    tokio::task::spawn_blocking(move || {
+        let _capture = capture;
+        fingerprint_blocking(&rooted, &entry, options)
+    })
+    .await
+    .map_err(|error| ExistingDestinationError::Worker(error.to_string()))?
 }
 
 fn validate_file(
@@ -239,24 +239,126 @@ fn fingerprint_blocking(
     options: FingerprintOptions,
 ) -> Result<ExistingFingerprint> {
     rooted.verify_source_root_path_blocking()?;
-    let mut file = rooted.open_observed_regular_blocking(&entry.path)?;
+    #[cfg(unix)]
+    if rooted.is_source_authority() {
+        return fingerprint_source_blocking(rooted, entry, options);
+    }
+    let file = rooted.open_observed_regular_blocking(&entry.path)?;
     let metadata = validate_file(rooted, &file, entry)?;
+    let version = super::local_identity::metadata_identity(&metadata, entry.kind);
     #[cfg(not(unix))]
     let _ = &metadata;
-    let content = hash_observed_bytes(&mut file, entry.size, &entry.path)?;
+    let content = hash_observed_bytes(&mut &file, entry.size, &entry.path)?;
 
-    let mut preservation = blake3::Hasher::new();
-    preservation.update(b"sy-existing-preservation-v1\0");
-    preservation.update(&[options.bits()]);
+    let captured = super::io::Preservation {
+        xattrs: options
+            .xattrs
+            .then(|| rooted.read_open_file_xattrs_blocking(&file, &entry.path))
+            .transpose()?,
+        acl: options
+            .acls
+            .then(|| rooted.read_open_file_acl_blocking(&file, &entry.path))
+            .transpose()?
+            .map(|acl| acl.unwrap_or_default()),
+    };
+    let flags = if options.bsd_flags {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::MetadataExt;
+            Some(metadata.st_flags())
+        }
+        #[cfg(not(target_os = "macos"))]
+        return Err(RootedFsError::UnsupportedPlatform.into());
+    } else {
+        None
+    };
+    let preservation = preservation_hash(&metadata, options, captured, flags)?;
+    // The held handle and rooted name must still match the scan or its exact
+    // recorded own retirement. No fresh stat can advance this authority.
+    validate_file(rooted, &file, entry)?;
+    rooted.verify_source_root_path_blocking()?;
+    if super::local_identity::metadata_identity(&file.metadata()?, entry.kind) != version {
+        return Err(ExistingDestinationError::ObservationChanged(
+            entry.path.clone(),
+        ));
+    }
+    Ok(ExistingFingerprint {
+        content,
+        preservation,
+        binding: rooted.entry_binding_blocking(&entry.path)?,
+        version: version.map(|identity| *identity.as_bytes()),
+    })
+}
+
+#[cfg(unix)]
+fn fingerprint_source_blocking(
+    rooted: &RootedFs,
+    entry: &Entry,
+    options: FingerprintOptions,
+) -> Result<ExistingFingerprint> {
+    let expected = entry
+        .identity
+        .ok_or_else(|| ExistingDestinationError::MissingObservation(entry.path.clone()))?;
+    let input = super::native_source::NativeSource::new(
+        rooted.open_source_input_blocking(&entry.path)?,
+        Some(rooted.clone()),
+        entry.path.clone(),
+    )?;
+    if !entry.is_file()
+        || input.metadata().size != entry.size
+        || rooted.source_file_identity_blocking(input.file())? != Some(expected)
+    {
+        return Err(rooted.changed_source_read(&entry.path).into());
+    }
+    let capture = super::source_capture::SourceCapture::capture_blocking(
+        input,
+        super::source_capture::CaptureRequest {
+            preservation: super::io::PreservationRequest {
+                xattrs: options.xattrs,
+                acl: options.acls,
+            },
+            flags: options.bsd_flags,
+        },
+    )?;
+    let (input, captured, flags) = capture.into_native_parts();
+    let (input, (content, metadata)) = input.read(|file| {
+        Ok((
+            hash_observed_bytes(&mut &*file, entry.size, &entry.path),
+            file.metadata()?,
+        ))
+    })?;
+    let content = content?;
+    let preservation = preservation_hash(&metadata, options, captured, flags)?;
+    let binding = rooted.entry_binding_blocking(&entry.path)?;
+    let closed = input.finish()?;
+    Ok(ExistingFingerprint {
+        content,
+        preservation,
+        binding,
+        version: closed.version,
+    })
+}
+
+fn preservation_hash(
+    metadata: &std::fs::Metadata,
+    options: FingerprintOptions,
+    mut captured: super::io::Preservation,
+    flags: Option<u32>,
+) -> Result<[u8; 32]> {
+    #[cfg(not(unix))]
+    let _ = metadata;
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"sy-existing-preservation-v1\0");
+    hash.update(&[options.bits()]);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if options.permissions {
-            preservation.update(&(metadata.mode() & 0o7777).to_le_bytes());
+            hash.update(&(metadata.mode() & 0o7777).to_le_bytes());
         }
         if options.times {
-            preservation.update(&metadata.mtime().to_le_bytes());
-            preservation.update(&metadata.mtime_nsec().to_le_bytes());
+            hash.update(&metadata.mtime().to_le_bytes());
+            hash.update(&metadata.mtime_nsec().to_le_bytes());
         }
     }
     #[cfg(not(unix))]
@@ -264,46 +366,37 @@ fn fingerprint_blocking(
         return Err(RootedFsError::UnsupportedPlatform.into());
     }
     if options.xattrs {
-        let mut attrs = rooted.read_open_file_xattrs_blocking(&file, &entry.path)?;
+        let attrs = captured
+            .xattrs
+            .as_mut()
+            .ok_or(ExistingDestinationError::InvalidSelection)?;
         attrs.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        preservation.update(&(attrs.len() as u64).to_le_bytes());
+        hash.update(&(attrs.len() as u64).to_le_bytes());
         for (name, value) in attrs {
-            hash_field(
-                &mut preservation,
-                &crate::engine::native_path::encode(&name),
-            );
-            hash_field(&mut preservation, &value);
+            hash_field(&mut hash, &crate::engine::native_path::encode(name));
+            hash_field(&mut hash, value);
         }
     }
     if options.acls {
-        match rooted.read_open_file_acl_blocking(&file, &entry.path)? {
-            Some(acl) => {
-                preservation.update(&[1]);
-                hash_field(&mut preservation, acl.as_bytes());
-            }
-            None => {
-                preservation.update(&[0]);
-            }
+        let acl = captured
+            .acl
+            .as_ref()
+            .ok_or(ExistingDestinationError::InvalidSelection)?;
+        if acl.is_empty() {
+            hash.update(&[0]);
+        } else {
+            hash.update(&[1]);
+            hash_field(&mut hash, acl.as_bytes());
         }
     }
     if options.bsd_flags {
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::macos::fs::MetadataExt;
-            preservation.update(&file.metadata()?.st_flags().to_le_bytes());
-        }
-        #[cfg(not(target_os = "macos"))]
-        return Err(RootedFsError::UnsupportedPlatform.into());
+        hash.update(
+            &flags
+                .ok_or(ExistingDestinationError::InvalidSelection)?
+                .to_le_bytes(),
+        );
     }
-    // The held handle and rooted name must still match the scan or its exact
-    // recorded own retirement. No fresh stat can advance this authority.
-    validate_file(rooted, &file, entry)?;
-    rooted.verify_source_root_path_blocking()?;
-    Ok(ExistingFingerprint {
-        content,
-        preservation: *preservation.finalize().as_bytes(),
-        binding: rooted.entry_binding_blocking(&entry.path)?,
-    })
+    Ok(*hash.finalize().as_bytes())
 }
 
 fn hash_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
@@ -346,6 +439,7 @@ pub(crate) fn receipt(
         destination.path.clone(),
         source_identity,
         destination_identity,
+        source_fingerprint,
     ))
 }
 
@@ -449,6 +543,15 @@ mod tests {
         entry
     }
 
+    fn observe_source_file(root: &std::path::Path, name: &str) -> Entry {
+        let mut entry = observe_file(root, name);
+        entry.identity = crate::endpoint::source_identity::metadata_identity(
+            &std::fs::metadata(root.join(name)).unwrap(),
+            EntryKind::File,
+        );
+        entry
+    }
+
     fn retired_destination() -> (
         tempfile::TempDir,
         RootedFs,
@@ -494,7 +597,14 @@ mod tests {
                     Err(ExistingDestinationError::ObservationChanged(_))
                 ));
             } else {
-                assert_eq!(after.unwrap(), before);
+                let after = after.unwrap();
+                assert_eq!(after.content, before.content);
+                assert_eq!(after.preservation, before.preservation);
+                assert_eq!(after.binding, before.binding);
+                assert_ne!(
+                    after.version, before.version,
+                    "retirement changes the strict observed version, not content parity"
+                );
             }
         }
     }
@@ -507,7 +617,7 @@ mod tests {
                 retired_destination();
             let source_directory = tempfile::tempdir().unwrap();
             std::fs::write(source_directory.path().join("input"), b"kept bytes").unwrap();
-            let source = observe_file(source_directory.path(), "input");
+            let source = observe_source_file(source_directory.path(), "input");
             let source_rooted = crate::endpoint::source_root::SourceRoot::open(
                 source_directory.path().to_path_buf(),
             )
@@ -558,8 +668,9 @@ mod tests {
             } else {
                 std::fs::write(root.path().join("renamed"), b"keep at destination").unwrap();
             }
-            let source = observe_file(root.path(), "input");
+            let source = observe_source_file(root.path(), "input");
             let destination = observe_file(root.path(), "renamed");
+            let destination_rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
             let rooted = crate::endpoint::source_root::SourceRoot::open(root.path().to_path_buf())
                 .await
                 .unwrap()
@@ -572,7 +683,7 @@ mod tests {
                 fingerprint(rooted.clone(), source.clone(), options)
                     .await
                     .unwrap(),
-                fingerprint(rooted.clone(), destination.clone(), options)
+                fingerprint(destination_rooted.clone(), destination.clone(), options)
                     .await
                     .unwrap(),
             )
@@ -583,11 +694,11 @@ mod tests {
                 rooted.clone(),
                 destination,
                 proof.clone(),
-                rooted.clone(),
+                destination_rooted.clone(),
             )
             .await
             .is_err());
-            remove_existing_at_barrier(rooted.clone(), source, proof, rooted)
+            remove_existing_at_barrier(rooted.clone(), source, proof, destination_rooted)
                 .await
                 .unwrap();
             assert!(!root.path().join("input").exists());
@@ -604,8 +715,9 @@ mod tests {
         for name in ["input", "renamed"] {
             std::fs::write(root.path().join(name), b"verified contents").unwrap();
         }
-        let source = observe_file(root.path(), "input");
+        let source = observe_source_file(root.path(), "input");
         let destination = observe_file(root.path(), "renamed");
+        let destination_rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
         let rooted = crate::endpoint::source_root::SourceRoot::open(root.path().to_path_buf())
             .await
             .unwrap()
@@ -618,7 +730,7 @@ mod tests {
             fingerprint(rooted.clone(), source.clone(), options)
                 .await
                 .unwrap(),
-            fingerprint(rooted.clone(), destination.clone(), options)
+            fingerprint(destination_rooted.clone(), destination.clone(), options)
                 .await
                 .unwrap(),
         )
@@ -626,7 +738,7 @@ mod tests {
         std::fs::write(root.path().join("replacement"), b"raced destination").unwrap();
         std::fs::rename(root.path().join("replacement"), root.path().join("renamed")).unwrap();
         assert!(
-            remove_existing_at_barrier(rooted.clone(), source, proof, rooted)
+            remove_existing_at_barrier(rooted.clone(), source, proof, destination_rooted)
                 .await
                 .is_err()
         );

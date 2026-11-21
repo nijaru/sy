@@ -8,18 +8,15 @@ use sy::endpoint::local_entry_scan::local_entry_stream;
 use sy::engine::controller::{preflight_sync, SyncController, SyncPlanExecutor};
 use sy::engine::delete_plan::{DeleteAction, DeleteLimit, DeletePolicy};
 use sy::engine::domain::{Entry, SyncOp};
+use sy::engine::executor::SyncExecutor;
 use sy::engine::finalize_journal::FinalizeMetadata;
 use sy::engine::planner::{ComparisonPolicy, ExecutionPolicy};
 use sy::engine::scan::ScanRequest;
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
 use sy::engine::work::{WorkItem, WorkResult};
 use sy::protocol::Operation;
-use sy::remote::local_executor::LocalSyncExecutor;
-use sy::remote::pull::RemotePullExecutor;
-use sy::remote::push::RemotePushExecutor;
 use sy::remote::router::RouterConfig;
 use sy::remote::runtime::ClientRemoteSession;
-use sy::transfer::delta::BasisIndexLimits;
 
 #[derive(Clone, Copy, Debug)]
 enum Direction {
@@ -95,7 +92,10 @@ impl<E: SyncPlanExecutor> SyncPlanExecutor for BeforeFinalize<E> {
         }
         self.inner.execute(item).await
     }
-    async fn execute_delete(&self, action: DeleteAction) -> Result<(), E::Error> {
+    async fn execute_delete(
+        &self,
+        action: DeleteAction,
+    ) -> Result<sy::engine::domain::RemovalOutcome, E::Error> {
         self.inner.execute_delete(action).await
     }
     async fn execute_finalize(&self, metadata: FinalizeMetadata) -> Result<(), E::Error> {
@@ -169,6 +169,28 @@ fn xattr_name() -> &'static str {
     }
 }
 
+#[tokio::test]
+async fn directory_finalization_captures_actual_source_metadata_not_scan_scalars() {
+    for direction in [Direction::Local, Direction::Push, Direction::Pull] {
+        for existing in [false, true] {
+            run_case(
+                direction,
+                existing,
+                Mutation::None,
+                ComparisonPolicy {
+                    preserve_permissions: true,
+                    preserve_times: true,
+                    ..Default::default()
+                },
+                false,
+                false,
+                true,
+            )
+            .await;
+        }
+    }
+}
+
 async fn run_case(
     direction: Direction,
     existing: bool,
@@ -176,6 +198,7 @@ async fn run_case(
     policy: ComparisonPolicy,
     acl: bool,
     flags: bool,
+    poison_scan: bool,
 ) {
     let source = tempfile::tempdir().unwrap();
     let destination = tempfile::tempdir().unwrap();
@@ -256,7 +279,7 @@ async fn run_case(
     let authority = sy::endpoint::source_root::SourceRoot::open(source.path().to_path_buf())
         .await
         .unwrap();
-    let source_entries = authority
+    let mut source_entries = authority
         .entries(request)
         .try_collect::<Vec<_>>()
         .await
@@ -272,6 +295,14 @@ async fn run_case(
         .await
         .unwrap();
     let (_rooted, namespace) = rooted.with_namespace_qualification().await.unwrap();
+    if poison_scan {
+        for entry in &mut source_entries {
+            if entry.is_directory() {
+                entry.unix_mode = Some(0o777);
+                entry.modified = sy::engine::domain::Timestamp::new(1, 0).unwrap();
+            }
+        }
+    }
     let plan = preflight_sync(
         stream(source_entries),
         stream(destination_entries),
@@ -298,9 +329,14 @@ async fn run_case(
         Direction::Local => {
             SyncController::new(
                 wrap(
-                    LocalSyncExecutor::new(
-                        authority,
-                        sy::endpoint::local::LocalEndpoint::new(destination.path().to_path_buf()),
+                    SyncExecutor::new(
+                        sy::endpoint::execution::EndpointPair::Local {
+                            source: authority,
+                            destination: (sy::endpoint::local::LocalEndpoint::new(
+                                destination.path().to_path_buf(),
+                            ))
+                            .into(),
+                        },
                         scheduler,
                     )
                     .with_xattrs(true)
@@ -326,10 +362,26 @@ async fn run_case(
             } else {
                 (Operation::Pull, source.path())
             };
-            let client =
-                ClientRemoteSession::connect(cr, cw, operation, root, RouterConfig::default())
-                    .await
-                    .unwrap();
+            let client = ClientRemoteSession::connect(
+                cr,
+                cw,
+                match operation {
+                    sy::protocol::Operation::Pull => sy::remote::operand::SessionQuery::Source {
+                        path: root,
+                        contents: true,
+                        intent: Default::default(),
+                    },
+                    operation => sy::remote::operand::SessionQuery::Destination {
+                        path: root,
+                        source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                        preview: operation == sy::protocol::Operation::PreviewPush,
+                        intent: Default::default(),
+                    },
+                },
+                RouterConfig::default(),
+            )
+            .await
+            .unwrap();
             if matches!(direction, Direction::Push) {
                 qualify_push_directories(&client, &["dir"]).await;
             }
@@ -346,11 +398,12 @@ async fn run_case(
                     .unwrap();
             }
             let result = if matches!(direction, Direction::Push) {
-                let executor = RemotePushExecutor::new(
-                    authority,
-                    client.request_handle(),
+                let executor = SyncExecutor::new(
+                    sy::endpoint::execution::EndpointPair::Push {
+                        source: authority,
+                        destination: client.request_handle(),
+                    },
                     scheduler,
-                    BasisIndexLimits::default(),
                 )
                 .with_xattrs(true)
                 .with_acls(acl)
@@ -369,10 +422,11 @@ async fn run_case(
                 .execute(plan)
                 .await
             } else {
-                let executor = RemotePullExecutor::new(
-                    destination.path().to_path_buf(),
-                    client.request_handle(),
-                    client.sender(),
+                let executor = SyncExecutor::new(
+                    sy::endpoint::execution::EndpointPair::Pull {
+                        source: client.request_handle(),
+                        destination: (destination.path().to_path_buf()).into(),
+                    },
                     scheduler,
                 )
                 .with_xattrs(true)
@@ -555,9 +609,14 @@ async fn interleaved_hardlink_parents_are_prepared_before_leaves_and_finalized_l
     plan.seal_hardlink_membership().await.unwrap();
     let summary = SyncController::new(
         BeforeFinalize {
-            inner: LocalSyncExecutor::new(
-                authority,
-                sy::endpoint::local::LocalEndpoint::new(destination.path().into()),
+            inner: SyncExecutor::new(
+                sy::endpoint::execution::EndpointPair::Local {
+                    source: authority,
+                    destination: (sy::endpoint::local::LocalEndpoint::new(
+                        destination.path().into(),
+                    ))
+                    .into(),
+                },
                 Scheduler::new(ResourceBudget::default()).unwrap(),
             )
             .with_hardlinks(true),
@@ -623,6 +682,7 @@ async fn directory_finalization_refuses_destination_substitutions() {
                     },
                     false,
                     false,
+                    false,
                 )
                 .await;
             }
@@ -644,6 +704,7 @@ async fn source_directory_swap_is_refused_before_required_final_preservation() {
                 },
                 false,
                 false,
+                false,
             )
             .await;
         }
@@ -658,6 +719,7 @@ async fn existing_directory_optional_preservation_is_not_lost_without_mode_or_ti
             true,
             Mutation::None,
             ComparisonPolicy::default(),
+            false,
             false,
             false,
         )
@@ -679,6 +741,7 @@ async fn skipped_directory_policy_restores_destination_not_source_metadata() {
                     preserve_times: true,
                     ..Default::default()
                 },
+                false,
                 false,
                 false,
             )
@@ -770,14 +833,18 @@ async fn failed_parent_finalization_retains_published_and_unchanged_sources() {
                 Direction::Local => {
                     SyncController::new(
                         wrap(
-                            LocalSyncExecutor::new(
-                                authority,
-                                sy::endpoint::local::LocalEndpoint::new(
-                                    destination.path().to_path_buf(),
-                                ),
+                            SyncExecutor::new(
+                                sy::endpoint::execution::EndpointPair::Local {
+                                    source: authority,
+                                    destination: (sy::endpoint::local::LocalEndpoint::new(
+                                        destination.path().to_path_buf(),
+                                    ))
+                                    .into(),
+                                },
                                 scheduler,
                             )
-                            .with_remove_source_files(true),
+                            .with_remove_source_files(true)
+                            .unwrap(),
                         ),
                         NonZeroUsize::new(2).unwrap(),
                     )
@@ -796,20 +863,28 @@ async fn failed_parent_finalization_retains_published_and_unchanged_sources() {
                     let client = ClientRemoteSession::connect(
                         cr,
                         cw,
-                        Operation::Push,
-                        destination.path(),
+                        sy::remote::operand::SessionQuery::Destination {
+                            path: destination.path(),
+                            source: sy::rooted_fs::operand::SourceShape::Directory {
+                                basename: None,
+                            },
+                            preview: false,
+                            intent: Default::default(),
+                        },
                         RouterConfig::default(),
                     )
                     .await
                     .unwrap();
                     qualify_push_directories(&client, &["dir"]).await;
-                    let executor = RemotePushExecutor::new(
-                        authority,
-                        client.request_handle(),
+                    let executor = SyncExecutor::new(
+                        sy::endpoint::execution::EndpointPair::Push {
+                            source: authority,
+                            destination: client.request_handle(),
+                        },
                         scheduler,
-                        BasisIndexLimits::default(),
                     )
-                    .with_remove_source_files(true);
+                    .with_remove_source_files(true)
+                    .unwrap();
                     let result = SyncController::new(
                         BeforeFinalize {
                             inner: executor,
@@ -865,6 +940,7 @@ async fn directory_default_and_inherited_acls_preserve_requested_mode_mask() {
                 },
                 true,
                 false,
+                false,
             )
             .await;
         }
@@ -885,6 +961,7 @@ async fn immutable_directory_flags_follow_child_work_and_deletion() {
                 },
                 false,
                 true,
+                false,
             )
             .await;
         }

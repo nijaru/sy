@@ -112,6 +112,15 @@ impl OrderedInput {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum PlanningPhase {
+    SourceDiscovery,
+    DestinationDiscovery,
+    Comparison,
+}
+
+type Observer = Box<dyn FnMut(PlanningPhase, &std::path::Path) + Send>;
+
 /// Bounded-memory merge join over two strictly ordered entry streams.
 ///
 /// At most one source and one destination entry are retained. Stream ordering is
@@ -125,6 +134,7 @@ pub struct OrderedReconciler {
     source_finished: bool,
     destination_finished: bool,
     scope: SyncScope,
+    observe: Option<Observer>,
 }
 
 impl OrderedReconciler {
@@ -148,7 +158,50 @@ impl OrderedReconciler {
             source_finished: false,
             destination_finished: false,
             scope,
+            observe: None,
         }
+    }
+
+    pub fn with_progress(
+        mut self,
+        observe: impl FnMut(PlanningPhase, &std::path::Path) + Send + 'static,
+    ) -> Self {
+        self.observe = Some(Box::new(observe));
+        self
+    }
+
+    pub(crate) fn observe_comparison(&mut self, path: &std::path::Path) {
+        if let Some(observe) = &mut self.observe {
+            observe(PlanningPhase::Comparison, path);
+        }
+    }
+
+    pub(crate) async fn capture_inputs(&mut self) -> Result<(), EngineError> {
+        let observe = &mut self.observe;
+        self.source
+            .stream
+            .capture(|entry| {
+                if let Some(observe) = observe {
+                    observe(PlanningPhase::SourceDiscovery, entry.path.as_path());
+                }
+            })
+            .await
+            .map_err(|source| EngineError::Endpoint {
+                side: Side::Source,
+                source,
+            })?;
+        self.destination
+            .stream
+            .capture(|entry| {
+                if let Some(observe) = observe {
+                    observe(PlanningPhase::DestinationDiscovery, entry.path.as_path());
+                }
+            })
+            .await
+            .map_err(|source| EngineError::Endpoint {
+                side: Side::Destination,
+                source,
+            })
     }
 
     pub(crate) fn is_selected_leaf(&self) -> bool {

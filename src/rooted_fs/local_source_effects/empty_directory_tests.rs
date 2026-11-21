@@ -38,6 +38,26 @@ async fn empty_directory_effects_exclude_original_source_not_just_descendants() 
             Err(RootedFsError::SourceEffectUnqualified(path)) if path == Path::new("source")
         ));
     }
+    std::fs::write(fixture.path().join("old/child"), b"OLD").unwrap();
+    effects
+        .validate_effect(
+            &destination,
+            RelativePath::new("old").unwrap(),
+            SourceEffectKind::NamespaceRetirement,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        effects.validate_effect(
+            &destination, RelativePath::new("old").unwrap(),
+            SourceEffectKind::LeafPublication,
+        ).await,
+        Err(RootedFsError::SourceEffectUnqualified(path)) if path == Path::new("old")
+    ));
+    assert_eq!(
+        std::fs::read(fixture.path().join("old/child")).unwrap(),
+        b"OLD"
+    );
     assert!(fixture.path().join("source").is_dir());
     assert!(fixture.path().join("old").is_dir());
 }
@@ -47,7 +67,7 @@ async fn empty_directory_effects_exclude_original_source_not_just_descendants() 
     ignore = "requires Linux 6.12+ and TMPDIR on native ext2/3/4 or Btrfs"
 )]
 #[test]
-fn empty_directory_proof_rejects_nonempty_changed_and_rebound_old() {
+fn publication_empty_directory_proof_rejects_nonempty_changed_and_rebound_old() {
     for action in ["nonempty", "arrival", "empty-again", "replacement"] {
         let fixture = tempfile::tempdir().unwrap();
         let parent = File::open(fixture.path()).unwrap();
@@ -57,7 +77,7 @@ fn empty_directory_proof_rejects_nonempty_changed_and_rebound_old() {
             std::fs::write(old.join("child"), b"OLD").unwrap();
         }
         let effect = SourceEffect {
-            kind: SourceEffectKind::NamespaceRetirement,
+            kind: SourceEffectKind::LeafPublication,
             parent: parent.as_raw_fd(),
             name: OsStr::new("old"),
             object: None,

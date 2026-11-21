@@ -10,6 +10,7 @@ pub mod policy;
 mod preflight_tests;
 #[cfg(feature = "ssh")]
 mod pull;
+#[cfg(feature = "ssh")]
 mod push;
 pub mod ratelimit;
 pub mod scanner;

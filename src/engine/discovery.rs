@@ -1,0 +1,288 @@
+//! Completed discovery in private, bounded-memory scratch.
+//!
+//! Local and remote producers share this format. Checksums detect damaged
+//! records; scratch is not an authenticated historical filesystem catalogue.
+use super::domain::{Entry, EntryIdentity, EntryKind, RelativePath, Timestamp};
+use super::native_path;
+use super::reconcile::{BoxError, EntryStream};
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::Path;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
+
+const BUFFER_BYTES: usize = 64 * 1024;
+const MAX_PATH_BYTES: usize = 128 * 1024;
+const MAX_RECORD_BYTES: usize = 2 * MAX_PATH_BYTES + 256;
+const HEADER_BYTES: u64 = 4 + 32;
+
+#[cfg(test)]
+mod tests;
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[derive(Serialize, Deserialize)]
+enum Kind {
+    File,
+    Directory,
+    Symlink,
+}
+
+// Borrowed slices keep a malicious/corrupt length from allocating a collection.
+// These records are process-private, not an application wire schema.
+#[derive(Serialize, Deserialize)]
+struct Record<'a> {
+    #[serde(borrow)]
+    path: &'a [u8],
+    kind: Kind,
+    size: u64,
+    seconds: i64,
+    nanoseconds: u32,
+    mode: Option<u32>,
+    target: Option<&'a [u8]>,
+    identity: Option<[u8; 32]>,
+    hardlink_group: Option<[u8; 32]>,
+}
+
+fn check_path(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > MAX_PATH_BYTES {
+        return Err(invalid("discovery path exceeds record limit"));
+    }
+    #[cfg(unix)]
+    let nul = bytes.contains(&0);
+    #[cfg(windows)]
+    let nul = {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().any(|unit| unit == 0)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let nul = bytes.contains(&0);
+    let _ = path;
+    if nul {
+        return Err(invalid("discovery path contains NUL"));
+    }
+    Ok(())
+}
+
+fn encode(entry: &Entry) -> io::Result<Vec<u8>> {
+    let path = native_path::encode(entry.path.as_path().as_os_str());
+    check_path(entry.path.as_path(), &path)?;
+    let target = entry
+        .symlink_target
+        .as_deref()
+        .map(|target| {
+            let bytes = native_path::encode(target.as_os_str());
+            check_path(target, &bytes)?;
+            Ok::<_, io::Error>(bytes)
+        })
+        .transpose()?;
+    postcard::to_allocvec(&Record {
+        path: &path,
+        kind: match entry.kind {
+            EntryKind::File => Kind::File,
+            EntryKind::Directory => Kind::Directory,
+            EntryKind::Symlink => Kind::Symlink,
+        },
+        size: entry.size,
+        seconds: entry.modified.seconds(),
+        nanoseconds: entry.modified.nanoseconds(),
+        mode: entry.unix_mode,
+        target: target.as_deref(),
+        identity: entry.identity.map(|value| *value.as_bytes()),
+        hardlink_group: entry.hardlink_group.map(|value| *value.as_bytes()),
+    })
+    .map_err(|_| invalid("cannot encode discovery record"))
+}
+
+fn decode(payload: &[u8]) -> io::Result<Entry> {
+    let (record, remaining) = postcard::take_from_bytes::<Record<'_>>(payload)
+        .map_err(|_| invalid("invalid discovery record"))?;
+    if !remaining.is_empty() {
+        return Err(invalid("trailing discovery record bytes"));
+    }
+    // Bound before constructing owned native paths.
+    if record.path.len() > MAX_PATH_BYTES
+        || record
+            .target
+            .is_some_and(|target| target.len() > MAX_PATH_BYTES)
+    {
+        return Err(invalid("discovery path exceeds record limit"));
+    }
+    let path = native_path::decode(record.path)?;
+    check_path(&path, record.path)?;
+    let path = RelativePath::new(path).map_err(|_| invalid("invalid discovery relative path"))?;
+    let target = record
+        .target
+        .map(|bytes| {
+            let path = native_path::decode(bytes)?;
+            check_path(&path, bytes)?;
+            Ok::<_, io::Error>(path)
+        })
+        .transpose()?;
+    Ok(Entry {
+        path,
+        kind: match record.kind {
+            Kind::File => EntryKind::File,
+            Kind::Directory => EntryKind::Directory,
+            Kind::Symlink => EntryKind::Symlink,
+        },
+        size: record.size,
+        modified: Timestamp::new(record.seconds, record.nanoseconds)
+            .map_err(|_| invalid("invalid discovery timestamp"))?,
+        unix_mode: record.mode,
+        symlink_target: target,
+        identity: record.identity.map(EntryIdentity::from_bytes),
+        hardlink_group: record.hardlink_group.map(EntryIdentity::from_bytes),
+    })
+}
+
+fn checksum(ordinal: u64, payload: &[u8]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"sy/discovery/v1\0");
+    hasher.update(&ordinal.to_le_bytes());
+    hasher.update(payload);
+    hasher.finalize()
+}
+
+pub(crate) struct EntryCapture {
+    file: BufWriter<tokio::fs::File>,
+    previous: Option<RelativePath>,
+    records: u64,
+    end: u64,
+    healthy: bool,
+}
+
+struct Replay {
+    file: BufReader<tokio::fs::File>,
+    records: u64,
+    end: u64,
+    ordinal: u64,
+    offset: u64,
+    healthy: bool,
+}
+
+impl EntryCapture {
+    pub(crate) async fn new() -> io::Result<Self> {
+        let file = tokio::task::spawn_blocking(tempfile::tempfile)
+            .await
+            .map_err(io::Error::other)??;
+        Ok(Self {
+            file: BufWriter::with_capacity(BUFFER_BYTES, tokio::fs::File::from_std(file)),
+            previous: None,
+            records: 0,
+            end: 0,
+            healthy: true,
+        })
+    }
+
+    pub(crate) async fn append(&mut self, entry: &Entry) -> io::Result<()> {
+        if !self.healthy {
+            return Err(invalid("discovery capture is terminal"));
+        }
+        // Validation, partial writes and cancellation all make failure terminal.
+        self.healthy = false;
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|previous| entry.path <= *previous)
+        {
+            return Err(invalid("discovery entries are not strictly ordered"));
+        }
+        let payload = encode(entry)?;
+        if payload.len() > MAX_RECORD_BYTES {
+            return Err(invalid("discovery record exceeds limit"));
+        }
+        let length = u32::try_from(payload.len())
+            .map_err(|_| invalid("discovery record exceeds length range"))?;
+        let end = self
+            .end
+            .checked_add(HEADER_BYTES + u64::from(length))
+            .ok_or_else(|| invalid("discovery extent overflow"))?;
+        let records = self
+            .records
+            .checked_add(1)
+            .ok_or_else(|| invalid("discovery count overflow"))?;
+        self.file.write_u32(length).await?;
+        self.file
+            .write_all(checksum(self.records, &payload).as_bytes())
+            .await?;
+        self.file.write_all(&payload).await?;
+        self.end = end;
+        self.records = records;
+        self.previous = Some(entry.path.clone());
+        self.healthy = true;
+        Ok(())
+    }
+
+    async fn replay(mut self) -> io::Result<Replay> {
+        if !self.healthy {
+            return Err(invalid("discovery capture is terminal"));
+        }
+        self.file.flush().await?;
+        if self.file.get_ref().metadata().await?.len() != self.end {
+            return Err(invalid("discovery capture extent mismatch"));
+        }
+        let mut file = self.file.into_inner();
+        file.seek(io::SeekFrom::Start(0)).await?;
+        Ok(Replay {
+            file: BufReader::with_capacity(BUFFER_BYTES, file),
+            records: self.records,
+            end: self.end,
+            ordinal: 0,
+            offset: 0,
+            healthy: true,
+        })
+    }
+
+    pub(crate) async fn seal(self) -> io::Result<EntryStream> {
+        let replay = self.replay().await?;
+        let entries = futures::stream::try_unfold(replay, |mut replay| async move {
+            Ok::<_, io::Error>(replay.next().await?.map(|entry| (entry, replay)))
+        })
+        .map(|result| result.map_err(|error| Box::new(error) as BoxError));
+        Ok(EntryStream::captured(entries))
+    }
+}
+
+impl Replay {
+    async fn next(&mut self) -> io::Result<Option<Entry>> {
+        if !self.healthy {
+            return Err(invalid("discovery replay is terminal"));
+        }
+        self.healthy = false;
+        if self.ordinal == self.records {
+            if self.offset != self.end || self.file.get_ref().metadata().await?.len() != self.end {
+                return Err(invalid("discovery replay extent mismatch"));
+            }
+            self.healthy = true;
+            return Ok(None);
+        }
+        let length = self.file.read_u32().await?;
+        if length == 0 || u64::from(length) > MAX_RECORD_BYTES as u64 {
+            return Err(invalid("invalid discovery record length"));
+        }
+        let end = self
+            .offset
+            .checked_add(HEADER_BYTES + u64::from(length))
+            .filter(|end| *end <= self.end)
+            .ok_or_else(|| invalid("discovery record exceeds extent"))?;
+        let mut tag = [0; 32];
+        self.file.read_exact(&mut tag).await?;
+        let mut payload = vec![
+            0;
+            usize::try_from(length)
+                .map_err(|_| invalid("discovery record exceeds target range"))?
+        ];
+        self.file.read_exact(&mut payload).await?;
+        if checksum(self.ordinal, &payload) != blake3::Hash::from(tag) {
+            return Err(invalid("damaged discovery record"));
+        }
+        let entry = decode(&payload)?;
+        self.offset = end;
+        self.ordinal += 1;
+        self.healthy = true;
+        Ok(Some(entry))
+    }
+}

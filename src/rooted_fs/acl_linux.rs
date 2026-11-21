@@ -319,7 +319,7 @@ mod tests {
             .read_observed_acl_blocking(&held, EntryKind::Directory, source_identity)
             .unwrap()
             .unwrap();
-        let wire = WireAcl::decode(&WireAcl::new(text).unwrap().encode()).unwrap();
+        let wire = WireAcl::decode(&WireAcl::new(text).unwrap().encode().unwrap()).unwrap();
         assert_eq!(exacl::from_str(wire.text()).unwrap(), actual);
         let destination = RelativePath::new("directory").unwrap();
         let identity = root

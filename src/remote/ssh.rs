@@ -1,15 +1,14 @@
-use crate::protocol::Operation;
+use crate::remote::operand::SessionQuery;
 use crate::remote::router::RouterConfig;
 use crate::remote::runtime::ClientRemoteSession;
 use crate::ssh::SshTarget;
 use anyhow::{Context, Result};
 use std::ffi::OsString;
-use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::process::{Child, Command};
 
-/// Owns the OpenSSH child for one v3 remote session.
+/// Owns the OpenSSH child for one remote session.
 ///
 /// Ordinary paths explicitly finish or abort and reap the child. Cancellation
 /// drops this owner: router tasks are aborted and `kill_on_drop` kills OpenSSH
@@ -32,9 +31,15 @@ pub enum SshCompletionError {
     Timeout,
     #[error("OpenSSH session cleanup exceeded its shutdown deadline")]
     CleanupTimeout,
+    #[error("{primary:#}; additional SSH failure: {secondary:#}")]
+    Multiple {
+        #[source]
+        primary: anyhow::Error,
+        secondary: anyhow::Error,
+    },
 }
 
-/// SSH session launch options that the v3 adapter maps from CLI flags.
+/// SSH session launch options mapped from CLI flags.
 #[derive(Debug, Clone, Default)]
 pub struct SshLaunchOptions {
     /// `--contimeout`: passed to OpenSSH as `-o ConnectTimeout=N`. `None`
@@ -45,24 +50,7 @@ pub struct SshLaunchOptions {
 impl SshRemoteSession {
     pub async fn connect(
         target: &SshTarget,
-        operation: Operation,
-        remote_root: &Path,
-        router_config: RouterConfig,
-    ) -> Result<Self> {
-        Self::connect_with_options(
-            target,
-            operation,
-            remote_root,
-            router_config,
-            SshLaunchOptions::default(),
-        )
-        .await
-    }
-
-    pub async fn connect_with_options(
-        target: &SshTarget,
-        operation: Operation,
-        remote_root: &Path,
+        query: SessionQuery<'_>,
         router_config: RouterConfig,
         launch: SshLaunchOptions,
     ) -> Result<Self> {
@@ -71,75 +59,29 @@ impl SshRemoteSession {
         command.stdin(Stdio::piped());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::inherit());
-        Self::connect_command(command, operation, remote_root, router_config).await
-    }
-
-    pub async fn connect_operand_with_options(
-        target: &SshTarget,
-        operation: Operation,
-        path: &Path,
-        operand: &crate::remote::operand::RemoteOperand,
-        router_config: RouterConfig,
-        launch: SshLaunchOptions,
-    ) -> Result<Self> {
-        let mut command = Command::new("ssh");
-        command.args(ssh_arguments(target, &launch));
-        command.stdin(Stdio::piped());
-        command.stdout(Stdio::piped());
-        command.stderr(Stdio::inherit());
-        Self::connect_command_operand(command, operation, path, Some(operand), router_config).await
+        Self::connect_command(command, query, router_config).await
     }
 
     async fn connect_command(
-        command: Command,
-        operation: Operation,
-        path: &Path,
-        config: RouterConfig,
-    ) -> Result<Self> {
-        Self::connect_command_operand(command, operation, path, None, config).await
-    }
-
-    async fn connect_command_operand(
         mut command: Command,
-        operation: Operation,
-        remote_root: &Path,
-        operand: Option<&crate::remote::operand::RemoteOperand>,
+        query: SessionQuery<'_>,
         router_config: RouterConfig,
     ) -> Result<Self> {
+        if query.operation() == crate::protocol::Operation::Pull
+            && query.intent().follow_source_symlinks
+        {
+            return Err(crate::remote::RemoteError::SourceFollowingUnsupported.into());
+        }
         command.kill_on_drop(true);
         let mut child = command
             .spawn()
-            .context("failed to spawn OpenSSH for v3 session")?;
+            .context("failed to spawn OpenSSH for session")?;
         let connection = async {
-            let writer = child.stdin.take().context("failed to open v3 SSH stdin")?;
-            let reader = child
-                .stdout
-                .take()
-                .context("failed to open v3 SSH stdout")?;
-            match operand {
-                Some(operand) => {
-                    ClientRemoteSession::connect_operand(
-                        reader,
-                        writer,
-                        operation,
-                        remote_root,
-                        operand,
-                        router_config,
-                    )
-                    .await
-                }
-                None => {
-                    ClientRemoteSession::connect(
-                        reader,
-                        writer,
-                        operation,
-                        remote_root,
-                        router_config,
-                    )
-                    .await
-                }
-            }
-            .context("v3 SSH handshake failed")
+            let writer = child.stdin.take().context("failed to open SSH stdin")?;
+            let reader = child.stdout.take().context("failed to open SSH stdout")?;
+            ClientRemoteSession::connect(reader, writer, query, router_config)
+                .await
+                .context("SSH handshake failed")
         }
         .await;
         match connection {
@@ -147,10 +89,14 @@ impl SshRemoteSession {
             Err(error) => {
                 // Preserve the handshake/I/O error, not the exit caused by our
                 // own termination. Cancellation still drops the local Child.
-                if let Err(cleanup) = terminate_child(&mut child).await {
-                    tracing::warn!(%cleanup, "failed to clean up SSH handshake");
-                }
-                Err(error)
+                Err(match terminate_child(&mut child).await {
+                    Ok(()) => error,
+                    Err(secondary) => SshCompletionError::Multiple {
+                        primary: error,
+                        secondary,
+                    }
+                    .into(),
+                })
             }
         }
     }
@@ -163,59 +109,136 @@ impl SshRemoteSession {
     /// and reap OpenSSH. A valid protocol Ack does not waive its exit status.
     /// Failure here does not roll back already published destination entries.
     pub async fn finish(mut self) -> Result<()> {
-        let completion = tokio::time::timeout(COMPLETION_TIMEOUT, async {
-            self.remote.finish().await?;
-            let status = self.child.wait().await.context("failed to reap OpenSSH")?;
-            if !status.success() {
-                return Err(SshCompletionError::ExitStatus(status).into());
-            }
-            Ok(())
+        let mut transport = None;
+        let mut reaped = None;
+        // Keep each completed result outside the deadline future. Cancellation
+        // must not erase a failure while its sibling is still pending.
+        let completed = tokio::time::timeout(COMPLETION_TIMEOUT, async {
+            tokio::join!(
+                async {
+                    transport = Some(self.remote.finish().await);
+                },
+                async {
+                    reaped = Some(self.child.wait().await);
+                },
+            );
         })
         .await
-        .unwrap_or_else(|_| Err(SshCompletionError::Timeout.into()));
-        if completion.is_err() {
-            if let Err(cleanup) = self.shutdown().await {
-                tracing::warn!(%cleanup, "failed to clean up SSH completion");
-            }
+        .is_ok();
+        let transport_joined = transport.is_some();
+        let process_reaped = matches!(reaped, Some(Ok(_)));
+        let mut result = Ok(());
+        if let Some(transport) = transport {
+            result = combine(result, transport.map_err(Into::into));
         }
-        completion
+        if let Some(reaped) = reaped {
+            let process = reaped.context("failed to reap OpenSSH").and_then(|status| {
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(SshCompletionError::ExitStatus(status).into())
+                }
+            });
+            result = combine(result, process);
+        }
+        if !completed {
+            result = combine(result, Err(SshCompletionError::Timeout.into()));
+        }
+        if !transport_joined || !process_reaped {
+            result = combine(
+                result,
+                self.shutdown(transport_joined, process_reaped).await,
+            );
+        }
+        result
     }
 
     /// Terminate and reap after an operation error. The caller must retain that
     /// authoritative error rather than replace it with termination/cleanup status.
     pub async fn abort(mut self) -> Result<()> {
-        self.shutdown().await
+        self.shutdown(false, false).await
     }
 
-    async fn shutdown(&mut self) -> Result<()> {
-        // Signal the process before waiting for actors; neither a stalled peer
-        // nor an actor waiting on its pipe can delay termination indefinitely.
-        let kill = self.child.start_kill();
-        tokio::time::timeout(CLEANUP_TIMEOUT, async {
-            let transport = self.remote.shutdown().await;
-            let reaped = self.child.wait().await;
-            kill.context("failed to terminate OpenSSH")?;
-            reaped.context("failed to reap terminated OpenSSH")?;
-            transport.context("failed to join SSH transport actors")?;
+    async fn shutdown(&mut self, transport_joined: bool, process_reaped: bool) -> Result<()> {
+        // A completed transport result is already retained by finish; joining
+        // it again would report the same failure twice. Never kill a child
+        // already reaped, and never treat our own termination as a peer error.
+        let mut result = if process_reaped {
             Ok(())
+        } else {
+            self.child
+                .start_kill()
+                .context("failed to terminate OpenSSH")
+        };
+        let mut transport = None;
+        let mut reaped = None;
+        let completed = tokio::time::timeout(CLEANUP_TIMEOUT, async {
+            tokio::join!(
+                async {
+                    if !transport_joined {
+                        transport = Some(self.remote.shutdown().await);
+                    }
+                },
+                async {
+                    if !process_reaped {
+                        reaped = Some(self.child.wait().await);
+                    }
+                },
+            );
         })
         .await
-        .unwrap_or_else(|_| Err(SshCompletionError::CleanupTimeout.into()))
+        .is_ok();
+        if let Some(transport) = transport {
+            result = combine(
+                result,
+                transport.context("failed to join SSH transport actors"),
+            );
+        }
+        if let Some(reaped) = reaped {
+            result = combine(
+                result,
+                reaped
+                    .context("failed to reap terminated OpenSSH")
+                    .map(|_| ()),
+            );
+        }
+        if !completed {
+            result = combine(result, Err(SshCompletionError::CleanupTimeout.into()));
+        }
+        result
     }
 }
 
 async fn terminate_child(child: &mut Child) -> Result<()> {
-    tokio::time::timeout(CLEANUP_TIMEOUT, child.kill())
+    let kill = child.start_kill().context("failed to terminate OpenSSH");
+    let reaped = tokio::time::timeout(CLEANUP_TIMEOUT, child.wait())
         .await
-        .map_err(|_| SshCompletionError::CleanupTimeout)?
-        .context("failed to terminate and reap OpenSSH")
+        .map_err(|_| anyhow::Error::from(SshCompletionError::CleanupTimeout))
+        .and_then(|result| {
+            result
+                .context("failed to reap terminated OpenSSH")
+                .map(|_| ())
+        });
+    combine(kill, reaped)
+}
+
+fn combine(primary: Result<()>, secondary: Result<()>) -> Result<()> {
+    match (primary, secondary) {
+        (Err(primary), Err(secondary)) => {
+            Err(SshCompletionError::Multiple { primary, secondary }.into())
+        }
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 fn ssh_arguments(target: &SshTarget, launch: &SshLaunchOptions) -> Vec<OsString> {
-    let mut args = Vec::new();
+    // Terminal line discipline and echo cannot preserve the binary protocol.
+    // Disable the remote PTY even when the alias requests one for interactive use.
+    let mut args = vec![OsString::from("-T")];
 
-    // Only explicit command-line overrides are passed; everything else is
-    // resolved by OpenSSH from the user's own ssh_config against the alias.
+    // Apart from that channel requirement, only explicit command-line overrides
+    // are passed. OpenSSH resolves the user's configuration against the alias.
     if let Some(user) = &target.user {
         args.push(OsString::from("-l"));
         args.push(OsString::from(user));
@@ -225,9 +248,10 @@ fn ssh_arguments(target: &SshTarget, launch: &SshLaunchOptions) -> Vec<OsString>
         args.push(OsString::from(format!("ConnectTimeout={connect_timeout}")));
     }
 
-    // The alias is one argv word and goes through untouched: Host matching,
-    // Include, Match, HostName, ProxyJump, IdentityFile, ControlMaster and
-    // Compression all belong to OpenSSH. No shell is involved.
+    // One argv word alone does not prevent a "-oProxyCommand=..." alias from
+    // becoming an OpenSSH option. End option parsing without rewriting the alias;
+    // Host matching and all configuration resolution still belong to OpenSSH.
+    args.push(OsString::from("--"));
     args.push(target.alias.clone());
     args.push(OsString::from("sy"));
     args.push(OsString::from("__serve"));
@@ -269,8 +293,11 @@ mod tests {
             .stdin(Stdio::piped()).stdout(Stdio::piped());
         let error = match SshRemoteSession::connect_command(
             command,
-            Operation::Pull,
-            root.path(),
+            SessionQuery::Source {
+                path: root.path(),
+                contents: true,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -278,9 +305,219 @@ mod tests {
             Ok(_) => panic!("malformed handshake must fail"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("v3 SSH handshake failed"));
+        assert!(error.to_string().contains("SSH handshake failed"));
         let pid = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
         assert_process_gone(pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn intent_refusal_terminates_and_reaps_spawned_process() {
+        use crate::protocol::{
+            CapabilitySet, Frame, FrameKind, Platform, PreservationRequest, ServerHello,
+            SessionIntent, SUPPORTED_VERSIONS,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("pid");
+        let hello_file = root.path().join("hello");
+        let hello = ServerHello::new(
+            SUPPORTED_VERSIONS.max,
+            CapabilitySet::empty(),
+            Platform::current(),
+            "no-preservation",
+        )
+        .unwrap();
+        let mut wire = Vec::new();
+        crate::protocol::write_frame(
+            &mut wire,
+            &Frame::control(FrameKind::ServerHello, hello.encode().unwrap()).unwrap(),
+        )
+        .await
+        .unwrap();
+        std::fs::write(&hello_file, wire).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "printf '%s' \"$$\" > \"$PID_FILE\"; /bin/cat \"$HELLO_FILE\"; exec /bin/sleep 60",
+            ])
+            .env("PID_FILE", &pid_file)
+            .env("HELLO_FILE", &hello_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let result = SshRemoteSession::connect_command(
+            command,
+            SessionQuery::Source {
+                path: &root.path().join("not-bound"),
+                contents: true,
+                intent: SessionIntent {
+                    preservation: PreservationRequest {
+                        hardlinks: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+            RouterConfig::default(),
+        )
+        .await;
+        let error = match result {
+            Ok(session) => {
+                session.abort().await.unwrap();
+                panic!("unavailable minimum was accepted")
+            }
+            Err(error) => error,
+        };
+        let pid = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        assert_process_gone(pid).await;
+        assert!(matches!(
+            error.downcast_ref::<crate::remote::runtime::RemoteSessionError>(),
+            Some(crate::remote::runtime::RemoteSessionError::Control(
+                crate::remote::RemoteError::PreservationUnavailable {
+                    feature: "hardlinks"
+                }
+            ))
+        ));
+        assert!(!root.path().join("not-bound").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completion_retains_transport_failure_and_child_exit_or_deadline() {
+        use crate::protocol::{
+            write_frame, CapabilitySet, Frame, FrameKind, Platform, ServerHello, SessionReady,
+            SourceShape, SUPPORTED_VERSIONS,
+        };
+        for stalls in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let pid_file = root.path().join("pid");
+            let hello_file = root.path().join("hello-ready");
+            let failure_file = root.path().join("invalid-control");
+            let hello = ServerHello::new(
+                SUPPORTED_VERSIONS.max,
+                CapabilitySet::empty(),
+                Platform::current(),
+                "completion-test",
+            )
+            .unwrap();
+            let mut ready = SessionReady::new(CapabilitySet::empty(), 1);
+            ready.source_shape = Some(SourceShape::Directory { basename: None });
+            let mut wire = Vec::new();
+            for (kind, payload) in [
+                (FrameKind::ServerHello, hello.encode().unwrap()),
+                (FrameKind::SessionReady, ready.encode().unwrap()),
+            ] {
+                write_frame(&mut wire, &Frame::control(kind, payload).unwrap())
+                    .await
+                    .unwrap();
+            }
+            std::fs::write(&hello_file, wire).unwrap();
+            let mut invalid = Vec::new();
+            write_frame(
+                &mut invalid,
+                &Frame::control(FrameKind::SessionReady, bytes::Bytes::new()).unwrap(),
+            )
+            .await
+            .unwrap();
+            std::fs::write(&failure_file, invalid).unwrap();
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", if stalls {
+                "printf '%s' \"$$\" > \"$PID_FILE\"; /bin/cat \"$HELLO_FILE\"; /bin/cat >/dev/null; /bin/cat \"$FAILURE_FILE\"; exec /bin/sleep 60"
+            } else {
+                "printf '%s' \"$$\" > \"$PID_FILE\"; /bin/cat \"$HELLO_FILE\"; /bin/cat >/dev/null; /bin/cat \"$FAILURE_FILE\"; exit 27"
+            }])
+                .env("PID_FILE", &pid_file).env("HELLO_FILE", &hello_file).env("FAILURE_FILE", &failure_file)
+                .stdin(Stdio::piped()).stdout(Stdio::piped());
+            let session = SshRemoteSession::connect_command(
+                command,
+                SessionQuery::Source {
+                    path: root.path(),
+                    contents: true,
+                    intent: Default::default(),
+                },
+                RouterConfig::default(),
+            )
+            .await
+            .unwrap();
+            let error = session.finish().await.unwrap_err();
+            let pid = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+            assert_process_gone(pid).await;
+            let rendered = error.to_string();
+            assert_eq!(
+                rendered
+                    .matches("unexpected control frame: SessionReady")
+                    .count(),
+                1,
+                "{rendered}"
+            );
+            if stalls {
+                assert!(
+                    rendered.contains("completion exceeded its shutdown deadline"),
+                    "{rendered}"
+                );
+                assert!(
+                    !rendered.contains("OpenSSH exited unsuccessfully"),
+                    "our termination is not a peer failure: {rendered}"
+                );
+            } else {
+                assert!(
+                    rendered.contains("OpenSSH exited unsuccessfully"),
+                    "lost peer exit: {rendered}"
+                );
+                assert!(rendered.contains("27"), "{rendered}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transport_deadline_retains_already_reaped_child_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(client_io);
+        let (mut server_reader, mut server_writer) = tokio::io::split(server_io);
+        let (remote, opened) = tokio::join!(
+            ClientRemoteSession::connect(
+                reader,
+                writer,
+                SessionQuery::Source {
+                    path: root.path(),
+                    contents: true,
+                    intent: Default::default(),
+                },
+                RouterConfig::default()
+            ),
+            crate::remote::server_handshake(&mut server_reader, &mut server_writer),
+        );
+        let opened = opened.unwrap();
+        // Keep the independent transport open after a real child's known exit.
+        // The process-pipe test above covers the opposite partial-completion order.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 27"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        assert_eq!(child.wait().await.unwrap().code(), Some(27));
+        let session = SshRemoteSession {
+            child,
+            remote: remote.unwrap(),
+        };
+        let error = session.finish().await.unwrap_err();
+        drop(server_writer);
+        drop(server_reader);
+        drop(opened);
+        assert_process_gone(pid).await;
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("completion exceeded its shutdown deadline"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("OpenSSH exited unsuccessfully"),
+            "lost completed child result: {rendered}"
+        );
+        assert!(rendered.contains("27"), "{rendered}");
     }
 
     #[cfg(unix)]
@@ -296,8 +533,11 @@ mod tests {
                 ClientRemoteSession::connect(
                     reader,
                     writer,
-                    Operation::Pull,
-                    root.path(),
+                    crate::remote::operand::SessionQuery::Source {
+                        path: root.path(),
+                        contents: true,
+                        intent: Default::default()
+                    },
                     RouterConfig::default()
                 ),
                 ServerRemoteSession::accept(server_reader, server_writer, RouterConfig::default()),
@@ -331,6 +571,104 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_failure_display_keeps_both_context_chains() {
+        let error =
+            combine(
+                Err(anyhow::Error::new(std::io::Error::other("first cause"))
+                    .context("first context")),
+                Err(anyhow::Error::new(std::io::Error::other("second cause"))
+                    .context("second context")),
+            )
+            .unwrap_err();
+        let rendered = error.to_string();
+        for cause in [
+            "first context",
+            "first cause",
+            "second context",
+            "second cause",
+        ] {
+            assert!(rendered.contains(cause), "lost {cause}: {rendered}");
+        }
+    }
+
+    #[test]
+    fn launcher_treats_option_looking_alias_as_destination() {
+        for alias in ["-p2222", "-oProxyCommand=echo marker", "-Falternate-config"] {
+            let target = SshTarget::new(alias, Some("alice".to_owned()));
+            assert_eq!(
+                ssh_arguments(&target, &SshLaunchOptions::default()),
+                ["-T", "-l", "alice", "--", alias, "sy", "__serve"].map(OsString::from)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openssh_option_looking_alias_does_not_change_port_or_destination() {
+        // -G projects configuration without connecting or executing a proxy.
+        // Ignore user/system config only for this child; never rewrite either.
+        let target = SshTarget::new("-p2222", None);
+        let output = std::process::Command::new("ssh")
+            .args(["-G", "-F", "/dev/null"])
+            .args(ssh_arguments(&target, &SshLaunchOptions::default()))
+            .output()
+            .expect("OpenSSH is required for the connector's argument contract");
+        if output.status.success() {
+            let config = std::str::from_utf8(&output.stdout).unwrap();
+            assert!(config.lines().any(|line| line == "host -p2222"), "{config}");
+            assert!(config.lines().any(|line| line == "port 22"), "{config}");
+        } else {
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("hostname contains invalid characters"),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openssh_binary_channel_disables_forced_pty_without_rebuilding_configuration() {
+        let target = SshTarget::new("test-peer", Some("alice".to_owned()));
+        let launch = SshLaunchOptions {
+            connect_timeout: Some(10),
+        };
+        // Project a conflicting terminal preference without making a connection.
+        let output = std::process::Command::new("ssh")
+            .args([
+                "-G",
+                "-F",
+                "/dev/null",
+                "-o",
+                "RequestTTY=force",
+                "-o",
+                "Compression=yes",
+            ])
+            .args(ssh_arguments(&target, &launch))
+            .output()
+            .expect("OpenSSH is required for the connector's channel contract");
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let config = std::str::from_utf8(&output.stdout).unwrap();
+        for expected in [
+            "requesttty false",
+            "host test-peer",
+            "user alice",
+            "connecttimeout 10",
+            "compression yes",
+        ] {
+            assert!(
+                config.lines().any(|line| line == expected),
+                "missing {expected}: {config}"
+            );
+        }
+    }
+
+    #[test]
     fn launcher_passes_alias_untouched_with_private_agent() {
         // The alias is one argv word: no shell, no parsing, no reconstruction.
         // Even hostile-looking aliases belong to OpenSSH's own resolution.
@@ -345,7 +683,7 @@ mod tests {
                 OsString::from("__serve"),
             ]
         );
-        assert_eq!(&args[..2], [OsString::from("-l"), OsString::from("alice")]);
+        assert_eq!(&args[1..3], [OsString::from("-l"), OsString::from("alice")]);
     }
 
     #[test]
@@ -368,7 +706,7 @@ mod tests {
         // No remote root on argv: roots are protocol data.
         assert!(!rendered.iter().any(|arg| arg.contains("/remote/root")));
         // No user: OpenSSH applies the alias's own User= (or the local user).
-        assert_eq!(rendered, vec!["gh", "sy", "__serve"]);
+        assert_eq!(rendered, vec!["-T", "--", "gh", "sy", "__serve"]);
     }
 
     #[test]
@@ -384,7 +722,15 @@ mod tests {
             .collect();
         assert_eq!(
             options,
-            vec!["-o", "ConnectTimeout=10", "host.example", "sy", "__serve"]
+            vec![
+                "-T",
+                "-o",
+                "ConnectTimeout=10",
+                "--",
+                "host.example",
+                "sy",
+                "__serve"
+            ]
         );
     }
 }

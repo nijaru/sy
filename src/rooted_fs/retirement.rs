@@ -40,6 +40,7 @@ impl OldDestinationObservation {
         expected: HeldDestinationExpectation,
         lineage: &mut RetirementLineage,
         operation: RetirementStep,
+        source: Option<&super::local_source_effects::LocalSourceEffects>,
     ) -> Result<Option<Self>> {
         let Some(named) = stat_at_optional(parent, leaf)? else {
             return match expected {
@@ -61,14 +62,17 @@ impl OldDestinationObservation {
             HeldDestinationExpectation::Unverified => {}
         }
         // Select by the native effect and full no-follow stat, never by an
-        // open error. A later change cannot switch this observation's authority.
+        // open error. A single-link OLD cannot also have a distinct live SOURCE
+        // name. The caller still admits its namespace against SOURCE before
+        // mutation; this stat grants neither byte reads nor alias lineage.
+        // A later change cannot switch this observation's authority.
         if matches!(operation, RetirementStep::Unlink)
             && named.st_mode & libc::S_IFMT == libc::S_IFREG
             && named.st_nlink == 1
         {
             Ok(Some(Self::VisibleSingleLink { before: named }))
         } else {
-            RetiredDestinationObservation::capture(parent, leaf, path, named)
+            RetiredDestinationObservation::capture(parent, leaf, path, named, source)
                 .map(|old| Some(Self::PinnedRetirement(old)))
         }
     }
@@ -110,7 +114,9 @@ impl OldDestinationObservation {
 
 /// Lives only across native publication/cleanup, not across transfer work.
 pub(super) struct RetiredDestinationObservation {
-    file: File,
+    // Lives only across this native effect, never OLD transfer/hash work.
+    _source_writer: Option<super::source_activity::WriteLease>,
+    file: std::sync::Arc<File>,
     before: libc::stat,
     tracks_lineage: bool,
 }
@@ -121,6 +127,7 @@ impl RetiredDestinationObservation {
         leaf: &OsStr,
         path: &Path,
         named: libc::stat,
+        source: Option<&super::local_source_effects::LocalSourceEffects>,
     ) -> Result<Self> {
         let name = super::component_cstring(leaf)?;
         #[cfg(target_os = "linux")]
@@ -141,12 +148,16 @@ impl RetiredDestinationObservation {
             return Err(io::Error::last_os_error().into());
         }
         // SAFETY: successful openat returned one new owned descriptor.
-        let file = unsafe { File::from_raw_fd(fd) };
+        let file = std::sync::Arc::new(unsafe { File::from_raw_fd(fd) });
+        let source_writer = source
+            .map(|source| source.exclude_native_reads_blocking(std::sync::Arc::clone(&file)))
+            .transpose()?;
         let before = stat_fd(file.as_raw_fd())?;
         // All old entries need exchange cleanup ownership. Only multiply-linked
         // nondirectories need destination-alias retirement authority.
         let tracks_lineage = before.st_mode & libc::S_IFMT != libc::S_IFDIR && before.st_nlink > 1;
         let observation = Self {
+            _source_writer: source_writer,
             file,
             before,
             tracks_lineage,

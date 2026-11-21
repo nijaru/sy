@@ -69,6 +69,9 @@ pub(crate) enum RootedScanError {
 
     #[error("descriptor-rooted symlink metadata is unsupported on this Unix platform")]
     UnsupportedPlatform,
+
+    #[error("descriptor-rooted entry validation failed: {0}")]
+    Consumer(#[source] BoxError),
 }
 
 impl RootedFs {
@@ -179,8 +182,14 @@ impl RootedFs {
                     let _ = sender.blocking_send(Ok(entry));
                     return Ok(());
                 }
-                let inspected =
+                let mut inspected =
                     inspect_entry(rooted.root_fd.as_raw_fd(), name, &path, request, stat)?;
+                if source && request.metadata.identity {
+                    inspected.entry.identity = crate::endpoint::source_identity::stat_identity(
+                        &stat,
+                        inspected.entry.kind,
+                    );
+                }
                 let _ = sender.blocking_send(Ok(inspected.entry));
                 Ok(())
             })();
@@ -293,7 +302,7 @@ fn prepare_directory(
     directory: &OwnedFd,
     path: &Path,
     spool: &mut NameSpool,
-    sender: &tokio::sync::mpsc::Sender<Result<Entry, BoxError>>,
+    cancelled: &impl Fn() -> bool,
     source: Option<&RootedFs>,
     follow: bool,
 ) -> Result<Continuation, RootedScanError> {
@@ -312,7 +321,7 @@ fn prepare_directory(
             Ok(name)
         });
     let run = spool
-        .sort(names, || sender.is_closed())
+        .sort(names, cancelled)
         .map_err(RootedScanError::Scratch)?;
     Ok(Continuation { run, device, inode })
 }
@@ -337,7 +346,27 @@ fn walk_tree(
     request: ScanRequest,
     sender: &tokio::sync::mpsc::Sender<Result<Entry, BoxError>>,
     budget: SortBudget,
+    scope: Option<&mut crate::engine::ignore_scope::SourceIgnoreScope>,
+) -> Result<(), RootedScanError> {
+    walk_tree_with(
+        rooted,
+        request,
+        budget,
+        scope,
+        || sender.is_closed(),
+        |entry| Ok(sender.blocking_send(Ok(entry)).is_ok()),
+    )
+}
+
+/// The same bounded no-follow traversal also verifies transaction-owned trees.
+/// A consumer may stop after a mismatch without starting another worker/channel.
+pub(super) fn walk_tree_with(
+    rooted: &RootedFs,
+    request: ScanRequest,
+    budget: SortBudget,
     mut scope: Option<&mut crate::engine::ignore_scope::SourceIgnoreScope>,
+    cancelled: impl Fn() -> bool,
+    mut consume: impl FnMut(Entry) -> Result<bool, BoxError>,
 ) -> Result<(), RootedScanError> {
     let scratch_parent = tempfile::env::temp_dir();
     let held_root = File::from(
@@ -361,7 +390,7 @@ fn walk_tree(
         &directory,
         &path,
         &mut spool,
-        sender,
+        &cancelled,
         scope.as_ref().map(|_| rooted),
         request.follow_symlinks,
     )?;
@@ -370,7 +399,7 @@ fn walk_tree(
         .map_err(RootedScanError::Scratch)?;
     let mut names = spool.open(frame.run).map_err(RootedScanError::Scratch)?;
 
-    while !sender.is_closed() {
+    while !cancelled() {
         let Some(name) = names.next().map_err(RootedScanError::Scratch)? else {
             stack.check_top(depth).map_err(RootedScanError::Scratch)?;
             if scope.is_some() {
@@ -435,9 +464,15 @@ fn walk_tree(
                 directory: None,
             }
         } else {
-            inspect_entry(directory.as_raw_fd(), &name, &relative, request, stat)?
+            let mut inspected =
+                inspect_entry(directory.as_raw_fd(), &name, &relative, request, stat)?;
+            if scope.is_some() && request.metadata.identity {
+                inspected.entry.identity =
+                    crate::endpoint::source_identity::stat_identity(&stat, inspected.entry.kind);
+            }
+            inspected
         };
-        if sender.blocking_send(Ok(inspected.entry)).is_err() {
+        if !consume(inspected.entry).map_err(RootedScanError::Consumer)? {
             return Ok(());
         }
         if request.max_depth.is_none_or(|limit| depth + 1 < limit) {
@@ -454,7 +489,7 @@ fn walk_tree(
                     &directory,
                     &path,
                     &mut spool,
-                    sender,
+                    &cancelled,
                     scope.as_ref().map(|_| rooted),
                     request.follow_symlinks,
                 )?;
@@ -490,11 +525,16 @@ pub(super) fn source_metadata_entry(
             entry.unix_mode = Some(stat_mode_u32(&stat) & 0o7777);
         }
         if request.metadata.identity {
-            entry.identity = stat_identity(&stat, EntryKind::Directory);
+            entry.identity =
+                crate::endpoint::source_identity::stat_identity(&stat, EntryKind::Directory);
         }
         return Ok(entry);
     }
-    inspect_entry(parent, name, relative, request, stat).map(|observed| observed.entry)
+    let mut entry = inspect_entry(parent, name, relative, request, stat)?.entry;
+    if request.metadata.identity {
+        entry.identity = crate::endpoint::source_identity::stat_identity(&stat, entry.kind);
+    }
+    Ok(entry)
 }
 
 fn inspect_entry(
@@ -732,7 +772,11 @@ fn lstat_at(parent: RawFd, name: &OsStr, path: &Path) -> Result<libc::stat, Root
     })
 }
 
-fn open_dir_at(parent: RawFd, name: &OsStr, path: &Path) -> Result<OwnedFd, RootedScanError> {
+pub(super) fn open_dir_at(
+    parent: RawFd,
+    name: &OsStr,
+    path: &Path,
+) -> Result<OwnedFd, RootedScanError> {
     let name = component_cstring(name)?;
     let fd = unsafe {
         // SAFETY: parent is live and name is one NUL-terminated component.

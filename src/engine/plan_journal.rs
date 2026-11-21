@@ -7,7 +7,6 @@ use std::io;
 use std::path::PathBuf;
 use tokio::io::AsyncWriteExt;
 
-mod manifest;
 mod reader;
 pub use reader::PlanJournalReader;
 pub(crate) use reader::{PlanRecord, PlanRecordPosition};
@@ -58,7 +57,6 @@ pub struct PlanJournal {
     records: u64,
     end: u64,
     healthy: bool,
-    manifest: manifest::ManifestWriter,
 }
 
 impl PlanJournal {
@@ -71,7 +69,6 @@ impl PlanJournal {
             records: 0,
             end: 0,
             healthy: true,
-            manifest: manifest::ManifestWriter::new().await?,
         })
     }
 
@@ -87,6 +84,8 @@ impl PlanJournal {
 
     pub(crate) async fn append(&mut self, operation: &SyncOp) -> Result<PlanRecordPosition> {
         self.ensure_healthy()?;
+        // Missing, failed or cancelled appends must never become a complete plan.
+        self.healthy = false;
         let payload = encode_operation(operation)?;
         if payload.is_empty() {
             return Err(PlanJournalError::EmptyRecord);
@@ -115,14 +114,13 @@ impl PlanJournal {
             offset: self.end,
             ordinal: self.records,
             payload_bytes,
-            digest: *blake3::hash(&payload).as_bytes(),
+            digest: reader::record_digest(self.end, self.records, payload_bytes, &payload),
         };
-        // Cancellation or any partial write leaves the builder unsealable.
-        self.healthy = false;
-        self.file.write_u32(payload_bytes).await?;
-        self.file.write_u64(self.records).await?;
+        self.file.write_all(&position.header()).await?;
         self.file.write_all(&payload).await?;
-        self.manifest.append(position).await?;
+        // Tokio files buffer native work. A completed append observes its IO
+        // result instead of leaving a final write pending until the next append.
+        self.file.flush().await?;
         self.records = next_records;
         self.end = next_end;
         self.healthy = true;
@@ -137,12 +135,10 @@ impl PlanJournal {
                 "plan extent differs from completed writes",
             ));
         }
-        let manifest = self.manifest.seal(self.records).await?;
         Ok(PlanJournalReader::new(
             self.file.into_std().await,
             self.records,
             self.end,
-            manifest,
         ))
     }
 }
@@ -566,6 +562,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, PlanJournalError::RecordTooLarge { .. }));
+        assert!(
+            journal.seal().await.is_err(),
+            "a failed append cannot omit a planned action"
+        );
     }
 
     #[tokio::test]
@@ -610,7 +610,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn original_append_manifest_rejects_valid_substitution_before_and_during_replay() {
+    async fn payload_corruption_is_rejected_before_and_during_replay() {
         use std::io::{Seek, SeekFrom, Write};
         for after_gate in [false, true] {
             let operations = ["a", "b"].map(|name| SyncOp::Skip {
@@ -622,7 +622,7 @@ mod tests {
             let second = writer.append(&operations[1]).await.unwrap();
             let mut reader = writer.seal().await.unwrap();
             if after_gate {
-                // A preceding certificate pass is not execution-time authority.
+                // A preceding validation pass must not cache later payload reads.
                 reader.read_at(first).await.unwrap();
                 reader.read_at(second).await.unwrap();
                 assert_eq!(reader.next().await.unwrap(), Some(operations[0].clone()));
@@ -637,15 +637,14 @@ mod tests {
                 .unwrap();
             data.write_all(&encode_operation(&replacement).unwrap())
                 .unwrap();
-            // next_record verifies the original append leaf, rather than making
-            // a fresh digest that would silently become catalogue authority.
+            // Validate the stored checksum again, rather than silently replacing it.
             assert!(reader.next_record().await.is_err());
             assert!(reader.rewind().is_err());
         }
     }
 
     #[tokio::test]
-    async fn manifest_frontier_boundaries_preserve_every_original_locator() {
+    async fn all_record_positions_survive_reverse_and_sequential_replay() {
         for count in [0, 1, 2, 3, 7, 8, 9, 63, 64, 65] {
             let mut writer = PlanJournal::new().await.unwrap();
             let mut positions = Vec::new();
@@ -668,7 +667,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn corrupt_manifest_proofs_poison_all_plan_reads() {
+    async fn positioned_replay_never_adopts_a_substituted_header_checksum() {
         use std::io::{Seek, SeekFrom, Write};
         let mut writer = PlanJournal::new().await.unwrap();
         let operation = SyncOp::Skip {
@@ -685,20 +684,33 @@ mod tests {
         let mut data = reader.file().try_clone().unwrap();
         data.seek(SeekFrom::Start(reader::HEADER_BYTES)).unwrap();
         data.write_all(&payload).unwrap();
-        let mut proof = reader.manifest_file().try_clone().unwrap();
-        proof.seek(SeekFrom::Start(29)).unwrap();
-        // Both mutable artifacts now agree on a valid replacement. Only the
-        // retained append-time root prevents them from inventing new intent.
-        proof.write_all(blake3::hash(&payload).as_bytes()).unwrap();
-        assert!(reader.next().await.is_err());
+        data.seek(SeekFrom::Start(12)).unwrap();
+        data.write_all(&reader::record_digest(
+            position.offset,
+            position.ordinal,
+            position.payload_bytes,
+            &payload,
+        ))
+        .unwrap();
+        // The replacement is internally consistent, but this read still owns
+        // the original locator. Sequential replay makes no historical claim.
         assert!(reader.read_at(position).await.is_err());
+        assert!(reader.next().await.is_err());
         assert!(reader.rewind().is_err());
     }
 
     #[tokio::test]
     async fn malformed_or_substituted_positions_poison_replay_and_rewind() {
         use std::io::{Seek, SeekFrom, Write};
-        for fault in ["ordinal", "length", "payload", "extent", "offset"] {
+        for fault in [
+            "ordinal",
+            "length",
+            "payload",
+            "extent",
+            "offset",
+            "expected_length",
+            "expected_digest",
+        ] {
             let op = SyncOp::Skip {
                 source: file("a", 1, 0xAA),
                 reason: SkipReason::Filtered,
@@ -727,6 +739,8 @@ mod tests {
                     .set_len(position.offset + reader::HEADER_BYTES + 1)
                     .unwrap(),
                 "offset" => position.offset = u64::MAX,
+                "expected_length" => position.payload_bytes += 1,
+                "expected_digest" => position.digest[0] ^= 1,
                 _ => unreachable!(),
             }
             assert!(reader.read_at(position).await.is_err(), "{fault}");
@@ -735,6 +749,230 @@ mod tests {
                 "{fault} authorized later replay"
             );
             assert!(reader.rewind().is_err(), "{fault} authorized rewind");
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_records_use_position_length_and_ordinal_qualified_checksums() {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut writer = PlanJournal::new().await.unwrap();
+        let mut reference = Vec::new();
+        let mut positions = Vec::new();
+        for name in ["first", "second"] {
+            let operation = SyncOp::Skip {
+                source: file(name, 1, 0xAA),
+                reason: SkipReason::Filtered,
+            };
+            let payload = encode_operation(&operation).unwrap();
+            let position = writer.append(&operation).await.unwrap();
+            assert_eq!(position.offset, reference.len() as u64);
+            let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+            let ordinal = u64::try_from(positions.len()).unwrap().to_be_bytes();
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"sy/plan-journal/v1\0");
+            hash.update(&(reference.len() as u64).to_be_bytes());
+            hash.update(&ordinal);
+            hash.update(&length);
+            hash.update(&payload);
+            assert_eq!(&position.digest, hash.finalize().as_bytes());
+            reference.extend_from_slice(&length);
+            reference.extend_from_slice(&ordinal);
+            reference.extend_from_slice(&position.digest);
+            reference.extend_from_slice(&payload);
+            positions.push((position, operation));
+        }
+        let mut reader = writer.seal().await.unwrap();
+        let mut file = reader.file().try_clone().unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, reference);
+        for (position, operation) in positions {
+            assert_eq!(reader.read_at(position).await.unwrap(), operation);
+            assert_eq!(reader.next().await.unwrap(), Some(operation));
+        }
+        assert!(reader.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn damaged_inline_headers_poison_sequential_and_positioned_reads() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        for positioned in [false, true] {
+            for fault in ["checksum", "ordinal", "zero", "final_boundary"] {
+                let mut writer = PlanJournal::new().await.unwrap();
+                let operation = SyncOp::Skip {
+                    source: file("a", 1, 0xAA),
+                    reason: SkipReason::Filtered,
+                };
+                let position = writer.append(&operation).await.unwrap();
+                let mut reader = writer.seal().await.unwrap();
+                let mut file = reader.file().try_clone().unwrap();
+                file.seek(SeekFrom::Start(0)).unwrap();
+                match fault {
+                    "checksum" => {
+                        file.seek(SeekFrom::Start(12)).unwrap();
+                        let mut byte = [0];
+                        file.read_exact(&mut byte).unwrap();
+                        file.seek(SeekFrom::Start(12)).unwrap();
+                        file.write_all(&[byte[0] ^ 1]).unwrap();
+                    }
+                    "ordinal" => {
+                        file.seek(SeekFrom::Start(4)).unwrap();
+                        file.write_all(&1_u64.to_be_bytes()).unwrap();
+                    }
+                    "zero" => file.write_all(&0_u32.to_be_bytes()).unwrap(),
+                    "final_boundary" => file
+                        .write_all(&(position.payload_bytes - 1).to_be_bytes())
+                        .unwrap(),
+                    _ => unreachable!(),
+                }
+                if positioned {
+                    assert!(reader.read_at(position).await.is_err(), "{fault}");
+                } else {
+                    assert!(reader.next().await.is_err(), "{fault}");
+                }
+                assert!(reader.next().await.is_err());
+                assert!(reader.read_at(position).await.is_err());
+                assert!(reader.rewind().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sealed_counts_and_extents_reject_early_end_and_extra_bytes() {
+        use std::io::{Seek, SeekFrom, Write};
+        for count in [0, 1, 2] {
+            for truncate in [false, true] {
+                if count == 0 && truncate {
+                    continue;
+                }
+                let mut writer = PlanJournal::new().await.unwrap();
+                for _ in 0..count {
+                    writer
+                        .append(&SyncOp::Skip {
+                            source: file("a", 1, 0xAA),
+                            reason: SkipReason::Filtered,
+                        })
+                        .await
+                        .unwrap();
+                }
+                let mut reader = writer.seal().await.unwrap();
+                let mut file = reader.file().try_clone().unwrap();
+                if truncate {
+                    file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+                } else {
+                    file.seek(SeekFrom::End(0)).unwrap();
+                    file.write_all(&[0]).unwrap();
+                }
+                assert!(reader.next().await.is_err());
+                assert!(reader.rewind().is_err());
+            }
+        }
+        let mut writer = PlanJournal::new().await.unwrap();
+        for _ in 0..2 {
+            writer
+                .append(&SyncOp::Skip {
+                    source: file("a", 1, 0xAA),
+                    reason: SkipReason::Filtered,
+                })
+                .await
+                .unwrap();
+        }
+        let mut reader = writer.seal().await.unwrap();
+        let mut file = reader.file().try_clone().unwrap();
+        // A nonfinal header cannot swallow the rest of the sealed file. Reject
+        // its count/extent inconsistency before reading or decoding that payload.
+        let rest = u32::try_from(file.metadata().unwrap().len() - reader::HEADER_BYTES).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&rest.to_be_bytes()).unwrap();
+        assert!(matches!(
+            reader.next().await,
+            Err(PlanJournalError::InvalidRecord(
+                "plan record count differs from sealed extent"
+            ))
+        ));
+        assert!(reader.rewind().is_err());
+    }
+
+    #[tokio::test]
+    async fn native_write_failure_leaves_the_plan_unsealable() {
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        let mut writer = PlanJournal::new().await.unwrap();
+        writer.file = tokio::fs::File::from_std(std::fs::File::open(fixture.path()).unwrap());
+        let operation = SyncOp::Skip {
+            source: file("a", 1, 0xAA),
+            reason: SkipReason::Filtered,
+        };
+        assert!(matches!(
+            writer.append(&operation).await,
+            Err(PlanJournalError::Io(_))
+        ));
+        assert!(writer.append(&operation).await.is_err());
+        assert!(writer.seal().await.is_err());
+        assert_eq!(std::fs::metadata(fixture.path()).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn append_waits_for_native_completion_and_cancellation_cannot_seal_it() {
+        fn hold_worker() -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let (ready, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            (started, release, worker)
+        }
+        for cancel in [false, true] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut writer = PlanJournal::new().await.unwrap();
+                let operation = SyncOp::Skip {
+                    source: file("a", 1, 0xAA),
+                    reason: SkipReason::Filtered,
+                };
+                let (started, release, worker) = hold_worker();
+                started.await.unwrap();
+                let pending = {
+                    let append = writer.append(&operation);
+                    tokio::pin!(append);
+                    assert!(futures::poll!(&mut append).is_pending());
+                    // The first header write is already queued. Hold the only
+                    // native worker again after that write but before payload IO.
+                    let (started, next_release, next_worker) = hold_worker();
+                    release.send(()).unwrap();
+                    worker.await.unwrap();
+                    started.await.unwrap();
+                    assert!(futures::poll!(&mut append).is_pending());
+                    if cancel {
+                        Some((next_release, next_worker))
+                    } else {
+                        next_release.send(()).unwrap();
+                        next_worker.await.unwrap();
+                        append.await.unwrap();
+                        None
+                    }
+                };
+                if let Some((release, worker)) = pending {
+                    assert!(!writer.healthy);
+                    assert!(writer.append(&operation).await.is_err());
+                    assert!(writer.seal().await.is_err());
+                    release.send(()).unwrap();
+                    worker.await.unwrap();
+                } else {
+                    let mut reader = writer.seal().await.unwrap();
+                    assert_eq!(reader.next().await.unwrap(), Some(operation));
+                    assert!(reader.next().await.unwrap().is_none());
+                }
+            });
         }
     }
 

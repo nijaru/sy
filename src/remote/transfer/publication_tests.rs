@@ -1,0 +1,486 @@
+use super::*;
+use crate::remote::router::{FrameRouter, RouterConfig, RouterRole};
+
+struct CapturedTransfer {
+    destination: tempfile::TempDir,
+    client: FrameRouter,
+    inbox: StreamInbox,
+    server: tokio::task::JoinHandle<Result<TransferSummary>>,
+}
+
+async fn capture() -> CapturedTransfer {
+    capture_scoped(None).await
+}
+
+async fn capture_scoped(scope: Option<crate::protocol::ResolvedOperand>) -> CapturedTransfer {
+    let destination = tempfile::tempdir().unwrap();
+    let target = destination.path().join("file");
+    std::fs::write(&target, b"OLD").unwrap();
+    let old_identity = opened_identity(&std::fs::metadata(&target).unwrap()).unwrap();
+    let rooted = RootedFs::open(destination.path().to_path_buf())
+        .await
+        .unwrap();
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let config = RouterConfig {
+        max_active_streams: 1,
+        ..Default::default()
+    };
+    let mut server =
+        FrameRouter::start(server_read, server_write, RouterRole::Server, config).unwrap();
+    let server = tokio::spawn(async move {
+        let incoming = server.incoming().recv().await.unwrap().unwrap();
+        let scoped = scope.is_some();
+        let result = serve_incoming_file_rooted(
+            rooted,
+            incoming,
+            &server.sender(),
+            crate::protocol::Platform::current().os,
+            scope,
+            cfg!(feature = "acl"),
+        )
+        .await;
+        if scoped {
+            if result.is_ok() {
+                server.finish().await.unwrap();
+            } else {
+                server.shutdown().await.unwrap();
+            }
+        }
+        result
+    });
+    let client = FrameRouter::start(client_read, client_write, RouterRole::Client, config).unwrap();
+    let sender = client.sender();
+    let mut inbox = sender.open_stream().unwrap();
+    let id = inbox.stream_id();
+    for frame in [
+        Frame::new(
+            FrameKind::FileBegin,
+            FrameFlags::empty(),
+            id,
+            WireFileBegin::delta(
+                encode_relative_path(std::path::Path::new("file")).unwrap(),
+                3,
+                WireFileBasis::new(3, *old_identity.as_bytes()),
+            )
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+        Frame::new(
+            FrameKind::Data,
+            FrameFlags::empty(),
+            id,
+            Bytes::from_static(b"NEW"),
+        )
+        .unwrap(),
+        Frame::new(
+            FrameKind::FileEnd,
+            FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
+            id,
+            WireFileEnd::new(3, *blake3::hash(b"NEW").as_bytes())
+                .encode()
+                .unwrap(),
+        )
+        .unwrap(),
+    ] {
+        sender.send(frame).await.unwrap();
+    }
+    let captured = inbox.recv().await.unwrap().unwrap();
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"OLD",
+        "capture published before permission"
+    );
+    assert_eq!(
+        opened_identity(&std::fs::metadata(&target).unwrap()).unwrap(),
+        old_identity
+    );
+    assert_eq!(captured.frame().kind(), FrameKind::FileReady);
+    assert_eq!(captured.frame().stream_id(), id);
+    assert!(captured.frame().flags().is_empty());
+    assert!(captured.frame().payload().is_empty());
+    drop(captured);
+    CapturedTransfer {
+        destination,
+        client,
+        inbox,
+        server,
+    }
+}
+
+#[tokio::test]
+async fn ready_file_adoption_uses_one_registered_stream_and_preserves_scope_and_cleanup() {
+    use crate::protocol::{ResolvedOperand, WireEntryKind, WireGroupMember, WirePath};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    for case in ["publish", "abort", "partial-abort", "scope", "changed-old"] {
+        let scope = if case == "scope" {
+            ResolvedOperand::Entry {
+                name: WirePath::new(Bytes::from_static(b"file")).unwrap(),
+            }
+        } else {
+            ResolvedOperand::Tree
+        };
+        let mut captured = capture_scoped(Some(scope)).await;
+        let old =
+            opened_identity(&std::fs::metadata(captured.destination.path().join("file")).unwrap())
+                .unwrap();
+        let file = PreparedRemoteFile {
+            sender: captured.client.sender(),
+            inbox: captured.inbox,
+            path: RelativePath::new("file").unwrap(),
+            summary: TransferSummary {
+                file_size: 3,
+                digest: *blake3::hash(b"NEW").as_bytes(),
+                literal_bytes: 3,
+                reused_bytes: 0,
+            },
+            // This test injects wire DATA, not a native SOURCE producer. Its
+            // missing native evidence cannot authorize SOURCE retirement.
+            copied_input: crate::endpoint::source_input::CopiedInput {
+                input: crate::endpoint::source_input::ClosedInput {
+                    version: None,
+                    preservation: None,
+                },
+                digest: *blake3::hash(b"NEW").as_bytes(),
+            },
+        };
+        let (mut group, _, _) = file.into_group().await.unwrap();
+        assert!(
+            captured.client.sender().open_stream().is_err(),
+            "adoption lost its single stream reservation"
+        );
+        group
+            .declare(WireGroupMember {
+                ordinal: 0,
+                path: encode_relative_path(Path::new("file")).unwrap(),
+                observation: Some((WireEntryKind::File, *old.as_bytes())),
+            })
+            .await
+            .unwrap();
+        group
+            .declare(WireGroupMember {
+                ordinal: 1,
+                path: encode_relative_path(Path::new("alias")).unwrap(),
+                observation: None,
+            })
+            .await
+            .unwrap();
+        if case == "changed-old" {
+            std::fs::write(captured.destination.path().join("foreign"), b"FOREIGN").unwrap();
+            std::fs::rename(
+                captured.destination.path().join("foreign"),
+                captured.destination.path().join("file"),
+            )
+            .unwrap();
+        }
+        let prepared =
+            tokio::time::timeout(std::time::Duration::from_secs(5), group.prepare_adopted())
+                .await
+                .unwrap();
+        if matches!(case, "scope" | "changed-old") {
+            assert!(prepared.is_err());
+            drop(group);
+            captured.client.shutdown().await.unwrap();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), captured.server)
+                .await
+                .unwrap()
+                .unwrap();
+            let Err(RemoteTransferError::Group(error)) = result else {
+                panic!("missing typed adoption failure");
+            };
+            let error = error
+                .downcast_ref::<crate::remote::group::GroupError>()
+                .unwrap();
+            if case == "scope" {
+                assert!(
+                    matches!(error, crate::remote::group::GroupError::Scope(_)),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        error,
+                        crate::remote::group::GroupError::Transfer(RemoteTransferError::RootedFs(
+                            _
+                        )) | crate::remote::group::GroupError::Rooted(_)
+                    ),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(
+                std::fs::read(captured.destination.path().join("file")).unwrap(),
+                if case == "scope" {
+                    b"OLD" as &[u8]
+                } else {
+                    b"FOREIGN"
+                }
+            );
+        } else {
+            prepared.unwrap();
+            assert_eq!(
+                std::fs::read(captured.destination.path().join("file")).unwrap(),
+                b"OLD"
+            );
+            assert!(!captured.destination.path().join("alias").exists());
+            if case == "abort" {
+                group.abort().await.unwrap();
+                assert_eq!(
+                    std::fs::read(captured.destination.path().join("file")).unwrap(),
+                    b"OLD"
+                );
+            } else if case == "partial-abort" {
+                group.publish_next().await.unwrap();
+                group.abort().await.unwrap();
+                assert_eq!(
+                    std::fs::read(captured.destination.path().join("file")).unwrap(),
+                    b"NEW"
+                );
+                assert!(!captured.destination.path().join("alias").exists());
+            } else {
+                group.publish_next().await.unwrap();
+                assert_eq!(
+                    std::fs::read(captured.destination.path().join("file")).unwrap(),
+                    b"NEW"
+                );
+                assert!(!captured.destination.path().join("alias").exists());
+                group.publish_next().await.unwrap();
+                let identity = group.finish().await.unwrap();
+                for name in ["file", "alias"] {
+                    let stat = std::fs::metadata(captured.destination.path().join(name)).unwrap();
+                    assert_eq!(stat.nlink(), 2);
+                    assert_eq!(opened_identity(&stat).unwrap(), identity);
+                    assert_ne!(identity, old);
+                    assert_eq!(
+                        std::fs::read(captured.destination.path().join(name)).unwrap(),
+                        b"NEW"
+                    );
+                }
+            }
+            captured.client.finish().await.unwrap();
+            let served = tokio::time::timeout(std::time::Duration::from_secs(5), captured.server)
+                .await
+                .unwrap()
+                .unwrap();
+            if case == "partial-abort" {
+                let Err(RemoteTransferError::Group(error)) = served else {
+                    panic!("missing partial-publication failure");
+                };
+                assert!(matches!(
+                    error.downcast_ref::<crate::remote::group::GroupError>(),
+                    Some(crate::remote::group::GroupError::PartialPublication { published: 1, .. })
+                ));
+            } else {
+                served.unwrap();
+            }
+        }
+        assert!(!captured.destination.path().join("alias").exists() || case == "publish");
+        assert_eq!(
+            std::fs::read_dir(captured.destination.path())
+                .unwrap()
+                .count(),
+            if case == "publish" { 2 } else { 1 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn verified_capture_does_not_publish_without_a_publish_request() {
+    let captured = capture().await;
+    captured
+        .client
+        .sender()
+        .send(
+            Frame::new(
+                FrameKind::Cancel,
+                FrameFlags::empty(),
+                captured.inbox.stream_id(),
+                Bytes::new(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(captured.server.await.unwrap().is_err());
+    assert_eq!(
+        std::fs::read(captured.destination.path().join("file")).unwrap(),
+        b"OLD"
+    );
+    assert_eq!(
+        std::fs::read_dir(captured.destination.path())
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn explicit_publication_completes_on_the_existing_saturated_stream() {
+    let mut captured = capture().await;
+    let sender = captured.client.sender();
+    assert!(matches!(
+        sender.open_stream(),
+        Err(error) if matches!(error.as_ref(), crate::remote::router::RouterError::TooManyStreams(1))
+    ));
+    let id = captured.inbox.stream_id();
+    sender
+        .send(
+            Frame::new(
+                FrameKind::FilePublish,
+                FrameFlags::empty(),
+                id,
+                Bytes::new(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ack = receive_ack(&mut captured.inbox, id).await.unwrap();
+    let summary = captured.server.await.unwrap().unwrap();
+    assert_eq!(summary.digest, *blake3::hash(b"NEW").as_bytes());
+    let target = captured.destination.path().join("file");
+    assert_eq!(std::fs::read(&target).unwrap(), b"NEW");
+    assert_eq!(
+        ack.identity(),
+        *opened_identity(&std::fs::metadata(&target).unwrap())
+            .unwrap()
+            .as_bytes()
+    );
+    assert_eq!(
+        std::fs::read_dir(captured.destination.path())
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn late_destination_replacement_survives_a_publish_request() {
+    let captured = capture().await;
+    let target = captured.destination.path().join("file");
+    let late = captured.destination.path().join("late");
+    std::fs::write(&late, b"LATE").unwrap();
+    std::fs::rename(late, &target).unwrap();
+    let late_identity = opened_identity(&std::fs::metadata(&target).unwrap()).unwrap();
+    captured
+        .client
+        .sender()
+        .send(
+            Frame::new(
+                FrameKind::FilePublish,
+                FrameFlags::empty(),
+                captured.inbox.stream_id(),
+                Bytes::new(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(captured.server.await.unwrap().is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"LATE");
+    assert_eq!(
+        opened_identity(&std::fs::metadata(&target).unwrap()).unwrap(),
+        late_identity
+    );
+    assert_eq!(
+        std::fs::read_dir(captured.destination.path())
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn invalid_publication_controls_abort_private_capture() {
+    for (kind, flags, payload) in [
+        (
+            FrameKind::FilePublish,
+            FrameFlags::ACK_REQUIRED,
+            Bytes::new(),
+        ),
+        (
+            FrameKind::FilePublish,
+            FrameFlags::empty(),
+            Bytes::from_static(b"trailing"),
+        ),
+        (FrameKind::FileEnd, FrameFlags::empty(), Bytes::new()),
+        (FrameKind::FileGroup, FrameFlags::ACK_REQUIRED, Bytes::new()),
+        (
+            FrameKind::FileGroup,
+            FrameFlags::empty(),
+            Bytes::from_static(b"trailing"),
+        ),
+        (FrameKind::FileGroup, FrameFlags::empty(), Bytes::new()),
+    ] {
+        let nonempty_payload = !payload.is_empty();
+        let captured = capture().await;
+        captured
+            .client
+            .sender()
+            .send(Frame::new(kind, flags, captured.inbox.stream_id(), payload).unwrap())
+            .await
+            .unwrap();
+        let error = captured.server.await.unwrap().unwrap_err();
+        if kind == FrameKind::FileGroup {
+            if !flags.is_empty() {
+                assert!(matches!(
+                    error,
+                    RemoteTransferError::FrameFlags {
+                        kind: FrameKind::FileGroup,
+                        ..
+                    }
+                ));
+            } else if nonempty_payload {
+                assert!(matches!(
+                    error,
+                    RemoteTransferError::Protocol(ProtocolError::InvalidField {
+                        field: "file_control",
+                        ..
+                    })
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    RemoteTransferError::PreservationUnavailable {
+                        feature: "hardlinks"
+                    }
+                ));
+            }
+        }
+        assert_eq!(
+            std::fs::read(captured.destination.path().join("file")).unwrap(),
+            b"OLD"
+        );
+        assert_eq!(
+            std::fs::read_dir(captured.destination.path())
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn transport_loss_after_capture_joins_cleanup_without_publication() {
+    let captured = capture().await;
+    drop((captured.inbox, captured.client));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), captured.server)
+            .await
+            .expect("capture cleanup waited on a disconnected peer")
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(captured.destination.path().join("file")).unwrap(),
+        b"OLD"
+    );
+    assert_eq!(
+        std::fs::read_dir(captured.destination.path())
+            .unwrap()
+            .count(),
+        1
+    );
+}

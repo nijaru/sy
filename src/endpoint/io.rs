@@ -1,14 +1,11 @@
+pub use super::native_source::NativeSource;
 use crate::endpoint::{Endpoint, FileMetadata};
 use crate::error::{Result, SyncError};
 use async_trait::async_trait;
 use std::fs::File;
 use std::path::Path;
-use std::pin::Pin;
 use sy::engine::domain::EntryIdentity;
 use tokio::io::{AsyncRead, AsyncReadExt};
-
-/// A streaming reader returned by an endpoint.
-pub type BoxReader = Pin<Box<dyn AsyncRead + Send>>;
 
 /// Verification state for a staged transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +153,10 @@ pub trait StagedWriter: Send {
     /// reserved for native same-host strategies; generic endpoint pairs use
     /// the bounded async `write` path. The source handle is returned so the
     /// transfer layer can validate the same observation after copying.
-    async fn copy_from_native_file(&mut self, _source: File) -> Result<(File, u64)> {
+    async fn copy_from_native_file(
+        &mut self,
+        _source: NativeSource,
+    ) -> Result<(NativeSource, u64)> {
         Err(SyncError::Config(
             "destination cannot copy from a native source handle".to_string(),
         ))
@@ -167,7 +167,10 @@ pub trait StagedWriter: Send {
     /// in that case staging is unchanged and the returned source can be copied
     /// through `copy_from_native_file` instead. Implementations must not retain
     /// an extent list proportional to file fragmentation.
-    async fn copy_sparse_from_native_file(&mut self, source: File) -> Result<(File, Option<u64>)> {
+    async fn copy_sparse_from_native_file(
+        &mut self,
+        source: NativeSource,
+    ) -> Result<(NativeSource, Option<u64>)> {
         Ok((source, None))
     }
 
@@ -178,20 +181,39 @@ pub trait StagedWriter: Send {
     /// handles for post-copy identity checks.
     async fn reflink_patch_from_native_files(
         &mut self,
-        source: File,
+        source: NativeSource,
         destination_basis: File,
         _source_size: u64,
-    ) -> Result<(File, File, Option<u64>)> {
+    ) -> Result<(NativeSource, File, Option<u64>)> {
         Ok((source, destination_basis, None))
     }
 
-    /// Seal the original staging observation after bytes and preservation, before
-    /// the source pre-commit callback. A verification seal must not be refreshed.
+    /// Seal staging after bytes and preservation. Publication must validate
+    /// this observation rather than refreshing a verification seal.
     async fn prepare_publication(&mut self) -> Result<()>;
+
+    /// Hand the same private creator to native hardlink publication. This is
+    /// adoption, not publication; implementations must not reopen a visible
+    /// name or link a SOURCE inode. Unsupported adapters abort their stage.
+    async fn into_native_group(self: Box<Self>) -> Result<NativeGroupStage> {
+        let operation = SyncError::Config("destination cannot adopt native group staging".into());
+        self.abort()
+            .await
+            .map_err(|abort| SyncError::StagingAbortFailed {
+                operation: operation.to_string(),
+                abort: abort.to_string(),
+            })?;
+        Err(operation)
+    }
 
     async fn commit(self: Box<Self>) -> Result<Box<dyn PendingPublication>>;
     async fn abort(self: Box<Self>) -> Result<()>;
 }
+
+/// The original private DEST creator and anchor for native group publication.
+/// No SOURCE input is retained; adoption alone makes no member visible.
+#[must_use = "native group stages must be published or aborted"]
+pub struct NativeGroupStage(pub(crate) sy::rooted_fs::RootedStagedGroup);
 
 /// Owns an already-visible replacement until required finalization succeeds.
 ///
@@ -221,33 +243,74 @@ pub(crate) async fn abort_staged_writer(
         })
 }
 
-/// Apply common metadata/preservation, verify staged bytes, then commit.
-///
-/// `expected_hash` is computed from the trusted source byte stream. Comparing
-/// it to the endpoint's staged hash proves the bytes to be published are the
-/// bytes that were received, not merely that the incoming stream was valid.
-/// Any pre-commit failure aborts only this writer's private staging.
+/// A completed private file capture. This value retains no SOURCE byte reader,
+/// bulk producer or capture-validation callback.
+#[must_use = "prepared files must be published or aborted"]
+pub struct PreparedFile {
+    writer: Box<dyn StagedWriter>,
+    verification: VerificationStatus,
+    flags: Option<u32>,
+}
+
+impl std::fmt::Debug for PreparedFile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedFile")
+            .field("verification", &self.verification)
+            .field("flags", &self.flags)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedFile {
+    /// Adopt a stage whose byte strategy has already checked digest, metadata
+    /// and publication seal. It uses the ordinary destination publication owner.
+    pub(crate) fn verified(writer: Box<dyn StagedWriter>, flags: Option<u32>) -> Self {
+        Self {
+            writer,
+            verification: VerificationStatus::Verified,
+            flags,
+        }
+    }
+
+    pub fn verification(&self) -> VerificationStatus {
+        self.verification
+    }
+
+    pub async fn publish(self) -> Result<(VerificationStatus, sy::rooted_fs::PublishedFileProof)> {
+        let proof = self.writer.commit().await?.finalize(self.flags).await?;
+        Ok((self.verification, proof))
+    }
+
+    pub(crate) async fn into_native_group(
+        self,
+    ) -> Result<(sy::rooted_fs::RootedStagedGroup, Option<u32>)> {
+        let stage = self.writer.into_native_group().await?;
+        Ok((stage.0, self.flags))
+    }
+
+    pub async fn abort(self) -> Result<()> {
+        self.writer.abort().await
+    }
+
+    pub(crate) async fn abort_for(self, operation: &SyncError) -> Result<()> {
+        abort_staged_writer(self.writer, operation).await
+    }
+}
+
 #[derive(Debug)]
-pub(crate) enum FinalizationOutcome {
-    Published {
-        verification: VerificationStatus,
-        proof: sy::rooted_fs::PublishedFileProof,
-    },
+pub(crate) enum PreparationOutcome {
+    Prepared(PreparedFile),
     VerificationFailed {
         expected: blake3::Hash,
         actual: blake3::Hash,
     },
 }
 
-impl FinalizationOutcome {
-    pub(crate) fn into_publication(
-        self,
-    ) -> Result<(VerificationStatus, sy::rooted_fs::PublishedFileProof)> {
+impl PreparationOutcome {
+    pub(crate) fn into_prepared(self) -> Result<PreparedFile> {
         match self {
-            Self::Published {
-                verification,
-                proof,
-            } => Ok((verification, proof)),
+            Self::Prepared(file) => Ok(file),
             Self::VerificationFailed { expected, actual } => Err(SyncError::Config(format!(
                 "staged content hash mismatch: expected {expected}, got {actual}"
             ))),
@@ -255,16 +318,15 @@ impl FinalizationOutcome {
     }
 }
 
-pub(crate) type PreCommit = std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>;
-
-pub(crate) async fn finalize_staged_writer(
+/// Apply preservation, verify the staged bytes and seal the private file.
+/// Preparation never publishes. A failed preparation aborts only its own stage.
+pub(crate) async fn prepare_staged_file(
     mut writer: Box<dyn StagedWriter>,
     metadata: &StagedMetadata,
     preservation: &Preservation,
     expected_hash: Option<blake3::Hash>,
-    pre_commit: Option<PreCommit>,
     flags: Option<u32>,
-) -> Result<FinalizationOutcome> {
+) -> Result<PreparationOutcome> {
     let prepared = async {
         writer.prepare_metadata(metadata, preservation).await?;
 
@@ -281,11 +343,6 @@ pub(crate) async fn finalize_staged_writer(
         };
 
         writer.prepare_publication().await?;
-        if let Some(pre_commit) = pre_commit {
-            tokio::task::spawn_blocking(move || pre_commit())
-                .await
-                .map_err(|error| SyncError::Io(std::io::Error::other(error)))??;
-        }
         Ok(verification)
     }
     .await;
@@ -298,15 +355,13 @@ pub(crate) async fn finalize_staged_writer(
             // An abort failure means staging cleanup is uncertain and must not
             // be reported as an ordinary verification result.
             abort_staged_writer(writer, &cause).await?;
-            Ok(FinalizationOutcome::VerificationFailed { expected, actual })
+            Ok(PreparationOutcome::VerificationFailed { expected, actual })
         }
-        Ok(verification) => {
-            let proof = writer.commit().await?.finalize(flags).await?;
-            Ok(FinalizationOutcome::Published {
-                verification,
-                proof,
-            })
-        }
+        Ok(verification) => Ok(PreparationOutcome::Prepared(PreparedFile {
+            writer,
+            verification,
+            flags,
+        })),
         Err(operation) => {
             abort_staged_writer(writer, &operation).await?;
             Err(operation)
@@ -318,8 +373,8 @@ pub(crate) async fn finalize_staged_writer(
 #[derive(Debug)]
 pub struct StreamCopyResult {
     pub bytes_written: u64,
-    pub verification: VerificationStatus,
-    pub publication: sy::rooted_fs::PublishedFileProof,
+    pub prepared: PreparedFile,
+    pub(crate) source_digest: Option<[u8; 32]>,
 }
 
 /// Inputs for one bounded streaming copy.
@@ -337,11 +392,8 @@ pub struct StreamCopyPolicy<'a> {
     /// Shared `--bwlimit` pacing applied at the userspace byte stream.
     pub rate_limiter:
         Option<&'a std::sync::Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
-    /// Preservation payload applied to staging before commit.
+    /// Preservation payload applied to private staging.
     pub preservation: &'a Preservation,
-    /// Last-moment source race validation before commit. The staged writer
-    /// validates its expected destination state itself.
-    pub(crate) pre_commit: Option<PreCommit>,
 }
 
 /// Copy one file between endpoints without whole-file buffering.
@@ -355,12 +407,11 @@ pub struct StreamCopyPolicy<'a> {
 /// is exactly the userspace byte stream (native kernel copies bypass this path
 /// entirely when a limit is set).
 ///
-/// `policy.pre_commit` runs after all bytes and preservation are staged and
-/// immediately before the endpoint commit to validate source state. The
-/// writer independently validates its expected destination state at commit.
+/// EOF must complete source validation. The reader is released before preparing
+/// the destination result; publication is a separate destination-only operation.
 /// Any error aborts staging.
 pub(crate) async fn copy_file_streaming_from_reader(
-    mut reader: BoxReader,
+    mut reader: impl AsyncRead + Unpin + Send,
     source_path: &Path,
     dest: &dyn Endpoint,
     dest_path: &Path,
@@ -377,7 +428,7 @@ pub(crate) async fn copy_file_streaming_from_reader(
     let mut bytes_written = 0_u64;
 
     loop {
-        let read = match reader.as_mut().read(&mut buffer).await {
+        let read = match reader.read(&mut buffer).await {
             Ok(read) => read,
             Err(error) => {
                 let operation = SyncError::Io(error);
@@ -431,55 +482,92 @@ pub(crate) async fn copy_file_streaming_from_reader(
         return Err(operation);
     }
 
+    drop(reader);
     let expected_hash = hasher.map(|hasher| hasher.finalize());
-    let (verification, publication) = finalize_staged_writer(
+    let prepared = prepare_staged_file(
         writer,
         policy.staged_metadata,
         policy.preservation,
         expected_hash,
-        policy.pre_commit.clone(),
         policy.flags,
     )
     .await?
-    .into_publication()?;
+    .into_prepared()?;
     Ok(StreamCopyResult {
         bytes_written,
-        verification,
-        publication,
+        prepared,
+        source_digest: expected_hash.map(|hash| *hash.as_bytes()),
     })
-}
-
-/// Hash a visible file through the endpoint streaming API.
-pub async fn hash_file_streaming(endpoint: &dyn Endpoint, path: &Path) -> Result<blake3::Hash> {
-    const BUFFER_SIZE: usize = 1024 * 1024;
-
-    let rooted = endpoint.source_rooted_authority().await?;
-    let mut reader = endpoint.open_reader(path).await?;
-    let mut buffer = vec![0_u8; BUFFER_SIZE];
-    let mut hasher = blake3::Hasher::new();
-
-    loop {
-        let read = reader.as_mut().read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-
-    if let Some(rooted) = rooted {
-        tokio::task::spawn_blocking(move || rooted.verify_root_path_blocking())
-            .await
-            .map_err(|error| SyncError::Io(std::io::Error::other(error)))?
-            .map_err(|error| SyncError::Io(std::io::Error::other(error)))?;
-    }
-    Ok(hasher.finalize())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::pin::Pin;
     use std::time::SystemTime;
+
+    struct TrackedReader {
+        bytes: std::io::Cursor<&'static [u8]>,
+        released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsyncRead for TrackedReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            context: &mut std::task::Context<'_>,
+            output: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().bytes).poll_read(context, output)
+        }
+    }
+
+    impl Drop for TrackedReader {
+        fn drop(&mut self) {
+            self.released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_preparation_releases_source_reader() {
+        use crate::endpoint::local::LocalEndpoint;
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = LocalEndpoint::new(root.path().to_path_buf());
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = TrackedReader {
+            bytes: std::io::Cursor::new(&b"data"[..]),
+            released: released.clone(),
+        };
+        let metadata = FileMetadata {
+            size: 4,
+            modified: SystemTime::UNIX_EPOCH,
+            is_dir: false,
+            is_symlink: false,
+            #[cfg(unix)]
+            mode: 0o600,
+        };
+        let copied = copy_file_streaming_from_reader(
+            Box::pin(reader),
+            Path::new("source"),
+            &endpoint,
+            Path::new("file"),
+            &StreamCopyPolicy {
+                metadata: &metadata,
+                staged_metadata: &StagedMetadata::from(&metadata),
+                flags: None,
+                verify: true,
+                expected_destination: ExpectedDestination::Absent,
+                rate_limiter: None,
+                preservation: &Preservation::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!root.path().join("file").exists());
+        copied.prepared.publish().await.unwrap();
+        assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"data");
+    }
 
     #[tokio::test]
     async fn streaming_length_mismatch_aborts_before_publication() {
@@ -512,7 +600,6 @@ mod tests {
                     expected_destination: ExpectedDestination::SnapshotAtOpen,
                     rate_limiter: None,
                     preservation: &preservation,
-                    pre_commit: None,
                 },
             )
             .await
@@ -525,7 +612,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_validation_failure_aborts_real_staging_before_publication() {
+    async fn preparation_keeps_old_until_explicit_publication_or_abort() {
         use crate::endpoint::local::LocalEndpoint;
 
         let root = tempfile::tempdir().unwrap();
@@ -546,27 +633,46 @@ mod tests {
             mode: 0o640,
         };
         let preservation = Preservation::default();
-        let checked_path = path.clone();
-        let pre_commit: PreCommit = std::sync::Arc::new(move || {
-            assert_eq!(std::fs::read(&checked_path).unwrap(), b"old");
-            Err(SyncError::SourceChanged {
-                path: PathBuf::from("source"),
-            })
-        });
-
-        let error = finalize_staged_writer(
+        let prepared = prepare_staged_file(
             writer,
             &StagedMetadata::from(&metadata),
             &preservation,
             Some(blake3::hash(b"bytes")),
-            Some(pre_commit),
             None,
         )
         .await
-        .unwrap_err();
+        .unwrap()
+        .into_prepared()
+        .unwrap();
 
-        assert!(matches!(error, SyncError::SourceChanged { .. }));
-        assert_eq!(std::fs::read(path).unwrap(), b"old");
+        assert_eq!(prepared.verification(), VerificationStatus::Verified);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        prepared.abort().await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+
+        let copied = copy_file_streaming_from_reader(
+            Box::pin(&b"bytes"[..]),
+            Path::new("source"),
+            &endpoint,
+            Path::new("file"),
+            &StreamCopyPolicy {
+                metadata: &metadata,
+                staged_metadata: &StagedMetadata::from(&metadata),
+                flags: None,
+                verify: true,
+                expected_destination: ExpectedDestination::SnapshotAtOpen,
+                rate_limiter: None,
+                preservation: &preservation,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(copied.bytes_written, 5);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let (verification, _) = copied.prepared.publish().await.unwrap();
+        assert_eq!(verification, VerificationStatus::Verified);
+        assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 }

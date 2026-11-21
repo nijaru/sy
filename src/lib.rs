@@ -8,7 +8,6 @@ pub mod sync;
 pub mod temp_file;
 
 // Internal modules — public for binary/test access, not part of stable API
-mod authenticated_index;
 #[doc(hidden)]
 pub mod config;
 #[doc(hidden)]
@@ -29,6 +28,7 @@ pub mod remote;
 pub mod resource;
 #[doc(hidden)]
 pub mod rooted_fs;
+mod scratch_index;
 #[cfg(feature = "ssh")]
 #[doc(hidden)]
 pub mod ssh;

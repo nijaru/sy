@@ -1,5 +1,7 @@
 use crate::engine::domain::{InvalidRelativePath, RelativePath};
-use crate::protocol::{Platform, PlatformOs, ProtocolError, RelativeWirePath};
+use crate::protocol::{Platform, PlatformOs, ProtocolError, RelativeWirePath, WirePath};
+#[cfg(unix)]
+use bytes::Bytes;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
@@ -18,6 +20,9 @@ pub enum RemotePathError {
 
     #[error("wire path component is not one native relative-name component")]
     InvalidPathComponent,
+
+    #[error("native symlink target encoding is unsupported for peer platform {0:?}")]
+    UnsupportedTargetEncoding(PlatformOs),
 
     #[error("wire path contains a NUL code unit")]
     PathContainsNul,
@@ -141,6 +146,78 @@ fn decode_native_component(_bytes: &[u8], peer: PlatformOs) -> Result<OsString> 
         local: Platform::current().os,
         peer,
     })
+}
+
+#[cfg(unix)]
+pub(crate) fn encode_native_target(path: &Path, peer: PlatformOs) -> Result<WirePath> {
+    use std::os::unix::ffi::OsStrExt;
+
+    ensure_compatible_path_encoding(peer)?;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(RemotePathError::PathContainsNul);
+    }
+    WirePath::new(Bytes::copy_from_slice(bytes)).map_err(Into::into)
+}
+
+#[cfg(unix)]
+pub(crate) fn decode_native_target(path: WirePath, peer: PlatformOs) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    ensure_compatible_path_encoding(peer)?;
+    let bytes = path.into_bytes();
+    if bytes.contains(&0) {
+        return Err(RemotePathError::PathContainsNul);
+    }
+    Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())))
+}
+
+#[cfg(windows)]
+pub(crate) fn encode_native_target(path: &Path, peer: PlatformOs) -> Result<WirePath> {
+    use std::os::windows::ffi::OsStrExt;
+
+    if peer != PlatformOs::Windows {
+        return Err(RemotePathError::UnsupportedTargetEncoding(peer));
+    }
+    let mut bytes = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        if unit == 0 {
+            return Err(RemotePathError::PathContainsNul);
+        }
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    WirePath::new(bytes).map_err(Into::into)
+}
+
+#[cfg(windows)]
+pub(crate) fn decode_native_target(path: WirePath, peer: PlatformOs) -> Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    if peer != PlatformOs::Windows {
+        return Err(RemotePathError::UnsupportedTargetEncoding(peer));
+    }
+    let bytes = path.into_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err(RemotePathError::UnsupportedTargetEncoding(peer));
+    }
+    let units = bytes
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect::<Vec<_>>();
+    if units.contains(&0) {
+        return Err(RemotePathError::PathContainsNul);
+    }
+    Ok(PathBuf::from(OsString::from_wide(&units)))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn encode_native_target(_path: &Path, peer: PlatformOs) -> Result<WirePath> {
+    Err(RemotePathError::UnsupportedTargetEncoding(peer))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn decode_native_target(_path: WirePath, peer: PlatformOs) -> Result<PathBuf> {
+    Err(RemotePathError::UnsupportedTargetEncoding(peer))
 }
 
 #[cfg(test)]

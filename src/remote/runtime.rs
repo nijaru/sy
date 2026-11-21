@@ -5,8 +5,12 @@ mod backup_delete_tests;
 mod client;
 #[path = "directory.rs"]
 mod directory;
+#[path = "link_capture.rs"]
+pub(crate) mod link_capture;
 #[path = "metadata.rs"]
 pub(crate) mod metadata;
+#[path = "metadata_capture.rs"]
+pub(crate) mod metadata_capture;
 #[path = "mutation.rs"]
 mod mutation;
 pub use client::ClientRemoteHandle;
@@ -24,7 +28,6 @@ use crate::engine::scan::ScanRequest;
 use crate::engine::work::TransferSummary;
 use crate::protocol::{
     CapabilitySet, ClientHello, FrameKind, Operation, PlatformOs, ServerHello, SessionReady,
-    PROTOCOL_V3_2,
 };
 use crate::remote::acl::serve_incoming_acl_rooted;
 use crate::remote::bsdflags::serve_incoming_bsd_flags_rooted;
@@ -69,10 +72,10 @@ pub enum RemoteSessionError {
     #[error("frame router failed: {0}")]
     Router(SharedRouterError),
 
-    #[error("unsupported v3 request opener: {0:?}")]
+    #[error("unsupported request opener: {0:?}")]
     UnsupportedRequest(FrameKind),
 
-    #[error("v3 request {kind:?} is invalid for {operation:?} session direction")]
+    #[error("request {kind:?} is invalid for {operation:?} session direction")]
     OperationMismatch {
         operation: Operation,
         kind: FrameKind,
@@ -144,72 +147,36 @@ pub struct ClientRemoteSession {
 
 impl ClientRemoteSession {
     pub async fn connect<R, W>(
-        reader: R,
-        writer: W,
-        operation: Operation,
-        root: &Path,
-        config: RouterConfig,
-    ) -> Result<Self>
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        Self::connect_binding(reader, writer, operation, root, None, config).await
-    }
-
-    pub async fn connect_operand<R, W>(
-        reader: R,
-        writer: W,
-        operation: Operation,
-        path: &Path,
-        operand: &crate::remote::operand::RemoteOperand,
-        config: RouterConfig,
-    ) -> Result<Self>
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        Self::connect_binding(reader, writer, operation, path, Some(operand), config).await
-    }
-
-    async fn connect_binding<R, W>(
         mut reader: R,
         mut writer: W,
-        operation: Operation,
-        path: &Path,
-        operand: Option<&crate::remote::operand::RemoteOperand>,
+        query: crate::remote::operand::SessionQuery<'_>,
         config: RouterConfig,
     ) -> Result<Self>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let negotiated = crate::remote::client_operand_handshake(
-            &mut reader,
-            &mut writer,
-            operation,
-            path,
-            operand,
-        )
-        .await?;
+        let negotiated = crate::remote::client_handshake(&mut reader, &mut writer, &query).await?;
         let router = FrameRouter::start(reader, writer, RouterRole::Client, config)?;
         Ok(Self {
-            operation,
+            operation: query.operation(),
             server: negotiated.server,
             capabilities: negotiated.capabilities,
-            binding: std::sync::Arc::new(client::ClientRootBinding::new(negotiated.ready)),
+            binding: std::sync::Arc::new(client::ClientRootBinding::new(
+                negotiated.ready,
+                query.intent(),
+            )),
             router,
         })
     }
 
-    /// Complete an idle client transport; its SSH owner supplies the deadline
-    /// and subsequently checks the process status. Responses alone are not
-    /// evidence of successful subprocess completion.
-    pub(crate) async fn finish(&mut self) -> Result<()> {
+    /// Complete an idle transport. The connector supplies the deadline and
+    /// checks its own completion (including an SSH child's exit status).
+    pub async fn finish(&mut self) -> Result<()> {
         self.router.finish().await.map_err(Into::into)
     }
 
-    pub(crate) async fn shutdown(&mut self) -> Result<()> {
+    pub async fn shutdown(&mut self) -> Result<()> {
         self.router.shutdown().await.map_err(Into::into)
     }
 
@@ -388,7 +355,7 @@ impl ClientRemoteSession {
         path: &RelativePath,
         is_directory: bool,
         expected_identity: Option<EntryIdentity>,
-    ) -> Result<()> {
+    ) -> Result<crate::engine::domain::RemovalOutcome> {
         self.require_push(FrameKind::Mutation)?;
         request_remove(
             &self.router.sender(),
@@ -529,6 +496,8 @@ pub struct ServerFileHandler {
     rooted: RootedFs,
     sender: RouterSender,
     peer: PlatformOs,
+    group_scope: Option<crate::protocol::ResolvedOperand>,
+    acls_supported: bool,
 }
 
 impl ServerFileHandler {
@@ -536,7 +505,15 @@ impl ServerFileHandler {
         &self,
         incoming: IncomingStream,
     ) -> crate::remote::transfer::Result<TransferSummary> {
-        serve_incoming_file_rooted(self.rooted.clone(), incoming, &self.sender, self.peer).await
+        serve_incoming_file_rooted(
+            self.rooted.clone(),
+            incoming,
+            &self.sender,
+            self.peer,
+            self.group_scope.clone(),
+            self.acls_supported,
+        )
+        .await
     }
 }
 
@@ -782,6 +759,13 @@ impl ServerRemoteSession {
             rooted: self.scan_handler_rooted()?,
             sender: self.router.sender(),
             peer: self.opened.client.platform.os,
+            group_scope: self
+                .opened
+                .ready
+                .capabilities
+                .contains(CapabilitySet::HARDLINK)
+                .then(|| self.opened.ready.resolved.clone()),
+            acls_supported: self.opened.ready.capabilities.contains(CapabilitySet::ACL),
         })
     }
 
@@ -866,6 +850,11 @@ impl ServerRemoteSession {
         let SessionRoot::Pending(pending) = &self.opened.rooted else {
             return Err(crate::remote::RemoteError::InvalidRoot("root is already acquired").into());
         };
+        crate::remote::validate_session_intent(
+            self.opened.operation,
+            self.opened.intent,
+            &EndpointCapabilities::from_negotiated_wire(self.opened.ready.capabilities, 0),
+        )?;
         let rooted = crate::rooted_fs::operand::DestinationRoot::Pending(pending.clone())
             .acquire()
             .await
@@ -883,6 +872,40 @@ impl ServerRemoteSession {
         )
         .map_err(crate::remote::RemoteError::from)?;
         self.sender().send(ack).await?;
+        Ok(())
+    }
+
+    fn require_acl_capability(&self, frame: &crate::protocol::Frame) -> Result<()> {
+        let payload = frame.payload();
+        let requested = match frame.kind() {
+            FrameKind::AclRequest => true,
+            FrameKind::HashRequest => {
+                crate::protocol::WireHashRequest::decode(payload)
+                    .map_err(crate::remote::RemoteError::from)?
+                    .preservation()
+                    .acls
+            }
+            FrameKind::Metadata => match payload.first() {
+                Some(&crate::protocol::LINK_CAPTURE) | Some(&crate::protocol::METADATA_CAPTURE) => {
+                    false
+                }
+                Some(&crate::protocol::DIRECTORY_FINALIZE) => {
+                    crate::protocol::WireDirectoryMetadata::decode(payload)
+                        .map_err(crate::remote::RemoteError::from)?
+                        .preservation
+                        .acl
+                        .is_some()
+                }
+                _ => crate::protocol::WireMetadata::decode(payload)
+                    .map_err(crate::remote::RemoteError::from)?
+                    .acl()
+                    .is_some(),
+            },
+            _ => false,
+        };
+        if requested && !self.opened.ready.capabilities.contains(CapabilitySet::ACL) {
+            return Err(RemoteTransferError::PreservationUnavailable { feature: "ACLs" }.into());
+        }
         Ok(())
     }
 
@@ -962,10 +985,7 @@ impl ServerRemoteSession {
                     (request.preserve_xattrs(), CapabilitySet::XATTR, "xattrs"),
                     (request.preserve_acls(), CapabilitySet::ACL, "ACLs"),
                 ] {
-                    if requested
-                        && (self.opened.version < PROTOCOL_V3_2
-                            || !self.opened.ready.capabilities.contains(capability))
-                    {
+                    if requested && !self.opened.ready.capabilities.contains(capability) {
                         return Err(
                             RemoteTransferError::PreservationUnavailable { feature: name }.into(),
                         );
@@ -978,8 +998,10 @@ impl ServerRemoteSession {
                     .map_err(crate::remote::RemoteError::from)?;
                 if !matches!(
                     (self.operation(), open.role),
-                    (Operation::Pull, crate::protocol::WireGroupRole::Source)
-                        | (Operation::Push, crate::protocol::WireGroupRole::Destination)
+                    (
+                        Operation::Pull,
+                        crate::protocol::WireGroupRole::SourceCandidates
+                    ) | (Operation::Push, crate::protocol::WireGroupRole::Destination)
                 ) {
                     return Err(RemoteSessionError::OperationMismatch {
                         operation: self.operation(),
@@ -991,14 +1013,6 @@ impl ServerRemoteSession {
                     (open.xattrs, CapabilitySet::XATTR, "xattrs"),
                     (open.acls, CapabilitySet::ACL, "ACLs"),
                     (open.source_flags, CapabilitySet::BSD_FLAGS, "BSD flags"),
-                    (
-                        !matches!(
-                            open.compression,
-                            crate::protocol::WireFetchCompression::None
-                        ),
-                        CapabilitySet::ZSTD,
-                        "zstd",
-                    ),
                 ] {
                     if requested && !self.opened.ready.capabilities.contains(capability) {
                         return Err(
@@ -1012,13 +1026,46 @@ impl ServerRemoteSession {
                 Ok(Some(IncomingRequest::File(incoming)))
             }
             FrameKind::Metadata
-                if self.opened.operation == Operation::Push
-                    || matches!(
-                        incoming.first.frame().payload().first(),
-                        Some(&crate::protocol::DIRECTORY_READ)
-                            | Some(&crate::protocol::OBSERVATION_READ)
-                    ) =>
+                if incoming.first.frame().payload().first()
+                    == Some(&crate::protocol::LINK_CAPTURE) =>
             {
+                if self.operation() != Operation::Pull {
+                    return Err(RemoteSessionError::OperationMismatch {
+                        operation: self.operation(),
+                        kind,
+                    });
+                }
+                crate::protocol::WireLinkCapture::decode(incoming.first.frame().payload())
+                    .map_err(crate::remote::RemoteError::from)?;
+                Ok(Some(IncomingRequest::Metadata(incoming)))
+            }
+            FrameKind::Metadata
+                if incoming.first.frame().payload().first()
+                    == Some(&crate::protocol::METADATA_CAPTURE) =>
+            {
+                if self.operation() != Operation::Pull {
+                    return Err(RemoteSessionError::OperationMismatch {
+                        operation: self.operation(),
+                        kind,
+                    });
+                }
+                let request =
+                    crate::protocol::WireMetadataCapture::decode(incoming.first.frame().payload())
+                        .map_err(crate::remote::RemoteError::from)?;
+                for (requested, capability, name) in [
+                    (request.xattrs(), CapabilitySet::XATTR, "xattrs"),
+                    (request.acl(), CapabilitySet::ACL, "ACLs"),
+                    (request.flags(), CapabilitySet::BSD_FLAGS, "BSD flags"),
+                ] {
+                    if requested && !self.opened.ready.capabilities.contains(capability) {
+                        return Err(
+                            RemoteTransferError::PreservationUnavailable { feature: name }.into(),
+                        );
+                    }
+                }
+                Ok(Some(IncomingRequest::Metadata(incoming)))
+            }
+            FrameKind::Metadata if self.opened.operation == Operation::Push => {
                 Ok(Some(IncomingRequest::Metadata(incoming)))
             }
             FrameKind::Mutation if self.opened.operation == Operation::Push => {
@@ -1071,6 +1118,7 @@ impl ServerRemoteSession {
                 incoming.first.frame(),
                 self.opened.client.platform.os,
             )?;
+            self.require_acl_capability(incoming.first.frame())?;
         }
         Ok(request)
     }
@@ -1136,8 +1184,12 @@ async fn preview_requests_have_only_the_observed_read_authority() {
             let client = ClientRemoteSession::connect(
                 reader,
                 writer,
-                Operation::PreviewPush,
-                &root,
+                crate::remote::operand::SessionQuery::Destination {
+                    path: &root,
+                    source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview: true,
+                    intent: Default::default(),
+                },
                 RouterConfig::default(),
             )
             .await
@@ -1275,8 +1327,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            root.path(),
+            crate::remote::operand::SessionQuery::Destination {
+                path: root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1389,8 +1445,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            root.path(),
+            crate::remote::operand::SessionQuery::Destination {
+                path: root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1477,8 +1537,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            crate::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1546,8 +1610,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            crate::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1607,8 +1675,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            crate::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -1714,8 +1786,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            &root_path,
+            crate::remote::operand::SessionQuery::Destination {
+                path: &root_path,
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await

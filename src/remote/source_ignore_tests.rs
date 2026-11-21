@@ -21,24 +21,24 @@ async fn connect(
         Default::default(),
     ));
     let (read, write) = tokio::io::split(client);
-    let operand = match operation {
-        Operation::Pull => crate::remote::operand::RemoteOperand::Source { contents: false },
-        _ => crate::remote::operand::RemoteOperand::Destination {
+    let query = match operation {
+        Operation::Pull => crate::remote::operand::SessionQuery::Source {
+            path: root,
+            contents: false,
+            intent: Default::default(),
+        },
+        _ => crate::remote::operand::SessionQuery::Destination {
+            path: root,
+            preview: operation == Operation::PreviewPush,
+            intent: Default::default(),
             source: crate::rooted_fs::operand::SourceShape::Leaf {
                 name: path("selected"),
             },
         },
     };
-    let client = ClientRemoteSession::connect_operand(
-        read,
-        write,
-        operation,
-        root,
-        &operand,
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let client = ClientRemoteSession::connect(read, write, query, Default::default())
+        .await
+        .unwrap();
     (client, server)
 }
 

@@ -1,7 +1,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
-/// Initial zstd profile for v3 data chunks.
+/// Initial zstd profile for wire data chunks.
 ///
 /// This is an implementation profile, not a user-facing quality setting.
 /// `auto` may still choose no compression when that is faster end to end.
@@ -13,7 +13,7 @@ pub enum CompressionDetection {
     /// Sample bounded data chunks and use the elapsed-time model.
     #[default]
     Auto,
-    /// Retained CLI choice; v3 uses the same sampled policy as `Auto`.
+    /// Retained CLI choice; uses the same sampled policy as `Auto`.
     Extension,
     /// Attempt every chunk, sending raw bytes when compression expands it.
     Always,
@@ -23,12 +23,10 @@ pub enum CompressionDetection {
 
 /// Per-transfer compression decision policy, mapped from the CLI flags.
 ///
-/// `Auto` samples the first chunk and compresses only when the wall-clock
-/// model (`choose_for_min_elapsed`) predicts a win at the current link rate.
-/// `Always` attempts every chunk, keeping raw bytes when compression would
-/// expand them. The legacy extension-only detection mode has no 0.5 meaning
-/// (the model is sample-based) and maps
-/// to `Auto` at the v3 boundary.
+/// `Auto` samples each literal window and compresses when the wall-clock
+/// model (`choose_for_min_elapsed`) predicts a win at the estimated link rate.
+/// `Always` attempts every chunk. Neither mode sends expanded chunks.
+/// The legacy extension-only detection mode maps to `Auto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressionPolicy {
     Auto,
@@ -120,7 +118,7 @@ impl CompressionSample {
 /// Runtime rates used by `compression=auto` to minimize estimated wall time.
 ///
 /// Encode/decode rates are expressed in original payload bytes per second.
-/// The model assumes v3 chunk streaming: the first chunk incurs pipeline
+/// The model assumes chunk streaming: the first chunk incurs pipeline
 /// startup, while later encode, wire, and decode work can overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompressionTiming {
@@ -168,7 +166,7 @@ pub struct CompressionEstimate {
     pub zstd_fast: Duration,
 }
 
-/// Estimate end-to-end transfer time for the two initial v3 choices.
+/// Estimate end-to-end transfer time for raw and fast zstd data.
 ///
 /// This is intentionally a wall-clock model. Compression ratio, codec speed,
 /// link speed, and chunk size are inputs only because they affect elapsed time.

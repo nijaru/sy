@@ -1,33 +1,15 @@
-use super::codec::SliceReader;
-use super::{ProtocolError, Result, WirePath, MAX_WIRE_PATH_BYTES};
-use bitflags::bitflags;
-use bytes::{BufMut, Bytes, BytesMut};
+use super::codec::{decode_control, encode_control};
+use super::{Result, WirePath, MAX_WIRE_PATH_BYTES};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
-bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct ScanFlags: u8 {
-        const RESPECT_GITIGNORE = 1 << 0;
-        const INCLUDE_GIT_DIR = 1 << 1;
-        const HAS_MAX_DEPTH = 1 << 2;
-        /// --copy-links: the walk follows symlinks and reports their targets
-        /// instead of the links themselves.
-        const FOLLOW_SYMLINKS = 1 << 3;
-    }
-}
-
-bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct MetadataFlags: u8 {
-        const UNIX_MODE = 1 << 0;
-        const SYMLINK_TARGET = 1 << 1;
-        const IDENTITY = 1 << 2;
-        const HARDLINK_GROUP = 1 << 3;
-    }
-}
+// One scope tag, seven booleans, an Option tag plus a five-byte u32,
+// and the selected path's three-byte length prefix.
+const MAX_SCAN_BYTES: usize = MAX_WIRE_PATH_BYTES + 17;
 
 /// Physical namespace queried by a scan. Entry names use the sender's native
 /// path encoding; the endpoint validates exactly one relative component.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireScanScope {
     Tree,
     Entry(WirePath),
@@ -37,7 +19,7 @@ pub enum WireScanScope {
 ///
 /// This remains separate from `SessionOpen`: opening an endpoint and enumerating
 /// it are distinct operations, and future sessions may issue more than one scan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireScanRequest {
     pub scope: WireScanScope,
     pub respect_gitignore: bool,
@@ -51,185 +33,155 @@ pub struct WireScanRequest {
 }
 
 impl WireScanRequest {
-    /// Protocol 3.9: scan_flags:u8, metadata_flags:u8, max_depth:u32,
-    /// scope:u8 (0=Tree, 1=Entry), then for Entry byte_len:u32 + native bytes.
-    pub fn encode(&self) -> Bytes {
-        let mut scan = ScanFlags::empty();
-        scan.set(ScanFlags::RESPECT_GITIGNORE, self.respect_gitignore);
-        scan.set(ScanFlags::INCLUDE_GIT_DIR, self.include_git_dir);
-        scan.set(ScanFlags::HAS_MAX_DEPTH, self.max_depth.is_some());
-        scan.set(ScanFlags::FOLLOW_SYMLINKS, self.follow_symlinks);
-
-        let mut metadata = MetadataFlags::empty();
-        metadata.set(MetadataFlags::UNIX_MODE, self.unix_mode);
-        metadata.set(MetadataFlags::SYMLINK_TARGET, self.symlink_target);
-        metadata.set(MetadataFlags::IDENTITY, self.identity);
-        metadata.set(MetadataFlags::HARDLINK_GROUP, self.hardlink_group);
-
-        let scope_len = match &self.scope {
-            WireScanScope::Tree => 0,
-            WireScanScope::Entry(path) => 4 + path.as_bytes().len(),
-        };
-        let mut out = BytesMut::with_capacity(7 + scope_len);
-        out.put_u8(scan.bits());
-        out.put_u8(metadata.bits());
-        out.put_u32(self.max_depth.unwrap_or(0));
-        match &self.scope {
-            WireScanScope::Tree => out.put_u8(0),
-            WireScanScope::Entry(path) => {
-                out.put_u8(1);
-                // WirePath construction bounds length to MAX_WIRE_PATH_BYTES.
-                out.put_u32(path.as_bytes().len() as u32);
-                out.extend_from_slice(path.as_bytes());
-            }
-        }
-        out.freeze()
+    pub fn encode(&self) -> Result<Bytes> {
+        encode_control(self, MAX_SCAN_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let raw_scan = reader.u8()?;
-        let scan = ScanFlags::from_bits(raw_scan).ok_or(ProtocolError::InvalidField {
-            field: "scan_flags",
-            reason: "unknown scan flag bits",
-        })?;
-        let raw_metadata = reader.u8()?;
-        let metadata =
-            MetadataFlags::from_bits(raw_metadata).ok_or(ProtocolError::InvalidField {
-                field: "scan_metadata_flags",
-                reason: "unknown scan metadata flag bits",
-            })?;
-        let raw_depth = reader.u32()?;
-        let scope = match reader.u8()? {
-            0 => WireScanScope::Tree,
-            1 => {
-                let len = reader.u32()? as usize;
-                // Reject the claimed length before copying or allocating bytes,
-                // even if the payload itself is truncated.
-                if len > MAX_WIRE_PATH_BYTES {
-                    return Err(ProtocolError::PathTooLong {
-                        len,
-                        max: MAX_WIRE_PATH_BYTES,
-                    });
-                }
-                WireScanScope::Entry(WirePath::new(Bytes::copy_from_slice(reader.take(len)?))?)
-            }
-            _ => {
-                return Err(ProtocolError::InvalidField {
-                    field: "scan_scope",
-                    reason: "unknown scan selection",
-                })
-            }
-        };
-        reader.finish()?;
-
-        if !scan.contains(ScanFlags::HAS_MAX_DEPTH) && raw_depth != 0 {
-            return Err(ProtocolError::InvalidField {
-                field: "max_depth",
-                reason: "depth must be zero when HAS_MAX_DEPTH is clear",
-            });
-        }
-
-        Ok(Self {
-            scope,
-            respect_gitignore: scan.contains(ScanFlags::RESPECT_GITIGNORE),
-            include_git_dir: scan.contains(ScanFlags::INCLUDE_GIT_DIR),
-            follow_symlinks: scan.contains(ScanFlags::FOLLOW_SYMLINKS),
-            max_depth: scan.contains(ScanFlags::HAS_MAX_DEPTH).then_some(raw_depth),
-            unix_mode: metadata.contains(MetadataFlags::UNIX_MODE),
-            symlink_target: metadata.contains(MetadataFlags::SYMLINK_TARGET),
-            identity: metadata.contains(MetadataFlags::IDENTITY),
-            hardlink_group: metadata.contains(MetadataFlags::HARDLINK_GROUP),
-        })
+        decode_control(payload, MAX_SCAN_BYTES)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
-    fn scan_request_round_trip_preserves_zero_depth() {
+    fn scan_control_uses_typed_postcard_fields() {
+        let name = b"name\xff".as_slice();
         let request = WireScanRequest {
-            scope: WireScanScope::Tree,
+            scope: WireScanScope::Entry(WirePath::new(name.to_vec()).unwrap()),
             respect_gitignore: true,
             include_git_dir: false,
             follow_symlinks: false,
-            max_depth: Some(0),
+            max_depth: Some(300),
             unix_mode: true,
-            symlink_target: true,
+            symlink_target: false,
             identity: true,
             hardlink_group: false,
         };
-        assert_eq!(WireScanRequest::decode(&request.encode()).unwrap(), request);
+        let payload = postcard::to_allocvec(&(
+            1_u8,
+            name,
+            true,
+            false,
+            false,
+            Some(300_u32),
+            true,
+            false,
+            true,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(request.encode().unwrap().as_ref(), payload);
+        assert_eq!(WireScanRequest::decode(&payload).unwrap(), request);
+        for len in 0..payload.len() {
+            assert!(WireScanRequest::decode(&payload[..len]).is_err());
+        }
+        let mut trailing = payload;
+        trailing.push(0);
+        assert!(WireScanRequest::decode(&trailing).is_err());
     }
 
     #[test]
-    fn scan_request_rejects_unknown_bits_and_trailing_data() {
-        assert!(WireScanRequest::decode(&[0x80, 0, 0, 0, 0, 0]).is_err());
-        assert!(WireScanRequest::decode(&[0, 0x80, 0, 0, 0, 0]).is_err());
-
-        let request = WireScanRequest {
-            scope: WireScanScope::Tree,
-            respect_gitignore: false,
-            include_git_dir: false,
-            follow_symlinks: false,
-            max_depth: None,
-            unix_mode: false,
-            symlink_target: false,
-            identity: false,
-            hardlink_group: false,
+    fn scan_tags_are_strict_and_depth_distinguishes_none_from_zero() {
+        let fixture = |scope: u8, flags: [u8; 7], depth: Option<u32>| {
+            postcard::to_allocvec(&(
+                scope, flags[0], flags[1], flags[2], depth, flags[3], flags[4], flags[5], flags[6],
+            ))
+            .unwrap()
         };
-        let mut encoded = request.encode().to_vec();
-        encoded.push(0);
-        assert!(WireScanRequest::decode(&encoded).is_err());
+        for depth in [None, Some(0), Some(u32::MAX)] {
+            let request = WireScanRequest::decode(&fixture(0, [0; 7], depth)).unwrap();
+            assert_eq!(request.scope, WireScanScope::Tree);
+            assert_eq!(request.max_depth, depth);
+        }
+        for value in 2..=u8::MAX {
+            assert!(WireScanRequest::decode(&fixture(value, [0; 7], None)).is_err());
+            for field in 0..7 {
+                let mut flags = [0; 7];
+                flags[field] = value;
+                assert!(WireScanRequest::decode(&fixture(0, flags, None)).is_err());
+            }
+        }
+        // An Option is a typed tag, not a separately stored depth and flag.
+        let bad_depth =
+            postcard::to_allocvec(&(0_u8, false, false, false, 2_u8, [false; 4])).unwrap();
+        assert!(WireScanRequest::decode(&bad_depth).is_err());
     }
 
     #[test]
-    fn entry_selection_is_bounded_and_rejects_malformed_layouts() {
+    fn selected_path_and_aggregate_budgets_are_bounded() {
         let request = WireScanRequest {
-            scope: WireScanScope::Entry(WirePath::new(b"name\xff".to_vec()).unwrap()),
-            respect_gitignore: false,
+            scope: WireScanScope::Entry(WirePath::new(vec![0xff; MAX_WIRE_PATH_BYTES]).unwrap()),
+            respect_gitignore: true,
             include_git_dir: true,
-            follow_symlinks: false,
-            max_depth: None,
+            follow_symlinks: true,
+            max_depth: Some(u32::MAX),
             unix_mode: true,
             symlink_target: true,
             identity: true,
             hardlink_group: true,
         };
-        let encoded = request.encode();
+        let encoded = request.encode().unwrap();
+        assert_eq!(encoded.len(), MAX_SCAN_BYTES);
         assert_eq!(WireScanRequest::decode(&encoded).unwrap(), request);
-        for len in 0..encoded.len() {
-            assert!(
-                WireScanRequest::decode(&encoded[..len]).is_err(),
-                "prefix {len}"
-            );
-        }
-        for (offset, value) in [(0, 0x80), (1, 0x80), (6, 2), (6, 255)] {
-            let mut bad = encoded.to_vec();
-            bad[offset] = value;
-            assert!(WireScanRequest::decode(&bad).is_err());
-        }
-        let mut trailing = encoded.to_vec();
-        trailing.push(0);
-        assert!(WireScanRequest::decode(&trailing).is_err());
-
-        // The size check wins over truncation: no claimed-length allocation.
-        let mut oversized = encoded[..11].to_vec();
-        oversized[7..11].copy_from_slice(&((MAX_WIRE_PATH_BYTES + 1) as u32).to_be_bytes());
+        let oversized = vec![0; MAX_WIRE_PATH_BYTES + 1];
+        let payload = postcard::to_allocvec(&(
+            1_u8,
+            oversized.as_slice(),
+            false,
+            false,
+            false,
+            None::<u32>,
+            false,
+            false,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(WireScanRequest::decode(&payload).is_err());
+        let mut huge_claim = vec![1];
+        huge_claim.extend(postcard::to_allocvec(&u64::MAX).unwrap());
+        assert!(WireScanRequest::decode(&huge_claim).is_err());
+        // The message budget wins even over an invalid first enum tag:
+        // untrusted fields must not be deserialized before this admission check.
         assert!(matches!(
-            WireScanRequest::decode(&oversized),
-            Err(ProtocolError::PathTooLong { .. })
+            WireScanRequest::decode(&vec![255; MAX_SCAN_BYTES + 1]),
+            Err(crate::protocol::ProtocolError::PayloadTooLarge { len, max })
+                if len == MAX_SCAN_BYTES + 1 && max == MAX_SCAN_BYTES
         ));
-        let mut bounded = request;
-        bounded.scope =
-            WireScanScope::Entry(WirePath::new(vec![0xff; MAX_WIRE_PATH_BYTES]).unwrap());
-        assert_eq!(WireScanRequest::decode(&bounded.encode()).unwrap(), bounded);
     }
 
-    #[test]
-    fn scan_request_rejects_depth_without_flag() {
-        assert!(WireScanRequest::decode(&[0, 0, 0, 0, 0, 1, 0]).is_err());
+    proptest! {
+        #[test]
+        fn scan_round_trip(
+            name in prop::option::of(prop::collection::vec(any::<u8>(), 0..128)),
+            flags in any::<[bool; 7]>(),
+            max_depth in prop::option::of(any::<u32>()),
+        ) {
+            let scope = match name {
+                Some(name) => WireScanScope::Entry(WirePath::new(name).unwrap()),
+                None => WireScanScope::Tree,
+            };
+            let request = WireScanRequest {
+                scope,
+                respect_gitignore: flags[0],
+                include_git_dir: flags[1],
+                follow_symlinks: flags[2],
+                max_depth,
+                unix_mode: flags[3],
+                symlink_target: flags[4],
+                identity: flags[5],
+                hardlink_group: flags[6],
+            };
+            prop_assert_eq!(WireScanRequest::decode(&request.encode().unwrap()).unwrap(), request);
+        }
+
+        #[test]
+        fn arbitrary_scan_controls_never_panic(payload in prop::collection::vec(any::<u8>(), 0..4096)) {
+            let _ = WireScanRequest::decode(&payload);
+        }
     }
 }

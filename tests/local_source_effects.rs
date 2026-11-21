@@ -14,6 +14,54 @@ fn sync(source: &Path, destination: &Path, flags: &[&str]) -> Output {
 }
 #[cfg(target_os = "macos")]
 #[test]
+fn native_name_aliases_cannot_replace_source_or_a_followed_target() {
+    for (name, alias) in [("source", "SOURCE"), ("caf\u{e9}", "cafe\u{301}")] {
+        for followed in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let data = fixture.path().join(name);
+            let destination = fixture.path().join(alias);
+            std::fs::write(&data, b"original source bytes").unwrap();
+            xattr::set(&data, "user.sy-binding", b"original metadata").unwrap();
+            if !destination.exists() {
+                continue; // This native volume preserves this spelling distinction.
+            }
+            assert_eq!(identity(&data), identity(&destination));
+            let operand = if followed {
+                let link = fixture.path().join("selected");
+                std::os::unix::fs::symlink(name, &link).unwrap();
+                link
+            } else {
+                data.clone()
+            };
+            let before = identity(&data);
+            let metadata = preservation(&data);
+            let output = Command::new(env!("CARGO_BIN_EXE_sy"))
+                .arg(&operand)
+                .arg(&destination)
+                .args(["--ignore-times", "--no-hooks"])
+                .args(followed.then_some("--copy-links"))
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "native alias was admitted: {name:?} -> {alias:?}, followed={followed}"
+            );
+            assert_eq!(identity(&data), before);
+            assert_eq!(preservation(&data), metadata);
+            assert_eq!(std::fs::read(&data).unwrap(), b"original source bytes");
+            assert_eq!(
+                xattr::get(&data, "user.sy-binding").unwrap().as_deref(),
+                Some(b"original metadata".as_slice())
+            );
+            if followed {
+                assert_eq!(std::fs::read_link(&operand).unwrap(), Path::new(name));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn pruned_source_admits_copy_update_and_deletion_backups_without_reading_contents() {
     for nonempty in [false, true] {
         let fixture = tempfile::tempdir().unwrap();
@@ -183,10 +231,11 @@ fn guarded_hardlink_groups_fit_low_fd_budget_without_per_member_pins() {
     let fixture = tempfile::tempdir().unwrap();
     let (source, destination) = directories(fixture.path());
     let mut originals = Vec::new();
-    for group in 0..3 {
+    let member_counts = [8, 128, 8];
+    for (group, members) in member_counts.into_iter().enumerate() {
         let original = source.join(format!("g{group}-0"));
-        std::fs::write(&original, [group]).unwrap();
-        for member in 1..8 {
+        std::fs::write(&original, [group as u8]).unwrap();
+        for member in 1..members {
             std::fs::hard_link(&original, source.join(format!("g{group}-{member}"))).unwrap();
         }
         originals.push(identity(&original));
@@ -220,13 +269,17 @@ fn guarded_hardlink_groups_fit_low_fd_budget_without_per_member_pins() {
     for (group, before) in originals.into_iter().enumerate() {
         assert_eq!(identity(&source.join(format!("g{group}-0"))), before);
         let expected = identity(&destination.join(format!("g{group}-0")));
-        for member in 0..8 {
+        assert_eq!(expected.2, member_counts[group] as u64);
+        for member in 0..member_counts[group] {
             let path = destination.join(format!("g{group}-{member}"));
             assert_eq!(identity(&path), expected);
             assert_eq!(std::fs::read(path).unwrap(), [group as u8]);
         }
     }
-    assert_eq!(std::fs::read_dir(destination).unwrap().count(), 24);
+    assert_eq!(
+        std::fs::read_dir(destination).unwrap().count(),
+        member_counts.iter().sum::<usize>()
+    );
 }
 
 fn refused(output: Output) {
@@ -251,6 +304,22 @@ fn identity(path: &Path) -> (u64, u64, u64, i64, i64) {
         metadata.ctime_nsec(),
     )
 }
+// Reading or retiring another hardlink may change atime/nlink/ctime, but must
+// not change this original binding, its bytes, or preservation-relevant state.
+fn preservation(path: &Path) -> (u64, u64, u32, u32, u32, u64, i64, i64) {
+    let metadata = std::fs::symlink_metadata(path).unwrap();
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.mode(),
+        metadata.uid(),
+        metadata.gid(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+    )
+}
+
 fn directories(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let source = root.join("source");
     let destination = root.join("destination");
@@ -324,23 +393,36 @@ fn excluded_source_directory_does_not_admit_destination_writes() {
 }
 
 #[test]
-fn retiring_old_cannot_change_an_omitted_source_hardlink() {
+fn retiring_an_omitted_source_hardlink_preserves_its_data_and_metadata() {
     let fixture = tempfile::tempdir().unwrap();
     let (source, destination) = directories(fixture.path());
     std::fs::write(source.join("target"), b"replacement source bytes").unwrap();
     std::fs::write(source.join("protected"), b"protected SOURCE bytes").unwrap();
     std::fs::hard_link(source.join("protected"), destination.join("target")).unwrap();
-    let before = identity(&source.join("protected"));
-    refused(sync(&source, &destination, &["--exclude", "protected"]));
-    assert_eq!(identity(&source.join("protected")), before);
+    let before = preservation(&source.join("protected"));
+    let output = sync(&source, &destination, &["--exclude", "protected"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(preservation(&source.join("protected")), before);
+    assert_eq!(
+        std::fs::metadata(source.join("protected")).unwrap().nlink(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(source.join("protected")).unwrap(),
+        b"protected SOURCE bytes"
+    );
     assert_eq!(
         std::fs::read(destination.join("target")).unwrap(),
-        b"protected SOURCE bytes"
+        b"replacement source bytes"
     );
 }
 
 #[test]
-fn delete_only_plan_cannot_retire_an_omitted_source_alias() {
+fn delete_only_plan_retires_a_distinct_alias_without_writing_source() {
     let fixture = tempfile::tempdir().unwrap();
     let (source, destination) = directories(fixture.path());
     for root in [&source, &destination] {
@@ -348,8 +430,8 @@ fn delete_only_plan_cannot_retire_an_omitted_source_alias() {
     }
     std::fs::write(source.join("protected"), b"SOURCE").unwrap();
     std::fs::hard_link(source.join("protected"), destination.join("stale")).unwrap();
-    let before = identity(&source.join("protected"));
-    refused(sync(
+    let before = preservation(&source.join("protected"));
+    let output = sync(
         &source,
         &destination,
         &[
@@ -359,9 +441,20 @@ fn delete_only_plan_cannot_retire_an_omitted_source_alias() {
             "--delete",
             "--force-delete",
         ],
-    ));
-    assert_eq!(identity(&source.join("protected")), before);
-    assert_eq!(std::fs::read(destination.join("stale")).unwrap(), b"SOURCE");
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(preservation(&source.join("protected")), before);
+    assert_eq!(
+        std::fs::metadata(source.join("protected")).unwrap().nlink(),
+        1
+    );
+    assert_eq!(std::fs::read(source.join("protected")).unwrap(), b"SOURCE");
+    assert!(!destination.join("stale").exists());
+    assert_eq!(std::fs::read(destination.join("keep")).unwrap(), b"same");
 }
 
 #[cfg(target_os = "macos")]
@@ -426,26 +519,22 @@ fn directory_setter_only_plan_is_admitted_before_finalization() {
     let before = identity(&destination.join("dir"));
     let source_before = identity(&source.join("dir"));
     let output = sync(&source, &destination, &["-p"]);
-    #[cfg(target_os = "macos")]
-    {
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let after = identity(&destination.join("dir"));
-        assert_eq!((after.0, after.1, after.2), (before.0, before.1, before.2));
-        assert_eq!(
-            std::fs::metadata(destination.join("dir")).unwrap().mode() & 0o777,
-            0o700
-        );
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        refused(output);
-        assert_eq!(identity(&destination.join("dir")), before);
-    }
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let after = identity(&destination.join("dir"));
+    assert_eq!((after.0, after.1, after.2), (before.0, before.1, before.2));
+    assert_eq!(
+        std::fs::metadata(destination.join("dir")).unwrap().mode() & 0o777,
+        0o700
+    );
     assert_eq!(identity(&source.join("dir")), source_before);
+    assert_eq!(
+        std::fs::metadata(source.join("dir")).unwrap().mode() & 0o777,
+        0o700
+    );
 }
 
 #[test]
@@ -571,7 +660,43 @@ fn selected_followed_file_copies_and_backs_up_without_changing_link_or_target() 
 }
 
 #[test]
-fn followed_source_removal_refuses_before_publication_backup_or_parent_creation() {
+fn copied_followed_file_removal_retires_only_selected_link() {
+    for backup in [false, true] {
+        let fixture = tempfile::tempdir().unwrap();
+        let (source, destination) = directories(fixture.path());
+        let target = fixture.path().join("actual-input");
+        let selected = source.join("selected");
+        let output = destination.join("output");
+        std::fs::write(&target, b"captured input").unwrap();
+        std::os::unix::fs::symlink(&target, &selected).unwrap();
+        if backup {
+            std::fs::write(&output, b"OLD").unwrap();
+        }
+        let before = identity(&target);
+        let result = Command::new(env!("CARGO_BIN_EXE_sy"))
+            .arg(&selected)
+            .arg(&output)
+            .args(["--copy-links", "--remove-source-files", "--no-hooks"])
+            .args(backup.then_some("--backup"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(std::fs::symlink_metadata(&selected).is_err());
+        assert_eq!(identity(&target), before);
+        assert_eq!(std::fs::read(&target).unwrap(), b"captured input");
+        assert_eq!(std::fs::read(&output).unwrap(), b"captured input");
+        if backup {
+            assert_eq!(std::fs::read(destination.join("output~")).unwrap(), b"OLD");
+        }
+    }
+}
+
+#[test]
+fn followed_source_removal_preserves_retained_data_backups_and_preview() {
     for scenario in ["absent", "backup", "pending", "checksum", "preview"] {
         let fixture = tempfile::tempdir().unwrap();
         let (source, destination) = directories(fixture.path());
@@ -618,27 +743,34 @@ fn followed_source_removal_refuses_before_publication_backup_or_parent_creation(
             _ => {}
         }
         let result = command.output().unwrap();
-        assert!(!result.status.success(), "{scenario}: unexpected success");
-        assert_eq!([identity(&selected), identity(&target)], originals);
-        assert_eq!(std::fs::read_link(&selected).unwrap(), target);
-        assert_eq!(std::fs::read(&target).unwrap(), b"selected DATA");
-        if let Some((identity_before, bytes)) = old {
-            assert_eq!(identity(&output), identity_before, "{scenario}");
-            assert_eq!(std::fs::read(&output).unwrap(), bytes);
-            assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
-        } else {
-            assert_eq!(
-                std::fs::read_dir(&destination).unwrap().count(),
-                0,
-                "{scenario}"
-            );
-        }
         assert!(
-            String::from_utf8_lossy(&result.stderr)
-                .contains("--remove-source-files does not support followed SOURCE names"),
+            result.status.success(),
             "{scenario}: {}",
             String::from_utf8_lossy(&result.stderr)
         );
+        assert_eq!(identity(&target), originals[1]);
+        assert_eq!(std::fs::read(&target).unwrap(), b"selected DATA");
+        if scenario == "preview" {
+            assert_eq!(identity(&selected), originals[0]);
+            assert_eq!(std::fs::read_link(&selected).unwrap(), target);
+            assert!(!output.exists());
+            assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+        } else {
+            assert!(std::fs::symlink_metadata(&selected).is_err());
+            assert_eq!(std::fs::read(&output).unwrap(), b"selected DATA");
+            if scenario == "checksum" {
+                let (before, bytes) = old.unwrap();
+                assert_eq!(identity(&output), before);
+                assert_eq!(std::fs::read(&output).unwrap(), bytes);
+            }
+            if scenario == "backup" {
+                assert_eq!(std::fs::read(destination.join("output~")).unwrap(), b"OLD");
+            }
+            assert_eq!(
+                std::fs::read_dir(&destination).unwrap().count(),
+                if scenario == "backup" { 2 } else { 1 }
+            );
+        }
     }
 }
 
@@ -728,6 +860,7 @@ fn forward_file_follow_copies_and_backs_up_without_adopting_physical_aliases() {
                 }
             }
             let source_originals = names.map(|name| identity(&source.join(name)));
+            let data_before = preservation(&source.join("dir/deeper/data"));
             let old = names.map(|name| identity(&destination.join(name)));
             let mut command = Command::new(env!("CARGO_BIN_EXE_sy"));
             command
@@ -742,15 +875,11 @@ fn forward_file_follow_copies_and_backs_up_without_adopting_physical_aliases() {
                 .args(["--copy-links", "--no-hooks", "--ignore-times", "--backup"])
                 .output()
                 .unwrap();
-            if target_alias || unsupported_parent {
-                if unsupported_parent {
-                    assert!(
-                        !output.status.success(),
-                        "unqualified native parent traversal must refuse"
-                    );
-                } else {
-                    refused(output);
-                }
+            if unsupported_parent {
+                assert!(
+                    !output.status.success(),
+                    "unqualified native parent traversal must refuse"
+                );
                 assert_eq!(names.map(|name| identity(&destination.join(name))), old);
                 for name in names {
                     assert!(!destination.join(format!("{name}~")).exists());
@@ -772,13 +901,23 @@ fn forward_file_follow_copies_and_backs_up_without_adopting_physical_aliases() {
                         .is_symlink());
                     assert_eq!(
                         std::fs::read(destination.join(format!("{name}~"))).unwrap(),
-                        format!("OLD {name}").as_bytes()
+                        if target_alias && name == "entry" {
+                            b"SOURCE DATA".to_vec()
+                        } else {
+                            format!("OLD {name}").into_bytes()
+                        }
                     );
                 }
             }
+            for (index, name) in names.iter().enumerate() {
+                if *name != "dir/deeper/data" || !target_alias || unsupported_parent {
+                    assert_eq!(identity(&source.join(name)), source_originals[index]);
+                }
+            }
+            assert_eq!(preservation(&source.join("dir/deeper/data")), data_before);
             assert_eq!(
-                names.map(|name| identity(&source.join(name))),
-                source_originals
+                std::fs::read(source.join("dir/deeper/data")).unwrap(),
+                b"SOURCE DATA"
             );
             assert_eq!(
                 std::fs::read_link(source.join("entry"))
@@ -825,10 +964,7 @@ fn sibling_file_follow_copies_and_backs_up_with_physical_source_protection() {
             .iter()
             .map(|name| identity(&source.join(name)))
             .collect();
-        let old = [
-            identity(&destination.join("link")),
-            identity(&destination.join("target")),
-        ];
+        let target_before = preservation(&target);
         let output = Command::new(env!("CARGO_BIN_EXE_sy"))
             .arg(format!("{}/", source.display()))
             .arg(&destination)
@@ -841,55 +977,50 @@ fn sibling_file_follow_copies_and_backs_up_with_physical_source_protection() {
             ])
             .output()
             .unwrap();
-        if target_alias {
-            refused(output);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for name in &source_names {
             assert_eq!(
-                [
-                    identity(&destination.join("link")),
-                    identity(&destination.join("target"))
-                ],
-                old
-            );
-            assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 2);
-        } else {
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            for name in &source_names {
-                assert_eq!(
-                    std::fs::read(destination.join(name)).unwrap(),
-                    b"SOURCE DATA"
-                );
-                assert_eq!(
-                    xattr::get(destination.join(name), "user.sy-sibling").unwrap(),
-                    Some(b"original".to_vec())
-                );
-                assert!(!std::fs::symlink_metadata(destination.join(name))
-                    .unwrap()
-                    .file_type()
-                    .is_symlink());
-            }
-            assert_eq!(
-                std::fs::read(destination.join("link~")).unwrap(),
-                b"OLD link"
+                std::fs::read(destination.join(name)).unwrap(),
+                b"SOURCE DATA"
             );
             assert_eq!(
-                std::fs::read(destination.join("target~")).unwrap(),
-                b"OLD target"
+                xattr::get(destination.join(name), "user.sy-sibling").unwrap(),
+                Some(b"original".to_vec())
             );
-            assert_eq!(
-                std::fs::read_dir(&destination).unwrap().count(),
-                source_names.len() + 2
-            );
+            assert!(!std::fs::symlink_metadata(destination.join(name))
+                .unwrap()
+                .file_type()
+                .is_symlink());
         }
         assert_eq!(
-            source_names
-                .iter()
-                .map(|name| identity(&source.join(name)))
-                .collect::<Vec<_>>(),
-            originals
+            std::fs::read(destination.join("link~")).unwrap(),
+            if target_alias {
+                b"SOURCE DATA".as_slice()
+            } else {
+                b"OLD link".as_slice()
+            }
+        );
+        assert_eq!(
+            std::fs::read(destination.join("target~")).unwrap(),
+            b"OLD target"
+        );
+        assert_eq!(
+            std::fs::read_dir(&destination).unwrap().count(),
+            source_names.len() + 2
+        );
+        for (index, name) in source_names.iter().enumerate() {
+            if *name != "target" || !target_alias {
+                assert_eq!(identity(&source.join(name)), originals[index]);
+            }
+        }
+        assert_eq!(preservation(&target), target_before);
+        assert_eq!(
+            xattr::get(&target, "user.sy-sibling").unwrap(),
+            Some(b"original".to_vec())
         );
         assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(first_target));
         assert_eq!(std::fs::read(&target).unwrap(), b"SOURCE DATA");
@@ -974,7 +1105,7 @@ fn selected_followed_file_preserves_requested_target_metadata() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn followed_selected_target_alias_in_publication_or_backup_refuses_before_effects() {
+fn followed_selected_target_alias_retirement_preserves_source_and_backup_bytes() {
     for backup_slot in [false, true] {
         let fixture = tempfile::tempdir().unwrap();
         let (source, destination) = directories(fixture.path());
@@ -992,36 +1123,32 @@ fn followed_selected_target_alias_in_publication_or_backup_refuses_before_effect
             output_path.clone()
         };
         std::fs::hard_link(&target, &protected).unwrap();
-        let before = [
-            identity(&selected),
-            identity(&target),
-            identity(&output_path),
-        ];
+        let before = (identity(&selected), preservation(&target));
         let output = Command::new(env!("CARGO_BIN_EXE_sy"))
             .arg(&selected)
             .arg(&output_path)
             .args(["--copy-links", "--no-hooks", "--backup", "--ignore-times"])
             .output()
             .unwrap();
-        refused(output);
-        assert_eq!(
-            [
-                identity(&selected),
-                identity(&target),
-                identity(&output_path)
-            ],
-            before
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
+        assert_eq!((identity(&selected), preservation(&target)), before);
         assert_eq!(std::fs::read(&target).unwrap(), b"protected target");
-        assert_eq!(std::fs::read(&protected).unwrap(), b"protected target");
-        assert_eq!(std::fs::read_link(&selected).unwrap(), target);
-        if backup_slot {
-            assert_eq!(std::fs::read(&output_path).unwrap(), b"OLD");
-        }
+        assert_eq!(std::fs::read(&output_path).unwrap(), b"protected target");
+        assert_ne!(identity(&output_path).1, identity(&target).1);
         assert_eq!(
-            std::fs::read_dir(&destination).unwrap().count(),
-            1 + usize::from(backup_slot)
+            std::fs::read(destination.join("output~")).unwrap(),
+            if backup_slot {
+                b"OLD".as_slice()
+            } else {
+                b"protected target".as_slice()
+            }
         );
+        assert_eq!(std::fs::read_link(&selected).unwrap(), target);
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 2);
     }
 }
 
@@ -1093,21 +1220,29 @@ fn selected_backup_cannot_replace_source_or_waive_old_reads() {
 }
 
 #[test]
-fn selected_source_alias_remains_refused() {
+fn selected_source_alias_is_replaced_without_source_data_writes() {
     let fixture = tempfile::tempdir().unwrap();
     let source = fixture.path().join("foo");
     let target = fixture.path().join("bar");
     std::fs::write(&source, b"SOURCE").unwrap();
     std::fs::hard_link(&source, &target).unwrap();
-    let before = identity(&source);
+    let before = preservation(&source);
     let output = Command::new(env!("CARGO_BIN_EXE_sy"))
         .arg(&source)
         .arg(&target)
         .args(["--no-hooks", "--ignore-times"])
         .output()
         .unwrap();
-    refused(output);
-    assert_eq!(identity(&source), before);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(preservation(&source), before);
+    assert_eq!(std::fs::metadata(&source).unwrap().nlink(), 1);
+    assert_ne!(identity(&source).1, identity(&target).1);
+    assert_eq!(std::fs::read(&source).unwrap(), b"SOURCE");
+    assert_eq!(std::fs::read(&target).unwrap(), b"SOURCE");
 }
 
 #[cfg(target_os = "macos")]
@@ -1263,30 +1398,26 @@ fn quickequal_hardlink_topology_repair_is_a_publication_effect() {
     );
     let source_before = identity(&source.join("a"));
     let output = sync(&source, &destination, &["-H", "--size-only"]);
-    if cfg!(target_os = "macos") {
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            identity(&destination.join("a")),
-            identity(&destination.join("b"))
-        );
-        assert_eq!(std::fs::metadata(destination.join("a")).unwrap().nlink(), 2);
-        assert_eq!(std::fs::read(destination.join("a")).unwrap(), b"NEW!");
-        assert_eq!(std::fs::read(destination.join("b")).unwrap(), b"NEW!");
-        assert_eq!(identity(&source.join("a")), source_before);
-    } else {
-        refused(output);
-        assert_eq!(
-            (
-                identity(&destination.join("a")),
-                identity(&destination.join("b"))
-            ),
-            before
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let published = identity(&destination.join("a"));
+    assert_eq!(published, identity(&destination.join("b")));
+    for old in [before.0, before.1, source_before] {
+        assert_ne!(
+            (published.0, published.1),
+            (old.0, old.1),
+            "DATA topology repair owns a fresh inode"
         );
     }
+    assert_eq!(std::fs::metadata(destination.join("a")).unwrap().nlink(), 2);
+    assert_eq!(std::fs::read(destination.join("a")).unwrap(), b"NEW!");
+    assert_eq!(std::fs::read(destination.join("b")).unwrap(), b"NEW!");
+    assert_eq!(identity(&source.join("a")), source_before);
+    assert_eq!(identity(&source.join("b")), source_before);
+    assert_eq!(std::fs::read(source.join("a")).unwrap(), b"NEW!");
 }
 
 #[cfg(target_os = "macos")]
@@ -1360,7 +1491,7 @@ fn hardlink_publication_backs_up_every_potential_member_using_original_roots() {
 }
 
 #[test]
-fn hardlink_all_member_old_and_backup_effects_precede_any_publication() {
+fn hardlink_groups_and_backups_retire_distinct_source_aliases_without_inode_writes() {
     for backup_slot in [false, true] {
         let fixture = tempfile::tempdir().unwrap();
         let (source, destination) = directories(fixture.path());
@@ -1374,48 +1505,50 @@ fn hardlink_all_member_old_and_backup_effects_precede_any_publication() {
             std::fs::remove_file(&protected_target).unwrap();
         }
         std::fs::hard_link(source.join("protected"), &protected_target).unwrap();
-        let before = [
+        let before = (
             identity(&source.join("a")),
-            identity(&source.join("protected")),
-            identity(&destination.join("a")),
-            identity(&destination.join("b")),
-            identity(&protected_target),
-        ];
+            preservation(&source.join("protected")),
+        );
         let mut flags = vec!["-H", "--size-only", "--exclude", "protected"];
         if backup_slot {
             flags.push("--backup");
         }
         let output = sync(&source, &destination, &flags);
-        // On the qualified lane, the later member/slot is the refusal, not
-        // a representative-only declaration or late native partial failure.
-        if cfg!(target_os = "macos") {
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains(if backup_slot {
-                    "b~"
-                } else {
-                    "b"
-                }),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        refused(output);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(
-            [
+            (
                 identity(&source.join("a")),
-                identity(&source.join("protected")),
-                identity(&destination.join("a")),
-                identity(&destination.join("b")),
-                identity(&protected_target)
-            ],
+                preservation(&source.join("protected"))
+            ),
             before
         );
-        assert_eq!(std::fs::read(destination.join("a")).unwrap(), b"OLD!");
-        assert_eq!(std::fs::read(&protected_target).unwrap(), b"KEEP");
-        assert!(!destination.join("a~").exists());
+        assert_eq!(std::fs::read(source.join("protected")).unwrap(), b"KEEP");
+        assert_eq!(
+            std::fs::metadata(source.join("protected")).unwrap().nlink(),
+            1
+        );
+        // Repairing separate quick-equal destination inodes uses the canonical
+        // SOURCE bytes; only an already-coalesced group can retain OLD bytes.
+        for name in ["a", "b"] {
+            assert_eq!(std::fs::read(source.join(name)).unwrap(), b"NEW!");
+            assert_eq!(std::fs::read(destination.join(name)).unwrap(), b"NEW!");
+            let backup = destination.join(format!("{name}~"));
+            if backup_slot {
+                assert_eq!(std::fs::read(backup).unwrap(), b"OLD!");
+            } else {
+                assert!(!backup.exists());
+            }
+        }
+        let a = identity(&destination.join("a"));
+        let b = identity(&destination.join("b"));
+        assert_eq!((a.0, a.1, a.2), (b.0, b.1, 2));
         assert_eq!(
             std::fs::read_dir(&destination).unwrap().count(),
-            if backup_slot { 3 } else { 2 }
+            if backup_slot { 4 } else { 2 }
         );
     }
 }

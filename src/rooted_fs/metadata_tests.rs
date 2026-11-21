@@ -4,6 +4,151 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 use xattr::FileExt;
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn basic_metadata_changes_unreadable_old_through_its_observed_fd() {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    for mode in [0o000, 0o640] {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("file");
+        std::fs::write(&output, b"retained OLD bytes").unwrap();
+        let mut held = File::open(&output).unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // This is an owner metadata request, not a request for OLD read access.
+        // SAFETY: geteuid has no pointer arguments or memory preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(
+                File::open(&output).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        let rooted = RootedFs::open(directory.path().to_path_buf())
+            .await
+            .unwrap();
+        let path = RelativePath::new("file").unwrap();
+        let before = held.metadata().unwrap();
+        let expected = rooted.path_identity_blocking(&path).unwrap().unwrap().1;
+        let modified = Timestamp::new(-2, 999_999_999).unwrap();
+        let identity = rooted
+            .apply_metadata_action_blocking(
+                &path,
+                EntryKind::File,
+                expected,
+                Some(mode),
+                Some(modified),
+                &MetadataPreservation::default(),
+            )
+            .unwrap();
+        let after = held.metadata().unwrap();
+        assert_eq!(
+            (after.dev(), after.ino(), after.nlink()),
+            (before.dev(), before.ino(), 1)
+        );
+        assert_eq!(after.mode() & 0o7777, mode);
+        assert_eq!((after.mtime(), after.mtime_nsec()), (-2, 999_999_999));
+        assert_eq!(
+            rooted.path_identity_blocking(&path).unwrap().unwrap().1,
+            identity
+        );
+        held.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new();
+        held.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"retained OLD bytes");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn symlink_metadata_noop_preserves_source_alias_and_unreadable_referent() {
+    use crate::engine::namespace::NamespaceQualification;
+    use crate::rooted_fs::local_source_effects::LocalSourceEffects;
+    use futures::TryStreamExt;
+    use std::os::unix::fs::MetadataExt;
+
+    for qualified in [false, true] {
+        let fixture = tempfile::tempdir().unwrap();
+        let source_path = fixture.path().join("source");
+        let destination_path = fixture.path().join("destination");
+        std::fs::create_dir(&source_path).unwrap();
+        std::fs::create_dir(&destination_path).unwrap();
+        let referent = fixture.path().join("referent");
+        std::fs::write(&referent, b"not link metadata").unwrap();
+        std::fs::set_permissions(&referent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let input = source_path.join("link");
+        let output = destination_path.join("link");
+        std::os::unix::fs::symlink("../referent", &input).unwrap();
+        let time = filetime::FileTime::from_unix_time(123, 456);
+        filetime::set_symlink_file_times(&input, time, time).unwrap();
+        std::fs::hard_link(&input, &output).unwrap();
+        let source = crate::endpoint::source_root::SourceRoot::open(source_path)
+            .await
+            .unwrap();
+        source
+            .entries(Default::default())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut rooted = RootedFs::open(destination_path).await.unwrap();
+        if qualified {
+            let effects = LocalSourceEffects::seal(&source).await.unwrap();
+            let (bound, namespace) = rooted.with_namespace_qualification().await.unwrap();
+            namespace
+                .qualify(crate::engine::namespace::NamespaceParent::Root)
+                .await
+                .unwrap();
+            namespace.seal().await.unwrap();
+            rooted = bound;
+            rooted.local_source_effects = Some(effects);
+        }
+        let state = |path: &Path| {
+            let m = std::fs::symlink_metadata(path).unwrap();
+            (
+                m.dev(),
+                m.ino(),
+                m.nlink(),
+                m.mode(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        let before = state(&input);
+        let target_before = state(&referent);
+        let path = RelativePath::new("link").unwrap();
+        let expected = rooted.path_identity_blocking(&path).unwrap().unwrap().1;
+        for _ in 0..2 {
+            let identity = rooted
+                .apply_observed_preservation_blocking(
+                    &path,
+                    EntryKind::Symlink,
+                    expected,
+                    None,
+                    Some(Timestamp::new(123, 456).unwrap()),
+                    &MetadataPreservation::default(),
+                )
+                .unwrap();
+            assert_eq!(identity, expected);
+            assert_eq!(
+                state(&input),
+                before,
+                "satisfied metadata changed SOURCE through its alias"
+            );
+            assert_eq!(state(&output), before);
+            assert_eq!(
+                state(&referent),
+                target_before,
+                "metadata followed the referent"
+            );
+            assert_eq!(
+                std::fs::read_link(&output).unwrap(),
+                Path::new("../referent")
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn native_preservation_is_effect_free_only_when_entire_request_matches() {
     use std::os::unix::fs::MetadataExt;
@@ -194,13 +339,7 @@ async fn native_preservation_is_effect_free_only_when_entire_request_matches() {
             }
         }
         if shared {
-            for result in [
-                rooted.write_xattrs_blocking(&relative(), EntryKind::File, &[]),
-                #[cfg(feature = "acl")]
-                rooted.write_acl_blocking(&relative(), EntryKind::File, ""),
-                #[cfg(target_os = "macos")]
-                rooted.write_bsd_flags_blocking(&relative(), EntryKind::File, 0),
-            ] {
+            let assert_shared = |result| {
                 assert!(
                     matches!(
                         result,
@@ -208,7 +347,12 @@ async fn native_preservation_is_effect_free_only_when_entire_request_matches() {
                     ),
                     "{result:?}"
                 );
-            }
+            };
+            assert_shared(rooted.write_xattrs_blocking(&relative(), EntryKind::File, &[]));
+            #[cfg(feature = "acl")]
+            assert_shared(rooted.write_acl_blocking(&relative(), EntryKind::File, ""));
+            #[cfg(target_os = "macos")]
+            assert_shared(rooted.write_bsd_flags_blocking(&relative(), EntryKind::File, 0));
             assert_eq!(
                 rooted
                     .path_identity_blocking(&relative())
@@ -489,7 +633,7 @@ async fn unreadable_basic_metadata_noop_does_not_claim_other_fields_or_setter_ac
             Timestamp::new(before.st_mtime, before.st_mtime_nsec.try_into().unwrap()).unwrap();
         for _ in 0..2 {
             assert!(rooted
-                .observed_file_preservation_matches_blocking(
+                .observed_destination_preservation_matches_blocking(
                     &relative(),
                     expected,
                     Some(0),
@@ -511,22 +655,31 @@ async fn unreadable_basic_metadata_noop_does_not_claim_other_fields_or_setter_ac
                 expected
             );
         }
-        // An explicit empty exact set still requires metadata READ authority;
-        // a mode mismatch still needs a genuine inode-bound setter descriptor.
-        for (mode, preservation) in [
-            (
-                0,
-                MetadataPreservation {
-                    xattrs: Some(&[]),
-                    ..Default::default()
-                },
-            ),
-            (0o600, MetadataPreservation::default()),
-        ] {
-            assert!(matches!(rooted.apply_observed_preservation_blocking(
-                &relative(), EntryKind::File, expected, Some(mode), Some(modified), &preservation
-            ), Err(RootedFsError::Io(ref error)) if error.kind() == std::io::ErrorKind::PermissionDenied));
+        // An explicit empty exact set still requires metadata READ authority,
+        // regardless of the basic-only O_PATH setter available on Linux.
+        assert!(matches!(rooted.apply_observed_preservation_blocking(
+            &relative(), EntryKind::File, expected, Some(0), Some(modified),
+            &MetadataPreservation { xattrs: Some(&[]), ..Default::default() }
+        ), Err(RootedFsError::Io(ref error)) if error.kind() == std::io::ErrorKind::PermissionDenied));
+        #[cfg(target_os = "linux")]
+        if shared {
+            assert!(matches!(
+                rooted.apply_observed_preservation_blocking(
+                    &relative(),
+                    EntryKind::File,
+                    expected,
+                    Some(0o600),
+                    Some(modified),
+                    &MetadataPreservation::default()
+                ),
+                Err(RootedFsError::SharedFileMetadata { .. })
+            ));
         }
+        #[cfg(not(target_os = "linux"))]
+        assert!(matches!(rooted.apply_observed_preservation_blocking(
+            &relative(), EntryKind::File, expected, Some(0o600), Some(modified),
+            &MetadataPreservation::default()
+        ), Err(RootedFsError::Io(ref error)) if error.kind() == std::io::ErrorKind::PermissionDenied));
         assert!(staging::same_observation(
             &before,
             &stat_fd(held.as_raw_fd()).unwrap()
@@ -536,7 +689,7 @@ async fn unreadable_basic_metadata_noop_does_not_claim_other_fields_or_setter_ac
         rooted.bind_session_mutations(Arc::clone(&admission), false);
         admission.close();
         assert!(matches!(
-            rooted.observed_file_preservation_matches_blocking(
+            rooted.observed_destination_preservation_matches_blocking(
                 &relative(),
                 expected,
                 Some(0),
@@ -585,7 +738,7 @@ async fn basic_noop_cannot_adopt_a_foreign_parent_with_the_same_original_inode()
         let worker = tokio::task::spawn_blocking(move || {
             if compare {
                 operation_root
-                    .observed_file_preservation_matches_blocking(
+                    .observed_destination_preservation_matches_blocking(
                         &operation_path,
                         expected,
                         Some(0),

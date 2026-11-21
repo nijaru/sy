@@ -1,18 +1,15 @@
-//! Backup/delete safety across the real local and v3 mutation adapters.
+//! Backup/delete safety across the native and connected mutation adapters.
 #![cfg(unix)]
 
 use crate::engine::controller::SyncPlanExecutor;
 use crate::engine::delete_plan::DeleteAction;
 use crate::engine::domain::{EntryKind, RelativePath};
+use crate::engine::executor::SyncExecutor;
 use crate::engine::scheduler::{ResourceBudget, Scheduler};
 use crate::protocol::{Frame, FrameFlags, FrameKind, Operation};
-use crate::remote::local_executor::LocalSyncExecutor;
-use crate::remote::pull::RemotePullExecutor;
-use crate::remote::push::{RemoteBackupPlan, RemotePushExecutor};
 use crate::remote::router::RouterConfig;
 use crate::remote::runtime::{ClientRemoteSession, IncomingRequest, ServerRemoteSession};
 use crate::rooted_fs::RootedFs;
-use crate::transfer::delta::BasisIndexLimits;
 use bytes::Bytes;
 use std::path::Path;
 use std::time::Duration;
@@ -45,7 +42,7 @@ async fn delete_with_backup(
     direction: Direction,
     destination: &Path,
     action: DeleteAction,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<crate::engine::domain::RemovalOutcome> {
     let source = tempfile::tempdir().unwrap();
     let scheduler = Scheduler::new(ResourceBudget::default()).unwrap();
     let mut binding = crate::rooted_fs::operand::BoundDestination::open(
@@ -61,15 +58,22 @@ async fn delete_with_backup(
         .await?;
     namespace.seal().await?;
     if matches!(direction, Direction::Local) {
-        let executor = LocalSyncExecutor::new(
-            crate::endpoint::source_root::SourceRoot::open(source.path().to_path_buf())
-                .await
-                .unwrap(),
-            crate::endpoint::local::LocalEndpoint::new(destination.to_path_buf())
-                .with_destination_authority(binding.root),
+        let executor = SyncExecutor::new(
+            crate::endpoint::execution::EndpointPair::Local {
+                source: crate::endpoint::source_root::SourceRoot::open(source.path().to_path_buf())
+                    .await
+                    .unwrap(),
+                destination: (crate::endpoint::local::LocalEndpoint::new(
+                    destination.to_path_buf(),
+                )
+                .with_destination_authority(binding.root))
+                .into(),
+            },
             scheduler,
         )
-        .with_backup(true, None, "~".into());
+        .with_backup(Some(
+            crate::engine::backup::FileBackup::local(destination, None, "~".into(), None).unwrap(),
+        ));
         return SyncPlanExecutor::execute_delete(&executor, action)
             .await
             .map_err(Into::into);
@@ -92,8 +96,19 @@ async fn delete_with_backup(
         ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            operation,
-            root,
+            match operation {
+                crate::protocol::Operation::Pull => crate::remote::operand::SessionQuery::Source {
+                    path: root,
+                    contents: true,
+                    intent: Default::default()
+                },
+                operation => crate::remote::operand::SessionQuery::Destination {
+                    path: root,
+                    source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview: operation == crate::protocol::Operation::PreviewPush,
+                    intent: Default::default()
+                },
+            },
             RouterConfig::default()
         ),
         ServerRemoteSession::accept(server_reader, server_writer, RouterConfig::default()),
@@ -153,30 +168,34 @@ async fn delete_with_backup(
                 .await
                 .unwrap();
             namespace.seal().await.unwrap();
-            let executor = RemotePushExecutor::new(
-                crate::endpoint::source_root::SourceRoot::open(source.path().to_path_buf())
+            let executor = SyncExecutor::new(
+                crate::endpoint::execution::EndpointPair::Push {
+                    source: crate::endpoint::source_root::SourceRoot::open(
+                        source.path().to_path_buf(),
+                    )
                     .await
                     .unwrap(),
-                client.request_handle(),
+                    destination: client.request_handle(),
+                },
                 scheduler,
-                BasisIndexLimits::default(),
             )
-            .with_backup(Some(RemoteBackupPlan {
-                suffix: "~".into(),
-                dir: None,
-            }));
+            .with_backup(Some(crate::engine::backup::FileBackup::connected(
+                crate::engine::backup::BackupPolicy::in_root(None, "~".into()),
+            )));
             executor.execute_delete(action).await.map_err(Into::into)
         }
         Direction::Pull => {
-            let executor = RemotePullExecutor::new(
-                destination.to_path_buf(),
-                client.request_handle(),
-                client.sender(),
+            let executor = SyncExecutor::new(
+                crate::endpoint::execution::EndpointPair::Pull {
+                    source: client.request_handle(),
+                    destination: (binding).into(),
+                },
                 scheduler,
             )
-            .with_destination_binding(binding)
-            .with_backup_enabled(true)
-            .with_backup_suffix("~".into());
+            .with_backup(Some(
+                crate::engine::backup::FileBackup::local(destination, None, "~".into(), None)
+                    .unwrap(),
+            ));
             executor.execute_delete(action).await.map_err(Into::into)
         }
         Direction::Local => unreachable!(),
@@ -347,14 +366,21 @@ async fn local_delete_cannot_follow_a_raced_ancestor_outside_the_root() {
         std::fs::rename(root.path().join("parent"), &moved).unwrap();
         std::os::unix::fs::symlink(&moved, root.path().join("parent")).unwrap();
         let source = tempfile::tempdir().unwrap();
-        let executor = LocalSyncExecutor::new(
-            crate::endpoint::source_root::SourceRoot::open(source.path().to_path_buf())
-                .await
-                .unwrap(),
-            crate::endpoint::local::LocalEndpoint::new(root.path().to_path_buf()),
+        let executor = SyncExecutor::new(
+            crate::endpoint::execution::EndpointPair::Local {
+                source: crate::endpoint::source_root::SourceRoot::open(source.path().to_path_buf())
+                    .await
+                    .unwrap(),
+                destination: (crate::endpoint::local::LocalEndpoint::new(
+                    root.path().to_path_buf(),
+                ))
+                .into(),
+            },
             Scheduler::new(ResourceBudget::default()).unwrap(),
         )
-        .with_backup(backup, None, "~".into());
+        .with_backup(backup.then(|| {
+            crate::engine::backup::FileBackup::local(root.path(), None, "~".into(), None).unwrap()
+        }));
         assert!(SyncPlanExecutor::execute_delete(&executor, action)
             .await
             .is_err());

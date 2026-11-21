@@ -1,6 +1,6 @@
 use crate::engine::delete_plan::DeleteAction;
 use crate::engine::delete_plan::{DeletePlan, DeletePlanError, DeletePolicy, DeleteTracker};
-use crate::engine::domain::{Entry, EntryKind, RelativePath, SyncOp};
+use crate::engine::domain::{Entry, EntryKind, RelativePath, RemovalOutcome, SyncOp};
 use crate::engine::finalize_journal::{
     DirectoryTarget, FinalizeJournal, FinalizeJournalError, FinalizeJournalReader, FinalizeMetadata,
 };
@@ -79,6 +79,15 @@ pub enum ControllerError {
         #[source]
         operation: Box<ControllerError>,
         sibling: Box<ControllerError>,
+    },
+
+    #[error(
+        "{operation}; {transfers} additional transfer(s) completed while draining admitted workers"
+    )]
+    CompletedDuringDrain {
+        #[source]
+        operation: Box<ControllerError>,
+        transfers: usize,
     },
 
     #[error("metadata preservation requires Unix mode metadata for {0}")]
@@ -386,7 +395,7 @@ where
         &mut reconciler,
         policy,
         delete_policy,
-        namespace.destination,
+        &namespace,
         plan_in_scope,
         delete_in_scope,
         compare_content,
@@ -414,7 +423,7 @@ async fn collect_preflight_plan<F, Fut, D, DFut>(
     reconciler: &mut OrderedReconciler,
     policy: ComparisonPolicy,
     delete_policy: Option<DeletePolicy>,
-    qualification: &dyn NamespaceQualification,
+    namespace: &crate::engine::namespace::NamespacePreflight<'_>,
     mut plan_in_scope: impl FnMut(&Entry) -> bool,
     mut delete_in_scope: D,
     mut compare_content: F,
@@ -428,6 +437,8 @@ where
     D: FnMut(&Entry) -> DFut,
     DFut: Future<Output = Result<bool>>,
 {
+    reconciler.capture_inputs().await?;
+    let qualification = namespace.destination;
     let mut journal = PlanJournal::new().await?;
     let mut finalize = FinalizeJournal::new().await?;
     let execution_policy = ExecutionPolicy {
@@ -444,6 +455,13 @@ where
     let mut unsupported_nonempty = None;
 
     while let Some(item) = reconciler.next().await? {
+        let entry = match &item {
+            ReconcileItem::SourceOnly { source, .. } | ReconcileItem::Matched { source, .. } => {
+                source
+            }
+            ReconcileItem::DestinationOnly(destination) => destination,
+        };
+        reconciler.observe_comparison(entry.path.as_path());
         let item_path = match &item {
             ReconcileItem::SourceOnly {
                 destination_path, ..
@@ -526,7 +544,14 @@ where
                             ))
                             .await?;
                     }
-                    append_directory_finalize(&mut finalize, &source, None, policy).await?;
+                    append_directory_finalize(
+                        &mut finalize,
+                        &source,
+                        None,
+                        &destination_path,
+                        policy,
+                    )
+                    .await?;
                 }
                 plan_entry(source, None, destination_path, policy)
             }
@@ -553,8 +578,14 @@ where
                         ))
                         .await?;
                 }
-                append_directory_finalize(&mut finalize, &source, Some(&destination), policy)
-                    .await?;
+                append_directory_finalize(
+                    &mut finalize,
+                    &source,
+                    Some(&destination),
+                    &destination.path,
+                    policy,
+                )
+                .await?;
                 let destination_path = destination.path.clone();
                 plan_entry(source, Some(destination), destination_path, policy)
             }
@@ -635,7 +666,11 @@ where
     // Alias proof completes with the rest of preflight: no mutation may run
     // before both the collision check and the delete threshold have passed.
     let delete = match delete {
-        Some(delete) => Some(delete.finish().await?),
+        Some(delete) => Some(if namespace.backup.is_some() {
+            delete.finish_for_preflight().await?
+        } else {
+            delete.finish().await?
+        }),
         None => None,
     };
     // Counting, threshold and protected-descendant validation above remain
@@ -806,7 +841,7 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
     fn execute_delete(
         &self,
         action: DeleteAction,
-    ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send;
+    ) -> impl Future<Output = std::result::Result<RemovalOutcome, Self::Error>> + Send;
     fn execute_finalize(
         &self,
         metadata: FinalizeMetadata,
@@ -1231,11 +1266,15 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             let mut replay = delete.into_replay();
             while let Some(action) = replay.next_action().await? {
                 self.check_active()?;
-                self.executor
+                let outcome = self
+                    .executor
                     .execute_delete(action)
                     .await
                     .map_err(|error| ControllerError::backend("execution", error))?;
-                summary.deleted_entries = checked_add(summary.deleted_entries, 1, "deleted entry")?;
+                if outcome == RemovalOutcome::Removed {
+                    summary.deleted_entries =
+                        checked_add(summary.deleted_entries, 1, "deleted entry")?;
+                }
             }
         }
 
@@ -1351,9 +1390,12 @@ async fn append_directory_finalize(
     journal: &mut FinalizeJournal,
     source: &Entry,
     destination: Option<&Entry>,
+    destination_path: &RelativePath,
     policy: ComparisonPolicy,
 ) -> Result<()> {
-    if let Some(metadata) = directory_finalize_metadata(source, destination, policy)? {
+    if let Some(metadata) =
+        directory_finalize_metadata(source, destination, destination_path, policy)?
+    {
         journal.append(&metadata).await?;
     }
     Ok(())
@@ -1362,6 +1404,7 @@ async fn append_directory_finalize(
 fn directory_finalize_metadata(
     source: &Entry,
     destination: Option<&Entry>,
+    destination_path: &RelativePath,
     policy: ComparisonPolicy,
 ) -> Result<Option<FinalizeMetadata>> {
     if !source.is_directory() || destination.is_some_and(|entry| !entry.is_directory()) {
@@ -1377,26 +1420,32 @@ fn directory_finalize_metadata(
         }
         _ => source,
     };
+    let preserve_source = !destination.is_some_and(|entry| {
+        policy.ignore_existing || (policy.update_only && entry.modified > source.modified)
+    });
     let unix_mode = if policy.preserve_permissions {
-        Some(
-            final_entry
-                .unix_mode
-                .ok_or_else(|| ControllerError::MissingPreservedMode(source.path.clone()))?,
-        )
+        let observed = final_entry
+            .unix_mode
+            .ok_or_else(|| ControllerError::MissingPreservedMode(source.path.clone()))?;
+        Some(if preserve_source {
+            crate::endpoint::transfer::ModeIntent::Source
+        } else {
+            crate::endpoint::transfer::ModeIntent::Exact(observed)
+        })
     } else {
         None
     };
-    let modified = policy.preserve_times.then_some(final_entry.modified);
-
-    let preserve_source = !destination.is_some_and(|entry| {
-        policy.ignore_existing || (policy.update_only && entry.modified > source.modified)
+    let modified = policy.preserve_times.then_some(if preserve_source {
+        crate::engine::finalize_journal::TimeIntent::Source
+    } else {
+        crate::engine::finalize_journal::TimeIntent::Exact(final_entry.modified)
     });
     if !preserve_source && unix_mode.is_none() && modified.is_none() {
         return Ok(None);
     }
     Ok(Some(FinalizeMetadata {
-        path: source.path.clone(),
-        kind: source.kind,
+        path: destination_path.clone(),
+        source_path: source.path.clone(),
         source_identity: source
             .identity
             .ok_or_else(|| ControllerError::MissingDirectoryIdentity(source.path.clone()))?,
@@ -1417,9 +1466,11 @@ async fn join_failed_workers<E: std::error::Error + Send + Sync + 'static>(
     workers: &mut JoinSet<std::result::Result<WorkResult, E>>,
     mut error: ControllerError,
 ) -> ControllerError {
+    let mut transfers = 0;
     while let Some(result) = workers.join_next().await {
         match result {
-            Ok(Ok(_)) => {}
+            Ok(Ok(WorkResult::Transfer(_))) => transfers += 1,
+            Ok(Ok(WorkResult::Metadata | WorkResult::DirectoryPrepared(_))) => {}
             Ok(Err(secondary)) => {
                 error = ControllerError::JoinedOperations {
                     operation: Box::new(error),
@@ -1434,7 +1485,48 @@ async fn join_failed_workers<E: std::error::Error + Send + Sync + 'static>(
             }
         }
     }
-    error
+    if transfers == 0 {
+        error
+    } else {
+        ControllerError::CompletedDuringDrain {
+            operation: Box::new(error),
+            transfers,
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failure_drain_reports_confirmed_transfers_without_masking_errors() {
+    let mut workers = JoinSet::<std::result::Result<WorkResult, std::io::Error>>::new();
+    workers.spawn(async {
+        Ok(WorkResult::Transfer(TransferSummary {
+            file_size: 1,
+            digest: [0; 32],
+            literal_bytes: 1,
+            reused_bytes: 0,
+        }))
+    });
+    workers.spawn(async { Err(std::io::Error::other("sibling failed")) });
+    workers.spawn(async { Ok(WorkResult::Metadata) });
+    let error =
+        join_failed_workers(&mut workers, ControllerError::Worker("first failed".into())).await;
+    assert!(workers.is_empty());
+    let ControllerError::CompletedDuringDrain {
+        operation,
+        transfers: 1,
+    } = &error
+    else {
+        panic!("expected one confirmed transfer: {error:?}");
+    };
+    assert!(matches!(
+        operation.as_ref(),
+        ControllerError::JoinedOperations { .. }
+    ));
+    let message = error.to_string();
+    assert!(message.contains("first failed"));
+    assert!(message.contains("sibling failed"));
+    assert!(message.contains("1 additional transfer"));
 }
 
 async fn collect_one<E: SyncPlanExecutor>(
@@ -1582,7 +1674,7 @@ mod removal_lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
-    use crate::remote::push::RemotePushExecutor;
+    use crate::engine::executor::SyncExecutor;
 
     use super::*;
     use crate::engine::delete_plan::DeleteLimit;
@@ -1591,7 +1683,7 @@ mod tests {
         FixedNamespaceQualification, NamespacePreflightError, NamespaceSemantics,
     };
     use crate::engine::reconcile::BoxError;
-    use futures::stream;
+    use futures::{stream, StreamExt};
     use std::path::PathBuf;
 
     fn path(value: &str) -> RelativePath {
@@ -1615,6 +1707,70 @@ mod tests {
         EntryStream::new(stream::iter(values.into_iter().map(Ok::<Entry, BoxError>)))
     }
 
+    #[tokio::test]
+    async fn preflight_finishes_both_discovery_streams_before_comparison() {
+        let source_done = Arc::new(AtomicBool::new(false));
+        let destination_done = Arc::new(AtomicBool::new(false));
+        let discovery = |entry, done: Arc<AtomicBool>| {
+            EntryStream::new(
+                stream::iter([Ok::<_, BoxError>(entry)]).chain(stream::poll_fn(move |_| {
+                    done.store(true, Ordering::SeqCst);
+                    std::task::Poll::Ready(None)
+                })),
+            )
+        };
+        let reconciler = OrderedReconciler::new(
+            discovery(file("a", 8, 1), source_done.clone()),
+            discovery(file("a", 8, 2), destination_done.clone()),
+        );
+        preflight_sync_scoped_with_content(
+            reconciler,
+            ComparisonPolicy {
+                mode: crate::engine::planner::ComparisonMode::Checksum,
+                ..ComparisonPolicy::default()
+            },
+            None,
+            crate::engine::namespace::NamespacePreflight::new(&TEST_NAMESPACE),
+            |_| true,
+            |_| futures::future::ready(Ok(false)),
+            move |_, _| {
+                assert!(source_done.load(Ordering::SeqCst));
+                assert!(destination_done.load(Ordering::SeqCst));
+                futures::future::ready(Ok(true))
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn preflight_discovery_failure_prevents_comparison_requests() {
+        let compared = Arc::new(AtomicBool::new(false));
+        let observed = compared.clone();
+        let source = EntryStream::new(stream::iter([
+            Ok(file("a", 8, 1)),
+            Err(Box::new(std::io::Error::other("late discovery failure")) as BoxError),
+        ]));
+        let result = preflight_sync_scoped_with_content(
+            OrderedReconciler::new(source, entries(vec![file("a", 8, 2)])),
+            ComparisonPolicy {
+                mode: crate::engine::planner::ComparisonMode::Checksum,
+                ..ComparisonPolicy::default()
+            },
+            None,
+            crate::engine::namespace::NamespacePreflight::new(&TEST_NAMESPACE),
+            |_| true,
+            |_| futures::future::ready(Ok(false)),
+            move |_, _| {
+                observed.store(true, Ordering::SeqCst);
+                futures::future::ready(Ok(true))
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!compared.load(Ordering::SeqCst));
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn native_source_race_joins_cutoff_sibling_before_fresh_retry() {
@@ -1623,8 +1779,8 @@ mod tests {
             transfer_file, transfer_file_with_hook, SourceExpectation, TransferIdentity,
             TransferOptions,
         };
+        use crate::engine::executor::ExecutionError;
         use crate::error::SyncError;
-        use crate::remote::local_executor::LocalSyncError;
         use crate::rooted_fs::RootedFsError;
         use futures::TryStreamExt;
         use std::os::unix::fs::MetadataExt;
@@ -1686,8 +1842,11 @@ mod tests {
                         rate_limiter: None,
                         preservation: Default::default(),
                         preservation_request: Default::default(),
-                        final_flags: None,
-                        metadata: None,
+                        preserve_flags: false,
+                        metadata: crate::endpoint::transfer::MetadataIntent {
+                            preserve_times: true,
+                            ..Default::default()
+                        },
                         identity: TransferIdentity {
                             source: SourceExpectation::Scanned(entry.identity.unwrap()),
                             destination: crate::endpoint::ExpectedDestination::Unchanged(old),
@@ -1705,10 +1864,10 @@ mod tests {
                 )
                 .await
                 .map(|_| WorkResult::Metadata)
-                .map_err(LocalSyncError::Endpoint)
+                .map_err(ExecutionError::Endpoint)
             });
         }
-        let first = collect_one::<crate::remote::local_executor::LocalSyncExecutor>(
+        let first = collect_one::<crate::engine::executor::SyncExecutor>(
             &mut workers,
             &mut SyncSummary::default(),
         )
@@ -1716,8 +1875,8 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(&first, ControllerError::Backend { source, .. }
-            if matches!(source.downcast_ref::<LocalSyncError>(),
-                Some(LocalSyncError::Endpoint(SyncError::SourceChanged { .. })))),
+            if matches!(source.downcast_ref::<ExecutionError>(),
+                Some(ExecutionError::Endpoint(SyncError::SourceChanged { .. })))),
             "{first:?}"
         );
         let snapshot = || {
@@ -1751,8 +1910,8 @@ mod tests {
         };
         assert!(matches!(*operation, ControllerError::Backend { .. }));
         assert!(matches!(*sibling, ControllerError::Backend { source, .. }
-            if matches!(source.downcast_ref::<LocalSyncError>(),
-                Some(LocalSyncError::Endpoint(SyncError::Io(io)))
+            if matches!(source.downcast_ref::<ExecutionError>(),
+                Some(ExecutionError::Endpoint(SyncError::Io(io)))
                     if matches!(io.get_ref().and_then(|e| e.downcast_ref::<RootedFsError>()),
                         Some(RootedFsError::SourceRaceCutoff)))));
         assert_eq!(
@@ -1808,8 +1967,11 @@ mod tests {
                     rate_limiter: None,
                     preservation: Default::default(),
                     preservation_request: Default::default(),
-                    final_flags: None,
-                    metadata: None,
+                    preserve_flags: false,
+                    metadata: crate::endpoint::transfer::MetadataIntent {
+                        preserve_times: true,
+                        ..Default::default()
+                    },
                     identity: TransferIdentity {
                         source: SourceExpectation::Scanned(entry.identity.unwrap()),
                         destination: if entry.path.as_path() == std::path::Path::new("arrival") {
@@ -2047,24 +2209,32 @@ mod tests {
             action.is_directory()
         }
 
+        fn cancel_mutations(&self) {
+            self.failed.notify_one();
+        }
+
         async fn execute(&self, item: WorkItem<Entry>) -> std::io::Result<WorkResult> {
             if item.action().path == path("a") {
                 self.started.notify_one();
                 self.release.notified().await;
                 self.completed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(WorkResult::Metadata)
+                Ok(WorkResult::Transfer(TransferSummary {
+                    file_size: 1,
+                    digest: [0; 32],
+                    literal_bytes: 1,
+                    reused_bytes: 0,
+                }))
             } else {
                 self.started.notified().await;
-                self.failed.notify_one();
                 Err(std::io::Error::other("injected main-work failure"))
             }
         }
 
-        async fn execute_delete(&self, _action: DeleteAction) -> std::io::Result<()> {
+        async fn execute_delete(&self, _action: DeleteAction) -> std::io::Result<RemovalOutcome> {
             self.tail_mutations
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
+            Ok(RemovalOutcome::Removed)
         }
 
         async fn execute_finalize(&self, _metadata: FinalizeMetadata) -> std::io::Result<()> {
@@ -2129,17 +2299,18 @@ mod tests {
             NonZeroUsize::new(2).unwrap(),
         );
         let execution = tokio::spawn(async move { controller.execute(plan).await });
+        // The controller has observed the primary error and closed admission;
+        // the earlier admitted transfer is still waiting to finish.
         failed.notified().await;
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
         assert!(
             !execution.is_finished(),
             "session returned while a transaction was still active"
         );
         release.notify_one();
         let error = execution.await.unwrap().unwrap_err();
-        assert!(matches!(error, ControllerError::Backend { .. }));
+        assert!(matches!(error, ControllerError::CompletedDuringDrain {
+            operation, transfers: 1,
+        } if matches!(*operation, ControllerError::Backend { .. })));
         assert!(completed.load(Ordering::SeqCst));
         assert_eq!(tail_mutations.load(Ordering::SeqCst), 0);
     }
@@ -2398,7 +2569,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preflight_journals_equal_directory_time_for_post_namespace_restore() {
+    async fn preflight_journals_source_time_intent_for_post_namespace_finalization() {
         let modified = Timestamp::new(123, 456).unwrap();
         let mut source_directory = directory("parent", 0o755);
         source_directory.modified = modified;
@@ -2425,14 +2596,14 @@ mod tests {
             plan.finalize.next().await.unwrap(),
             Some(FinalizeMetadata {
                 path: path("parent"),
-                kind: EntryKind::Directory,
+                source_path: path("parent"),
                 source_identity: crate::engine::domain::EntryIdentity::from_bytes([7; 32]),
                 target: DirectoryTarget::Observed(
                     crate::engine::domain::EntryIdentity::from_bytes([7; 32])
                 ),
                 preserve_source: true,
                 unix_mode: None,
-                modified: Some(modified),
+                modified: Some(crate::engine::finalize_journal::TimeIntent::Source),
             })
         );
         assert!(plan.finalize.next().await.unwrap().is_none());
@@ -2443,10 +2614,8 @@ mod tests {
     async fn runtime_push_commits_delete_before_restoring_parent_metadata() {
         use crate::engine::scan::{EntryMetadataRequest, ScanRequest};
         use crate::engine::scheduler::{ResourceBudget, Scheduler};
-        use crate::protocol::Operation;
         use crate::remote::router::RouterConfig;
         use crate::remote::runtime::{ClientRemoteSession, IncomingRequest, ServerRemoteSession};
-        use crate::transfer::delta::BasisIndexLimits;
         use std::fs::{File, FileTimes, Permissions};
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         use std::time::{Duration, SystemTime};
@@ -2541,8 +2710,12 @@ mod tests {
         let session = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            destination_root.path(),
+            crate::remote::operand::SessionQuery::Destination {
+                path: destination_root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
@@ -2587,11 +2760,12 @@ mod tests {
         .unwrap();
         drop(namespace);
 
-        let executor = RemotePushExecutor::new(
-            authority,
-            handle,
+        let executor = SyncExecutor::new(
+            crate::endpoint::execution::EndpointPair::Push {
+                source: authority,
+                destination: handle,
+            },
             Scheduler::new(ResourceBudget::default()).unwrap(),
-            BasisIndexLimits::default(),
         );
         let controller = SyncController::new(executor, NonZeroUsize::new(4).unwrap());
         let summary = controller.execute(plan).await.unwrap();

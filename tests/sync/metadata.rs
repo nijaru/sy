@@ -35,7 +35,7 @@ fn sync_args<'a>(source: &'a TempDir, dest: &'a TempDir, extra: &[&str]) -> Vec<
 }
 
 #[test]
-fn metadata_update_refuses_to_mutate_an_excluded_source_alias() {
+fn metadata_update_isolates_an_excluded_source_alias() {
     use std::os::unix::fs::PermissionsExt;
 
     let source = TempDir::new().unwrap();
@@ -65,15 +65,16 @@ fn metadata_update_refuses_to_mutate_an_excluded_source_alias() {
     // Pairwise source/destination identity checks cannot protect this alias:
     // the destination aliases a different, excluded source entry.
     assert_eq!(fs::metadata(&excluded).unwrap().mode() & 0o7777, 0o644);
-    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o7777, 0o644);
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o7777, 0o600);
     assert_eq!(fs::metadata(&excluded).unwrap().ino(), identity);
-    assert_eq!(fs::metadata(&target).unwrap().ino(), identity);
+    assert_ne!(fs::metadata(&target).unwrap().ino(), identity);
     assert_eq!(fs::read(&selected).unwrap(), b"same");
     assert_eq!(fs::read(&excluded).unwrap(), b"same");
     assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 1);
     assert!(
-        !output.status.success(),
-        "shared metadata mutation must fail loudly"
+        output.status.success(),
+        "metadata isolation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

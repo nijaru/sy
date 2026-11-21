@@ -71,6 +71,9 @@ pub enum RemoteScanError {
     #[error("wire path contains a NUL code unit")]
     PathContainsNul,
 
+    #[error("remote scan scratch I/O failed: {0}")]
+    Scratch(#[from] std::io::Error),
+
     #[error("local metadata scan failed")]
     LocalScan(#[source] BoxError),
 
@@ -86,17 +89,18 @@ impl From<SharedRouterError> for RemoteScanError {
 
 pub type Result<T> = std::result::Result<T, RemoteScanError>;
 
-/// Open a locally initiated scan stream and expose its ordered metadata directly
-/// as the engine's `EntryStream`.
+/// Capture a complete remote scan into private, bounded-memory scratch,
+/// then expose its ordered replay as the engine's `EntryStream`.
 ///
-/// The caller never reads the transport directly. The central frame router owns
-/// transport I/O and keeps all active streams under one bounded memory budget.
+/// No scan frames retain router capacity when this returns. Preflight may pause
+/// replay for namespace, hash or ignore RPCs without blocking their responses
+/// behind an unconsumed scan. Discovery failure returns no partial entry stream.
 pub async fn request_scan(
     sender: &RouterSender,
     request: ScanRequest,
     peer: PlatformOs,
 ) -> Result<EntryStream> {
-    request_scoped_scan(sender, request, WireScanScope::Tree, peer).await
+    request_scoped_scan(sender, request, WireScanScope::Tree, peer, |_| {}).await
 }
 
 /// Inspect exactly one physical name under the negotiated root, without
@@ -107,9 +111,24 @@ pub async fn request_entry_scan(
     path: RelativePath,
     peer: PlatformOs,
 ) -> Result<EntryStream> {
-    validate_selected_name(path.as_path())?;
-    let scope = WireScanScope::Entry(encode_native_path(path.as_path())?);
-    request_scoped_scan(sender, request, scope, peer).await
+    request_observed_scan(sender, request, Some(path), peer, |_| {}).await
+}
+
+pub(super) async fn request_observed_scan(
+    sender: &RouterSender,
+    request: ScanRequest,
+    selected: Option<RelativePath>,
+    peer: PlatformOs,
+    observe: impl FnMut(&Entry),
+) -> Result<EntryStream> {
+    let scope = match selected {
+        Some(path) => {
+            validate_selected_name(path.as_path())?;
+            WireScanScope::Entry(encode_native_path(path.as_path())?)
+        }
+        None => WireScanScope::Tree,
+    };
+    request_scoped_scan(sender, request, scope, peer, observe).await
 }
 
 async fn request_scoped_scan(
@@ -117,6 +136,7 @@ async fn request_scoped_scan(
     request: ScanRequest,
     scope: WireScanScope,
     peer: PlatformOs,
+    observe: impl FnMut(&Entry),
 ) -> Result<EntryStream> {
     ensure_compatible_path_encoding(peer)?;
     let wire = scan_request_to_wire(request, scope)?;
@@ -128,11 +148,11 @@ async fn request_scoped_scan(
         FrameKind::ScanRequest,
         FrameFlags::empty(),
         stream_id,
-        wire.encode(),
+        wire.encode()?,
     )?;
     sender.send(frame).await?;
 
-    remote_entry_stream(inbox, sender.clone(), peer)
+    capture_entry_stream(inbox, sender, peer, observe).await
 }
 
 /// Serve one peer-opened scan stream.
@@ -321,62 +341,62 @@ fn decode_scan_request(
     Ok((request, selection))
 }
 
-/// Convert one routed metadata inbox into the engine's ordered entry stream.
-///
-/// Frames release their router permits immediately after conversion. `EntryEnd`
-/// is acknowledged only after every earlier entry has been yielded to the
-/// consumer, making the ACK a meaningful ordered-stream completion boundary.
-fn remote_entry_stream(
-    inbox: StreamInbox,
-    sender: RouterSender,
+/// `EntryEnd` acknowledges completed discovery capture, not
+/// reconciliation, mutation permission, or destination/source completion.
+async fn capture_entry_stream(
+    mut inbox: StreamInbox,
+    sender: &RouterSender,
     peer: PlatformOs,
+    mut observe: impl FnMut(&Entry),
 ) -> Result<EntryStream> {
     let stream_id = inbox.stream_id();
     require_data_stream(stream_id)?;
     ensure_compatible_path_encoding(peer)?;
-
-    let stream =
-        futures::stream::try_unfold((inbox, sender), move |(mut inbox, sender)| async move {
-            let routed = inbox
-                .recv()
-                .await?
-                .ok_or(RemoteScanError::UnexpectedStreamEnd {
-                    stream_id: stream_id.get(),
-                    expected: FrameKind::EntryEnd,
-                })?;
-            let frame = routed.frame();
-            require_stream(frame, stream_id)?;
-
-            match frame.kind() {
-                FrameKind::Entry => {
-                    require_empty_flags(frame)?;
-                    let wire = WireEntry::decode(frame.payload())?;
-                    let entry = wire_to_entry(wire, peer)?;
-                    Ok(Some((entry, (inbox, sender))))
+    let mut capture = crate::engine::discovery::EntryCapture::new().await?;
+    loop {
+        let routed = inbox
+            .recv()
+            .await?
+            .ok_or(RemoteScanError::UnexpectedStreamEnd {
+                stream_id: stream_id.get(),
+                expected: FrameKind::EntryEnd,
+            })?;
+        let frame = routed.frame();
+        require_stream(frame, stream_id)?;
+        match frame.kind() {
+            FrameKind::Entry => {
+                require_empty_flags(frame)?;
+                // Validate untrusted payloads before acknowledging capture.
+                let entry = wire_to_entry(WireEntry::decode(frame.payload())?, peer)?;
+                drop(routed);
+                capture.append(&entry).await?;
+                observe(&entry);
+            }
+            FrameKind::EntryEnd => {
+                require_entry_end_flags(frame)?;
+                if !frame.payload().is_empty() {
+                    return Err(RemoteScanError::NonEmptyEntryEnd);
                 }
-                FrameKind::EntryEnd => {
-                    require_entry_end_flags(frame)?;
-                    if !frame.payload().is_empty() {
-                        return Err(RemoteScanError::NonEmptyEntryEnd);
-                    }
-                    let ack = Frame::new(
+                drop(routed);
+                let entries = capture.seal().await?;
+                sender
+                    .send(Frame::new(
                         FrameKind::Ack,
                         FrameFlags::empty(),
                         stream_id,
                         bytes::Bytes::new(),
-                    )?;
-                    sender.send(ack).await?;
-                    Ok(None)
-                }
-                actual => Err(RemoteScanError::UnexpectedFrame {
+                    )?)
+                    .await?;
+                return Ok(entries);
+            }
+            actual => {
+                return Err(RemoteScanError::UnexpectedFrame {
                     expected: FrameKind::Entry,
                     actual,
-                }),
+                });
             }
-        })
-        .map(|result| result.map_err(|error| Box::new(error) as BoxError));
-
-    Ok(EntryStream::new(stream))
+        }
+    }
 }
 
 fn scan_request_to_wire(request: ScanRequest, scope: WireScanScope) -> Result<WireScanRequest> {
@@ -702,7 +722,6 @@ mod selected_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::Operation;
     use crate::remote::router::{FrameRouter, RouterConfig, RouterRole};
     use crate::remote::{client_handshake, server_handshake};
 
@@ -770,8 +789,12 @@ mod tests {
         let session = client_handshake(
             &mut client_reader,
             &mut client_writer,
-            Operation::Push,
-            root.path(),
+            &crate::remote::operand::SessionQuery::Destination {
+                path: root.path(),
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
         )
         .await
         .unwrap();

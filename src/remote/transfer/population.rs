@@ -48,7 +48,7 @@ pub(in crate::remote) struct PreparedReconstruction {
 
 /// Owns the verified original creator FD and any opened COPY basis. No member
 /// has been published and no publication admission has been requested.
-pub(in crate::remote) struct ReadyReconstruction {
+pub(crate) struct ReadyReconstruction {
     prepared: PreparedReconstruction,
     summary: TransferSummary,
     final_flags: Option<u32>,
@@ -84,11 +84,25 @@ impl PreparedReconstruction {
 }
 
 impl ReadyReconstruction {
+    pub(in crate::remote) fn captured_summary(&self) -> TransferSummary {
+        self.summary
+    }
+
+    pub(in crate::remote) fn group_target(
+        &self,
+    ) -> (RootedFs, RelativePath, Option<WireFileBasis>) {
+        (
+            self.prepared.rooted.clone(),
+            self.prepared.relative.clone(),
+            self.prepared.destination,
+        )
+    }
+
     /// Revalidate the original destination/basis observation before handing the
     /// original stage to its native publication owner (ordinary file or group).
     /// These checks are observational, not namespace compare-and-swap. The
     /// native owner still validates its seal and acquires publication admission.
-    pub(in crate::remote) fn into_staged_blocking(
+    pub(crate) fn into_staged_blocking(
         self,
     ) -> Result<(RootedStagedFile, TransferSummary, Option<u32>)> {
         if let Err(operation) = self.prepared.validate_blocking() {
@@ -104,7 +118,7 @@ impl ReadyReconstruction {
     }
 
     /// Abort owned private staging without attempting publication validation.
-    pub(in crate::remote) fn abort_blocking(self) -> Result<()> {
+    pub(crate) fn abort_blocking(self) -> Result<()> {
         Ok(self.prepared.staged.abort()?)
     }
 
@@ -136,14 +150,8 @@ pub(super) fn prepare_reconstruction(
 
 /// Prepare against the original scanned destination, using one native stage.
 ///
-/// The callback runs on the blocking worker after destination validation. It
-/// must return the original empty private stage created by this root for this
-/// path/expectation, not a reopened or cloned replacement transaction. A group
-/// owner may supply its already-created stage with retained native metadata.
-/// The caller must still carry intended mode/time in FileBegin: native writes
-/// change mtime and can clear set-ID bits. Absent wire metadata requests leave
-/// those native effects untouched, just as for an ordinary file transfer.
-/// No filesystem path is re-resolved to reopen the session root.
+/// The callback must return this root's original empty private stage for the
+/// supplied path and expectation. Population retains its single creator.
 pub(in crate::remote) fn prepare_reconstruction_with_stage_blocking(
     rooted: RootedFs,
     relative: &RelativePath,
@@ -154,57 +162,8 @@ pub(in crate::remote) fn prepare_reconstruction_with_stage_blocking(
         ExpectedDestination,
     ) -> Result<RootedStagedFile>,
 ) -> Result<PreparedReconstruction> {
-    prepare_with_metadata_blocking(
-        rooted,
-        relative,
-        expectation,
-        expectation,
-        None,
-        prepare_stage,
-    )
-}
-
-/// A group declares its target identity independently of an optional regular
-/// COPY basis. The size in `destination` is not consulted: only COPY's size
-/// bounds reconstruction reads. `Some(preservation)` closes the metadata phase,
-/// including when neither optional metadata field was requested.
-/// The callback has the same original-stage contract as ordinary preparation.
-pub(in crate::remote) fn prepare_group_reconstruction_blocking(
-    rooted: RootedFs,
-    relative: &RelativePath,
-    destination: Option<WireFileBasis>,
-    copy_basis: Option<WireFileBasis>,
-    preservation: Preservation,
-    prepare_stage: impl FnOnce(
-        &RootedFs,
-        &RelativePath,
-        ExpectedDestination,
-    ) -> Result<RootedStagedFile>,
-) -> Result<PreparedReconstruction> {
-    prepare_with_metadata_blocking(
-        rooted,
-        relative,
-        destination,
-        copy_basis,
-        Some(preservation),
-        prepare_stage,
-    )
-}
-
-fn prepare_with_metadata_blocking(
-    rooted: RootedFs,
-    relative: &RelativePath,
-    destination: Option<WireFileBasis>,
-    copy_basis: Option<WireFileBasis>,
-    preservation: Option<Preservation>,
-    prepare_stage: impl FnOnce(
-        &RootedFs,
-        &RelativePath,
-        ExpectedDestination,
-    ) -> Result<RootedStagedFile>,
-) -> Result<PreparedReconstruction> {
-    validate_destination_state(&rooted, relative, destination)?;
-    let expected = destination.map_or(ExpectedDestination::Absent, |expected| {
+    validate_destination_state(&rooted, relative, expectation)?;
+    let expected = expectation.map_or(ExpectedDestination::Absent, |expected| {
         ExpectedDestination::Unchanged(EntryIdentity::from_bytes(expected.identity()))
     });
     let mut staged = prepare_stage(&rooted, relative, expected)?;
@@ -219,9 +178,9 @@ fn prepare_with_metadata_blocking(
         retained_flags: None,
         rooted,
         relative: relative.clone(),
-        destination,
-        copy_basis,
-        preservation,
+        destination: expectation,
+        copy_basis: expectation,
+        preservation: None,
     })
 }
 
@@ -309,6 +268,13 @@ impl PreparedReconstruction {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReceivePreservation {
+    captured: bool,
+    pull: Option<crate::remote::fetch::FetchPreservationRequest>,
+    acls_supported: bool,
+}
+
 /// Bounded receiver and blocking-writer ownership across awaits. `receive`
 /// joins on every ordinary outcome. If its future is cancelled, retain this
 /// owner and call `abort` before releasing the handler; do not resume parsing
@@ -321,13 +287,16 @@ pub(in crate::remote) struct ReconstructionReceiver {
     sender: Option<mpsc::Sender<ReconstructionOp>>,
     worker: Option<JoinHandle<Result<ReadyReconstruction>>>,
     cleanup: Option<JoinHandle<Result<()>>>,
-    metadata_captured: bool,
-    pull_preservation: Option<crate::remote::fetch::FetchPreservationRequest>,
+    preservation: ReceivePreservation,
     rate_limiter: Option<Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
 }
 
 impl ReconstructionReceiver {
-    pub(in crate::remote) fn start(prepared: PreparedReconstruction, begin: WireFileBegin) -> Self {
+    pub(in crate::remote) fn start(
+        prepared: PreparedReconstruction,
+        begin: WireFileBegin,
+        acls_supported: bool,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel(RECONSTRUCTION_QUEUE_DEPTH);
         let metadata_captured = prepared.preservation.is_some();
         let worker_begin = begin.clone();
@@ -339,8 +308,11 @@ impl ReconstructionReceiver {
             sender: Some(sender),
             worker: Some(worker),
             cleanup: None,
-            metadata_captured,
-            pull_preservation: None,
+            preservation: ReceivePreservation {
+                captured: metadata_captured,
+                pull: None,
+                acls_supported,
+            },
             rate_limiter: None,
         }
     }
@@ -350,7 +322,7 @@ impl ReconstructionReceiver {
         preservation: crate::remote::fetch::FetchPreservationRequest,
         rate_limiter: Option<Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
     ) -> Self {
-        self.pull_preservation = Some(preservation);
+        self.preservation.pull = Some(preservation);
         self.rate_limiter = rate_limiter;
         self
     }
@@ -375,7 +347,7 @@ impl ReconstructionReceiver {
         // Observe worker failure while waiting for peer input; a rejected
         // chunk must not require another frame to wake the receiver.
         let received = tokio::select! {
-            received = receive_reconstruction(inbox, &self.begin, sender, self.metadata_captured, self.pull_preservation, self.rate_limiter.as_deref(), validate_end) => received,
+            received = receive_reconstruction(inbox, &self.begin, sender, self.preservation, self.rate_limiter.as_deref(), validate_end) => received,
             reconstructed = worker => {
                 self.sender = None;
                 self.worker = None;
@@ -437,14 +409,14 @@ async fn receive_reconstruction(
     inbox: &mut StreamInbox,
     begin: &WireFileBegin,
     reconstruction_tx: &mpsc::Sender<ReconstructionOp>,
-    metadata_captured: bool,
-    pull_preservation: Option<crate::remote::fetch::FetchPreservationRequest>,
+    preservation: ReceivePreservation,
     rate_limiter: Option<&std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>,
     validate_end: impl Fn(&Frame) -> Result<()>,
 ) -> Result<()> {
     let stream_id = inbox.stream_id();
-    let mut seen_xattrs = metadata_captured;
-    let mut seen_acls = metadata_captured;
+    let mut seen_xattrs = preservation.captured;
+    let mut seen_acls = preservation.captured;
+    let pull_preservation = preservation.pull;
     // PULL sends its requested preservation before operations. PUSH captures
     // SOURCE preservation after byte production and sends it before FileEnd.
     let mut data_started = false;
@@ -502,6 +474,9 @@ async fn receive_reconstruction(
             }
             FrameKind::FileAcls => {
                 require_empty_flags(frame)?;
+                if !preservation.acls_supported {
+                    return Err(RemoteTransferError::PreservationUnavailable { feature: "ACLs" });
+                }
                 if seen_acls
                     || (data_started && pull_preservation.is_some())
                     || pull_preservation.is_some_and(|request| !request.acls)

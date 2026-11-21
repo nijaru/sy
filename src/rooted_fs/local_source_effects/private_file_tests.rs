@@ -66,7 +66,7 @@ fn pause(
     ignore = "requires Linux 6.12+ and TMPDIR on native ext2/3/4 or Btrfs"
 )]
 #[tokio::test]
-async fn allocated_private_metadata_does_not_bypass_public_source_census() {
+async fn unrelated_source_arrivals_do_not_block_private_metadata_or_publication() {
     let (fixture, _source, rooted) = fixture().await;
     let mut staged = rooted
         .begin_staged_file_blocking(&RelativePath::new("target").unwrap())
@@ -79,15 +79,12 @@ async fn allocated_private_metadata_does_not_bypass_public_source_census() {
         stamp(&source.join("original")),
         stamp(&source.join("arrival")),
     ];
-    // A genuine post-seal allocation outside SOURCE needs no unrelated FILE or
-    // tree replay for its FD-only setters. Publication still requires both.
+    // Neither a genuine private allocation nor an independent publication
+    // consumes the changed directory's original child set. Native exclusion
+    // protects SOURCE without turning unrelated arrivals into a tree census.
     staged.apply_metadata_blocking(Some(0o400), None).unwrap();
     assert_eq!(staged.file.metadata().unwrap().mode() & 0o777, 0o400);
-    let error = staged.commit().unwrap_err();
-    assert!(
-        matches!(error, RootedFsError::SourceBindingChanged(_)),
-        "{error}"
-    );
+    staged.commit().unwrap().finalize_blocking(None).unwrap();
     assert_eq!(
         before,
         [
@@ -98,7 +95,7 @@ async fn allocated_private_metadata_does_not_bypass_public_source_census() {
     );
     assert_eq!(
         std::fs::read(fixture.path().join("destination/target")).unwrap(),
-        b"OLD"
+        b"NEW"
     );
     assert_eq!(
         std::fs::read_dir(fixture.path().join("destination"))
@@ -145,16 +142,28 @@ async fn private_registration_and_other_source_owners_do_not_mint_allocation_evi
             _ => unreachable!(),
         }
         std::fs::write(fixture.path().join("source/arrival"), b"foreign").unwrap();
-        let before = staged.file.metadata().unwrap().mode();
+        // A changed child set is not an exclusion failure. The ordinary
+        // single-link proof is sufficient even without same-owner allocation.
+        staged.apply_metadata_blocking(Some(0o600), None).unwrap();
+        let contents = fixture
+            .path()
+            .join("destination")
+            .join(&staged.namespace.staging_dir_name)
+            .join("contents");
+        let alias = fixture.path().join("source/alias");
+        std::fs::hard_link(&contents, &alias).unwrap();
+        let before = stamp(&alias);
+        let result = staged.apply_metadata_blocking(Some(0o400), None);
         assert!(
-            matches!(
-                staged.apply_metadata_blocking(Some(0o400), None),
-                Err(RootedFsError::SourceBindingChanged(_))
-            ),
-            "{provenance}"
+            matches!(result, Err(RootedFsError::SourceEffectUnqualified(_))),
+            "{provenance}: {result:?}"
         );
-        assert_eq!(staged.file.metadata().unwrap().mode(), before);
-        staged.abort().unwrap();
+        assert_eq!(stamp(&alias), before);
+        assert!(matches!(
+            staged.abort(),
+            Err(RootedFsError::StagingAbortFailed { .. })
+        ));
+        assert_eq!(stamp(&alias), before);
         assert_eq!(
             std::fs::read(fixture.path().join("destination/target")).unwrap(),
             b"OLD"
@@ -205,41 +214,47 @@ async fn exclusive_allocation_does_not_adopt_a_foreign_link_before_first_stat() 
 )]
 #[tokio::test]
 async fn private_metadata_rechecks_single_link_after_source_validation() {
-    let (fixture, _source, rooted) = fixture().await;
-    let mut staged = rooted
-        .begin_staged_file_blocking(&RelativePath::new("target").unwrap())
-        .unwrap();
-    std::io::Write::write_all(staged.file_mut(), b"NEW").unwrap();
-    let contents = fixture
-        .path()
-        .join("destination")
-        .join(&staged.namespace.staging_dir_name)
-        .join("contents");
-    let (wait, resume) = pause(&rooted, PublicationPausePoint::AfterSourceValidation);
-    let worker = tokio::task::spawn_blocking(move || {
-        let result = staged.apply_metadata_blocking(Some(0o400), None);
-        (staged, result)
-    });
-    wait.await.unwrap();
-    let alias = fixture.path().join("source/alias");
-    std::fs::hard_link(&contents, &alias).unwrap();
-    let before = stamp(&alias);
-    resume.send(()).unwrap();
-    let (staged, result) = worker.await.unwrap();
-    assert!(
-        matches!(result, Err(RootedFsError::StagingEntryChanged(_))),
-        "{result:?}"
-    );
-    assert!(matches!(
-        staged.abort(),
-        Err(RootedFsError::StagingAbortFailed { .. })
-    ));
-    assert_eq!(stamp(&alias), before);
-    assert_eq!(std::fs::read(&alias).unwrap(), b"NEW");
-    assert_eq!(
-        std::fs::read(fixture.path().join("destination/target")).unwrap(),
-        b"OLD"
-    );
+    for borrowed in [false, true] {
+        let (fixture, _source, rooted) = fixture().await;
+        let mut staged = rooted
+            .begin_staged_file_blocking(&RelativePath::new("target").unwrap())
+            .unwrap();
+        std::io::Write::write_all(staged.file_mut(), b"NEW").unwrap();
+        if borrowed {
+            let file = staged.try_clone_file().unwrap();
+            staged.namespace.register_staging(&file).unwrap();
+        }
+        let contents = fixture
+            .path()
+            .join("destination")
+            .join(&staged.namespace.staging_dir_name)
+            .join("contents");
+        let (wait, resume) = pause(&rooted, PublicationPausePoint::AfterSourceValidation);
+        let worker = tokio::task::spawn_blocking(move || {
+            let result = staged.apply_metadata_blocking(Some(0o400), None);
+            (staged, result)
+        });
+        wait.await.unwrap();
+        let alias = fixture.path().join("source/alias");
+        std::fs::hard_link(&contents, &alias).unwrap();
+        let before = stamp(&alias);
+        resume.send(()).unwrap();
+        let (staged, result) = worker.await.unwrap();
+        assert!(
+            matches!(result, Err(RootedFsError::StagingEntryChanged(_))),
+            "{result:?}"
+        );
+        assert!(matches!(
+            staged.abort(),
+            Err(RootedFsError::StagingAbortFailed { .. })
+        ));
+        assert_eq!(stamp(&alias), before);
+        assert_eq!(std::fs::read(&alias).unwrap(), b"NEW");
+        assert_eq!(
+            std::fs::read(fixture.path().join("destination/target")).unwrap(),
+            b"OLD"
+        );
+    }
 }
 
 #[cfg_attr(
@@ -253,6 +268,8 @@ async fn private_creator_prefix_cannot_follow_destination_root_relocation_into_s
         .begin_staged_file_blocking(&RelativePath::new("target").unwrap())
         .unwrap();
     let private_name = staged.namespace.staging_dir_name.clone();
+    let creator = staged.namespace.staging_dir_fd.try_clone().unwrap();
+    let effects = rooted.local_source_effects.clone().unwrap();
     let (wait, resume) = pause(&rooted, PublicationPausePoint::AfterSourceValidation);
     let worker = tokio::task::spawn_blocking(move || {
         let result = staged.apply_metadata_blocking(Some(0o400), None);
@@ -271,12 +288,18 @@ async fn private_creator_prefix_cannot_follow_destination_root_relocation_into_s
     rooted
         .verify_namespace_directory(Path::new(""), rooted.root_fd.as_raw_fd())
         .unwrap();
+    effects.validate_lifetime_blocking().unwrap();
+    assert!(!effects
+        .excludes_private_creator_blocking(creator.as_raw_fd())
+        .unwrap());
     let contents = moved.join(&private_name).join("contents");
     let before = stamp(&contents);
     resume.send(()).unwrap();
     let (staged, result) = worker.await.unwrap();
+    // The original SOURCE is still valid; the creator's current prefix is
+    // now inside it. This is failed exclusion, not a changed SOURCE binding.
     assert!(
-        matches!(result, Err(RootedFsError::SourceBindingChanged(_))),
+        matches!(result, Err(RootedFsError::SourceEffectUnqualified(_))),
         "{result:?}"
     );
     assert_eq!(stamp(&contents), before);

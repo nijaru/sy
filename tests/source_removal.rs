@@ -6,10 +6,10 @@ use std::path::Path;
 use sy::endpoint::local_entry_scan::local_entry_stream;
 use sy::engine::controller::{preflight_sync_scoped_with_content, SyncController};
 use sy::engine::domain::Entry;
+use sy::engine::executor::SyncExecutor;
 use sy::engine::planner::{ComparisonMode, ComparisonPolicy};
 use sy::engine::scan::ScanRequest;
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
-use sy::remote::local_executor::LocalSyncExecutor;
 use sy::rooted_fs::RootedFs;
 
 async fn observed(stream: sy::engine::reconcile::EntryStream) -> Entry {
@@ -72,12 +72,16 @@ async fn replacing_destination_after_checksum_preflight_retains_source() {
     std::fs::rename(dest.path().join("file"), dest.path().join("old")).unwrap();
     std::fs::write(dest.path().join("file"), b"raced").unwrap();
     let controller = SyncController::new(
-        LocalSyncExecutor::new(
-            authority,
-            sy::endpoint::local::LocalEndpoint::new(dest.path().to_path_buf()),
+        SyncExecutor::new(
+            sy::endpoint::execution::EndpointPair::Local {
+                source: authority,
+                destination: (sy::endpoint::local::LocalEndpoint::new(dest.path().to_path_buf()))
+                    .into(),
+            },
             scheduler(),
         )
-        .with_remove_source_files(true),
+        .with_remove_source_files(true)
+        .unwrap(),
         NonZeroUsize::new(2).unwrap(),
     );
     assert!(controller.execute(plan).await.is_err());
@@ -144,12 +148,10 @@ async fn checksum_mode_does_not_forge_a_content_receipt_for_unchanged_links() {
 #[tokio::test]
 async fn remote_parity_rechecks_identity_and_selected_metadata() {
     use sy::engine::controller::SyncPlanExecutor;
+    use sy::engine::executor::SyncExecutor;
     use sy::engine::planner::ExecutionPolicy;
-    use sy::protocol::Operation;
-    use sy::remote::push::RemotePushExecutor;
     use sy::remote::router::RouterConfig;
     use sy::remote::runtime::{ClientRemoteSession, IncomingRequest, ServerRemoteSession};
-    use sy::transfer::delta::BasisIndexLimits;
 
     for (replace, same_entry) in [(true, false), (false, false), (false, true)] {
         let source = tempfile::TempDir::new().unwrap();
@@ -163,15 +165,19 @@ async fn remote_parity_rechecks_identity_and_selected_metadata() {
             .await
             .unwrap();
         let source_entry = observed(authority.entries(ScanRequest::default())).await;
-        let dest_entry = if same_entry {
-            source_entry.clone()
-        } else {
-            observed(local_entry_stream(
-                dest.path().to_path_buf(),
-                ScanRequest::default(),
-            ))
-            .await
-        };
+        // SOURCE observations are not destination identity tokens, even when
+        // both roles address the same physical file. Observe the destination
+        // through its own boundary so this tests alias refusal, not bad input.
+        let dest_entry = observed(local_entry_stream(
+            if same_entry {
+                source.path()
+            } else {
+                dest.path()
+            }
+            .to_path_buf(),
+            ScanRequest::default(),
+        ))
+        .await;
         if replace {
             std::fs::rename(dest.path().join("file"), dest.path().join("old")).unwrap();
             std::fs::write(dest.path().join("file"), b"race").unwrap();
@@ -199,19 +205,25 @@ async fn remote_parity_rechecks_identity_and_selected_metadata() {
         let client = ClientRemoteSession::connect(
             client_reader,
             client_writer,
-            Operation::Push,
-            &root,
+            sy::remote::operand::SessionQuery::Destination {
+                path: &root,
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
             RouterConfig::default(),
         )
         .await
         .unwrap();
-        let executor = RemotePushExecutor::new(
-            authority,
-            client.request_handle(),
+        let executor = SyncExecutor::new(
+            sy::endpoint::execution::EndpointPair::Push {
+                source: authority,
+                destination: client.request_handle(),
+            },
             scheduler(),
-            BasisIndexLimits::default(),
         )
         .with_remove_source_files(true)
+        .unwrap()
         .with_xattrs(!replace && !same_entry);
         let result = SyncPlanExecutor::remove_unchanged_source(
             &executor,
@@ -222,7 +234,11 @@ async fn remote_parity_rechecks_identity_and_selected_metadata() {
         .await;
         assert!(result.is_err());
         assert_eq!(std::fs::read(source.path().join("file")).unwrap(), b"same");
-        assert_eq!(server.await.unwrap().is_err(), replace);
+        assert_eq!(
+            server.await.unwrap().is_err(),
+            replace,
+            "replace={replace}, same_entry={same_entry}"
+        );
         assert_eq!(
             std::fs::read(dest.path().join("file")).unwrap(),
             if replace { b"race" } else { b"same" }
@@ -308,12 +324,18 @@ async fn standalone_existing_aliases_continue_after_own_source_unlink() {
     .await
     .unwrap();
     let controller = SyncController::new(
-        LocalSyncExecutor::new(
-            authority,
-            sy::endpoint::local::LocalEndpoint::new(destination.path().to_path_buf()),
+        SyncExecutor::new(
+            sy::endpoint::execution::EndpointPair::Local {
+                source: authority,
+                destination: (sy::endpoint::local::LocalEndpoint::new(
+                    destination.path().to_path_buf(),
+                ))
+                .into(),
+            },
             scheduler(),
         )
-        .with_remove_source_files(true),
+        .with_remove_source_files(true)
+        .unwrap(),
         NonZeroUsize::new(2).unwrap(),
     );
     controller.execute(plan).await.unwrap();
@@ -347,12 +369,15 @@ async fn root_aliases_are_refused_but_distinct_hardlink_names_are_allowed() {
         .await
         .unwrap();
     let entry = observed(authority.entries(ScanRequest::default())).await;
-    let executor = LocalSyncExecutor::new(
-        authority.clone(),
-        sy::endpoint::local::LocalEndpoint::new(alias),
+    let executor = SyncExecutor::new(
+        sy::endpoint::execution::EndpointPair::Local {
+            source: authority.clone(),
+            destination: (sy::endpoint::local::LocalEndpoint::new(alias)).into(),
+        },
         scheduler(),
     )
-    .with_remove_source_files(true);
+    .with_remove_source_files(true)
+    .unwrap();
     assert!(SyncPlanExecutor::remove_unchanged_source(
         &executor,
         &entry,
@@ -372,12 +397,18 @@ async fn root_aliases_are_refused_but_distinct_hardlink_names_are_allowed() {
             break entry;
         }
     };
-    let executor = LocalSyncExecutor::new(
-        authority,
-        sy::endpoint::local::LocalEndpoint::new(destination.path().to_path_buf()),
+    let executor = SyncExecutor::new(
+        sy::endpoint::execution::EndpointPair::Local {
+            source: authority,
+            destination: (sy::endpoint::local::LocalEndpoint::new(
+                destination.path().to_path_buf(),
+            ))
+            .into(),
+        },
         scheduler(),
     )
-    .with_remove_source_files(true);
+    .with_remove_source_files(true)
+    .unwrap();
     SyncPlanExecutor::remove_unchanged_source(
         &executor,
         &source_entry,

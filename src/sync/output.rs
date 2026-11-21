@@ -68,6 +68,13 @@ pub enum SyncEvent {
         #[serde(serialize_with = "super::json_path::serialize_path")]
         destination: PathBuf,
     },
+    /// Sampled activity, not a total or confirmation of a completed phase.
+    Planning {
+        phase: &'static str,
+        entries_seen: u64,
+        #[serde(serialize_with = "super::json_path::serialize_path")]
+        path: PathBuf,
+    },
     Create {
         #[serde(serialize_with = "super::json_path::serialize_path")]
         path: PathBuf,
@@ -207,6 +214,43 @@ impl SyncReporter {
         self.perf
     }
 
+    pub fn planning_observer(
+        &self,
+    ) -> impl FnMut(crate::engine::reconcile::PlanningPhase, &Path) + Send + 'static {
+        use crate::engine::reconcile::PlanningPhase;
+        use std::time::{Duration, Instant};
+        let json = self.json;
+        let human = self.perf && !self.quiet;
+        let mut samples = [(0_u64, None::<Instant>); 3];
+        move |phase, path| {
+            if !json && !human {
+                return;
+            }
+            let (slot, phase) = match phase {
+                PlanningPhase::SourceDiscovery => (0, "source_discovery"),
+                PlanningPhase::DestinationDiscovery => (1, "destination_discovery"),
+                PlanningPhase::Comparison => (2, "comparison"),
+            };
+            let (seen, last) = &mut samples[slot];
+            *seen = seen.saturating_add(1);
+            let now = Instant::now();
+            if last.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
+                return;
+            }
+            *last = Some(now);
+            if json {
+                SyncEvent::Planning {
+                    phase,
+                    entries_seen: *seen,
+                    path: path.to_path_buf(),
+                }
+                .emit();
+            } else {
+                eprintln!("{phase}: {seen} seen ({})", path.display());
+            }
+        }
+    }
+
     pub fn operation(&self, op: ItemizeOp, kind: ItemizeKind, path: &Path) {
         if !self.itemize || self.quiet {
             return;
@@ -241,8 +285,8 @@ impl SyncReporter {
         }
     }
 
-    pub fn updated(&self, path: &Path, size: u64, bytes: u64, delta_used: bool) {
-        self.operation(ItemizeOp::Update, ItemizeKind::File, path);
+    pub fn updated(&self, kind: ItemizeKind, path: &Path, size: u64, bytes: u64, delta_used: bool) {
+        self.operation(ItemizeOp::Update, kind, path);
         if self.json {
             SyncEvent::Update {
                 path: path.to_path_buf(),

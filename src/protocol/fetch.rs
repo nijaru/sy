@@ -1,14 +1,21 @@
-use super::codec::SliceReader;
+use super::codec::{decode_control, encode_control};
 use super::transfer::TRANSFER_BASIS_IDENTITY_LEN;
-use super::{ProtocolError, RelativeWirePath, Result};
-use bytes::{BufMut, Bytes, BytesMut};
+use super::{ProtocolError, RelativeWirePath, Result, SignatureBlockSize, MAX_WIRE_PATH_BYTES};
+use bytes::Bytes;
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+// Path prefix, size, identity, three preservation booleans and compression.
+const MAX_FILE_FETCH_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 10 + 32 + 3 + 1;
+// Conservatively budget a full u64 scalar for the (also semantically bounded) basis size.
+const MAX_DELTA_FETCH_BYTES: usize = MAX_FILE_FETCH_BYTES + 3 + 10 + 32;
 
 /// Identity length shared with the transfer path basis (`FileBegin`).
 pub const FETCH_IDENTITY_LEN: usize = TRANSFER_BASIS_IDENTITY_LEN;
 
 /// Per-chunk compression intent, not a statement about the encoded response.
 /// Only a smaller actual zstd payload earns a `Data` frame's COMPRESSED flag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireFetchCompression {
     /// Send raw data without attempting compression.
     None,
@@ -18,48 +25,22 @@ pub enum WireFetchCompression {
     Always,
 }
 
-impl WireFetchCompression {
-    const fn encode(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::Auto => 1,
-            Self::Always => 2,
-        }
-    }
-
-    fn decode(value: u8) -> Result<Self> {
-        match value {
-            0 => Ok(Self::None),
-            1 => Ok(Self::Auto),
-            2 => Ok(Self::Always),
-            _ => Err(ProtocolError::InvalidField {
-                field: "file_fetch_compression",
-                reason: "unknown fetch compression policy",
-            }),
-        }
-    }
-}
-
-const FETCH_FLAG_XATTRS: u8 = 1 << 1;
-const FETCH_FLAG_ACLS: u8 = 1 << 2;
-
 /// Client request for whole-file source data in a pull session.
 ///
-/// The server validates the original scanned identity before and after reading.
-/// The response is bounded `Data` frames followed by `FileEnd` with the BLAKE3
-/// digest of uncompressed bytes. The client acknowledges only after verification
-/// and destination commit. Requested FileXattrs/FileAcls precede file bytes;
-/// an empty value explicitly clears destination metadata.
+/// The server qualifies the candidate, then holds one actual input version
+/// across metadata and byte production. FileMetadata precedes requested
+/// FileXattrs/FileAcls and bounded Data frames; FileEnd reports their BLAKE3
+/// digest only after the producer validates and closes its input. The client
+/// acknowledges after destination verification and publication.
 ///
-/// Protocol 3.8 layout: size:u64, identity:[u8;32], preservation_flags:u8,
-/// compression:u8 (0=None, 1=Auto, 2=Always), relative wire path. The old boolean
-/// compression flag (bit 0) is invalid; preservation retains bits 1 and 2.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireFileFetchRequest {
     pub path: RelativeWirePath,
     file_size: u64,
     identity: [u8; FETCH_IDENTITY_LEN],
-    flags: u8,
+    xattrs: bool,
+    acls: bool,
+    bsd_flags: bool,
     compression: WireFetchCompression,
 }
 
@@ -74,7 +55,9 @@ impl WireFileFetchRequest {
             path,
             file_size,
             identity,
-            flags: 0,
+            xattrs: false,
+            acls: false,
+            bsd_flags: false,
             compression,
         }
     }
@@ -84,16 +67,21 @@ impl WireFileFetchRequest {
     }
 
     pub const fn preserve_xattrs(&self) -> bool {
-        self.flags & FETCH_FLAG_XATTRS != 0
+        self.xattrs
     }
 
     pub const fn preserve_acls(&self) -> bool {
-        self.flags & FETCH_FLAG_ACLS != 0
+        self.acls
     }
 
-    pub fn with_preservation(mut self, xattrs: bool, acls: bool) -> Self {
-        self.flags |= u8::from(xattrs) * FETCH_FLAG_XATTRS;
-        self.flags |= u8::from(acls) * FETCH_FLAG_ACLS;
+    pub const fn preserve_flags(&self) -> bool {
+        self.bsd_flags
+    }
+
+    pub fn with_preservation(mut self, xattrs: bool, acls: bool, flags: bool) -> Self {
+        self.xattrs |= xattrs;
+        self.acls |= acls;
+        self.bsd_flags |= flags;
         self
     }
 
@@ -105,69 +93,30 @@ impl WireFileFetchRequest {
         self.identity
     }
 
-    pub fn encode(&self) -> Bytes {
-        let mut out =
-            BytesMut::with_capacity(10 + FETCH_IDENTITY_LEN + self.path.as_encoded().len());
-        out.put_u64(self.file_size);
-        out.extend_from_slice(&self.identity);
-        out.put_u8(self.flags);
-        out.put_u8(self.compression.encode());
-        out.extend_from_slice(self.path.as_encoded());
-        out.freeze()
+    pub fn encode(&self) -> Result<Bytes> {
+        encode_control(self, MAX_FILE_FETCH_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let file_size = reader.u64()?;
-        let identity = reader.array::<FETCH_IDENTITY_LEN>()?;
-        let flags = reader.u8()?;
-        if flags & !(FETCH_FLAG_XATTRS | FETCH_FLAG_ACLS) != 0 {
-            return Err(ProtocolError::InvalidField {
-                field: "file_fetch_flags",
-                reason: "unknown fetch request flag bits",
-            });
-        }
-        let compression = WireFetchCompression::decode(reader.u8()?)?;
-        let path = RelativeWirePath::decode(Bytes::copy_from_slice(reader.take_remaining()?))?;
-        Ok(Self {
-            path,
-            file_size,
-            identity,
-            flags,
-            compression,
-        })
+        decode_control(payload, MAX_FILE_FETCH_BYTES)
     }
 }
 
-/// Read-only delta PULL opener (exact 3.13). The basis identity is an opaque
+/// Read-only delta PULL opener (v4). The basis identity is an opaque
 /// client-owned OLD observation, never remote path or mutation authority.
 /// The client awaits empty unflagged DeltaFetchReady before generating/uploading
 /// signatures, then sends an unflagged SignatureEnd. Only after that exact phase
 /// completes may the server send preservation/operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WireDeltaFetchRequest {
-    pub source: WireFileFetchRequest,
-    pub block_size: super::SignatureBlockSize,
+    pub block_size: SignatureBlockSize,
     pub basis_size: u64,
     pub basis_identity: [u8; FETCH_IDENTITY_LEN],
+    pub source: WireFileFetchRequest,
 }
 
 impl WireDeltaFetchRequest {
-    pub fn encode(&self) -> Bytes {
-        let mut out = BytesMut::new();
-        out.put_u32(self.block_size.get());
-        out.put_u64(self.basis_size);
-        out.extend_from_slice(&self.basis_identity);
-        out.extend_from_slice(&self.source.encode());
-        out.freeze()
-    }
-
-    pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let block_size = super::SignatureBlockSize::new(reader.u32()?)?;
-        let basis_size = reader.u64()?;
-        let basis_identity = reader.array()?;
-        // The exact contract caps the resident matcher index before ingestion.
+    fn validate_basis(block_size: SignatureBlockSize, basis_size: u64) -> Result<()> {
         if basis_size.div_ceil(u64::from(block_size.get()))
             > crate::transfer::delta::DEFAULT_MAX_BASIS_BLOCKS as u64
         {
@@ -176,129 +125,317 @@ impl WireDeltaFetchRequest {
                 reason: "basis exceeds bounded signature index",
             });
         }
-        let source = WireFileFetchRequest::decode(reader.take_remaining()?)?;
-        Ok(Self {
-            source,
-            block_size,
-            basis_size,
-            basis_identity,
-        })
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Bytes> {
+        Self::validate_basis(self.block_size, self.basis_size)?;
+        encode_control(self, MAX_DELTA_FETCH_BYTES)
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self> {
+        decode_control(payload, MAX_DELTA_FETCH_BYTES)
+    }
+}
+
+impl<'de> Deserialize<'de> for WireDeltaFetchRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct RequestVisitor;
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = WireDeltaFetchRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded delta fetch request")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let block_size = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let basis_size = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                // Reject the resident index announcement before even copying the SOURCE path.
+                WireDeltaFetchRequest::validate_basis(block_size, basis_size)
+                    .map_err(A::Error::custom)?;
+                let basis_identity = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                let source = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(3, &self))?;
+                Ok(WireDeltaFetchRequest {
+                    block_size,
+                    basis_size,
+                    basis_identity,
+                    source,
+                })
+            }
+        }
+
+        deserializer.deserialize_tuple(4, RequestVisitor)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn request(compression: WireFetchCompression) -> WireFileFetchRequest {
         let path =
-            RelativeWirePath::from_components([b"dir".as_slice(), b"file.txt".as_slice()]).unwrap();
-        WireFileFetchRequest::new(path, 4096, [7_u8; FETCH_IDENTITY_LEN], compression)
+            RelativeWirePath::from_components([b"dir".as_slice(), b"f\xff".as_slice()]).unwrap();
+        WireFileFetchRequest::new(path, 4096, [7; 32], compression)
     }
 
-    #[test]
-    fn delta_fetch_request_is_exact_bounded_and_not_a_remote_old_path() {
-        let original = WireDeltaFetchRequest {
-            source: request(WireFetchCompression::Auto).with_preservation(true, true),
-            block_size: super::super::SignatureBlockSize::new(4096).unwrap(),
-            basis_size: 4097,
-            basis_identity: [9; FETCH_IDENTITY_LEN],
-        };
-        let encoded = original.encode();
-        assert_eq!(WireDeltaFetchRequest::decode(&encoded).unwrap(), original);
-        for length in 0..encoded.len() {
-            assert!(WireDeltaFetchRequest::decode(&encoded[..length]).is_err());
+    fn exact<T: std::fmt::Debug + PartialEq>(
+        payload: &[u8],
+        expected: &T,
+        decode: fn(&[u8]) -> Result<T>,
+    ) {
+        assert_eq!(&decode(payload).unwrap(), expected);
+        for length in 0..payload.len() {
+            assert!(decode(&payload[..length]).is_err(), "prefix {length}");
         }
-        let mut trailing = encoded.to_vec();
+        let mut trailing = payload.to_vec();
         trailing.push(0);
-        assert!(WireDeltaFetchRequest::decode(&trailing).is_err());
-        for invalid_block in [0_u32, 4095, 4097, 2 * 1024 * 1024, u32::MAX] {
-            let mut invalid = encoded.to_vec();
-            invalid[..4].copy_from_slice(&invalid_block.to_be_bytes());
-            assert!(WireDeltaFetchRequest::decode(&invalid).is_err());
-        }
-        let mut oversized = encoded.to_vec();
-        oversized[4..12].copy_from_slice(&u64::MAX.to_be_bytes());
-        assert!(matches!(
-            WireDeltaFetchRequest::decode(&oversized),
-            Err(ProtocolError::InvalidField {
-                field: "delta_fetch_basis",
-                ..
-            })
-        ));
+        assert!(decode(&trailing).is_err());
     }
 
     #[test]
-    fn file_fetch_request_preserves_each_policy_and_preservation_flags() {
-        for (policy, value) in [
-            (WireFetchCompression::None, 0),
+    fn file_fetch_uses_typed_postcard_fields() {
+        for (policy, tag) in [
+            (WireFetchCompression::None, 0_u32),
             (WireFetchCompression::Auto, 1),
             (WireFetchCompression::Always, 2),
         ] {
-            for (xattrs, acls, flags) in [
-                (false, false, 0),
-                (true, false, 2),
-                (false, true, 4),
-                (true, true, 6),
-            ] {
-                let original = request(policy).with_preservation(xattrs, acls);
-                let encoded = original.encode();
-                assert_eq!(&encoded[..8], &4096_u64.to_be_bytes());
-                assert_eq!(
-                    &encoded[8..8 + FETCH_IDENTITY_LEN],
-                    &[7; FETCH_IDENTITY_LEN]
-                );
-                assert_eq!(
-                    &encoded[8 + FETCH_IDENTITY_LEN..10 + FETCH_IDENTITY_LEN],
-                    &[flags, value]
-                );
-                let decoded = WireFileFetchRequest::decode(&encoded).unwrap();
-                assert_eq!(decoded, original);
-                assert_eq!(decoded.compression(), policy);
-                assert_eq!(decoded.preserve_xattrs(), xattrs);
-                assert_eq!(decoded.preserve_acls(), acls);
+            for selection in 0..8 {
+                let [xattrs, acls, flags]: [bool; 3] =
+                    std::array::from_fn(|bit| selection & (1 << bit) != 0);
+                let request = request(policy).with_preservation(xattrs, acls, flags);
+                let payload = postcard::to_allocvec(&(
+                    request.path.as_encoded(),
+                    4096_u64,
+                    [7_u8; 32],
+                    xattrs,
+                    acls,
+                    flags,
+                    tag,
+                ))
+                .unwrap();
+                assert_eq!(request.encode().unwrap().as_ref(), payload);
+                exact(&payload, &request, WireFileFetchRequest::decode);
+                assert_eq!(request.preserve_xattrs(), xattrs);
+                assert_eq!(request.preserve_acls(), acls);
+                assert_eq!(request.preserve_flags(), flags);
+                assert_eq!(request.compression(), policy);
             }
         }
+        let accumulated = request(WireFetchCompression::Auto)
+            .with_preservation(true, false, false)
+            .with_preservation(false, true, true);
+        assert!(
+            accumulated.preserve_xattrs()
+                && accumulated.preserve_acls()
+                && accumulated.preserve_flags()
+        );
     }
 
     #[test]
-    fn file_fetch_request_rejects_truncation_and_trailing_data() {
-        let encoded = request(WireFetchCompression::Always).encode();
-        for len in 0..encoded.len() {
-            assert!(WireFileFetchRequest::decode(&encoded[..len]).is_err());
+    fn delta_fetch_uses_typed_postcard_fields() {
+        let source = request(WireFetchCompression::Auto).with_preservation(true, false, true);
+        let payload = postcard::to_allocvec(&(
+            4096_u32,
+            4097_u64,
+            [9_u8; 32],
+            (
+                source.path.as_encoded(),
+                4096_u64,
+                [7_u8; 32],
+                true,
+                false,
+                true,
+                1_u32,
+            ),
+        ))
+        .unwrap();
+        let request = WireDeltaFetchRequest {
+            source,
+            block_size: SignatureBlockSize::new(4096).unwrap(),
+            basis_size: 4097,
+            basis_identity: [9; 32],
+        };
+        assert_eq!(request.encode().unwrap().as_ref(), payload);
+        exact(&payload, &request, WireDeltaFetchRequest::decode);
+    }
+
+    #[test]
+    fn file_fetch_rejects_invalid_booleans_and_compression() {
+        for field in 0..3 {
+            for invalid in 2..=u8::MAX {
+                let mut booleans = [0_u8; 3];
+                booleans[field] = invalid;
+                let payload = postcard::to_allocvec(&(
+                    request(WireFetchCompression::Auto).path.as_encoded(),
+                    4096_u64,
+                    [7_u8; 32],
+                    booleans,
+                    1_u32,
+                ))
+                .unwrap();
+                assert!(WireFileFetchRequest::decode(&payload).is_err());
+            }
         }
-        let mut trailing = encoded.to_vec();
-        trailing.push(0);
-        assert!(WireFileFetchRequest::decode(&trailing).is_err());
-    }
-
-    #[test]
-    fn file_fetch_request_rejects_every_unknown_policy() {
-        let mut encoded = request(WireFetchCompression::Always).encode().to_vec();
-        for value in 3..=u8::MAX {
-            encoded[9 + FETCH_IDENTITY_LEN] = value;
-            assert!(matches!(
-                WireFileFetchRequest::decode(&encoded),
-                Err(ProtocolError::InvalidField {
-                    field: "file_fetch_compression",
-                    ..
-                })
-            ));
+        for invalid in (3..=255_u32).chain([256, u32::MAX]) {
+            let payload = postcard::to_allocvec(&(
+                request(WireFetchCompression::Auto).path.as_encoded(),
+                4096_u64,
+                [7_u8; 32],
+                false,
+                false,
+                false,
+                invalid,
+            ))
+            .unwrap();
+            assert!(WireFileFetchRequest::decode(&payload).is_err());
         }
     }
 
     #[test]
-    fn file_fetch_request_rejects_unknown_and_obsolete_flag_bits() {
-        let mut encoded = request(WireFetchCompression::Auto).encode().to_vec();
-        for bit in [0, 3, 4, 5, 6, 7] {
-            encoded[8 + FETCH_IDENTITY_LEN] = 1 << bit;
-            assert!(matches!(
-                WireFileFetchRequest::decode(&encoded),
-                Err(ProtocolError::InvalidField {
-                    field: "file_fetch_flags",
-                    ..
-                })
-            ));
+    fn delta_fetch_admits_index_bound_before_source_path_and_on_encode() {
+        let source = request(WireFetchCompression::Auto);
+        for block_size in [4096, super::super::signature::MAX_SIGNATURE_BLOCK_SIZE] {
+            let max_basis =
+                u64::from(block_size) * crate::transfer::delta::DEFAULT_MAX_BASIS_BLOCKS as u64;
+            for size in [0, max_basis - 1, max_basis, max_basis + 1, u64::MAX] {
+                let request = WireDeltaFetchRequest {
+                    source: source.clone(),
+                    block_size: SignatureBlockSize::new(block_size).unwrap(),
+                    basis_size: size,
+                    basis_identity: [9; 32],
+                };
+                let payload = postcard::to_allocvec(&(
+                    block_size,
+                    size,
+                    [9_u8; 32],
+                    (
+                        source.path.as_encoded(),
+                        4096_u64,
+                        [7_u8; 32],
+                        false,
+                        false,
+                        false,
+                        1_u32,
+                    ),
+                ))
+                .unwrap();
+                if size <= max_basis {
+                    assert_eq!(request.encode().unwrap().as_ref(), payload);
+                    assert_eq!(WireDeltaFetchRequest::decode(&payload).unwrap(), request);
+                } else {
+                    assert!(matches!(
+                        request.encode(),
+                        Err(ProtocolError::InvalidField {
+                            field: "delta_fetch_basis",
+                            ..
+                        })
+                    ));
+                    assert!(WireDeltaFetchRequest::decode(&payload).is_err());
+                    assert!(postcard::from_bytes::<WireDeltaFetchRequest>(&payload).is_err());
+                    // There is no identity or SOURCE field to deserialize here:
+                    // semantic admission must fail before asking for either.
+                    let prefix = postcard::to_allocvec(&(block_size, size)).unwrap();
+                    assert_eq!(
+                        postcard::from_bytes::<WireDeltaFetchRequest>(&prefix),
+                        Err(postcard::Error::SerdeDeCustom)
+                    );
+                }
+            }
+        }
+        for invalid in [0_u32, 4095, 4097, 2 * 1024 * 1024, u32::MAX] {
+            let prefix = postcard::to_allocvec(&(invalid, 0_u64)).unwrap();
+            assert_eq!(
+                postcard::from_bytes::<WireDeltaFetchRequest>(&prefix),
+                Err(postcard::Error::SerdeDeCustom)
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_controls_bound_paths_and_aggregate_before_deserialization() {
+        let first = vec![b'a'; u16::MAX as usize];
+        let second = vec![b'b'; MAX_WIRE_PATH_BYTES - 6 - first.len()];
+        let path =
+            RelativeWirePath::from_components([first.as_slice(), second.as_slice()]).unwrap();
+        let source =
+            WireFileFetchRequest::new(path, u64::MAX, [7; 32], WireFetchCompression::Always)
+                .with_preservation(true, true, true);
+        let payload = source.encode().unwrap();
+        assert_eq!(payload.len(), MAX_FILE_FETCH_BYTES);
+        assert_eq!(WireFileFetchRequest::decode(&payload).unwrap(), source);
+        let block_size =
+            SignatureBlockSize::new(super::super::signature::MAX_SIGNATURE_BLOCK_SIZE).unwrap();
+        let delta = WireDeltaFetchRequest {
+            source,
+            block_size,
+            basis_size: u64::from(block_size.get())
+                * crate::transfer::delta::DEFAULT_MAX_BASIS_BLOCKS as u64,
+            basis_identity: [9; 32],
+        };
+        let payload = delta.encode().unwrap();
+        assert!(payload.len() <= MAX_DELTA_FETCH_BYTES);
+        assert_eq!(WireDeltaFetchRequest::decode(&payload).unwrap(), delta);
+
+        for invalid_path in [vec![0, 1, 0, 0], vec![b'a'; MAX_WIRE_PATH_BYTES + 1]] {
+            let fields = (
+                invalid_path.as_slice(),
+                0_u64,
+                [7_u8; 32],
+                false,
+                false,
+                false,
+                1_u32,
+            );
+            let payload = postcard::to_allocvec(&fields).unwrap();
+            assert!(payload.len() <= MAX_FILE_FETCH_BYTES);
+            assert!(WireFileFetchRequest::decode(&payload).is_err());
+            let payload = postcard::to_allocvec(&(4096_u32, 0_u64, [9_u8; 32], fields)).unwrap();
+            assert!(payload.len() <= MAX_DELTA_FETCH_BYTES);
+            assert!(WireDeltaFetchRequest::decode(&payload).is_err());
+        }
+        let huge_claim = postcard::to_allocvec(&u64::MAX).unwrap();
+        assert!(WireFileFetchRequest::decode(&huge_claim).is_err());
+        let mut delta_claim = postcard::to_allocvec(&(4096_u32, 0_u64, [9_u8; 32])).unwrap();
+        delta_claim.extend_from_slice(&huge_claim);
+        assert!(WireDeltaFetchRequest::decode(&delta_claim).is_err());
+        assert!(matches!(
+            WireFileFetchRequest::decode(&vec![255; MAX_FILE_FETCH_BYTES + 1]),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+        assert!(matches!(
+            WireDeltaFetchRequest::decode(&vec![255; MAX_DELTA_FETCH_BYTES + 1]),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+    }
+
+    proptest! {
+        #[test]
+        fn arbitrary_fetch_payloads_never_panic(payload in prop::collection::vec(any::<u8>(), 0..4096)) {
+            let _ = WireFileFetchRequest::decode(&payload);
+            let _ = WireDeltaFetchRequest::decode(&payload);
+        }
+
+        #[test]
+        fn fetch_messages_preserve_all_scalars(size in any::<u64>(), identity in any::<[u8;32]>(), basis_identity in any::<[u8;32]>(), basis_size in 0..=(4096_u64 * crate::transfer::delta::DEFAULT_MAX_BASIS_BLOCKS as u64)) {
+            let path = request(WireFetchCompression::Auto).path;
+            let source = WireFileFetchRequest::new(path, size, identity, WireFetchCompression::Auto);
+            prop_assert_eq!(WireFileFetchRequest::decode(&source.encode().unwrap()).unwrap(), source.clone());
+            let request = WireDeltaFetchRequest { source, block_size: SignatureBlockSize::new(4096).unwrap(), basis_size, basis_identity };
+            prop_assert_eq!(WireDeltaFetchRequest::decode(&request.encode().unwrap()).unwrap(), request);
         }
     }
 }

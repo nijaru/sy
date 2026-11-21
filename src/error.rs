@@ -113,8 +113,38 @@ pub enum SyncError {
     #[error("Hook execution failed: {0}\nCheck your hook script for errors or use --no-hooks to disable.")]
     Hook(String),
 
+    #[error("operation failed ({operation}); SSH cleanup also failed ({cleanup:#})")]
+    OperationAndCleanup {
+        #[source]
+        operation: Box<SyncError>,
+        cleanup: anyhow::Error,
+    },
+
     #[error("Configuration error: {0}")]
     Config(String),
 }
 
 pub type Result<T> = std::result::Result<T, SyncError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_and_cleanup_display_retains_contextual_cleanup_cause() {
+        let cleanup = anyhow::Error::new(std::io::Error::other("transport worker failed"))
+            .context("failed to join SSH transport actors");
+        let error = SyncError::OperationAndCleanup {
+            operation: Box::new(SyncError::Config("original operation".into())),
+            cleanup,
+        };
+        let rendered = error.to_string();
+        for cause in [
+            "original operation",
+            "failed to join SSH transport actors",
+            "transport worker failed",
+        ] {
+            assert!(rendered.contains(cause), "lost {cause}: {rendered}");
+        }
+    }
+}

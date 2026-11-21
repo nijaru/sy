@@ -85,6 +85,20 @@ impl ResolutionStep {
         }
     }
 
+    pub(super) fn matches_input_binding(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Entry(a), Self::Entry(b)) => {
+                a.name == b.name
+                    && a.named
+                        .matches(b.named, a.named.kind != libc::S_IFREG as u64)
+                    && a.object_key == b.object_key
+                    && a.target == b.target
+            }
+            (Self::Root(a), Self::Root(b)) => a.matches(b),
+            _ => false,
+        }
+    }
+
     pub(super) fn matches(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Entry(a), Self::Entry(b)) => {

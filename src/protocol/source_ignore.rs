@@ -1,11 +1,15 @@
 //! Read-only source ignore matching for pull destination deletion protection.
-use super::codec::SliceReader;
-use super::{ProtocolError, RelativeWirePath, Result, MAX_WIRE_PATH_BYTES};
-use bytes::{BufMut, Bytes, BytesMut};
+use super::codec::{decode_control, encode_control};
+use super::{RelativeWirePath, Result, MAX_WIRE_PATH_BYTES};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+
+// A three-byte path length and two booleans.
+const MAX_SOURCE_IGNORE_BYTES: usize = MAX_WIRE_PATH_BYTES + 5;
 
 /// Queries ignore policy under the remote source's held root, not destination
 /// policy. The path uses the source's physical name, including for selected leaves.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireSourceIgnoreRequest {
     pub path: RelativeWirePath,
     pub is_directory: bool,
@@ -14,64 +18,26 @@ pub struct WireSourceIgnoreRequest {
 
 impl WireSourceIgnoreRequest {
     pub fn encode(&self) -> Result<Bytes> {
-        let path = self.path.as_encoded();
-        let path_len = u32::try_from(path.len())
-            .map_err(|_| ProtocolError::InvalidMessage("source ignore path length exceeds u32"))?;
-        let mut out = BytesMut::with_capacity(6 + path.len());
-        out.put_u8(u8::from(self.respect_gitignore));
-        out.put_u8(u8::from(self.is_directory));
-        out.put_u32(path_len);
-        out.extend_from_slice(path);
-        Ok(out.freeze())
+        encode_control(self, MAX_SOURCE_IGNORE_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let respect_gitignore = read_bool(&mut reader, "respect_gitignore")?;
-        let is_directory = read_bool(&mut reader, "is_directory")?;
-        let len = reader.u32()? as usize;
-        if len > MAX_WIRE_PATH_BYTES {
-            return Err(ProtocolError::PathTooLong {
-                len,
-                max: MAX_WIRE_PATH_BYTES,
-            });
-        }
-        let path = RelativeWirePath::decode(Bytes::copy_from_slice(reader.take(len)?))?;
-        reader.finish()?;
-        Ok(Self {
-            path,
-            is_directory,
-            respect_gitignore,
-        })
+        decode_control(payload, MAX_SOURCE_IGNORE_BYTES)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireSourceIgnoreResult {
     pub protected: bool,
 }
 
 impl WireSourceIgnoreResult {
     pub fn encode(&self) -> Result<Bytes> {
-        Ok(Bytes::from_static(if self.protected { &[1] } else { &[0] }))
+        encode_control(self, 1)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut reader = SliceReader::new(payload);
-        let protected = read_bool(&mut reader, "protected")?;
-        reader.finish()?;
-        Ok(Self { protected })
-    }
-}
-
-fn read_bool(reader: &mut SliceReader<'_>, field: &'static str) -> Result<bool> {
-    match reader.u8()? {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(ProtocolError::InvalidField {
-            field,
-            reason: "expected boolean 0 or 1",
-        }),
+        decode_control(payload, 1)
     }
 }
 
@@ -81,53 +47,52 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn request_layout_preserves_source_native_name_and_rejects_incomplete_messages() {
+    fn source_ignore_control_uses_typed_postcard_fields() {
+        let path = RelativeWirePath::from_components([b"\xff".as_slice()]).unwrap();
         let request = WireSourceIgnoreRequest {
-            path: RelativeWirePath::from_components([b"\xff".as_slice()]).unwrap(),
+            path: path.clone(),
             is_directory: false,
             respect_gitignore: true,
         };
-        let encoded = request.encode().unwrap();
-        assert_eq!(encoded.as_ref(), &[1, 0, 0, 0, 0, 5, 0, 1, 0, 1, 0xff]);
-        assert_eq!(WireSourceIgnoreRequest::decode(&encoded).unwrap(), request);
-        for len in 0..encoded.len() {
-            assert!(WireSourceIgnoreRequest::decode(&encoded[..len]).is_err());
+        let payload = postcard::to_allocvec(&(path.as_encoded(), false, true)).unwrap();
+        assert_eq!(request.encode().unwrap().as_ref(), payload);
+        assert_eq!(WireSourceIgnoreRequest::decode(&payload).unwrap(), request);
+        for len in 0..payload.len() {
+            assert!(WireSourceIgnoreRequest::decode(&payload[..len]).is_err());
         }
-        let mut trailing = encoded.to_vec();
+        let mut trailing = payload;
         trailing.push(0);
         assert!(WireSourceIgnoreRequest::decode(&trailing).is_err());
     }
 
     #[test]
-    fn request_checks_path_bound_before_body_and_uses_canonical_path_codec() {
-        let mut oversized = vec![0, 0];
-        oversized.extend_from_slice(
-            &u32::try_from(MAX_WIRE_PATH_BYTES + 1)
-                .unwrap()
-                .to_be_bytes(),
-        );
-        assert!(matches!(
-            WireSourceIgnoreRequest::decode(&oversized),
-            Err(ProtocolError::PathTooLong { .. })
-        ));
-        // Shared path tests cover component bounds; exercise the request boundary
-        // with empty paths, empty components, and trailing bytes inside the path.
+    fn request_uses_canonical_path_codec_and_bounded_ownership() {
         for path in [&[0, 0][..], &[0, 1, 0, 0], &[0, 1, 0, 1, b'a', 0]] {
-            let mut payload = vec![0, 0];
-            payload.extend_from_slice(&u32::try_from(path.len()).unwrap().to_be_bytes());
-            payload.extend_from_slice(path);
+            let payload = postcard::to_allocvec(&(path, false, false)).unwrap();
             assert!(WireSourceIgnoreRequest::decode(&payload).is_err());
         }
+        let path = RelativeWirePath::from_components([
+            vec![0xff; u16::MAX as usize],
+            vec![0; MAX_WIRE_PATH_BYTES - 6 - u16::MAX as usize],
+        ])
+        .unwrap();
+        let request = WireSourceIgnoreRequest {
+            path,
+            is_directory: true,
+            respect_gitignore: true,
+        };
+        let encoded = request.encode().unwrap();
+        assert_eq!(encoded.len(), MAX_SOURCE_IGNORE_BYTES);
+        assert_eq!(WireSourceIgnoreRequest::decode(&encoded).unwrap(), request);
+        let mut huge_claim = postcard::to_allocvec(&u64::MAX).unwrap();
+        huge_claim.extend([0; 2]);
+        assert!(WireSourceIgnoreRequest::decode(&huge_claim).is_err());
+        assert!(WireSourceIgnoreRequest::decode(&vec![0; MAX_SOURCE_IGNORE_BYTES + 1]).is_err());
     }
 
     #[test]
     fn all_boolean_fields_are_strict_and_result_is_exactly_one_byte() {
-        let request = WireSourceIgnoreRequest {
-            path: RelativeWirePath::from_components([b"file".as_slice()]).unwrap(),
-            is_directory: true,
-            respect_gitignore: false,
-        };
-        let encoded = request.encode().unwrap();
+        let path = RelativeWirePath::from_components([b"file".as_slice()]).unwrap();
         assert!(WireSourceIgnoreResult::decode(&[]).is_err());
         for value in 0..=u8::MAX {
             if value <= 1 {
@@ -137,13 +102,14 @@ mod tests {
                 assert_eq!(result.encode().unwrap().as_ref(), &[value]);
                 assert_eq!(WireSourceIgnoreResult::decode(&[value]).unwrap(), result);
             } else {
-                for index in 0..2 {
-                    let mut invalid = encoded.to_vec();
-                    invalid[index] = value;
-                    assert!(matches!(
-                        WireSourceIgnoreRequest::decode(&invalid),
-                        Err(ProtocolError::InvalidField { .. })
-                    ));
+                for (is_directory, respect_gitignore) in [(value, 0_u8), (0, value)] {
+                    let payload = postcard::to_allocvec(&(
+                        path.as_encoded(),
+                        is_directory,
+                        respect_gitignore,
+                    ))
+                    .unwrap();
+                    assert!(WireSourceIgnoreRequest::decode(&payload).is_err());
                 }
                 assert!(WireSourceIgnoreResult::decode(&[value]).is_err());
             }

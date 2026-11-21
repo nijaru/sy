@@ -1,6 +1,7 @@
 use super::domain::{
-    EntryIdentity, EntryKind, InvalidRelativePath, InvalidTimestamp, RelativePath, Timestamp,
+    EntryIdentity, InvalidRelativePath, InvalidTimestamp, RelativePath, Timestamp,
 };
+use crate::endpoint::transfer::ModeIntent;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::PathBuf;
@@ -10,7 +11,9 @@ const TRAILER_LEN: u64 = 4;
 const MAX_RECORD_PAYLOAD: usize = 1024 * 1024;
 const FIELD_MODE: u8 = 1 << 0;
 const FIELD_MODIFIED: u8 = 1 << 1;
-const FIELD_MASK: u8 = FIELD_MODE | FIELD_MODIFIED;
+const FIELD_MODE_SOURCE: u8 = 1 << 2;
+const FIELD_TIME_SOURCE: u8 = 1 << 3;
+const FIELD_MASK: u8 = FIELD_MODE | FIELD_MODIFIED | FIELD_MODE_SOURCE | FIELD_TIME_SOURCE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectoryTarget {
@@ -18,15 +21,21 @@ pub enum DirectoryTarget {
     Observed(EntryIdentity),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeIntent {
+    Source,
+    Exact(Timestamp),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalizeMetadata {
     pub path: RelativePath,
-    pub kind: EntryKind,
+    pub source_path: RelativePath,
     pub source_identity: EntryIdentity,
     pub target: DirectoryTarget,
     pub preserve_source: bool,
-    pub unix_mode: Option<u32>,
-    pub modified: Option<Timestamp>,
+    pub unix_mode: Option<ModeIntent>,
+    pub modified: Option<TimeIntent>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -245,11 +254,12 @@ impl FinalizeJournalReader {
 fn encode_metadata(metadata: &FinalizeMetadata) -> Result<Vec<u8>> {
     let mut payload = Vec::new();
     encode_path(&mut payload, metadata.path.as_path().as_os_str())?;
-    payload.push(match metadata.kind {
-        EntryKind::File => 0,
-        EntryKind::Directory => 1,
-        EntryKind::Symlink => 2,
-    });
+    encode_path(&mut payload, metadata.source_path.as_path().as_os_str())?;
+    validate_intent(
+        metadata.preserve_source,
+        metadata.unix_mode,
+        metadata.modified,
+    )?;
 
     let mut fields = 0_u8;
     if metadata.unix_mode.is_some() {
@@ -257,6 +267,12 @@ fn encode_metadata(metadata: &FinalizeMetadata) -> Result<Vec<u8>> {
     }
     if metadata.modified.is_some() {
         fields |= FIELD_MODIFIED;
+    }
+    if metadata.unix_mode == Some(ModeIntent::Source) {
+        fields |= FIELD_MODE_SOURCE;
+    }
+    if metadata.modified == Some(TimeIntent::Source) {
+        fields |= FIELD_TIME_SOURCE;
     }
     payload.push(fields);
     payload.extend_from_slice(metadata.source_identity.as_bytes());
@@ -269,10 +285,10 @@ fn encode_metadata(metadata: &FinalizeMetadata) -> Result<Vec<u8>> {
     }
     payload.push(u8::from(metadata.preserve_source));
 
-    if let Some(mode) = metadata.unix_mode {
+    if let Some(ModeIntent::Exact(mode)) = metadata.unix_mode {
         payload.extend_from_slice(&mode.to_be_bytes());
     }
-    if let Some(modified) = metadata.modified {
+    if let Some(TimeIntent::Exact(modified)) = metadata.modified {
         payload.extend_from_slice(&modified.seconds().to_be_bytes());
         payload.extend_from_slice(&modified.nanoseconds().to_be_bytes());
     }
@@ -282,14 +298,12 @@ fn encode_metadata(metadata: &FinalizeMetadata) -> Result<Vec<u8>> {
 fn decode_metadata(payload: &[u8]) -> Result<FinalizeMetadata> {
     let mut reader = SliceReader::new(payload);
     let path = RelativePath::new(decode_path(&mut reader)?)?;
-    let kind = match reader.u8()? {
-        0 => EntryKind::File,
-        1 => EntryKind::Directory,
-        2 => EntryKind::Symlink,
-        _ => return Err(FinalizeJournalError::InvalidRecord("unknown entry kind")),
-    };
+    let source_path = RelativePath::new(decode_path(&mut reader)?)?;
     let fields = reader.u8()?;
-    if fields & !FIELD_MASK != 0 {
+    if fields & !FIELD_MASK != 0
+        || (fields & FIELD_MODE_SOURCE != 0 && fields & FIELD_MODE == 0)
+        || (fields & FIELD_TIME_SOURCE != 0 && fields & FIELD_MODIFIED == 0)
+    {
         return Err(FinalizeJournalError::InvalidRecord(
             "unknown metadata field bits",
         ));
@@ -325,26 +339,50 @@ fn decode_metadata(payload: &[u8]) -> Result<FinalizeMetadata> {
         }
     };
     let unix_mode = if fields & FIELD_MODE != 0 {
-        Some(reader.u32()?)
+        Some(if fields & FIELD_MODE_SOURCE != 0 {
+            ModeIntent::Source
+        } else {
+            ModeIntent::Exact(reader.u32()?)
+        })
     } else {
         None
     };
     let modified = if fields & FIELD_MODIFIED != 0 {
-        Some(Timestamp::new(reader.i64()?, reader.u32()?)?)
+        Some(if fields & FIELD_TIME_SOURCE != 0 {
+            TimeIntent::Source
+        } else {
+            TimeIntent::Exact(Timestamp::new(reader.i64()?, reader.u32()?)?)
+        })
     } else {
         None
     };
     reader.finish()?;
+    validate_intent(preserve_source, unix_mode, modified)?;
 
     Ok(FinalizeMetadata {
         path,
-        kind,
+        source_path,
         source_identity,
         target,
         preserve_source,
         unix_mode,
         modified,
     })
+}
+
+fn validate_intent(
+    preserve_source: bool,
+    mode: Option<ModeIntent>,
+    time: Option<TimeIntent>,
+) -> Result<()> {
+    if (!preserve_source && (mode == Some(ModeIntent::Source) || time == Some(TimeIntent::Source)))
+        || matches!(mode, Some(ModeIntent::Exact(value)) if value & !0o7777 != 0)
+    {
+        return Err(FinalizeJournalError::InvalidRecord(
+            "invalid directory metadata intent",
+        ));
+    }
+    Ok(())
 }
 
 fn encode_path(payload: &mut Vec<u8>, path: &OsStr) -> Result<()> {
@@ -482,20 +520,22 @@ mod tests {
         let mut journal = FinalizeJournal::new().await.unwrap();
         let parent = FinalizeMetadata {
             path: path("parent"),
-            kind: EntryKind::Directory,
+            source_path: path("parent"),
             source_identity: EntryIdentity::from_bytes([1; 32]),
             target: DirectoryTarget::Observed(EntryIdentity::from_bytes([2; 32])),
             preserve_source: true,
-            unix_mode: Some(0o755),
-            modified: Some(Timestamp::UNIX_EPOCH),
+            unix_mode: Some(crate::endpoint::transfer::ModeIntent::Exact(0o755)),
+            modified: Some(crate::engine::finalize_journal::TimeIntent::Exact(
+                Timestamp::UNIX_EPOCH,
+            )),
         };
         let child = FinalizeMetadata {
             path: path("parent/child"),
-            kind: EntryKind::Directory,
+            source_path: path("parent/child"),
             source_identity: EntryIdentity::from_bytes([3; 32]),
             target: DirectoryTarget::Create,
             preserve_source: true,
-            unix_mode: Some(0o700),
+            unix_mode: Some(crate::endpoint::transfer::ModeIntent::Exact(0o700)),
             modified: None,
         };
         journal.append(&parent).await.unwrap();
@@ -508,11 +548,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mapped_source_intents_and_retained_destination_values_round_trip_without_scan_scalars()
+    {
+        for (mode, time) in [
+            (ModeIntent::Source, TimeIntent::Source),
+            (
+                ModeIntent::Exact(0o500),
+                TimeIntent::Exact(Timestamp::new(-1, 999999999).unwrap()),
+            ),
+        ] {
+            let record = FinalizeMetadata {
+                path: path("target/dir"),
+                source_path: path("input/dir"),
+                source_identity: EntryIdentity::from_bytes([7; 32]),
+                target: DirectoryTarget::Observed(EntryIdentity::from_bytes([9; 32])),
+                preserve_source: true,
+                unix_mode: Some(mode),
+                modified: Some(time),
+            };
+            let mut journal = FinalizeJournal::new().await.unwrap();
+            journal.append(&record).await.unwrap();
+            let mut reader = journal.seal().await.unwrap();
+            assert_eq!(reader.next().await.unwrap(), Some(record.clone()));
+            assert!(reader.next().await.unwrap().is_none());
+            let mut invalid = record;
+            invalid.preserve_source = false;
+            if mode == ModeIntent::Source {
+                assert!(matches!(
+                    encode_metadata(&invalid),
+                    Err(FinalizeJournalError::InvalidRecord(_))
+                ));
+            } else {
+                assert_eq!(
+                    decode_metadata(&encode_metadata(&invalid).unwrap()).unwrap(),
+                    invalid
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn rejects_empty_metadata_request() {
         let mut journal = FinalizeJournal::new().await.unwrap();
         let metadata = FinalizeMetadata {
             path: path("directory"),
-            kind: EntryKind::Directory,
+            source_path: path("directory"),
             source_identity: EntryIdentity::from_bytes([1; 32]),
             target: DirectoryTarget::Create,
             preserve_source: false,
@@ -533,13 +613,15 @@ mod tests {
         let path =
             RelativePath::new(PathBuf::from(OsString::from_vec(vec![b'd', 0x80, b'r']))).unwrap();
         let metadata = FinalizeMetadata {
+            source_path: path.clone(),
             path,
-            kind: EntryKind::Directory,
             source_identity: EntryIdentity::from_bytes([1; 32]),
             target: DirectoryTarget::Create,
             preserve_source: true,
             unix_mode: None,
-            modified: Some(Timestamp::UNIX_EPOCH),
+            modified: Some(crate::engine::finalize_journal::TimeIntent::Exact(
+                Timestamp::UNIX_EPOCH,
+            )),
         };
         let mut journal = FinalizeJournal::new().await.unwrap();
         journal.append(&metadata).await.unwrap();
@@ -553,11 +635,11 @@ mod tests {
         journal
             .append(&FinalizeMetadata {
                 path: path("directory"),
-                kind: EntryKind::Directory,
+                source_path: path("directory"),
                 source_identity: EntryIdentity::from_bytes([1; 32]),
                 target: DirectoryTarget::Create,
                 preserve_source: true,
-                unix_mode: Some(0o755),
+                unix_mode: Some(crate::endpoint::transfer::ModeIntent::Exact(0o755)),
                 modified: None,
             })
             .await

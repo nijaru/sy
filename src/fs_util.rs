@@ -47,55 +47,22 @@ pub fn supports_cow_reflinks(path: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    // On macOS, check if filesystem is APFS using statfs
-    #[repr(C)]
-    struct statfs {
-        f_bsize: u32,
-        f_iosize: i32,
-        f_blocks: u64,
-        f_bfree: u64,
-        f_bavail: u64,
-        f_files: u64,
-        f_ffree: u64,
-        f_fsid: [i32; 2],
-        f_owner: u32,
-        f_type: u32,
-        f_flags: u32,
-        f_fssubtype: u32,
-        f_fstypename: [u8; 16],
-        f_mntonname: [u8; 1024],
-        f_mntfromname: [u8; 1024],
-        f_reserved: [u32; 8],
-    }
-
-    extern "C" {
-        fn statfs(path: *const libc::c_char, buf: *mut statfs) -> libc::c_int;
-    }
-
     let path_bytes = path.as_os_str().as_bytes();
     let path_c = match CString::new(path_bytes) {
         Ok(p) => p,
         Err(_) => return false,
     };
 
-    // SAFETY: `path_c` is a valid null-terminated C string, and `stat` points
-    // to writable memory for a `statfs` structure. `statfs` initializes the buffer
-    // on return code 0.
-    unsafe {
-        let mut stat: std::mem::MaybeUninit<statfs> = std::mem::MaybeUninit::uninit();
-        if statfs(path_c.as_ptr(), stat.as_mut_ptr()) == 0 {
-            let stat = stat.assume_init();
-            // APFS type name is "apfs"
-            let fs_type = std::str::from_utf8(&stat.f_fstypename)
-                .ok()
-                .and_then(|s| s.split('\0').next())
-                .unwrap_or("");
-
-            fs_type == "apfs"
-        } else {
-            false
-        }
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: path_c is NUL-terminated; stat is writable for the native ABI.
+    if unsafe { libc::statfs(path_c.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
     }
+    // SAFETY: reserved fields were zeroed; statfs initialized the result fields.
+    let stat = unsafe { stat.assume_init() };
+    stat.f_fstypename
+        .map(|byte| byte as u8)
+        .starts_with(b"apfs\0")
 }
 
 #[cfg(target_os = "linux")]
@@ -110,20 +77,15 @@ pub fn supports_cow_reflinks(path: &Path) -> bool {
         Err(_) => return false,
     };
 
-    // SAFETY: `path_c` is a valid null-terminated C string, and `stat` points
-    // to writable memory for `libc::statfs`. `libc::statfs` initializes the buffer
-    // on return code 0.
-    unsafe {
-        let mut stat: std::mem::MaybeUninit<libc::statfs> = std::mem::MaybeUninit::uninit();
-        if libc::statfs(path_c.as_ptr(), stat.as_mut_ptr()) == 0 {
-            let stat = stat.assume_init();
-            // BTRFS_SUPER_MAGIC = 0x9123683E
-            // XFS_SUPER_MAGIC = 0x58465342
-            matches!(stat.f_type, 0x9123683E | 0x58465342)
-        } else {
-            false
-        }
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: path_c is NUL-terminated; stat is writable for the native ABI.
+    if unsafe { libc::statfs(path_c.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
     }
+    // SAFETY: reserved fields were zeroed; statfs initialized the result fields.
+    let stat = unsafe { stat.assume_init() };
+    // BTRFS_SUPER_MAGIC = 0x9123683E; XFS_SUPER_MAGIC = 0x58465342.
+    matches!(stat.f_type, 0x9123683E | 0x58465342)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

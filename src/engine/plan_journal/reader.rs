@@ -1,4 +1,5 @@
 //! Positioned plan reads: cloned descriptors must never share a seek cursor.
+//! Inline checksums detect ordinary corruption, not authenticated append history.
 use super::{decode_operation, PlanJournalError, Result, MAX_RECORD_PAYLOAD};
 use crate::engine::domain::SyncOp;
 use std::fs::File;
@@ -6,15 +7,35 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-pub(super) const HEADER_BYTES: u64 = 12;
+pub(super) const HEADER_BYTES: u64 = 44;
 
-/// An append-time record commitment, not permission to read an arbitrary offset.
+/// A bounded record locator and checksum, not SOURCE or mutation authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlanRecordPosition {
     pub(crate) offset: u64,
     pub(crate) ordinal: u64,
     pub(crate) payload_bytes: u32,
     pub(crate) digest: [u8; 32],
+}
+
+impl PlanRecordPosition {
+    pub(super) fn header(self) -> [u8; HEADER_BYTES as usize] {
+        let mut bytes = [0; HEADER_BYTES as usize];
+        bytes[..4].copy_from_slice(&self.payload_bytes.to_be_bytes());
+        bytes[4..12].copy_from_slice(&self.ordinal.to_be_bytes());
+        bytes[12..].copy_from_slice(&self.digest);
+        bytes
+    }
+}
+
+pub(super) fn record_digest(offset: u64, ordinal: u64, length: u32, payload: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"sy/plan-journal/v1\0");
+    hash.update(&offset.to_be_bytes());
+    hash.update(&ordinal.to_be_bytes());
+    hash.update(&length.to_be_bytes());
+    hash.update(payload);
+    *hash.finalize().as_bytes()
 }
 
 pub(crate) struct PlanRecord {
@@ -29,16 +50,10 @@ pub struct PlanJournalReader {
     end: u64,
     ordinal: u64,
     offset: u64,
-    manifest: super::manifest::ManifestReader,
 }
 
 impl PlanJournalReader {
-    pub(super) fn new(
-        file: File,
-        records: u64,
-        end: u64,
-        manifest: super::manifest::ManifestReader,
-    ) -> Self {
+    pub(super) fn new(file: File, records: u64, end: u64) -> Self {
         Self {
             file: Arc::new(file),
             healthy: Arc::new(AtomicBool::new(true)),
@@ -46,7 +61,6 @@ impl PlanJournalReader {
             end,
             ordinal: 0,
             offset: 0,
-            manifest,
         }
     }
 
@@ -87,26 +101,11 @@ impl PlanJournalReader {
             return Ok(None);
         }
         let file = Arc::clone(&self.file);
-        let (offset, ordinal, end) = (self.offset, self.ordinal, self.end);
-        let manifest = self.manifest.clone();
+        let (offset, ordinal, records, end) = (self.offset, self.ordinal, self.records, self.end);
         let record = self
-            .join_read(move || {
-                let position = manifest.position(ordinal)?;
-                if position.offset != offset {
-                    return Err(PlanJournalError::InvalidRecord(
-                        "manifest position differs from sequential replay",
-                    ));
-                }
-                read_record(&file, position, end)
-            })
+            .join_read(move || read_record(&file, offset, ordinal, records, end, None))
             .await?;
         let next = record.position.offset + HEADER_BYTES + u64::from(record.position.payload_bytes);
-        if self.ordinal + 1 == self.records && next != self.end {
-            self.healthy.store(false, Ordering::Relaxed);
-            return Err(PlanJournalError::InvalidRecord(
-                "trailing bytes after final plan journal record",
-            ));
-        }
         self.ordinal += 1;
         self.offset = next;
         Ok(Some(record))
@@ -118,19 +117,16 @@ impl PlanJournalReader {
         self.ensure_healthy()?;
         let file = Arc::clone(&self.file);
         let (records, end) = (self.records, self.end);
-        let manifest = self.manifest.clone();
         self.join_read(move || {
-            if position.ordinal >= records {
-                return Err(PlanJournalError::InvalidRecord(
-                    "plan position ordinal outside sealed records",
-                ));
-            }
-            if manifest.position(position.ordinal)? != position {
-                return Err(PlanJournalError::InvalidRecord(
-                    "position differs from append-time manifest",
-                ));
-            }
-            Ok(read_record(&file, position, end)?.operation)
+            Ok(read_record(
+                &file,
+                position.offset,
+                position.ordinal,
+                records,
+                end,
+                Some(position),
+            )?
+            .operation)
         })
         .await
     }
@@ -160,18 +156,24 @@ impl PlanJournalReader {
     }
 
     #[cfg(test)]
-    pub(super) fn manifest_file(&self) -> &File {
-        self.manifest.file()
-    }
-
-    #[cfg(test)]
     pub(super) fn file(&self) -> &File {
         &self.file
     }
 }
 
-fn read_record(file: &File, expected: PlanRecordPosition, end: u64) -> Result<PlanRecord> {
-    let (offset, ordinal) = (expected.offset, expected.ordinal);
+fn read_record(
+    file: &File,
+    offset: u64,
+    ordinal: u64,
+    records: u64,
+    end: u64,
+    expected: Option<PlanRecordPosition>,
+) -> Result<PlanRecord> {
+    if ordinal >= records {
+        return Err(PlanJournalError::InvalidRecord(
+            "plan position ordinal outside sealed records",
+        ));
+    }
     if file.metadata()?.len() != end {
         return Err(PlanJournalError::InvalidRecord(
             "plan length changed after sealing",
@@ -200,7 +202,7 @@ fn read_record(file: &File, expected: PlanRecordPosition, end: u64) -> Result<Pl
         });
     }
     if u64::from_be_bytes(
-        header[4..]
+        header[4..12]
             .try_into()
             .map_err(|_| PlanJournalError::InvalidRecord("invalid ordinal"))?,
     ) != ordinal
@@ -209,35 +211,40 @@ fn read_record(file: &File, expected: PlanRecordPosition, end: u64) -> Result<Pl
             "plan record ordinal changed",
         ));
     }
-    if payload_start
+    let next = payload_start
         .checked_add(u64::from(payload_bytes))
-        .is_none_or(|next| next > end)
-    {
-        return Err(PlanJournalError::InvalidRecord(
+        .filter(|next| *next <= end)
+        .ok_or(PlanJournalError::InvalidRecord(
             "plan payload outside sealed extent",
+        ))?;
+    if (ordinal + 1 == records) != (next == end) {
+        return Err(PlanJournalError::InvalidRecord(
+            "plan record count differs from sealed extent",
         ));
     }
-    if expected.payload_bytes != payload_bytes {
+    let position = PlanRecordPosition {
+        offset,
+        ordinal,
+        payload_bytes,
+        digest: header[12..]
+            .try_into()
+            .map_err(|_| PlanJournalError::InvalidRecord("invalid record checksum"))?,
+    };
+    if expected.is_some_and(|expected| expected != position) {
         return Err(PlanJournalError::InvalidRecord(
-            "plan record length changed",
+            "plan position differs from record",
         ));
     }
     let mut payload = vec![0; payload_bytes as usize];
     read_exact_at(file, &mut payload, payload_start)?;
-    let digest = *blake3::hash(&payload).as_bytes();
-    if expected.digest != digest {
+    if record_digest(offset, ordinal, payload_bytes, &payload) != position.digest {
         return Err(PlanJournalError::InvalidRecord(
             "plan record payload changed",
         ));
     }
     let operation = decode_operation(&payload)?;
     Ok(PlanRecord {
-        position: PlanRecordPosition {
-            offset,
-            ordinal,
-            payload_bytes,
-            digest,
-        },
+        position,
         operation,
     })
 }

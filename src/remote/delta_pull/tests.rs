@@ -71,6 +71,26 @@ async fn upload(
             kind => panic!("unexpected upload {kind:?}"),
         }
     }
+    write_frame(
+        writer,
+        &Frame::new(
+            FrameKind::FileMetadata,
+            FrameFlags::empty(),
+            opener.stream_id(),
+            crate::protocol::WireFileMetadata::new(
+                request.source.file_size(),
+                Some(0o640),
+                Timestamp::UNIX_EPOCH,
+                None,
+            )
+            .unwrap()
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
     opener.stream_id()
 }
 
@@ -104,20 +124,17 @@ async fn malformed_operations_abort_private_stage_before_publication() {
             let id = upload(&mut sr, &mut sw).await;
             let copy = WireDeltaCopy::new(0, 4096).unwrap();
             let mut frames = Vec::new();
-            let mut copy_payload = copy.encode();
+            let mut copy_payload = copy.encode().unwrap();
             match case {
-                "range" => copy_payload = WireDeltaCopy::new(4096, 1).unwrap().encode(),
+                "range" => copy_payload = WireDeltaCopy::new(4096, 1).unwrap().encode().unwrap(),
                 "overflow" => {
-                    let mut payload = u64::MAX.to_be_bytes().to_vec();
-                    payload.extend_from_slice(&1_u32.to_be_bytes());
-                    copy_payload = payload.into();
+                    copy_payload = postcard::to_allocvec(&(u64::MAX, 1_u32)).unwrap().into();
                 }
                 "oversized" => {
-                    let mut payload = 0_u64.to_be_bytes().to_vec();
-                    payload.extend_from_slice(
-                        &(crate::protocol::MAX_DELTA_COPY_SIZE + 1).to_be_bytes(),
-                    );
-                    copy_payload = payload.into();
+                    copy_payload =
+                        postcard::to_allocvec(&(0_u64, crate::protocol::MAX_DELTA_COPY_SIZE + 1))
+                            .unwrap()
+                            .into();
                 }
                 "compressed" => frames.push(
                     Frame::new(
@@ -176,7 +193,8 @@ async fn malformed_operations_abort_private_stage_before_publication() {
                             *blake3::hash(&vec![b'o'; 4096]).as_bytes()
                         },
                     )
-                    .encode(),
+                    .encode()
+                    .unwrap(),
                 )
                 .unwrap(),
             );
@@ -199,9 +217,10 @@ async fn malformed_operations_abort_private_stage_before_publication() {
                         .with_rooted_authority(rooted),
                     path: old.path.clone(),
                     old: old.clone(),
-                    unix_mode: 0o640,
-                    modified: None,
-                    final_flags: None,
+                    metadata: crate::endpoint::transfer::MetadataIntent {
+                        mode: crate::endpoint::transfer::ModeIntent::Exact(0o640),
+                        preserve_times: false,
+                    },
                 },
                 policy(&caps),
             ),
@@ -268,14 +287,16 @@ async fn old_races_after_signing_refuse_even_same_inode_under_foreign_parent() {
                     FrameKind::DeltaCopy,
                     FrameFlags::empty(),
                     id,
-                    WireDeltaCopy::new(0, 4096).unwrap().encode(),
+                    WireDeltaCopy::new(0, 4096).unwrap().encode().unwrap(),
                 )
                 .unwrap(),
                 Frame::new(
                     FrameKind::FileEnd,
                     FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
                     id,
-                    WireFileEnd::new(4096, *blake3::hash(&bytes).as_bytes()).encode(),
+                    WireFileEnd::new(4096, *blake3::hash(&bytes).as_bytes())
+                        .encode()
+                        .unwrap(),
                 )
                 .unwrap(),
             ] {
@@ -295,9 +316,10 @@ async fn old_races_after_signing_refuse_even_same_inode_under_foreign_parent() {
                         .with_rooted_authority(rooted),
                     path: old.path.clone(),
                     old,
-                    unix_mode: 0o640,
-                    modified: None,
-                    final_flags: None,
+                    metadata: crate::endpoint::transfer::MetadataIntent {
+                        mode: crate::endpoint::transfer::ModeIntent::Exact(0o640),
+                        preserve_times: false,
+                    },
                 },
                 policy(&caps),
             ),
@@ -352,9 +374,10 @@ async fn unsupported_delta_capability_and_mandatory_old_read_are_not_fallbacks()
                         .with_rooted_authority(rooted),
                     path: old.path.clone(),
                     old: old.clone(),
-                    unix_mode: 0o640,
-                    modified: None,
-                    final_flags: None,
+                    metadata: crate::endpoint::transfer::MetadataIntent {
+                        mode: crate::endpoint::transfer::ModeIntent::Exact(0o640),
+                        preserve_times: false,
+                    },
                 },
                 policy(&caps),
             ),
@@ -451,9 +474,10 @@ async fn interrupted_upload_and_reconstruction_join_workers_and_abort_staging() 
                         .with_rooted_authority(rooted),
                     path: old.path.clone(),
                     old: old.clone(),
-                    unix_mode: 0o640,
-                    modified: None,
-                    final_flags: None,
+                    metadata: crate::endpoint::transfer::MetadataIntent {
+                        mode: crate::endpoint::transfer::ModeIntent::Exact(0o640),
+                        preserve_times: false,
+                    },
                 },
                 policy(&caps),
             ),

@@ -2,6 +2,7 @@
 //! exact declaration replay and the final completion acknowledgement.
 mod declarations;
 mod destination;
+pub(crate) use destination::serve_prepared;
 pub(crate) mod destination_client;
 mod source;
 pub(crate) mod source_client;
@@ -34,6 +35,8 @@ pub(crate) enum GroupError {
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
     #[error(transparent)]
+    Session(#[from] crate::remote::runtime::RemoteSessionError),
+    #[error(transparent)]
     Router(#[from] std::sync::Arc<RouterError>),
     #[error(transparent)]
     Path(#[from] crate::remote::path::RemotePathError),
@@ -41,7 +44,7 @@ pub(crate) enum GroupError {
     Scope(#[from] crate::remote::runtime::scope::ScopeError),
     #[error(transparent)]
     Declarations(#[from] declarations::DeclarationError),
-    #[error(transparent)]
+    #[error("{0}")]
     Source(#[from] crate::remote::source_file::SourceFileError),
     #[error(transparent)]
     Transfer(#[from] crate::remote::transfer::RemoteTransferError),
@@ -49,6 +52,8 @@ pub(crate) enum GroupError {
     Rooted(#[from] crate::rooted_fs::RootedFsError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Destination(#[source] Box<crate::endpoint::destination::DestinationError>),
     #[error(transparent)]
     Existing(#[from] crate::endpoint::existing::ExistingDestinationError),
     #[error("group failed after {published} publications: {source}")]
@@ -67,7 +72,7 @@ pub(crate) enum GroupError {
     Worker(String),
 }
 
-type Result<T> = std::result::Result<T, GroupError>;
+pub(crate) type Result<T> = std::result::Result<T, GroupError>;
 
 async fn send_result(
     sender: &RouterSender,
@@ -79,7 +84,7 @@ async fn send_result(
             FrameKind::GroupResult,
             FrameFlags::empty(),
             stream,
-            result.encode(),
+            result.encode()?,
         )?)
         .await?;
     Ok(())

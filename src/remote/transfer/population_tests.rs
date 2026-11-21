@@ -74,7 +74,7 @@ async fn supplied_stage_population_retains_creator_and_metadata_until_explicit_c
                 FrameKind::FileBegin,
                 FrameFlags::empty(),
                 id,
-                begin.encode(),
+                begin.encode().unwrap(),
             )
             .unwrap(),
         )
@@ -85,7 +85,7 @@ async fn supplied_stage_population_retains_creator_and_metadata_until_explicit_c
         decode_reconstruction_begin(first.frame(), id, crate::protocol::Platform::current().os)
             .unwrap();
     drop(first);
-    let mut receiver = ReconstructionReceiver::start(prepared, begin);
+    let mut receiver = ReconstructionReceiver::start(prepared, begin, cfg!(feature = "acl"));
     sender
         .send(
             Frame::new(
@@ -105,7 +105,9 @@ async fn supplied_stage_population_retains_creator_and_metadata_until_explicit_c
                 FrameKind::FileEnd,
                 FrameFlags::ACK_REQUIRED,
                 id,
-                WireFileEnd::new(3, *blake3::hash(b"new").as_bytes()).encode(),
+                WireFileEnd::new(3, *blake3::hash(b"new").as_bytes())
+                    .encode()
+                    .unwrap(),
             )
             .unwrap(),
         )
@@ -198,7 +200,7 @@ async fn cancelled_receive_keeps_worker_owned_until_abort_joins_and_cleans_stage
                 FrameKind::FileBegin,
                 FrameFlags::empty(),
                 id,
-                begin.encode(),
+                begin.encode().unwrap(),
             )
             .unwrap(),
         )
@@ -206,7 +208,7 @@ async fn cancelled_receive_keeps_worker_owned_until_abort_joins_and_cleans_stage
         .unwrap();
     let IncomingStream { first, mut inbox } = server.incoming().recv().await.unwrap().unwrap();
     drop(first);
-    let mut receiver = ReconstructionReceiver::start(prepared, begin);
+    let mut receiver = ReconstructionReceiver::start(prepared, begin, cfg!(feature = "acl"));
     {
         let receive = receiver.receive(&mut inbox, require_file_end_flags);
         tokio::pin!(receive);

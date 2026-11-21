@@ -4,6 +4,15 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
+/// What actually happened to an observed deletion candidate. Retention is not
+/// a confirmed removal, and absence need not have been caused by this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RemovalOutcome {
+    Removed,
+    AlreadyAbsent,
+    RetainedNonempty,
+}
+
 /// A canonical, non-empty path relative to an endpoint root.
 ///
 /// This type prevents absolute paths and lexical traversal from entering the
@@ -117,12 +126,57 @@ impl Timestamp {
         })
     }
 
+    pub fn from_system_time(time: std::time::SystemTime) -> Option<Self> {
+        let (seconds, nanoseconds) = match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => (i128::from(duration.as_secs()), duration.subsec_nanos()),
+            Err(before) => {
+                let duration = before.duration();
+                let seconds = -i128::from(duration.as_secs());
+                if duration.subsec_nanos() == 0 {
+                    (seconds, 0)
+                } else {
+                    (seconds - 1, 1_000_000_000 - duration.subsec_nanos())
+                }
+            }
+        };
+        Some(Self {
+            seconds: i64::try_from(seconds).ok()?,
+            nanoseconds,
+        })
+    }
+
+    pub fn to_system_time(self) -> Option<std::time::SystemTime> {
+        if self.seconds >= 0 {
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(
+                u64::try_from(self.seconds).ok()?,
+                self.nanoseconds,
+            ))
+        } else {
+            let delta = std::time::Duration::from_secs(self.seconds.unsigned_abs())
+                .checked_sub(std::time::Duration::from_nanos(u64::from(self.nanoseconds)))?;
+            std::time::UNIX_EPOCH.checked_sub(delta)
+        }
+    }
+
     pub const fn seconds(self) -> i64 {
         self.seconds
     }
 
     pub const fn nanoseconds(self) -> u32 {
         self.nanoseconds
+    }
+}
+
+impl serde::Serialize for Timestamp {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&(self.seconds, self.nanoseconds), serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Timestamp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (seconds, nanoseconds) = serde::Deserialize::deserialize(deserializer)?;
+        Self::new(seconds, nanoseconds).map_err(serde::de::Error::custom)
     }
 }
 
@@ -153,6 +207,38 @@ impl EntryIdentity {
 impl fmt::Debug for EntryIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("EntryIdentity(<opaque>)")
+    }
+}
+
+/// An immutable observation in one SOURCE run, not a stat fingerprint or an
+/// authority by itself. The SOURCE owner authenticates membership and role.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceReference {
+    run: [u8; 32],
+    ordinal: u64,
+}
+
+impl SourceReference {
+    pub const fn new(run: [u8; 32], ordinal: u64) -> Self {
+        Self { run, ordinal }
+    }
+
+    pub const fn run(&self) -> &[u8; 32] {
+        &self.run
+    }
+
+    pub const fn ordinal(self) -> u64 {
+        self.ordinal
+    }
+}
+
+impl fmt::Debug for SourceReference {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SourceReference")
+            .field("run", &"<opaque>")
+            .field("ordinal", &self.ordinal)
+            .finish()
     }
 }
 
@@ -366,6 +452,25 @@ mod tests {
             })
         );
         assert_eq!(Timestamp::new(-1, 999_999_999).unwrap().seconds(), -1);
+    }
+
+    #[test]
+    fn system_time_conversion_preserves_signed_fraction_and_native_limits() {
+        let before = std::time::UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_nanos(1))
+            .unwrap();
+        assert_eq!(
+            Timestamp::from_system_time(before),
+            Some(Timestamp::new(-1, 999_999_999).unwrap())
+        );
+        for seconds in [i64::MIN, -123, -1, 0, 1, 123, i64::MAX] {
+            for nanos in [0, 1, 999_999_999] {
+                let timestamp = Timestamp::new(seconds, nanos).unwrap();
+                if let Some(native) = timestamp.to_system_time() {
+                    assert_eq!(Timestamp::from_system_time(native), Some(timestamp));
+                }
+            }
+        }
     }
 
     #[test]

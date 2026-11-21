@@ -1,4 +1,4 @@
-//! Fixed-size observation-bound source BSD-flags reads. Destination flags
+//! Observation-bound source BSD-flags reads. Destination flags
 //! belong to the single observed metadata owner.
 
 use crate::endpoint::source_root::SourceRoot;

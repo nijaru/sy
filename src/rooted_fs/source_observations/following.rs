@@ -69,6 +69,14 @@ impl ResolutionRoot<'_> {
     }
 }
 
+pub(super) fn same_input_resolution(left: &[ResolutionStep], right: &[ResolutionStep]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| a.matches_input_binding(b))
+}
+
 pub(super) fn same_resolution(left: &[ResolutionStep], right: &[ResolutionStep]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.matches(b))
 }

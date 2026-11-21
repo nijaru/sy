@@ -1,12 +1,12 @@
 //! Run-owned destination directory bindings. Two scratch FDs, one held anchor,
 //! bounded paths, and shared authenticated ancestor references (not one FD/name).
 use super::*;
-use crate::authenticated_index::AuthenticatedIndex;
 use crate::engine::namespace::{
     Folding, NamespaceParent, NamespacePreflightError, NamespaceQualification, NamespaceSemantics,
     Result as NamespaceResult,
 };
 use crate::fs_util::namespace::{qualify_directory, DirectoryNamespace};
+use crate::scratch_index::ScratchIndex;
 use futures::future::BoxFuture;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
@@ -181,7 +181,7 @@ pub(super) struct Catalogue {
     // Only mkdir preparation is serialized; byte transfers never hold this.
     creation: Arc<Mutex<()>>,
     anchor: Arc<OwnedFd>,
-    index: AuthenticatedIndex<48>,
+    index: ScratchIndex<48>,
     tape: File,
     end: u64,
     count: u64,
@@ -194,7 +194,7 @@ impl Catalogue {
         let mut c = Self {
             creation: Arc::new(Mutex::new(())),
             anchor,
-            index: AuthenticatedIndex::new()?,
+            index: ScratchIndex::new()?,
             tape: tempfile::tempfile()?,
             end: 0,
             count: 0,
@@ -228,7 +228,7 @@ impl Catalogue {
         let mut b = vec![0; length as usize];
         self.tape.seek(SeekFrom::Start(offset))?;
         self.tape.read_exact(&mut b)?;
-        // Authentication precedes ALL record decoding, including ancestor refs.
+        // Check record integrity before decoding, including ancestor refs.
         if blake3::hash(&b).as_bytes() != &locator[16..] {
             return Err(invalid());
         }

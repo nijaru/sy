@@ -80,6 +80,18 @@ pub enum FrameKind {
     /// Read-only per-parent destination qualification, including pending roots.
     NamespaceRequest = 43,
     NamespaceResult = 44,
+    /// Verified private capture; no destination name has been published.
+    FileReady = 45,
+    /// Publish the prepared file on its existing stream; empty flags/payload.
+    FilePublish = 46,
+    /// Actual SOURCE metadata, from the same held input as subsequent bytes.
+    FileMetadata = 47,
+    /// Abort a ready private DEST stage on its admitted stream.
+    FileAbort = 48,
+    /// DEST cleanup completed; empty flags and payload.
+    FileAborted = 49,
+    /// Adopt the ready private creator for bounded group publication on this stream.
+    FileGroup = 50,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -130,6 +142,12 @@ impl TryFrom<u8> for FrameKind {
             42 => Ok(Self::DeltaFetchReady),
             43 => Ok(Self::NamespaceRequest),
             44 => Ok(Self::NamespaceResult),
+            45 => Ok(Self::FileReady),
+            46 => Ok(Self::FilePublish),
+            47 => Ok(Self::FileMetadata),
+            48 => Ok(Self::FileAbort),
+            49 => Ok(Self::FileAborted),
+            50 => Ok(Self::FileGroup),
             other => Err(ProtocolError::UnknownFrameKind(other)),
         }
     }

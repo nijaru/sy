@@ -1,7 +1,6 @@
 //! Pull deletion exercises the real remote policy handler and common controller.
 use super::*;
 use sy::engine::delete_plan::DeleteLimit;
-use sy::protocol::Operation;
 use sy::remote::runtime::ClientRemoteSession;
 use tempfile::TempDir;
 
@@ -19,10 +18,18 @@ async fn session(
         Default::default(),
     ));
     let (read, write) = tokio::io::split(client);
-    let client =
-        ClientRemoteSession::connect(read, write, Operation::Pull, root, Default::default())
-            .await
-            .unwrap();
+    let client = ClientRemoteSession::connect(
+        read,
+        write,
+        sy::remote::operand::SessionQuery::Source {
+            path: root,
+            contents: true,
+            intent: Default::default(),
+        },
+        Default::default(),
+    )
+    .await
+    .unwrap();
     (client, server)
 }
 
@@ -74,11 +81,11 @@ async fn pull_delete_protects_remote_rules_vcs_and_ancestors() {
     let (client, server) = session(source.path()).await;
     // Exactly two eligible candidates. Protected entries and their ancestors
     // must not inflate the limit or be authorized by the reverse delete replay.
+    // must not inflate the limit or be authorized by the reverse delete replay.
     let result = execute_with_handle(
         source.path(),
         destination.path(),
         client.request_handle(),
-        client.sender(),
         &config(DeleteLimit::Count(2)),
         ScanOptions {
             respect_gitignore: true,
@@ -124,7 +131,6 @@ async fn pull_delete_threshold_fails_before_copy_or_delete() {
         source.path(),
         destination.path(),
         client.request_handle(),
-        client.sender(),
         &config(DeleteLimit::Count(0)),
         ScanOptions::default(),
     )
@@ -170,8 +176,11 @@ async fn pull_delete_missing_policy_reply_prevents_every_effect() {
     let client = ClientRemoteSession::connect(
         read,
         write,
-        Operation::Pull,
-        source.path(),
+        sy::remote::operand::SessionQuery::Source {
+            path: source.path(),
+            contents: true,
+            intent: Default::default(),
+        },
         Default::default(),
     )
     .await
@@ -182,7 +191,6 @@ async fn pull_delete_missing_policy_reply_prevents_every_effect() {
             source.path(),
             destination.path(),
             client.request_handle(),
-            client.sender(),
             &config(DeleteLimit::Unlimited),
             ScanOptions::default(),
         ),
@@ -219,7 +227,6 @@ async fn pull_delete_policy_read_failure_prevents_unrelated_copy_and_delete() {
         source.path(),
         destination.path(),
         client.request_handle(),
-        client.sender(),
         &config(DeleteLimit::Unlimited),
         ScanOptions {
             respect_gitignore: true,
