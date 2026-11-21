@@ -106,6 +106,7 @@ class RealBenchmarkHarnessTests(unittest.TestCase):
         run = benchmark.run_command
         observed = {"sy": [], "rsync": []}
         originals = []
+        order = []
 
         def inspect_fixture(root, config):
             counts = generate(root, config)
@@ -119,6 +120,7 @@ class RealBenchmarkHarnessTests(unittest.TestCase):
 
         def inspect_sample(args):
             tool = "sy" if args[0] == str(self.binary) else "rsync"
+            order.append(tool)
             dest = Path(args[-1])
             observed[tool].append(
                 benchmark.tree_manifest(str(dest)) if dest.exists() else None
@@ -134,6 +136,8 @@ class RealBenchmarkHarnessTests(unittest.TestCase):
                 "tiny", config, self.binary, iterations=2
             )
         self.assertEqual(len(results), 3 * len(self.tools))
+        pair = self.tools + list(reversed(self.tools))
+        self.assertEqual(order[: len(pair)], pair)
         for tool in self.tools:
             initial = next(
                 result
@@ -141,6 +145,8 @@ class RealBenchmarkHarnessTests(unittest.TestCase):
                 if result.tool == tool and result.operation == "initial"
             )
             self.assertIsNone(initial.error)
+            self.assertEqual(len(initial.samples_ms), 2)
+            self.assertTrue(all(ms > 0 for ms in initial.samples_ms))
             unchanged = next(
                 result
                 for result in results
@@ -444,14 +450,16 @@ class BenchmarkHarnessTests(unittest.TestCase):
                 )
 
     def test_failed_later_sample_is_not_a_successful_median(self):
-        # Each tool has 3 initial samples; sy's second unchanged sample fails.
-        with patch.dict(os.environ, {"HARNESS_FAIL_AT": "8"}):
+        # Six initial invocations, then sy/rsync and rsync/sy; fail sy #2.
+        with patch.dict(os.environ, {"HARNESS_FAIL_AT": "10"}):
             results = self.scenario()
         failed = [result for result in results if result.error]
         self.assertEqual(len(failed), 1)
         self.assertEqual((failed[0].tool, failed[0].operation), ("sy", "incremental"))
         self.assertIn("sample 2/3: exit 7: injected sync failure", failed[0].error)
         self.assertGreater(failed[0].duration_ms, 0)
+        self.assertEqual(len(failed[0].samples_ms), 2)
+        self.assertEqual(failed[0].duration_ms, failed[0].samples_ms[-1])
         self.assertFalse(
             any(
                 result.tool == "sy" and result.operation == "delta"
@@ -496,6 +504,8 @@ class BenchmarkHarnessTests(unittest.TestCase):
         self.assertEqual(rsync_artifact["version"], "sy harness-test-artifact")
         self.assertTrue(all(result["err"] is None for result in run["results"]))
         for result in run["results"]:
+            self.assertEqual(len(result["samples_ms"]), 1)
+            self.assertEqual(result["ms"], round(result["samples_ms"][0], 1))
             if result["op"] == "incremental":
                 self.assertEqual(result["bytes"], 0)
                 self.assertIsNone(result["error_kind"])

@@ -83,6 +83,7 @@ class BenchmarkResult:
     error_kind: Literal["execution", "file_transfer", "proof_unavailable"] | None = None
     transfer_evidence: list[TransferEvidence] = field(default_factory=list)
     file_changes: list[dict] = field(default_factory=list)
+    samples_ms: list[float] = field(default_factory=list)
 
     def __post_init__(self):
         if self.duration_ms > 0 and not self.error and self.bytes_total is not None:
@@ -90,6 +91,15 @@ class BenchmarkResult:
                 self.duration_ms / 1000
             )
             self.files_per_sec = self.files_count / (self.duration_ms / 1000)
+
+
+@dataclass
+class ToolSamples:
+    durations: list[float] = field(default_factory=list)
+    evidence: list[TransferEvidence] = field(default_factory=list)
+    file_changes: list[dict] = field(default_factory=list)
+    error: str | None = None
+    error_kind: Literal["execution", "file_transfer", "proof_unavailable"] | None = None
 
 
 @dataclass
@@ -570,37 +580,26 @@ def benchmark_scenario(
                     sample_files = len(changed)
                     sample_bytes = sum(expected[name][0] for name in changed)
 
-                for tool in active_tools.copy():
-                    dest = f"{base}/{tool}"
-                    basis = f"{base}/{tool}_basis"
-                    dest_arg = f"{ssh_target}:{dest}" if ssh_target else dest
-                    # Archive contents syntax for ordinary caller-owned files.
-                    # sy -a is not generally rsync -a's owner/group/device policy.
-                    # Filtering is opt-in in the current sy CLI.
-                    args = (
-                        [
-                            str(sy_binary),
-                            "-a",
-                            "--json",
-                            f"{source_dir}{os.sep}",
-                            dest_arg,
-                        ]
-                        if tool == "sy"
-                        else [
-                            "rsync",
-                            "-a",
-                            "-ii",
-                            f"--out-format={RSYNC_FORMAT}",
-                            f"{source_dir}/",
-                            dest_arg,
-                        ]
-                    )
-                    durations = []
-                    error = ""
-                    error_kind = None
-                    evidence = []
-                    file_changes = []
-                    for sample in range(iterations):
+                phase_tools = active_tools.copy()
+                states = {tool: ToolSamples() for tool in phase_tools}
+                for sample in range(iterations):
+                    # Alternate the first tool in each pair, including when
+                    # a later phase follows a warm-cache run.
+                    order = phase_tools if sample % 2 == 0 else reversed(phase_tools)
+                    for tool in order:
+                        state = states[tool]
+                        if state.error:
+                            continue
+                        dest = f"{base}/{tool}"
+                        basis = f"{base}/{tool}_basis"
+                        dest_arg = f"{ssh_target}:{dest}" if ssh_target else dest
+                        # Archive contents syntax for ordinary caller-owned files.
+                        # sy -a does not match rsync's owner/group/device policy.
+                        args = (
+                            [str(sy_binary), "-a", "--json"]
+                            if tool == "sy"
+                            else ["rsync", "-a", "-ii", f"--out-format={RSYNC_FORMAT}"]
+                        ) + [f"{source_dir}{os.sep}", dest_arg]
                         if operation == "initial":
                             remove_tree(dest, ssh_target)
                         elif operation == "delta":
@@ -617,11 +616,14 @@ def benchmark_scenario(
                             else None
                         )
                         duration, success, diagnostic, stdout = run_command(args)
+                        state.durations.append(duration)
                         if not success:
-                            error = f"sample {sample + 1}/{iterations}: {diagnostic}"
-                            error_kind = "execution"
+                            state.error = (
+                                f"sample {sample + 1}/{iterations}: {diagnostic}"
+                            )
+                            state.error_kind = "execution"
                             active_tools.remove(tool)
-                            break
+                            continue
                         after = (
                             file_observations(dest, ssh_target)
                             if before is not None
@@ -632,7 +634,7 @@ def benchmark_scenario(
                                 f"{tool}/{operation} sample {sample + 1}: content mismatch"
                             )
                         if before is not None:
-                            file_changes.append(
+                            state.file_changes.append(
                                 {
                                     name: {
                                         "before": before.get(name),
@@ -643,10 +645,10 @@ def benchmark_scenario(
                                 }
                             )
                             proof = transfer_evidence(tool, stdout, expected)
-                            evidence.append(proof)
+                            state.evidence.append(proof)
                             if proof.status != "zero_file_payload":
-                                error_kind = proof.status
-                                error = (
+                                state.error_kind = proof.status
+                                state.error = (
                                     f"sample {sample + 1}/{iterations}: {proof.status}: "
                                     + (
                                         proof.diagnostic
@@ -654,33 +656,34 @@ def benchmark_scenario(
                                     )
                                 )
                                 # Verified contents still permit independent delta work.
-                                break
-                        durations.append(duration)
 
+                for tool, state in states.items():
+                    durations = state.durations
                     results.append(
                         BenchmarkResult(
                             scenario=scenario_name,
                             tool=tool,
                             operation=operation,
                             duration_ms=(
-                                duration
-                                if error
+                                durations[-1]
+                                if state.error
                                 else sorted(durations)[len(durations) // 2]
                             ),
                             files_count=sample_files,
                             bytes_total=(
-                                (None if error else 0)
+                                (None if state.error else 0)
                                 if operation == "incremental"
                                 else sample_bytes
                             ),
-                            error=error or None,
-                            error_kind=error_kind,
-                            transfer_evidence=evidence,
-                            file_changes=file_changes,
+                            error=state.error,
+                            error_kind=state.error_kind,
+                            transfer_evidence=state.evidence,
+                            file_changes=state.file_changes,
+                            samples_ms=durations,
                         )
                     )
-                    if operation == "initial" and not error:
-                        copy_tree(dest, basis, ssh_target)
+                    if operation == "initial" and not state.error:
+                        copy_tree(f"{base}/{tool}", f"{base}/{tool}_basis", ssh_target)
         finally:
             if remote_base:
                 remove_tree(remote_base, ssh_target)
@@ -709,6 +712,7 @@ def save_run(run: BenchmarkRun):
                 "tool": r.tool,
                 "op": r.operation,
                 "ms": round(r.duration_ms, 1),
+                "samples_ms": r.samples_ms,
                 "files": r.files_count,
                 "bytes": r.bytes_total,
                 "mbps": round(r.throughput_mbps, 2),
@@ -1024,7 +1028,10 @@ def main():
     for tool in ("sy", "rsync"):
         artifact = version_info.get(f"{tool}_binary")
         if artifact and sha256_file(Path(artifact["path"])) != artifact["sha256"]:
-            print(f"Benchmark failed: {tool} artifact changed during the run", file=sys.stderr)
+            print(
+                f"Benchmark failed: {tool} artifact changed during the run",
+                file=sys.stderr,
+            )
             sys.exit(1)
 
     # Print results
