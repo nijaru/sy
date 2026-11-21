@@ -408,8 +408,11 @@ repeated source catalogue and operator replay in local admission, plus the
 mount-frontier walk. A short user-space profile shows work in each, not a
 complete wall-time attribution or a reason to weaken binding checks. Local
 effect admission now checks both continuity and namespace exclusion in its
-closing operator replay. The opening replay and mount checks remain. Measure
-this change against the recorded baseline before attributing a speedup.
+closing operator replay. The opening replay and mount checks remain. Linux
+reuses the held procfs source binding within one frontier and ancestry check
+and reuses mount-path decode storage. It does not reuse either observation
+across effects. Measure these changes against the recorded baseline before
+attributing a speedup.
 
 ## 0.5 release gates
 
