@@ -144,32 +144,33 @@ impl DestinationRoot {
         }
     }
 
-    /// Admit an absent destination tree without per-write source exclusion.
-    /// The source must have an ordinary, direct path and the destination's
-    /// existing ancestor must not be in that tree. No filesystem-wide alias
-    /// proof is implied. The held destination and create-only checks still apply.
+    /// Check the roots of an ordinary local tree copy. This catches direct
+    /// overlap, not arbitrary mount aliases. Publication still checks the
+    /// held destination's address and the expected binding of each name.
     #[cfg(unix)]
-    pub async fn qualify_new_local_tree(
+    pub async fn qualify_local_tree_copy(
         &self,
         source: &crate::endpoint::source_root::SourceRoot,
     ) -> Result<Option<Self>> {
-        let Self::Pending(pending) = self else {
-            return Ok(None);
-        };
-        let mut pending = pending.clone();
+        let mut destination = self.clone();
         let source = source.rooted();
         tokio::task::spawn_blocking(move || {
             use std::os::unix::fs::MetadataExt;
 
+            let existing = matches!(destination, Self::Present(_));
+            let anchor = match &mut destination {
+                Self::Present(rooted) => rooted,
+                Self::Pending(pending) => &mut pending.ancestor,
+            };
             source.verify_root_path_blocking()?;
-            pending.ancestor.verify_root_path_blocking()?;
+            anchor.verify_root_path_blocking()?;
             let source_path = std::fs::canonicalize(source.root_path())?;
             // A symlink anywhere in the operator address can itself be in
             // the destination namespace even when the referent is elsewhere.
             if source_path != std::path::absolute(source.root_path())? {
                 return Ok(None);
             }
-            let ancestor = std::fs::canonicalize(pending.ancestor.root_path())?;
+            let ancestor = std::fs::canonicalize(anchor.root_path())?;
             let held = stat_fd(source.root_fd.as_raw_fd())?;
             #[allow(clippy::unnecessary_cast)] // Unix dev/ino widths differ.
             let source_id = (held.st_dev as u64, held.st_ino as u64);
@@ -179,10 +180,21 @@ impl DestinationRoot {
                     return Ok(None);
                 }
             }
+            if existing {
+                let held = stat_fd(anchor.root_fd.as_raw_fd())?;
+                #[allow(clippy::unnecessary_cast)] // Unix dev/ino widths differ.
+                let destination_id = (held.st_dev as u64, held.st_ino as u64);
+                for directory in source_path.ancestors() {
+                    let observed = std::fs::metadata(directory)?;
+                    if (observed.dev(), observed.ino()) == destination_id {
+                        return Ok(None);
+                    }
+                }
+            }
             source.verify_root_path_blocking()?;
-            pending.ancestor.verify_root_path_blocking()?;
-            pending.ancestor.verify_destination_address = true;
-            Ok(Some(Self::Pending(pending)))
+            anchor.verify_root_path_blocking()?;
+            anchor.verify_destination_address = true;
+            Ok(Some(destination))
         })
         .await
         .map_err(|error| RootedFsError::Worker(error.to_string()))?
@@ -556,7 +568,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_local_tree_uses_direct_disjoint_source_and_keeps_destination_binding() {
+    async fn local_tree_copy_requires_disjoint_roots_and_keeps_destination_binding() {
         use crate::endpoint::source_root::SourceRoot;
 
         let fixture = tempfile::tempdir().unwrap();
@@ -566,9 +578,15 @@ mod tests {
         let source = SourceRoot::open(source_path.clone()).await.unwrap();
         let target = base.join("destination");
         let boundary = destination_root_blocking(target.clone()).unwrap();
+        let enclosing = destination_root_blocking(base.clone()).unwrap();
+        assert!(enclosing
+            .qualify_local_tree_copy(&source)
+            .await
+            .unwrap()
+            .is_none());
         let nested = destination_root_blocking(source_path.join("nested")).unwrap();
         assert!(nested
-            .qualify_new_local_tree(&source)
+            .qualify_local_tree_copy(&source)
             .await
             .unwrap()
             .is_none());
@@ -576,17 +594,26 @@ mod tests {
         std::os::unix::fs::symlink(source_path, &alias).unwrap();
         let alias = SourceRoot::open(alias).await.unwrap();
         assert!(boundary
-            .qualify_new_local_tree(&alias)
+            .qualify_local_tree_copy(&alias)
             .await
             .unwrap()
             .is_none());
 
         let qualified = boundary
-            .qualify_new_local_tree(&source)
+            .qualify_local_tree_copy(&source)
             .await
             .unwrap()
             .unwrap();
-        let rooted = qualified.acquire_local().await.unwrap();
+        qualified.acquire_local().await.unwrap();
+        let rooted = destination_root_blocking(target.clone())
+            .unwrap()
+            .qualify_local_tree_copy(&source)
+            .await
+            .unwrap()
+            .unwrap()
+            .acquire_local()
+            .await
+            .unwrap();
         std::fs::rename(&target, base.join("moved")).unwrap();
         std::fs::create_dir(&target).unwrap();
         let leaf = RelativePath::new("file").unwrap();

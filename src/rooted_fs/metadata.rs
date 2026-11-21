@@ -462,6 +462,13 @@ impl RootedFs {
                                 relative.as_path().to_path_buf(),
                             ));
                         }
+                        if self.verify_destination_address
+                            && stat_fd(file.as_raw_fd())?.st_nlink != 1
+                        {
+                            return Err(RootedFsError::SourceEffectUnqualified(
+                                relative.as_path().to_path_buf(),
+                            ));
+                        }
                         apply_fd_metadata(file.as_raw_fd(), None, Some(modified))?;
                         identity_from_stat(&stat_fd(file.as_raw_fd())?).ok_or_else(|| {
                             RootedFsError::DestinationChanged(relative.as_path().to_path_buf())

@@ -40,6 +40,26 @@ fn direct_tree_copy_creates_a_disjoint_destination_but_not_a_nested_one() {
         std::fs::read_link(destination.join("link")).unwrap(),
         Path::new("sub/file")
     );
+
+    // Retiring an OLD hardlink name must not write through to a SOURCE inode.
+    let old = destination.join("sub/file");
+    let unrelated_source = source.join("untouched");
+    std::fs::remove_file(&old).unwrap();
+    std::fs::write(&unrelated_source, b"unrelated SOURCE").unwrap();
+    std::fs::hard_link(&unrelated_source, &old).unwrap();
+    let original = preservation(&unrelated_source);
+    let output = sync(&source, &destination, &["-a", "--exclude=untouched"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(&old).unwrap(), b"source bytes");
+    assert_eq!(
+        std::fs::read(&unrelated_source).unwrap(),
+        b"unrelated SOURCE"
+    );
+    assert_eq!(preservation(&unrelated_source), original);
 }
 
 #[cfg(target_os = "macos")]

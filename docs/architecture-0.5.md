@@ -370,11 +370,11 @@ tests, notes and dependencies as their replacements become usable.
 2. **Remove per-write source proofs from ordinary local copy.** The old
    whole-source census is gone, but the current implementation still replays
    source bindings and checks the mount frontier during local write admission.
-   A new, disjoint local tree with a direct source path now uses setup-time
-   overlap checks and operation-local destination binding checks when the run
-   does not follow links, preserve hardlink groups, back up, or delete. Existing
-   destinations and the other cases still need the cut. Preserve selected-name and followed-target protection where
-   the operation can directly affect them. Verify on Linux and macOS, including
+   Ordinary copies between disjoint local trees now use setup-time overlap
+   checks and operation-local destination binding checks for both new and
+   existing destinations. Selected files, link following, hardlink groups,
+   backups, mirror deletion and source removal still use the legacy path.
+   Preserve the checks specific to each of those operations when replacing it. Verify on Linux and macOS, including
    ordinary local copies inside a Linux container. Compare the changed and
    unchanged small-file runs before tuning copy algorithms.
    Hardlink publication checks creator custody, the exact link count, and

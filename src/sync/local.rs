@@ -97,30 +97,35 @@ async fn run_with_authorities(
     scope: SyncScope,
 ) -> Result<SyncStats> {
     use sy::endpoint::Endpoint;
-    #[cfg(unix)]
-    let (pending, new_local_tree) = match pending {
-        Some(authority)
-            if scope == SyncScope::Tree
-                && config.backup.is_none()
-                && !config.delete.is_enabled()
-                && !config.remove_source_files
-                && !config.preserve.hardlinks
-                && config.preserve.symlink_mode != SymlinkMode::Follow =>
-        {
-            match authority
-                .qualify_new_local_tree(&source_authority)
-                .await
-                .map_err(map_io)?
-            {
-                Some(qualified) => (Some(qualified), true),
-                None => (Some(authority), false),
-            }
-        }
-        authority => (authority, false),
-    };
     let destination_endpoint = match pending {
         Some(authority) => destination_endpoint.with_destination_authority(authority),
         None => destination_endpoint,
+    };
+    #[cfg(unix)]
+    let (destination_endpoint, direct_tree) = if scope == SyncScope::Tree
+        && config.backup.is_none()
+        && !config.delete.is_enabled()
+        && !config.remove_source_files
+        && !config.preserve.hardlinks
+        && config.preserve.symlink_mode != SymlinkMode::Follow
+    {
+        let authority = destination_endpoint
+            .destination_authority()
+            .await
+            .map_err(map_io)?;
+        match authority
+            .qualify_local_tree_copy(&source_authority)
+            .await
+            .map_err(map_io)?
+        {
+            Some(qualified) => (
+                destination_endpoint.with_destination_authority(qualified),
+                true,
+            ),
+            None => (destination_endpoint, false),
+        }
+    } else {
+        (destination_endpoint, false)
     };
     let selected_destination = match &scope {
         SyncScope::SelectedLeaf { destination, .. } => Some(destination.clone()),
@@ -317,7 +322,7 @@ async fn run_with_authorities(
         ))
     });
     #[cfg(unix)]
-    let source_effects = if new_local_tree {
+    let source_effects = if direct_tree {
         None
     } else {
         Some(
