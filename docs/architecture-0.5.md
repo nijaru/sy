@@ -25,9 +25,11 @@ an unimplemented flag is not a completed feature.
 One binary is both CLI and private remote agent (`sy __serve`). OpenSSH is the
 first connection provider, not part of reconciliation. Future Rex connections
 or other useful integrations should reuse the engine and file operations.
-Rex implementation, object stores, bidirectional replication, a persistent sync
-database, automatic remote installation, and full Windows filesystem support
-are not 0.5 requirements. Keep the Windows compile surface honest.
+0.5 is a one-shot command. Watch mode and command hooks are not part of the
+release target; an external watcher or script can invoke `sy`. Filter files
+cover reusable selection rules without a separate template subsystem. Rex,
+object stores, bidirectional replication, a persistent sync database, automatic
+remote installation, and Windows synchronization are outside this release.
 
 For 0.5, refuse remote SOURCE following and removal, directory-over-leaf
 replacement, and nonempty directory replacement. A leaf may replace an empty
@@ -47,9 +49,13 @@ The contract is observational file synchronization:
 - Support normal concurrent-writer detection, not arbitrary hostile same-user
   manipulation of process-owned staging, scratch, mounts or namespace history.
   Do not claim atomic compare-and-swap from separate stat and rename syscalls.
-- Detect obvious self-sync/nested-root mistakes when endpoint identities are
-  comparable. Different SSH names do not prove different filesystems; neither
-  claim universal cross-host alias detection nor build a storage-proof system.
+- Reject obvious self-sync and overlapping operands when endpoint identities
+  are comparable. For ordinary local copies, check roots at setup and validate
+  the specific source and destination bindings used by each operation. Do not
+  replay the source operand history, scan mounts, or perform a source-wide
+  check to authorize each destination write. Do not claim to detect every
+  overlapping view created by bind mounts or remote aliases. Different SSH
+  names do not prove different filesystems.
 
 ## One engine, explicit I/O owners
 
@@ -120,20 +126,21 @@ bounded run buffers and external merge sorting when necessary; do not replace
 an unbounded tree map with an unbounded wide-directory vector. Deep traversal
 must also bound descriptors and resident continuation state.
 
-For the initial implementation, capture source and destination discovery into
-private bounded-memory spill files before semantic replay. This permits global
-hardlink planning, destination-name collision checks and deletion limits without
-holding network receive capacity while comparison issues another RPC. Capture
-must observe producer completion, not just iterator EOF. Report discovery and
-comparison phase, counts and current activity without inventing a reliable total
-or percentage. Later pipelining requires equivalent deletion, collision and
-progress behavior.
+Capture discovery in bounded buffers; spill to private files only when the
+buffers fill. Keep whole-input preflight where needed for hardlink planning,
+destination-name collisions, deletion limits, or to release network receive
+capacity before comparison issues another RPC. These are specific dependencies,
+not a requirement to materialize every scan or every action on disk. Capture
+must observe producer completion, not just iterator EOF. Report phase, counts,
+and current activity without guessing totals. Any pipelining must preserve the
+same deletion and collision guarantees.
 
 The merge planner records compact actions and dependencies, not open descriptors
 for every entry. Scratch may scale with entry count; RAM, descriptors and active
-work must not. Use ordinary private spool files with bounded records, counts,
-truncation/error checks and owned cleanup. Do not retain cryptographic Merkle
-catalogues, authenticated historical SOURCE indexes or scratch-repair protocols.
+work must stay bounded. Prefer sequential records with bounded lengths and
+owned cleanup. Use a disk index only for work that needs random lookup beyond
+the memory budget. Do not retain cryptographic Merkle catalogues, authenticated
+historical source indexes or scratch-repair protocols.
 
 Check destination name collisions using the supported filesystem's case and
 normalization behavior. Do not assume an OS-wide Unicode rule. Refuse ambiguous
@@ -360,14 +367,14 @@ tests, notes and dependencies as their replacements become usable.
    prepared regular files, and v4 adapter are in the tree. Run the CLI and real
    agent contract suite in both feature modes on Linux and macOS. Fix failures
    without weakening the assertions for binding, capture, or cleanup.
-2. **Finish the ownership cut.** The old whole-source census is gone, but local
-   effect admission still walks a mount frontier and requires native storage
-   qualification. On Linux, same-mount admission now corroborates the common
-   ancestor of the held source and destination directories without proving the
-   mount root above them. This also permits ordinary local writes inside a
-   Btrfs-backed container. Finish removing unrelated mount-view prerequisites
-   without weakening selected-name, nested-root or followed-target protection.
-   Qualify on native Linux and exercise a container too.
+2. **Remove per-write source proofs from ordinary local copy.** The old
+   whole-source census is gone, but the current implementation still replays
+   source bindings and checks the mount frontier during local write admission.
+   Replace that machinery with setup-time overlap checks and operation-local
+   binding checks. Preserve selected-name and followed-target protection where
+   the operation can directly affect them. Verify on Linux and macOS, including
+   ordinary local copies inside a Linux container. Compare the changed and
+   unchanged small-file runs before tuning copy algorithms.
    Hardlink publication checks creator custody, the exact link count, and
    the current destination name without reopening earlier members. Keep
    bounded replay at finalization and source removal. If any binding is

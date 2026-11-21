@@ -11,8 +11,11 @@ fn entry(name: &str) -> Entry {
     )
 }
 
-async fn capture(entries: &[Entry]) -> Replay {
-    let mut capture = EntryCapture::new().await.unwrap();
+async fn capture(entries: &[Entry], on_disk: bool) -> Replay {
+    let mut capture = EntryCapture::new();
+    if on_disk {
+        capture.spill().await.unwrap();
+    }
     for entry in entries {
         capture.append(entry).await.unwrap();
     }
@@ -43,12 +46,40 @@ async fn completed_capture_preserves_entry_metadata_and_native_names() {
         ));
     }
     entries.sort_by(|left, right| left.path.cmp(&right.path));
-    let mut replay = capture(&entries).await;
+    for on_disk in [false, true] {
+        let mut replay = capture(&entries, on_disk).await;
+        assert_eq!(matches!(replay.storage, ReplayStorage::File(_)), on_disk);
+        for expected in &entries {
+            assert_eq!(replay.next().await.unwrap().as_ref(), Some(expected));
+        }
+        assert!(replay.next().await.unwrap().is_none());
+    }
+    assert!(capture(&[], false).await.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn automatic_spill_retains_the_buffered_prefix_and_order() {
+    let path_bytes = if cfg!(windows) { 2 } else { 1 };
+    let entries: Vec<_> = (0..4)
+        .map(|i| {
+            entry(&format!(
+                "{i}{}",
+                "x".repeat(RESIDENT_BYTES / (4 * path_bytes) - 1)
+            ))
+        })
+        .collect();
+    let mut capture = EntryCapture::new();
+    for expected in &entries[..3] {
+        capture.append(expected).await.unwrap();
+    }
+    assert!(matches!(capture.storage, CaptureStorage::Memory(_)));
+    capture.append(&entries[3]).await.unwrap();
+    assert!(matches!(capture.storage, CaptureStorage::File(_)));
+    let mut replay = capture.replay().await.unwrap();
     for expected in entries {
         assert_eq!(replay.next().await.unwrap(), Some(expected));
     }
     assert!(replay.next().await.unwrap().is_none());
-    assert!(capture(&[]).await.next().await.unwrap().is_none());
 }
 
 fn record(path: &[u8]) -> Record<'_> {
@@ -83,7 +114,7 @@ fn records_reject_invalid_fields_and_trailing_bytes() {
 #[tokio::test]
 async fn invalid_entry_order_cannot_seal_partial_discovery() {
     for name in ["a", "b"] {
-        let mut capture = EntryCapture::new().await.unwrap();
+        let mut capture = EntryCapture::new();
         capture.append(&entry("b")).await.unwrap();
         assert!(capture.append(&entry(name)).await.is_err());
         assert!(capture.seal().await.is_err());
@@ -109,14 +140,10 @@ proptest! {
 
 #[cfg(unix)]
 async fn scratch(replay: &Replay) -> std::fs::File {
-    replay
-        .file
-        .get_ref()
-        .try_clone()
-        .await
-        .unwrap()
-        .into_std()
-        .await
+    let ReplayStorage::File(file) = &replay.storage else {
+        panic!("test requires disk storage");
+    };
+    file.get_ref().try_clone().await.unwrap().into_std().await
 }
 
 #[cfg(unix)]
@@ -124,7 +151,7 @@ async fn scratch(replay: &Replay) -> std::fs::File {
 async fn damaged_payload_and_oversized_lengths_fail_terminally() {
     use std::os::unix::fs::FileExt;
     for header in [false, true] {
-        let mut replay = capture(&[entry("a")]).await;
+        let mut replay = capture(&[entry("a")], true).await;
         let file = scratch(&replay).await;
         if header {
             file.write_all_at(&u32::MAX.to_be_bytes(), 0).unwrap();
@@ -141,7 +168,7 @@ async fn damaged_payload_and_oversized_lengths_fail_terminally() {
 async fn incomplete_records_and_appended_bytes_are_not_successful_eof() {
     use std::os::unix::fs::FileExt;
     for length in [0, 3, HEADER_BYTES, u64::MAX] {
-        let mut replay = capture(&[entry("a")]).await;
+        let mut replay = capture(&[entry("a")], true).await;
         let file = scratch(&replay).await;
         if length == u64::MAX {
             file.write_all_at(b"extra", replay.end).unwrap();
@@ -157,7 +184,7 @@ async fn incomplete_records_and_appended_bytes_are_not_successful_eof() {
 #[tokio::test]
 async fn record_reordering_is_detected() {
     use std::os::unix::fs::FileExt;
-    let mut replay = capture(&[entry("a"), entry("b")]).await;
+    let mut replay = capture(&[entry("a"), entry("b")], true).await;
     let file = scratch(&replay).await;
     let record_length = HEADER_BYTES + u64::try_from(encode(&entry("a")).unwrap().len()).unwrap();
     let mut second = vec![0; usize::try_from(record_length).unwrap()];

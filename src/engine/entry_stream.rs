@@ -44,7 +44,7 @@ impl EntryStream {
         if self.captured {
             return Ok(());
         }
-        let mut capture = super::discovery::EntryCapture::new().await?;
+        let mut capture = super::discovery::EntryCapture::new();
         while let Some(entry) = self.next().await {
             let entry = entry?;
             capture.append(&entry).await?;

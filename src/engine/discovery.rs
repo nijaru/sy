@@ -1,4 +1,4 @@
-//! Completed discovery in private, bounded-memory scratch.
+//! Completed discovery in a bounded buffer, spilling to a private file when full.
 //!
 //! Local and remote producers share this format. Checksums detect damaged
 //! records; scratch is not an authenticated historical filesystem catalogue.
@@ -12,6 +12,7 @@ use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 
 const BUFFER_BYTES: usize = 64 * 1024;
+const RESIDENT_BYTES: usize = 256 * 1024;
 const MAX_PATH_BYTES: usize = 128 * 1024;
 const MAX_RECORD_BYTES: usize = 2 * MAX_PATH_BYTES + 256;
 const HEADER_BYTES: u64 = 4 + 32;
@@ -146,16 +147,42 @@ fn checksum(ordinal: u64, payload: &[u8]) -> blake3::Hash {
     hasher.finalize()
 }
 
+enum CaptureStorage {
+    Memory(Vec<u8>),
+    File(BufWriter<tokio::fs::File>),
+}
+
 pub(crate) struct EntryCapture {
-    file: BufWriter<tokio::fs::File>,
+    storage: CaptureStorage,
     previous: Option<RelativePath>,
     records: u64,
     end: u64,
     healthy: bool,
 }
 
+enum ReplayStorage {
+    Memory(std::io::Cursor<Vec<u8>>),
+    File(BufReader<tokio::fs::File>),
+}
+
+impl ReplayStorage {
+    fn reader(&mut self) -> &mut (dyn tokio::io::AsyncRead + Send + Unpin) {
+        match self {
+            Self::Memory(bytes) => bytes,
+            Self::File(file) => file,
+        }
+    }
+
+    async fn len(&self) -> io::Result<u64> {
+        match self {
+            Self::Memory(bytes) => Ok(bytes.get_ref().len() as u64),
+            Self::File(file) => Ok(file.get_ref().metadata().await?.len()),
+        }
+    }
+}
+
 struct Replay {
-    file: BufReader<tokio::fs::File>,
+    storage: ReplayStorage,
     records: u64,
     end: u64,
     ordinal: u64,
@@ -164,17 +191,26 @@ struct Replay {
 }
 
 impl EntryCapture {
-    pub(crate) async fn new() -> io::Result<Self> {
-        let file = tokio::task::spawn_blocking(tempfile::tempfile)
-            .await
-            .map_err(io::Error::other)??;
-        Ok(Self {
-            file: BufWriter::with_capacity(BUFFER_BYTES, tokio::fs::File::from_std(file)),
+    pub(crate) fn new() -> Self {
+        Self {
+            storage: CaptureStorage::Memory(Vec::new()),
             previous: None,
             records: 0,
             end: 0,
             healthy: true,
-        })
+        }
+    }
+
+    async fn spill(&mut self) -> io::Result<()> {
+        if let CaptureStorage::Memory(bytes) = &self.storage {
+            let file = tokio::task::spawn_blocking(tempfile::tempfile)
+                .await
+                .map_err(io::Error::other)??;
+            let mut file = BufWriter::with_capacity(BUFFER_BYTES, tokio::fs::File::from_std(file));
+            file.write_all(bytes).await?;
+            self.storage = CaptureStorage::File(file);
+        }
+        Ok(())
     }
 
     pub(crate) async fn append(&mut self, entry: &Entry) -> io::Result<()> {
@@ -204,11 +240,27 @@ impl EntryCapture {
             .records
             .checked_add(1)
             .ok_or_else(|| invalid("discovery count overflow"))?;
-        self.file.write_u32(length).await?;
-        self.file
-            .write_all(checksum(self.records, &payload).as_bytes())
-            .await?;
-        self.file.write_all(&payload).await?;
+        if end > RESIDENT_BYTES as u64 {
+            self.spill().await?;
+        }
+        let tag = checksum(self.records, &payload);
+        match &mut self.storage {
+            CaptureStorage::Memory(bytes) => {
+                let end = end as usize; // The bounded in-memory extent fits usize.
+                if end > bytes.capacity() {
+                    let capacity = end.max((bytes.capacity() * 2).min(RESIDENT_BYTES));
+                    bytes.reserve_exact(capacity - bytes.len());
+                }
+                bytes.extend_from_slice(&length.to_be_bytes());
+                bytes.extend_from_slice(tag.as_bytes());
+                bytes.extend_from_slice(&payload);
+            }
+            CaptureStorage::File(file) => {
+                file.write_u32(length).await?;
+                file.write_all(tag.as_bytes()).await?;
+                file.write_all(&payload).await?;
+            }
+        }
         self.end = end;
         self.records = records;
         self.previous = Some(entry.path.clone());
@@ -216,18 +268,24 @@ impl EntryCapture {
         Ok(())
     }
 
-    async fn replay(mut self) -> io::Result<Replay> {
+    async fn replay(self) -> io::Result<Replay> {
         if !self.healthy {
             return Err(invalid("discovery capture is terminal"));
         }
-        self.file.flush().await?;
-        if self.file.get_ref().metadata().await?.len() != self.end {
+        let storage = match self.storage {
+            CaptureStorage::Memory(bytes) => ReplayStorage::Memory(std::io::Cursor::new(bytes)),
+            CaptureStorage::File(mut file) => {
+                file.flush().await?;
+                let mut file = file.into_inner();
+                file.seek(io::SeekFrom::Start(0)).await?;
+                ReplayStorage::File(BufReader::with_capacity(BUFFER_BYTES, file))
+            }
+        };
+        if storage.len().await? != self.end {
             return Err(invalid("discovery capture extent mismatch"));
         }
-        let mut file = self.file.into_inner();
-        file.seek(io::SeekFrom::Start(0)).await?;
         Ok(Replay {
-            file: BufReader::with_capacity(BUFFER_BYTES, file),
+            storage,
             records: self.records,
             end: self.end,
             ordinal: 0,
@@ -253,13 +311,14 @@ impl Replay {
         }
         self.healthy = false;
         if self.ordinal == self.records {
-            if self.offset != self.end || self.file.get_ref().metadata().await?.len() != self.end {
+            if self.offset != self.end || self.storage.len().await? != self.end {
                 return Err(invalid("discovery replay extent mismatch"));
             }
             self.healthy = true;
             return Ok(None);
         }
-        let length = self.file.read_u32().await?;
+        let reader = self.storage.reader();
+        let length = reader.read_u32().await?;
         if length == 0 || u64::from(length) > MAX_RECORD_BYTES as u64 {
             return Err(invalid("invalid discovery record length"));
         }
@@ -269,13 +328,13 @@ impl Replay {
             .filter(|end| *end <= self.end)
             .ok_or_else(|| invalid("discovery record exceeds extent"))?;
         let mut tag = [0; 32];
-        self.file.read_exact(&mut tag).await?;
+        reader.read_exact(&mut tag).await?;
         let mut payload = vec![
             0;
             usize::try_from(length)
                 .map_err(|_| invalid("discovery record exceeds target range"))?
         ];
-        self.file.read_exact(&mut payload).await?;
+        reader.read_exact(&mut payload).await?;
         if checksum(self.ordinal, &payload) != blake3::Hash::from(tag) {
             return Err(invalid("damaged discovery record"));
         }

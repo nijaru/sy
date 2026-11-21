@@ -352,7 +352,7 @@ async fn capture_entry_stream(
     let stream_id = inbox.stream_id();
     require_data_stream(stream_id)?;
     ensure_compatible_path_encoding(peer)?;
-    let mut capture = crate::engine::discovery::EntryCapture::new().await?;
+    let mut capture = crate::engine::discovery::EntryCapture::new();
     loop {
         let routed = inbox
             .recv()
