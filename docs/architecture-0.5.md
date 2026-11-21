@@ -413,8 +413,10 @@ reuses the held procfs source binding within one frontier and ancestry check
 and reuses mount-path decode storage. It does not reuse either observation
 across effects. Scratch-index mutations now keep validated branch slots in
 encoded form instead of expanding and re-encoding all 64 offsets for a child
-update. Measure these changes against the recorded baseline before attributing
-a speedup or doing more index tuning.
+update. Operator replay uses a bounded ordered array of record locators
+instead of looking up every step in the per-entry radix index; the records
+are still read and checked before use. Measure these changes against the
+recorded baseline before attributing a speedup or doing more index tuning.
 
 ## 0.5 release gates
 
