@@ -411,8 +411,10 @@ effect admission now checks both continuity and namespace exclusion in its
 closing operator replay. The opening replay and mount checks remain. Linux
 reuses the held procfs source binding within one frontier and ancestry check
 and reuses mount-path decode storage. It does not reuse either observation
-across effects. Measure these changes against the recorded baseline before
-attributing a speedup.
+across effects. Scratch-index mutations now keep validated branch slots in
+encoded form instead of expanding and re-encoding all 64 offsets for a child
+update. Measure these changes against the recorded baseline before attributing
+a speedup or doing more index tuning.
 
 ## 0.5 release gates
 
