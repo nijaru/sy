@@ -985,13 +985,27 @@ impl RootedNamespaceTransaction {
         mut lineage: Option<&mut RetirementLineage>,
         validate_source: impl Fn() -> Result<()>,
     ) -> Result<[Option<PublicationPermit<'a>>; 3]> {
-        self.verify_parent_binding()?;
-        self.verify_expected_destination_with_lineage(lineage.as_deref_mut())?;
+        // A new-only local name has no OLD observation, type transition,
+        // retirement lineage, or source exclusion to replay. linkat is the
+        // atomic absence check; use the held parent and the sealed stage.
+        let direct_create = self.rooted.verify_destination_address
+            && self.independent_publication
+            && self.group_links.is_none();
+        if !direct_create {
+            self.verify_parent_binding()?;
+            self.verify_expected_destination_with_lineage(lineage.as_deref_mut())?;
+        }
         #[cfg(test)]
         self.pause_publication(PublicationPausePoint::BeforeDestinationObservation);
 
-        let dest_stat = stat_at_optional(self.parent_fd.as_raw_fd(), &self.destination_name)?;
-        let staged_stat = stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?;
+        let (dest_stat, staged_stat) = if direct_create {
+            (None, None)
+        } else {
+            (
+                stat_at_optional(self.parent_fd.as_raw_fd(), &self.destination_name)?,
+                stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?,
+            )
+        };
         // Original absence authorizes no-replace publication only. A transient
         // foreign kind must not upgrade it to exchange after an absence ABA.
         let is_type_transition = !matches!(
@@ -1021,8 +1035,10 @@ impl RootedNamespaceTransaction {
             .pause_mutation(PublicationPausePoint::AfterDestinationObservation);
         // These checks detect observed races, not an atomic compare-and-swap.
         // A child arriving after the empty check must never be recursively removed.
-        self.verify_parent_binding()?;
-        self.verify_expected_destination_with_lineage(lineage.as_deref_mut())?;
+        if !direct_create {
+            self.verify_parent_binding()?;
+            self.verify_expected_destination_with_lineage(lineage.as_deref_mut())?;
+        }
 
         // Admission is the beginning of native publication, after potentially
         // blocking validation. A later close cannot interrupt or roll it back.
@@ -1031,8 +1047,10 @@ impl RootedNamespaceTransaction {
         #[cfg(test)]
         self.rooted
             .pause_mutation(PublicationPausePoint::BeforeAdmission);
-        self.verify_parent_binding()?;
-        self.verify_expected_destination_with_lineage(lineage.as_deref_mut())?;
+        if !direct_create {
+            self.verify_parent_binding()?;
+            self.verify_expected_destination_with_lineage(lineage.as_deref_mut())?;
+        }
         let staging_check = self.observe_staging();
         // Capture OLD after preparation waits, before late admission; retain it
         // only for native publication/cleanup. This is still not portable CAS.
@@ -1053,7 +1071,9 @@ impl RootedNamespaceTransaction {
             None => {
                 // Preserve capture's last native absence check. There can be
                 // no OLD observation or retirement effect on this path.
-                self.verify_expected_destination_with_lineage(None)?;
+                if !direct_create {
+                    self.verify_expected_destination_with_lineage(None)?;
+                }
                 None
             }
         };
@@ -1068,37 +1088,47 @@ impl RootedNamespaceTransaction {
             .pause_mutation(PublicationPausePoint::AfterAdmission);
         #[cfg(test)]
         self.pause_publication(PublicationPausePoint::AfterAdmission);
-        self.verify_parent_binding()?;
-        self.verify_expected_destination_with_lineage(lineage.as_deref_mut())?;
-        if let Some(old) = &self.retired_destination {
-            let named = stat_at_optional(self.parent_fd.as_raw_fd(), &self.destination_name)?
-                .ok_or_else(|| RootedFsError::DestinationChanged(self.destination_path.clone()))?;
-            old.verify(&named, &self.destination_path)?;
-        }
-        let staging_check = self.observe_staging();
-        validate_source()?;
-        staging_check?;
-        self.validate_publication_source_effect_blocking()?;
-        // Repeat selected SOURCE/data validation after effect admission. Check
-        // the group creator and this destination name after the callback.
-        if self.rooted.local_source_effects.is_some() {
+        if direct_create {
             validate_source()?;
-        }
-        self.verify_group_creator_blocking()?;
-        // SOURCE census can block after the preceding OLD observations. Never
-        // retire an inode that acquired a foreign alias during that validation.
-        self.verify_parent_binding()?;
-        self.verify_expected_destination_with_lineage(lineage.as_deref_mut())?;
-        if let Some(old) = &self.retired_destination {
-            let named = stat_at_optional(self.parent_fd.as_raw_fd(), &self.destination_name)?
-                .ok_or_else(|| RootedFsError::DestinationChanged(self.destination_path.clone()))?;
-            old.verify(&named, &self.destination_path)?;
-        }
-        if self.rooted.local_source_effects.is_some() {
-            // Directory renames preserve the staged FILE seal and link count.
             self.verify_private_cleanup_directory_blocking()?;
+            self.observe_staging()?;
+        } else {
+            self.verify_parent_binding()?;
+            self.verify_expected_destination_with_lineage(lineage.as_deref_mut())?;
+            if let Some(old) = &self.retired_destination {
+                let named = stat_at_optional(self.parent_fd.as_raw_fd(), &self.destination_name)?
+                    .ok_or_else(|| {
+                    RootedFsError::DestinationChanged(self.destination_path.clone())
+                })?;
+                old.verify(&named, &self.destination_path)?;
+            }
+            let staging_check = self.observe_staging();
+            validate_source()?;
+            staging_check?;
+            self.validate_publication_source_effect_blocking()?;
+            // Repeat selected SOURCE/data validation after effect admission. Check
+            // the group creator and this destination name after the callback.
+            if self.rooted.local_source_effects.is_some() {
+                validate_source()?;
+            }
+            self.verify_group_creator_blocking()?;
+            // SOURCE census can block after the preceding OLD observations. Never
+            // retire an inode that acquired a foreign alias during that validation.
+            self.verify_parent_binding()?;
+            self.verify_expected_destination_with_lineage(lineage.as_deref_mut())?;
+            if let Some(old) = &self.retired_destination {
+                let named = stat_at_optional(self.parent_fd.as_raw_fd(), &self.destination_name)?
+                    .ok_or_else(|| {
+                    RootedFsError::DestinationChanged(self.destination_path.clone())
+                })?;
+                old.verify(&named, &self.destination_path)?;
+            }
+            if self.rooted.local_source_effects.is_some() {
+                // Directory renames preserve the staged FILE seal and link count.
+                self.verify_private_cleanup_directory_blocking()?;
+            }
+            self.observe_staging()?;
         }
-        self.observe_staging()?;
         if is_type_transition {
             rename_exchange_at(
                 self.staging_dir_fd.as_raw_fd(),
