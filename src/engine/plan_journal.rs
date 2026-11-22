@@ -5,7 +5,7 @@ use super::domain::{
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 
 mod reader;
 pub use reader::PlanJournalReader;
@@ -53,7 +53,7 @@ pub type Result<T> = std::result::Result<T, PlanJournalError>;
 /// execution. This journal lets that barrier remain bounded in RAM without
 /// teaching the planner about a concrete endpoint or transfer strategy.
 pub struct PlanJournal {
-    file: tokio::fs::File,
+    file: BufWriter<tokio::fs::File>,
     records: u64,
     end: u64,
     healthy: bool,
@@ -65,7 +65,7 @@ impl PlanJournal {
             .await
             .map_err(|error| PlanJournalError::Worker(error.to_string()))??;
         Ok(Self {
-            file: tokio::fs::File::from_std(file),
+            file: BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file)),
             records: 0,
             end: 0,
             healthy: true,
@@ -118,9 +118,8 @@ impl PlanJournal {
         };
         self.file.write_all(&position.header()).await?;
         self.file.write_all(&payload).await?;
-        // Tokio files buffer native work. A completed append observes its IO
-        // result instead of leaving a final write pending until the next append.
-        self.file.flush().await?;
+        // Positions are logical until seal flushes and checks the complete
+        // extent. No reader or executable plan exists before that barrier.
         self.records = next_records;
         self.end = next_end;
         self.healthy = true;
@@ -130,13 +129,14 @@ impl PlanJournal {
     pub async fn seal(mut self) -> Result<PlanJournalReader> {
         self.ensure_healthy()?;
         self.file.flush().await?;
-        if self.file.metadata().await?.len() != self.end {
+        let file = self.file.into_inner();
+        if file.metadata().await?.len() != self.end {
             return Err(PlanJournalError::InvalidRecord(
                 "plan extent differs from completed writes",
             ));
         }
         Ok(PlanJournalReader::new(
-            self.file.into_std().await,
+            file.into_std().await,
             self.records,
             self.end,
         ))
@@ -898,82 +898,49 @@ mod tests {
     async fn native_write_failure_leaves_the_plan_unsealable() {
         let fixture = tempfile::NamedTempFile::new().unwrap();
         let mut writer = PlanJournal::new().await.unwrap();
-        writer.file = tokio::fs::File::from_std(std::fs::File::open(fixture.path()).unwrap());
+        writer.file = BufWriter::new(tokio::fs::File::from_std(
+            std::fs::File::open(fixture.path()).unwrap(),
+        ));
         let operation = SyncOp::Skip {
             source: file("a", 1, 0xAA),
             reason: SkipReason::Filtered,
         };
-        assert!(matches!(
-            writer.append(&operation).await,
-            Err(PlanJournalError::Io(_))
-        ));
-        assert!(writer.append(&operation).await.is_err());
-        assert!(writer.seal().await.is_err());
+        writer.append(&operation).await.unwrap();
+        assert!(matches!(writer.seal().await, Err(PlanJournalError::Io(_))));
         assert_eq!(std::fs::metadata(fixture.path()).unwrap().len(), 0);
     }
 
     #[test]
-    fn append_waits_for_native_completion_and_cancellation_cannot_seal_it() {
-        fn hold_worker() -> (
-            tokio::sync::oneshot::Receiver<()>,
-            std::sync::mpsc::Sender<()>,
-            tokio::task::JoinHandle<()>,
-        ) {
+    fn cancelled_append_during_native_write_cannot_seal() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut writer = PlanJournal::new().await.unwrap();
+            writer.file = BufWriter::with_capacity(1, writer.file.into_inner());
+            let operation = SyncOp::Skip {
+                source: file("a", 1, 0xAA),
+                reason: SkipReason::Filtered,
+            };
             let (ready, started) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
             let worker = tokio::task::spawn_blocking(move || {
                 ready.send(()).unwrap();
                 wait.recv().unwrap();
             });
-            (started, release, worker)
-        }
-        for cancel in [false, true] {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .max_blocking_threads(1)
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                let mut writer = PlanJournal::new().await.unwrap();
-                let operation = SyncOp::Skip {
-                    source: file("a", 1, 0xAA),
-                    reason: SkipReason::Filtered,
-                };
-                let (started, release, worker) = hold_worker();
-                started.await.unwrap();
-                let pending = {
-                    let append = writer.append(&operation);
-                    tokio::pin!(append);
-                    assert!(futures::poll!(&mut append).is_pending());
-                    // The first header write is already queued. Hold the only
-                    // native worker again after that write but before payload IO.
-                    let (started, next_release, next_worker) = hold_worker();
-                    release.send(()).unwrap();
-                    worker.await.unwrap();
-                    started.await.unwrap();
-                    assert!(futures::poll!(&mut append).is_pending());
-                    if cancel {
-                        Some((next_release, next_worker))
-                    } else {
-                        next_release.send(()).unwrap();
-                        next_worker.await.unwrap();
-                        append.await.unwrap();
-                        None
-                    }
-                };
-                if let Some((release, worker)) = pending {
-                    assert!(!writer.healthy);
-                    assert!(writer.append(&operation).await.is_err());
-                    assert!(writer.seal().await.is_err());
-                    release.send(()).unwrap();
-                    worker.await.unwrap();
-                } else {
-                    let mut reader = writer.seal().await.unwrap();
-                    assert_eq!(reader.next().await.unwrap(), Some(operation));
-                    assert!(reader.next().await.unwrap().is_none());
-                }
-            });
-        }
+            started.await.unwrap();
+            {
+                let append = writer.append(&operation);
+                tokio::pin!(append);
+                assert!(futures::poll!(&mut append).is_pending());
+            }
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            assert!(writer.append(&operation).await.is_err());
+            assert!(writer.seal().await.is_err());
+        });
     }
 
     #[test]
