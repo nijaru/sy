@@ -44,7 +44,7 @@ pub(crate) struct PlanRecord {
 }
 
 pub struct PlanJournalReader {
-    file: Arc<File>,
+    storage: PlanStorage,
     healthy: Arc<AtomicBool>,
     records: u64,
     end: u64,
@@ -52,10 +52,23 @@ pub struct PlanJournalReader {
     offset: u64,
 }
 
+enum PlanStorage {
+    File(Arc<File>),
+    Memory(Vec<u8>),
+}
+
 impl PlanJournalReader {
     pub(super) fn new(file: File, records: u64, end: u64) -> Self {
+        Self::with_storage(PlanStorage::File(Arc::new(file)), records, end)
+    }
+
+    pub(super) fn resident(bytes: Vec<u8>, records: u64, end: u64) -> Self {
+        Self::with_storage(PlanStorage::Memory(bytes), records, end)
+    }
+
+    fn with_storage(storage: PlanStorage, records: u64, end: u64) -> Self {
         Self {
-            file: Arc::new(file),
+            storage,
             healthy: Arc::new(AtomicBool::new(true)),
             records,
             end,
@@ -86,25 +99,27 @@ impl PlanJournalReader {
     pub(crate) async fn next_record(&mut self) -> Result<Option<PlanRecord>> {
         self.ensure_healthy()?;
         if self.ordinal == self.records {
-            let file = Arc::clone(&self.file);
             let end = self.end;
             let offset = self.offset;
-            self.join_read(move || {
-                if offset != end || file.metadata()?.len() != end {
+            let check = move |length| {
+                if offset != end || length != end {
                     return Err(PlanJournalError::InvalidRecord(
                         "trailing bytes after final plan journal record",
                     ));
                 }
                 Ok(())
-            })
-            .await?;
+            };
+            match &self.storage {
+                PlanStorage::Memory(bytes) => self.observe(check(bytes.len() as u64))?,
+                PlanStorage::File(file) => {
+                    let file = Arc::clone(file);
+                    self.join_read(move || check(file.metadata()?.len()))
+                        .await?;
+                }
+            }
             return Ok(None);
         }
-        let file = Arc::clone(&self.file);
-        let (offset, ordinal, records, end) = (self.offset, self.ordinal, self.records, self.end);
-        let record = self
-            .join_read(move || read_record(&file, offset, ordinal, records, end, None))
-            .await?;
+        let record = self.read(self.offset, self.ordinal, None).await?;
         let next = record.position.offset + HEADER_BYTES + u64::from(record.position.payload_bytes);
         self.ordinal += 1;
         self.offset = next;
@@ -115,20 +130,59 @@ impl PlanJournalReader {
     /// sequential replay state. All blocking reads use explicit file offsets.
     pub(crate) async fn read_at(&self, position: PlanRecordPosition) -> Result<SyncOp> {
         self.ensure_healthy()?;
-        let file = Arc::clone(&self.file);
+        Ok(self
+            .read(position.offset, position.ordinal, Some(position))
+            .await?
+            .operation)
+    }
+
+    fn observe<T>(&self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.healthy.store(false, Ordering::Relaxed);
+        }
+        result
+    }
+
+    async fn read(
+        &self,
+        offset: u64,
+        ordinal: u64,
+        expected: Option<PlanRecordPosition>,
+    ) -> Result<PlanRecord> {
         let (records, end) = (self.records, self.end);
-        self.join_read(move || {
-            Ok(read_record(
-                &file,
-                position.offset,
-                position.ordinal,
+        match &self.storage {
+            PlanStorage::Memory(bytes) => self.observe(read_record(
+                offset,
+                ordinal,
                 records,
                 end,
-                Some(position),
-            )?
-            .operation)
-        })
-        .await
+                expected,
+                |buf, at| {
+                    let start = usize::try_from(at).ok();
+                    let input = start
+                        .and_then(|start| bytes.get(start..start.checked_add(buf.len())?))
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::UnexpectedEof, "truncated plan record")
+                        })?;
+                    buf.copy_from_slice(input);
+                    Ok(())
+                },
+            )),
+            PlanStorage::File(file) => {
+                let file = Arc::clone(file);
+                self.join_read(move || {
+                    if file.metadata()?.len() != end {
+                        return Err(PlanJournalError::InvalidRecord(
+                            "plan length changed after sealing",
+                        ));
+                    }
+                    read_record(offset, ordinal, records, end, expected, |buf, at| {
+                        read_exact_at(&file, buf, at)
+                    })
+                })
+                .await
+            }
+        }
     }
 
     async fn join_read<T: Send + 'static>(
@@ -156,27 +210,30 @@ impl PlanJournalReader {
     }
 
     #[cfg(test)]
+    pub(super) fn is_resident(&self) -> bool {
+        matches!(self.storage, PlanStorage::Memory(_))
+    }
+
+    #[cfg(test)]
     pub(super) fn file(&self) -> &File {
-        &self.file
+        match &self.storage {
+            PlanStorage::File(file) => file,
+            PlanStorage::Memory(_) => panic!("test requires a disk-backed plan"),
+        }
     }
 }
 
 fn read_record(
-    file: &File,
     offset: u64,
     ordinal: u64,
     records: u64,
     end: u64,
     expected: Option<PlanRecordPosition>,
+    mut read_at: impl FnMut(&mut [u8], u64) -> io::Result<()>,
 ) -> Result<PlanRecord> {
     if ordinal >= records {
         return Err(PlanJournalError::InvalidRecord(
             "plan position ordinal outside sealed records",
-        ));
-    }
-    if file.metadata()?.len() != end {
-        return Err(PlanJournalError::InvalidRecord(
-            "plan length changed after sealing",
         ));
     }
     let payload_start = offset
@@ -186,7 +243,7 @@ fn read_record(
             "plan position outside sealed extent",
         ))?;
     let mut header = [0; HEADER_BYTES as usize];
-    read_exact_at(file, &mut header, offset)?;
+    read_at(&mut header, offset)?;
     let payload_bytes = u32::from_be_bytes(
         header[..4]
             .try_into()
@@ -236,7 +293,7 @@ fn read_record(
         ));
     }
     let mut payload = vec![0; payload_bytes as usize];
-    read_exact_at(file, &mut payload, payload_start)?;
+    read_at(&mut payload, payload_start)?;
     if record_digest(offset, ordinal, payload_bytes, &payload) != position.digest {
         return Err(PlanJournalError::InvalidRecord(
             "plan record payload changed",

@@ -126,7 +126,16 @@ impl PlanJournal {
         Ok(position)
     }
 
-    pub async fn seal(mut self) -> Result<PlanJournalReader> {
+    pub async fn seal(self) -> Result<PlanJournalReader> {
+        self.finish(false).await
+    }
+
+    pub(super) async fn seal_for_execution(self) -> Result<PlanJournalReader> {
+        self.finish(true).await
+    }
+
+    async fn finish(mut self, prefer_resident: bool) -> Result<PlanJournalReader> {
+        const MAX_RESIDENT_BYTES: u64 = 256 * 1024;
         self.ensure_healthy()?;
         self.file.flush().await?;
         let file = self.file.into_inner();
@@ -135,11 +144,25 @@ impl PlanJournal {
                 "plan extent differs from completed writes",
             ));
         }
-        Ok(PlanJournalReader::new(
-            file.into_std().await,
-            self.records,
-            self.end,
-        ))
+        let file = file.into_std().await;
+        if prefer_resident && self.end <= MAX_RESIDENT_BYTES {
+            let end = self.end;
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut bytes = vec![0; end as usize];
+                reader::read_exact_at(&file, &mut bytes, 0)?;
+                if file.metadata()?.len() != end {
+                    return Err(PlanJournalError::InvalidRecord(
+                        "plan length changed while sealing",
+                    ));
+                }
+                Ok(bytes)
+            })
+            .await
+            .map_err(|error| PlanJournalError::Worker(error.to_string()))??;
+            Ok(PlanJournalReader::resident(bytes, self.records, self.end))
+        } else {
+            Ok(PlanJournalReader::new(file, self.records, self.end))
+        }
     }
 }
 
@@ -892,6 +915,30 @@ mod tests {
             ))
         ));
         assert!(reader.rewind().is_err());
+    }
+
+    #[tokio::test]
+    async fn execution_replays_small_sealed_plans_in_memory_and_keeps_large_plans_on_disk() {
+        for (count, resident) in [(2, true), (8192, false)] {
+            let operation = SyncOp::Skip {
+                source: file("a", 1, 0xAA),
+                reason: SkipReason::Filtered,
+            };
+            let mut writer = PlanJournal::new().await.unwrap();
+            let first = writer.append(&operation).await.unwrap();
+            let mut last = first;
+            for _ in 1..count {
+                last = writer.append(&operation).await.unwrap();
+            }
+            let mut reader = writer.seal_for_execution().await.unwrap();
+            assert_eq!(reader.is_resident(), resident);
+            assert_eq!(reader.read_at(last).await.unwrap(), operation);
+            let record = reader.next_record().await.unwrap().unwrap();
+            assert_eq!(record.position, first);
+            assert_eq!(record.operation, operation);
+            reader.rewind().unwrap();
+            assert_eq!(reader.next().await.unwrap(), Some(operation));
+        }
     }
 
     #[tokio::test]

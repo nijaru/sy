@@ -684,7 +684,7 @@ where
     }
     Ok((
         SyncPlan {
-            reader: journal.seal().await?,
+            reader: journal.seal_for_execution().await?,
             hardlinks: HardlinkPreflight::NotRequested,
             finalize: finalize.seal().await?,
             operations,
