@@ -308,6 +308,7 @@ impl Catalogue {
             prefix.push(name);
             let k = key(&prefix);
             let original = self.get(k)?;
+            let new_record = original.is_none();
             let (next, child) = match (&fd, original) {
                 (Some(parent), Some(original)) => match original.observed {
                     Some(_) => {
@@ -346,7 +347,7 @@ impl Catalogue {
             if next.parent != parent_key || next.name != name {
                 return Err(invalid());
             }
-            if self.get(k)?.is_none() {
+            if new_record {
                 self.insert(k, &next)?;
             }
             record = next;
