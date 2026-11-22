@@ -387,29 +387,6 @@ async fn pending_acquired_root_relocation_preserves_native_parent_and_namespace_
 }
 
 #[tokio::test]
-async fn crossing_resident_budget_preserves_path_lookup_and_seal_order() {
-    let fixture = tempfile::tempdir().unwrap();
-    let root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
-    let mut c = Catalogue::new(Arc::clone(&root.root_fd)).unwrap();
-    for i in 0..RESIDENT_RECORDS {
-        assert!(matches!(c.records, Records::Resident(_)));
-        c.walk(Path::new(&format!("dir-{i}")), true).unwrap();
-    }
-    assert!(matches!(c.records, Records::Spilled(_)));
-    assert_eq!(c.count, RESIDENT_RECORDS as u64 + 1);
-    c.seal().unwrap();
-    assert!(c
-        .walk(Path::new("dir-0"), false)
-        .unwrap()
-        .0
-        .observed
-        .is_none());
-    assert!(c
-        .walk(Path::new(&format!("dir-{}", RESIDENT_RECORDS - 1)), false)
-        .is_ok());
-}
-
-#[tokio::test]
 async fn scratch_corruption_poison_is_terminal_before_native_effects() {
     use std::os::unix::fs::FileExt;
     for index in [false, true] {
@@ -417,17 +394,12 @@ async fn scratch_corruption_poison_is_terminal_before_native_effects() {
         let root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
         let (root, proof) = qualify(root, &["new"]).await;
         {
-            let mut c = proof.owner.lock().unwrap();
-            let Records::Resident(resident) = &c.records else {
-                panic!("small catalogue should remain resident");
-            };
-            let spill = resident.spill().unwrap();
+            let c = proof.owner.lock().unwrap();
             if index {
-                spill.index.file.write_at(&[255], 0).unwrap();
+                c.index.file.write_at(&[255], 0).unwrap();
             } else {
-                spill.tape.write_at(&[255], 32).unwrap();
+                c.tape.write_at(&[255], 32).unwrap();
             }
-            c.records = Records::Spilled(spill);
         }
         assert!(root.create_directories_blocking(&rel("new")).is_err());
         assert!(root.begin_staged_file_blocking(&rel("file")).is_err());
