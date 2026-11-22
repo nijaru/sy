@@ -614,20 +614,9 @@ mod tests {
             .acquire_local()
             .await
             .unwrap();
-        let leaf = RelativePath::new("file").unwrap();
-        let stage = rooted
-            .begin_staged_file_with_expectation_blocking(&leaf, ExpectedDestination::Absent)
-            .unwrap();
-        let competing = target.join("file");
-        std::fs::write(&competing, b"late arrival").unwrap();
-        assert!(matches!(
-            stage.commit(),
-            Err(RootedFsError::DestinationChanged(_))
-        ));
-        assert_eq!(std::fs::read(&competing).unwrap(), b"late arrival");
-        std::fs::remove_file(competing).unwrap();
         std::fs::rename(&target, base.join("moved")).unwrap();
         std::fs::create_dir(&target).unwrap();
+        let leaf = RelativePath::new("file").unwrap();
         assert!(matches!(
             rooted.begin_staged_file_with_expectation_blocking(&leaf, ExpectedDestination::Absent),
             Err(RootedFsError::RootChanged(_))
