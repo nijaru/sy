@@ -1,5 +1,5 @@
-//! Run-owned destination directory bindings. Two scratch FDs, one held anchor,
-//! bounded paths, and shared authenticated ancestor references (not one FD/name).
+//! Run-owned destination directory bindings with bounded resident storage and
+//! an indexed private spool for large trees.
 use super::*;
 use crate::engine::namespace::{
     Folding, NamespaceParent, NamespacePreflightError, NamespaceQualification, NamespaceSemantics,
@@ -8,6 +8,7 @@ use crate::engine::namespace::{
 use crate::fs_util::namespace::{qualify_directory, DirectoryNamespace};
 use crate::scratch_index::ScratchIndex;
 use futures::future::BoxFuture;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
 
@@ -177,13 +178,46 @@ impl Record {
     }
 }
 
+const RESIDENT_RECORDS: usize = 1024;
+const RESIDENT_NAME_BYTES: usize = 128 * 1024;
+
+#[derive(Default)]
+struct Resident {
+    records: Vec<(Key, Record)>,
+    slots: HashMap<Key, usize>,
+    name_bytes: usize,
+}
+
+impl Resident {
+    fn spill(&self) -> Result<Box<Spill>> {
+        let mut spill = Box::new(Spill {
+            index: ScratchIndex::new()?,
+            tape: tempfile::tempfile()?,
+            end: 0,
+        });
+        for (n, (key, record)) in self.records.iter().enumerate() {
+            spill.write(*key, record, n as u64)?;
+        }
+        Ok(spill)
+    }
+}
+
+struct Spill {
+    index: ScratchIndex<48>,
+    tape: File,
+    end: u64,
+}
+
+enum Records {
+    Resident(Resident),
+    Spilled(Box<Spill>),
+}
+
 pub(super) struct Catalogue {
     // Only mkdir preparation is serialized; byte transfers never hold this.
     creation: Arc<Mutex<()>>,
     anchor: Arc<OwnedFd>,
-    index: ScratchIndex<48>,
-    tape: File,
-    end: u64,
+    records: Records,
     count: u64,
     healthy: bool,
     sealed: bool,
@@ -194,9 +228,7 @@ impl Catalogue {
         let mut c = Self {
             creation: Arc::new(Mutex::new(())),
             anchor,
-            index: ScratchIndex::new()?,
-            tape: tempfile::tempfile()?,
-            end: 0,
+            records: Records::Resident(Resident::default()),
             count: 0,
             healthy: true,
             sealed: false,
@@ -209,8 +241,10 @@ impl Catalogue {
             return Err(invalid());
         }
         self.healthy = false;
-        if self.tape.metadata()?.len() != self.end {
-            return Err(invalid());
+        if let Records::Spilled(spill) = &self.records {
+            if spill.tape.metadata()?.len() != spill.end {
+                return Err(invalid());
+            }
         }
         let result = f(self);
         if result.is_ok() {
@@ -218,6 +252,57 @@ impl Catalogue {
         }
         result
     }
+    fn get(&mut self, k: Key) -> Result<Option<Record>> {
+        match &mut self.records {
+            Records::Resident(r) => Ok(r.slots.get(&k).map(|&slot| r.records[slot].1.clone())),
+            Records::Spilled(s) => {
+                let Some(locator) = s.index.get_bytes(k)? else {
+                    return Ok(None);
+                };
+                let (stored, record) = s.read_locator(locator)?;
+                if stored != k {
+                    return Err(invalid());
+                }
+                Ok(Some(record))
+            }
+        }
+    }
+
+    fn record_at(&mut self, n: u64) -> Result<(Key, Record)> {
+        match &mut self.records {
+            Records::Resident(r) => r.records.get(n as usize).cloned().ok_or_else(invalid),
+            Records::Spilled(s) => {
+                let locator = s.index.get_bytes(ordinal(n))?.ok_or_else(invalid)?;
+                s.read_locator(locator)
+            }
+        }
+    }
+
+    fn insert(&mut self, k: Key, r: &Record) -> Result<()> {
+        let count = self.count.checked_add(1).ok_or_else(invalid)?;
+        let bytes = r.name.as_bytes().len();
+        match &mut self.records {
+            Records::Resident(m)
+                if m.records.len() < RESIDENT_RECORDS
+                    && m.name_bytes + bytes <= RESIDENT_NAME_BYTES =>
+            {
+                m.slots.insert(k, m.records.len());
+                m.records.push((k, r.clone()));
+                m.name_bytes += bytes;
+            }
+            Records::Resident(m) => {
+                let mut spill = m.spill()?;
+                spill.write(k, r, self.count)?;
+                self.records = Records::Spilled(spill);
+            }
+            Records::Spilled(s) => s.write(k, r, self.count)?,
+        }
+        self.count = count;
+        Ok(())
+    }
+}
+
+impl Spill {
     fn read_locator(&mut self, locator: [u8; 48]) -> Result<(Key, Record)> {
         let offset = u64::from_le_bytes(locator[..8].try_into().map_err(|_| invalid())?);
         let length = u64::from_le_bytes(locator[8..16].try_into().map_err(|_| invalid())?);
@@ -234,23 +319,12 @@ impl Catalogue {
         }
         Record::decode(&b)
     }
-    fn get(&mut self, k: Key) -> Result<Option<Record>> {
-        let Some(locator) = self.index.get_bytes(k)? else {
-            return Ok(None);
-        };
-        let (stored, record) = self.read_locator(locator)?;
-        if stored != k {
-            return Err(invalid());
-        }
-        Ok(Some(record))
-    }
-    fn insert(&mut self, k: Key, r: &Record) -> Result<()> {
+    fn write(&mut self, k: Key, r: &Record, n: u64) -> Result<()> {
         let b = r.encode(k);
         if b.len() > MAX_RECORD {
             return Err(invalid());
         }
         let next = self.end.checked_add(b.len() as u64).ok_or_else(invalid)?;
-        let count = self.count.checked_add(1).ok_or_else(invalid)?;
         let mut locator = [0; 48];
         locator[..8].copy_from_slice(&self.end.to_le_bytes());
         locator[8..16].copy_from_slice(&(b.len() as u64).to_le_bytes());
@@ -258,11 +332,13 @@ impl Catalogue {
         self.tape.seek(SeekFrom::Start(self.end))?;
         self.tape.write_all(&b)?;
         self.index.set_bytes(k, locator)?;
-        self.index.set_bytes(ordinal(self.count), locator)?;
+        self.index.set_bytes(ordinal(n), locator)?;
         self.end = next;
-        self.count = count;
         Ok(())
     }
+}
+
+impl Catalogue {
     fn walk(&mut self, path: &Path, capture: bool) -> Result<(Record, Option<OwnedFd>)> {
         let anchor = Arc::clone(&self.anchor);
         self.walk_from(Path::new(""), &anchor, path, capture)
@@ -308,6 +384,7 @@ impl Catalogue {
             prefix.push(name);
             let k = key(&prefix);
             let original = self.get(k)?;
+            let new_record = original.is_none();
             let (next, child) = match (&fd, original) {
                 (Some(parent), Some(original)) => match original.observed {
                     Some(_) => {
@@ -346,7 +423,7 @@ impl Catalogue {
             if next.parent != parent_key || next.name != name {
                 return Err(invalid());
             }
-            if self.get(k)?.is_none() {
+            if new_record {
                 self.insert(k, &next)?;
             }
             record = next;
@@ -394,8 +471,7 @@ impl Catalogue {
         self.operation(|c| {
             // The native count and ordinal index establish exact exhaustion.
             for n in 0..c.count {
-                let locator = c.index.get_bytes(ordinal(n))?.ok_or_else(invalid)?;
-                let (k, record) = c.read_locator(locator)?;
+                let (k, record) = c.record_at(n)?;
                 let path = c.record_path(k, record)?;
                 if key(&path) != k {
                     return Err(invalid());
