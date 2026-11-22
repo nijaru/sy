@@ -102,7 +102,7 @@ async fn run_with_authorities(
         None => destination_endpoint,
     };
     #[cfg(unix)]
-    let (destination_endpoint, direct_tree) = if scope == SyncScope::Tree
+    let (destination_endpoint, source_authority, direct_tree) = if scope == SyncScope::Tree
         && config.backup.is_none()
         && !config.delete.is_enabled()
         && !config.remove_source_files
@@ -118,14 +118,15 @@ async fn run_with_authorities(
             .await
             .map_err(map_io)?
         {
-            Some(qualified) => (
+            Some((qualified, source)) => (
                 destination_endpoint.with_destination_authority(qualified),
+                source,
                 true,
             ),
-            None => (destination_endpoint, false),
+            None => (destination_endpoint, source_authority, false),
         }
     } else {
-        (destination_endpoint, false)
+        (destination_endpoint, source_authority, false)
     };
     let selected_destination = match &scope {
         SyncScope::SelectedLeaf { destination, .. } => Some(destination.clone()),

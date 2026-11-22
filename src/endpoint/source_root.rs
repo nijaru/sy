@@ -108,6 +108,12 @@ impl SourceRoot {
         self.rooted.root_path()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn with_direct_address(mut self) -> Self {
+        self.rooted.use_direct_source_address();
+        self
+    }
+
     pub fn rooted(&self) -> RootedFs {
         self.rooted.clone()
     }

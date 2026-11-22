@@ -310,6 +310,8 @@ pub struct RootedFs {
     // the FD. Negotiated remote roots instead intentionally survive relocation.
     source_path_continuity: bool,
     #[cfg(unix)]
+    direct_source_address: bool,
+    #[cfg(unix)]
     source_observations: Arc<std::sync::Mutex<source_observations::CatalogueState>>,
     #[cfg(unix)]
     source_activity: Arc<source_activity::Activity>,
@@ -1766,6 +1768,11 @@ impl RootedFs {
         Ok(())
     }
 
+    #[cfg(unix)]
+    pub(crate) fn use_direct_source_address(&mut self) {
+        self.direct_source_address = true;
+    }
+
     pub fn root_path(&self) -> &Path {
         &self.root_path
     }
@@ -2100,7 +2107,7 @@ impl RootedFs {
     /// a divergent pathname.
     #[cfg(unix)]
     pub fn verify_root_path_blocking(&self) -> Result<()> {
-        if self.source_path_continuity {
+        if self.source_path_continuity && !self.direct_source_address {
             self.validate_operator_address_blocking()
         } else {
             verify_root_path_identity(&self.root_path, self.root_fd.as_raw_fd())
@@ -2834,6 +2841,7 @@ impl RootedFs {
             local_source_effects: None,
             verify_destination_address: false,
             source_path_continuity: false,
+            direct_source_address: false,
             source_observations: Arc::new(std::sync::Mutex::new(Default::default())),
             source_activity: Arc::new(source_activity::Activity::default()),
             destination_namespace: None,
