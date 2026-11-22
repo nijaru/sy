@@ -227,6 +227,7 @@ impl PendingRoot {
         rooted.destination_namespace = self.ancestor.destination_namespace;
         rooted.namespace_qualification_required = self.ancestor.namespace_qualification_required;
         rooted.verify_destination_address = self.ancestor.verify_destination_address;
+        rooted.staging_pool = self.ancestor.staging_pool;
         rooted.namespace_prefix = self.ancestor.namespace_prefix.join(prefix);
         Ok(rooted)
     }

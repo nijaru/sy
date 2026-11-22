@@ -838,6 +838,10 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
         &self,
         item: WorkItem<Self::Action>,
     ) -> impl Future<Output = std::result::Result<WorkResult, Self::Error>> + Send;
+    fn drain_staging(&self) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
     fn execute_delete(
         &self,
         action: DeleteAction,
@@ -1257,9 +1261,11 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             // it may be crossing its publication point or awaiting blocking
             // filesystem work. Finish every worker before releasing session
             // ownership; failed main work never authorizes delete/finalize.
-            return Err(join_failed_workers(&mut workers, error).await);
+            let error = join_failed_workers(&mut workers, error).await;
+            return combine_owned_result(Err(error), self.drain_staging().await);
         }
 
+        self.drain_staging().await?;
         let mut finalize = runtime_finalize;
 
         if let Some(delete) = delete {
@@ -1300,6 +1306,13 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         self.check_active()?;
 
         Ok(summary)
+    }
+
+    async fn drain_staging(&self) -> Result<()> {
+        self.executor
+            .drain_staging()
+            .await
+            .map_err(|error| ControllerError::backend("staging cleanup", error))
     }
 
     async fn prepare_directories(

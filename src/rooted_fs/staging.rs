@@ -125,7 +125,132 @@ impl RootedStagedFile {
     }
 }
 
+// At most a small fixed number of idle directories survive between files.
+// A checked-out directory belongs exclusively to one namespace transaction.
+const MAX_IDLE_DIRECTORIES: usize = 16;
+
+#[derive(Default)]
+pub(super) struct Pool(std::sync::Mutex<Vec<IdleDirectory>>);
+
+struct IdleDirectory {
+    parent: Arc<OwnedFd>,
+    // Any child path of the original parent can verify that parent's binding.
+    destination: PathBuf,
+    name: OsString,
+    directory: Arc<OwnedFd>,
+}
+
+impl Pool {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<IdleDirectory>> {
+        // The lock protects only Vec moves, not filesystem operations.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl RootedFs {
+    pub(super) fn checkout_staging_directory(
+        &self,
+        relative: &Path,
+        parent: &Arc<OwnedFd>,
+        pool: Option<&Arc<Pool>>,
+    ) -> Result<(OsString, Arc<OwnedFd>)> {
+        if let Some(pool) = pool {
+            let idle = {
+                let mut idle = pool.lock();
+                idle.iter()
+                    .position(|entry| entry.destination.parent() == relative.parent())
+                    .map(|slot| idle.swap_remove(slot))
+            };
+            if let Some(idle) = idle {
+                let valid: Result<bool> = (|| {
+                    let current = stat_fd(parent.as_raw_fd())?;
+                    let original = stat_fd(idle.parent.as_raw_fd())?;
+                    let directory = stat_fd(idle.directory.as_raw_fd())?;
+                    let named = stat_at_optional(parent.as_raw_fd(), &idle.name)?;
+                    Ok(same_inode(&current, &original)
+                        && named.is_some_and(|named| same_inode(&named, &directory)))
+                })();
+                match valid {
+                    Ok(true) => return Ok((idle.name, idle.directory)),
+                    result => {
+                        pool.lock().push(idle);
+                        result?;
+                        return Err(RootedFsError::StagingDirectoryChanged);
+                    }
+                }
+            }
+        }
+        for _ in 0..TEMP_CREATE_ATTEMPTS {
+            let name = next_temp_name();
+            match create_private_staging_dir_at(self, parent.as_raw_fd(), &name) {
+                Ok(directory) => return Ok((name, Arc::new(directory))),
+                Err(RootedFsError::Io(error)) if error.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(RootedFsError::StagingNameExhausted(TEMP_CREATE_ATTEMPTS))
+    }
+
+    pub(crate) async fn drain_staging(&self) -> Result<()> {
+        let Some(pool) = self.staging_pool.clone() else {
+            return Ok(());
+        };
+        let rooted = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let idle = std::mem::take(&mut *pool.lock());
+            let mut failure = None;
+            for entry in idle {
+                let result = rooted
+                    .verify_parent_binding_blocking(&entry.destination, &entry.parent)
+                    .and_then(|()| {
+                        remove_owned_staging_dir_at(
+                            entry.parent.as_raw_fd(),
+                            entry.directory.as_raw_fd(),
+                            &entry.name,
+                        )
+                    });
+                if let Err(error) = result {
+                    failure.get_or_insert(RootedFsError::StagingAbortFailed {
+                        file: None,
+                        directory: Some(format!(
+                            "{}: {error}",
+                            entry.destination.with_file_name(&entry.name).display()
+                        )),
+                    });
+                }
+            }
+            failure.map_or(Ok(()), Err)
+        })
+        .await
+        .map_err(|error| RootedFsError::Worker(error.to_string()))?
+    }
+}
+
 impl RootedNamespaceTransaction {
+    pub(super) fn release_private_directory_blocking(&mut self) -> Result<()> {
+        if self.reuse_staging_directory {
+            self.verify_private_cleanup_directory_blocking()?;
+            let pool = self
+                .rooted
+                .staging_pool
+                .as_ref()
+                .expect("reusable stage requires a pool");
+            let mut idle = pool.lock();
+            if idle.len() < MAX_IDLE_DIRECTORIES {
+                idle.push(IdleDirectory {
+                    parent: Arc::clone(&self.parent_fd),
+                    destination: self.destination_path.clone(),
+                    name: self.staging_dir_name.clone(),
+                    directory: Arc::clone(&self.staging_dir_fd),
+                });
+                return Ok(());
+            }
+        }
+        self.remove_private_directory_blocking()
+    }
+
     #[cfg(unix)]
     fn staging_changed(&self) -> RootedFsError {
         RootedFsError::StagingEntryChanged(self.destination_path.clone())

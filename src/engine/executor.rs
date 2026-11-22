@@ -608,6 +608,16 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
     async fn execute(&self, item: WorkItem<Action>) -> Result<WorkResult> {
         Self::execute(self, item).await
     }
+    async fn drain_staging(&self) -> Result<()> {
+        if let Some(root) = self
+            .endpoints
+            .native_destination()
+            .and_then(|dest| dest.endpoint().acquired_rooted_fs())
+        {
+            root.drain_staging().await?;
+        }
+        Ok(())
+    }
     async fn execute_delete(
         &self,
         action: crate::engine::delete_plan::DeleteAction,

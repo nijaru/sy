@@ -195,6 +195,7 @@ impl DestinationRoot {
             rooted.verify_root_path_blocking()?;
             anchor.verify_root_path_blocking()?;
             anchor.verify_destination_address = true;
+            anchor.staging_pool = Some(Arc::default());
             Ok(Some((destination, source.with_direct_address())))
         })
         .await
@@ -629,6 +630,56 @@ mod tests {
             direct_source.validate().await,
             Err(RootedFsError::RootChanged(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn local_stage_reuses_only_released_directories_and_drains_them() {
+        use crate::endpoint::source_root::SourceRoot;
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let source = base.join("source");
+        let destination = base.join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let source = SourceRoot::open(source).await.unwrap();
+        let (binding, _) = destination_root_blocking(destination.clone())
+            .unwrap()
+            .qualify_local_tree_copy(&source)
+            .await
+            .unwrap()
+            .unwrap();
+        let root = binding.acquire_local().await.unwrap();
+        let begin = |name| {
+            root.begin_staged_file_with_expectation_blocking(
+                &RelativePath::new(name).unwrap(),
+                ExpectedDestination::Absent,
+            )
+            .unwrap()
+        };
+        let a = begin("a");
+        let b = begin("b");
+        let directory = a.namespace.staging_dir_name.clone();
+        assert_ne!(directory, b.namespace.staging_dir_name);
+        a.commit().unwrap();
+        let c = begin("c");
+        assert_eq!(c.namespace.staging_dir_name, directory);
+        std::fs::write(destination.join("c"), b"late arrival").unwrap();
+        assert!(matches!(
+            c.commit(),
+            Err(RootedFsError::DestinationChanged(_))
+        ));
+        b.abort().unwrap();
+        root.drain_staging().await.unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&destination)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a", "c"]);
+        assert_eq!(
+            std::fs::read(destination.join("c")).unwrap(),
+            b"late arrival"
+        );
     }
 
     #[tokio::test]

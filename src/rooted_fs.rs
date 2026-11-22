@@ -321,6 +321,8 @@ pub struct RootedFs {
     namespace_qualification_required: bool,
     #[cfg(unix)]
     verify_destination_address: bool,
+    #[cfg(unix)]
+    staging_pool: Option<Arc<staging::Pool>>,
     // Catalogue key of this held root; acquisition retains the original index.
     #[cfg(unix)]
     namespace_prefix: PathBuf,
@@ -631,6 +633,8 @@ struct RootedNamespaceTransaction {
     #[cfg(unix)]
     staging_dir_name: OsString,
     #[cfg(unix)]
+    reuse_staging_directory: bool,
+    #[cfg(unix)]
     private_creation: local_source_effects::PrivateCreationAdmission,
     #[cfg(unix)]
     temp_name: OsString,
@@ -914,7 +918,11 @@ impl RootedNamespaceTransaction {
                 Ok(())
             })
             .err();
-        let remove_dir = self.remove_private_directory_blocking().err();
+        let remove_dir = if remove_file.is_none() {
+            self.release_private_directory_blocking().err()
+        } else {
+            self.remove_private_directory_blocking().err()
+        };
         if remove_file.is_none() && remove_dir.is_none() {
             if self.disposition != NamespaceDisposition::Published {
                 self.disposition = NamespaceDisposition::Released;
@@ -1096,7 +1104,7 @@ impl RootedNamespaceTransaction {
                 .ok_or_else(|| RootedFsError::DestinationChanged(self.destination_path.clone()))?;
             old.verify(&named, &self.destination_path)?;
         }
-        if self.rooted.local_source_effects.is_some() {
+        if self.rooted.local_source_effects.is_some() || self.reuse_staging_directory {
             // Directory renames preserve the staged FILE seal and link count.
             self.verify_private_cleanup_directory_blocking()?;
         }
@@ -1259,7 +1267,7 @@ impl RootedNamespaceTransaction {
                 }
                 self.retired_destination = None;
             }
-            self.remove_private_directory_blocking()
+            self.release_private_directory_blocking()
         };
         let cleanup_result = cleanup();
         if staged_link_removed {
@@ -2840,6 +2848,7 @@ impl RootedFs {
             run_admission: None,
             local_source_effects: None,
             verify_destination_address: false,
+            staging_pool: None,
             source_path_continuity: false,
             direct_source_address: false,
             source_observations: Arc::new(std::sync::Mutex::new(Default::default())),
@@ -2950,45 +2959,36 @@ impl RootedFs {
         })?;
         let temp_name = OsString::from("contents");
 
-        for _ in 0..TEMP_CREATE_ATTEMPTS {
-            let staging_dir_name = next_temp_name();
-            let staging_dir_fd =
-                match create_private_staging_dir_at(self, parent_fd.as_raw_fd(), &staging_dir_name)
-                {
-                    Ok(fd) => fd,
-                    Err(RootedFsError::Io(error)) if error.raw_os_error() == Some(libc::EEXIST) => {
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-
-            return Ok(RootedNamespaceTransaction {
-                #[cfg(test)]
-                publication_pause: None,
-                rooted: self.clone(),
-                expected_destination,
-                independent_publication: matches!(expected, ExpectedDestination::Absent)
-                    && matches!(origin, StagingOrigin::Created),
-                parent_fd,
-                staging_dir_fd: Arc::new(staging_dir_fd),
-                staging_dir_name,
-                private_creation,
-                temp_name,
-                destination_name,
-                destination_path: relative.to_path_buf(),
-                retired_destination: None,
-                staged: None,
-                cleanup_owned: None,
-                sealed: None,
-                strict_cleanup: false,
-                group_links: None,
-                group_private_link: None,
-                backup_address: false,
-                disposition: NamespaceDisposition::Owned,
-            });
-        }
-
-        Err(RootedFsError::StagingNameExhausted(TEMP_CREATE_ATTEMPTS))
+        let reusable = matches!(expected, ExpectedDestination::Absent)
+            && matches!(origin, StagingOrigin::Created);
+        let pool = self.staging_pool.as_ref().filter(|_| reusable);
+        let (staging_dir_name, staging_dir_fd) =
+            self.checkout_staging_directory(relative, &parent_fd, pool)?;
+        Ok(RootedNamespaceTransaction {
+            #[cfg(test)]
+            publication_pause: None,
+            rooted: self.clone(),
+            expected_destination,
+            independent_publication: matches!(expected, ExpectedDestination::Absent)
+                && matches!(origin, StagingOrigin::Created),
+            parent_fd,
+            staging_dir_fd,
+            staging_dir_name,
+            reuse_staging_directory: pool.is_some(),
+            private_creation,
+            temp_name,
+            destination_name,
+            destination_path: relative.to_path_buf(),
+            retired_destination: None,
+            staged: None,
+            cleanup_owned: None,
+            sealed: None,
+            strict_cleanup: false,
+            group_links: None,
+            group_private_link: None,
+            backup_address: false,
+            disposition: NamespaceDisposition::Owned,
+        })
     }
 
     #[cfg(not(unix))]

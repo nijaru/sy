@@ -376,7 +376,11 @@ tests, notes and dependencies as their replacements become usable.
    backups, mirror deletion and source removal still use the legacy path.
    Preserve the checks specific to each of those operations when replacing it. Verify on Linux and macOS, including
    ordinary local copies inside a Linux container. Compare the changed and
-   unchanged small-file runs before tuning copy algorithms.
+   unchanged small-file runs before tuning copy algorithms. New names in the
+   ordinary local path can reuse a bounded pool of empty private staging
+   directories within their destination parents. The controller joins workers
+   and removes the pooled directories before restoring directory timestamps.
+   The effect on copy time still needs a desktop comparison.
    Hardlink publication checks creator custody, the exact link count, and
    the current destination name without reopening earlier members. Keep
    bounded replay at finalization and source removal. If any binding is

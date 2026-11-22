@@ -20,6 +20,8 @@ fn direct_tree_copy_creates_a_disjoint_destination_but_not_a_nested_one() {
     std::fs::create_dir_all(source.join("sub")).unwrap();
     std::fs::write(source.join("sub/file"), b"source bytes").unwrap();
     std::os::unix::fs::symlink("sub/file", source.join("link")).unwrap();
+    let directory_time = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+    filetime::set_file_mtime(source.join("sub"), directory_time).unwrap();
 
     let nested = source.join("nested");
     assert!(!sync(&source, &nested, &["-a"]).status.success());
@@ -40,6 +42,15 @@ fn direct_tree_copy_creates_a_disjoint_destination_but_not_a_nested_one() {
         std::fs::read_link(destination.join("link")).unwrap(),
         Path::new("sub/file")
     );
+
+    // Run-owned staging directories must be gone before final directory times.
+    let sub = destination.join("sub");
+    assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 1);
+    assert_eq!(
+        filetime::FileTime::from_last_modification_time(&std::fs::metadata(&sub).unwrap()),
+        directory_time
+    );
+    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 2);
 
     // Retiring an OLD hardlink name must not write through to a SOURCE inode.
     let old = destination.join("sub/file");
