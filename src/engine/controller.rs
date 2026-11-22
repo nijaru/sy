@@ -439,7 +439,7 @@ where
 {
     reconciler.capture_inputs().await?;
     let qualification = namespace.destination;
-    let mut journal = PlanJournal::new().await?;
+    let mut journal = PlanJournal::buffered();
     let mut finalize = FinalizeJournal::new().await?;
     let execution_policy = ExecutionPolicy {
         preserve_permissions: policy.preserve_permissions,
@@ -684,7 +684,7 @@ where
     }
     Ok((
         SyncPlan {
-            reader: journal.seal_for_execution().await?,
+            reader: journal.seal().await?,
             hardlinks: HardlinkPreflight::NotRequested,
             finalize: finalize.seal().await?,
             operations,

@@ -47,29 +47,53 @@ pub enum PlanJournalError {
 
 pub type Result<T> = std::result::Result<T, PlanJournalError>;
 
-/// Exact disk-backed spool for semantic planner output.
+const MAX_RESIDENT_BYTES: usize = 256 * 1024;
+
+/// Bounded spool for semantic planner output.
 ///
 /// Delete-enabled synchronization requires a complete no-mutation merge before
 /// execution. This journal lets that barrier remain bounded in RAM without
 /// teaching the planner about a concrete endpoint or transfer strategy.
 pub struct PlanJournal {
-    file: BufWriter<tokio::fs::File>,
+    storage: PlanWriter,
     records: u64,
     end: u64,
     healthy: bool,
 }
 
+enum PlanWriter {
+    Memory(Vec<u8>),
+    Disk(BufWriter<tokio::fs::File>),
+}
+
 impl PlanJournal {
     pub async fn new() -> Result<Self> {
+        Ok(Self::with_storage(PlanWriter::Disk(
+            Self::open_spill().await?,
+        )))
+    }
+
+    pub(super) fn buffered() -> Self {
+        Self::with_storage(PlanWriter::Memory(Vec::new()))
+    }
+
+    async fn open_spill() -> Result<BufWriter<tokio::fs::File>> {
         let file = tokio::task::spawn_blocking(tempfile::tempfile)
             .await
             .map_err(|error| PlanJournalError::Worker(error.to_string()))??;
-        Ok(Self {
-            file: BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file)),
+        Ok(BufWriter::with_capacity(
+            64 * 1024,
+            tokio::fs::File::from_std(file),
+        ))
+    }
+
+    fn with_storage(storage: PlanWriter) -> Self {
+        Self {
+            storage,
             records: 0,
             end: 0,
             healthy: true,
-        })
+        }
     }
 
     fn ensure_healthy(&self) -> Result<()> {
@@ -116,8 +140,30 @@ impl PlanJournal {
             payload_bytes,
             digest: reader::record_digest(self.end, self.records, payload_bytes, &payload),
         };
-        self.file.write_all(&position.header()).await?;
-        self.file.write_all(&payload).await?;
+        if next_end > MAX_RESIDENT_BYTES as u64 {
+            if let PlanWriter::Memory(bytes) = &self.storage {
+                let mut file = Self::open_spill().await?;
+                file.write_all(bytes).await?;
+                self.storage = PlanWriter::Disk(file);
+            }
+        }
+        let header = position.header();
+        match &mut self.storage {
+            PlanWriter::Memory(bytes) => {
+                let end = next_end as usize;
+                if end > bytes.capacity() {
+                    let capacity =
+                        end.max(bytes.capacity().saturating_mul(2).min(MAX_RESIDENT_BYTES));
+                    bytes.reserve_exact(capacity - bytes.len());
+                }
+                bytes.extend_from_slice(&header);
+                bytes.extend_from_slice(&payload);
+            }
+            PlanWriter::Disk(file) => {
+                file.write_all(&header).await?;
+                file.write_all(&payload).await?;
+            }
+        }
         // Positions are logical until seal flushes and checks the complete
         // extent. No reader or executable plan exists before that barrier.
         self.records = next_records;
@@ -127,41 +173,30 @@ impl PlanJournal {
     }
 
     pub async fn seal(self) -> Result<PlanJournalReader> {
-        self.finish(false).await
-    }
-
-    pub(super) async fn seal_for_execution(self) -> Result<PlanJournalReader> {
-        self.finish(true).await
-    }
-
-    async fn finish(mut self, prefer_resident: bool) -> Result<PlanJournalReader> {
-        const MAX_RESIDENT_BYTES: u64 = 256 * 1024;
         self.ensure_healthy()?;
-        self.file.flush().await?;
-        let file = self.file.into_inner();
-        if file.metadata().await?.len() != self.end {
-            return Err(PlanJournalError::InvalidRecord(
-                "plan extent differs from completed writes",
-            ));
-        }
-        let file = file.into_std().await;
-        if prefer_resident && self.end <= MAX_RESIDENT_BYTES {
-            let end = self.end;
-            let bytes = tokio::task::spawn_blocking(move || {
-                let mut bytes = vec![0; end as usize];
-                reader::read_exact_at(&file, &mut bytes, 0)?;
-                if file.metadata()?.len() != end {
+        match self.storage {
+            PlanWriter::Memory(bytes) => {
+                if bytes.len() as u64 != self.end {
                     return Err(PlanJournalError::InvalidRecord(
-                        "plan length changed while sealing",
+                        "plan extent differs from completed writes",
                     ));
                 }
-                Ok(bytes)
-            })
-            .await
-            .map_err(|error| PlanJournalError::Worker(error.to_string()))??;
-            Ok(PlanJournalReader::resident(bytes, self.records, self.end))
-        } else {
-            Ok(PlanJournalReader::new(file, self.records, self.end))
+                Ok(PlanJournalReader::resident(bytes, self.records, self.end))
+            }
+            PlanWriter::Disk(mut writer) => {
+                writer.flush().await?;
+                let file = writer.into_inner();
+                if file.metadata().await?.len() != self.end {
+                    return Err(PlanJournalError::InvalidRecord(
+                        "plan extent differs from completed writes",
+                    ));
+                }
+                Ok(PlanJournalReader::new(
+                    file.into_std().await,
+                    self.records,
+                    self.end,
+                ))
+            }
         }
     }
 }
@@ -924,13 +959,13 @@ mod tests {
                 source: file("a", 1, 0xAA),
                 reason: SkipReason::Filtered,
             };
-            let mut writer = PlanJournal::new().await.unwrap();
+            let mut writer = PlanJournal::buffered();
             let first = writer.append(&operation).await.unwrap();
             let mut last = first;
             for _ in 1..count {
                 last = writer.append(&operation).await.unwrap();
             }
-            let mut reader = writer.seal_for_execution().await.unwrap();
+            let mut reader = writer.seal().await.unwrap();
             assert_eq!(reader.is_resident(), resident);
             assert_eq!(reader.read_at(last).await.unwrap(), operation);
             let record = reader.next_record().await.unwrap().unwrap();
@@ -945,9 +980,9 @@ mod tests {
     async fn native_write_failure_leaves_the_plan_unsealable() {
         let fixture = tempfile::NamedTempFile::new().unwrap();
         let mut writer = PlanJournal::new().await.unwrap();
-        writer.file = BufWriter::new(tokio::fs::File::from_std(
+        writer.storage = PlanWriter::Disk(BufWriter::new(tokio::fs::File::from_std(
             std::fs::File::open(fixture.path()).unwrap(),
-        ));
+        )));
         let operation = SyncOp::Skip {
             source: file("a", 1, 0xAA),
             reason: SkipReason::Filtered,
@@ -965,8 +1000,11 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut writer = PlanJournal::new().await.unwrap();
-            writer.file = BufWriter::with_capacity(1, writer.file.into_inner());
+            let scratch = tempfile::tempfile().unwrap();
+            let mut writer = PlanJournal::with_storage(PlanWriter::Disk(BufWriter::with_capacity(
+                1,
+                tokio::fs::File::from_std(scratch),
+            )));
             let operation = SyncOp::Skip {
                 source: file("a", 1, 0xAA),
                 reason: SkipReason::Filtered,
