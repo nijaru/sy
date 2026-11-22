@@ -5,7 +5,9 @@ use crate::endpoint::transfer::ModeIntent;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::PathBuf;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt, BufWriter, SeekFrom,
+};
 
 const TRAILER_LEN: u64 = 4;
 const MAX_RECORD_PAYLOAD: usize = 1024 * 1024;
@@ -69,23 +71,66 @@ pub type Result<T> = std::result::Result<T, FinalizeJournalError>;
 /// Records are appended in deterministic reconciliation order and replayed from
 /// the end. Directory finalization therefore runs child-before-parent without
 /// retaining an in-memory directory stack or record-offset index.
+const RESIDENT_BYTES: usize = 64 * 1024;
+
+enum Storage {
+    Memory(io::Cursor<Vec<u8>>),
+    File(tokio::fs::File),
+}
+
+trait ReadSeek: AsyncRead + AsyncSeek + Send + Unpin {}
+impl<T: AsyncRead + AsyncSeek + Send + Unpin> ReadSeek for T {}
+
+impl Storage {
+    fn reader(&mut self) -> &mut dyn ReadSeek {
+        match self {
+            Self::Memory(bytes) => bytes,
+            Self::File(file) => file,
+        }
+    }
+}
+
+enum Writer {
+    Memory(Vec<u8>),
+    File(BufWriter<tokio::fs::File>),
+}
+
 pub struct FinalizeJournal {
-    file: tokio::fs::File,
+    writer: Writer,
     records: usize,
+    end: u64,
+    healthy: bool,
+}
+
+impl Default for FinalizeJournal {
+    fn default() -> Self {
+        Self {
+            writer: Writer::Memory(Vec::new()),
+            records: 0,
+            end: 0,
+            healthy: true,
+        }
+    }
 }
 
 impl FinalizeJournal {
     pub async fn new() -> Result<Self> {
+        Ok(Self::default())
+    }
+
+    async fn open_spill() -> Result<BufWriter<tokio::fs::File>> {
         let file = tokio::task::spawn_blocking(tempfile::tempfile)
             .await
             .map_err(|error| FinalizeJournalError::Worker(error.to_string()))??;
-        Ok(Self {
-            file: tokio::fs::File::from_std(file),
-            records: 0,
-        })
+        Ok(BufWriter::new(tokio::fs::File::from_std(file)))
     }
 
     pub async fn append(&mut self, metadata: &FinalizeMetadata) -> Result<()> {
+        if !self.healthy {
+            return Err(FinalizeJournalError::InvalidRecord(
+                "incomplete finalize journal write",
+            ));
+        }
         if !metadata.preserve_source && metadata.unix_mode.is_none() && metadata.modified.is_none()
         {
             return Err(FinalizeJournalError::EmptyMetadata(
@@ -106,24 +151,73 @@ impl FinalizeJournal {
                 maximum: MAX_RECORD_PAYLOAD,
             })?;
 
-        self.file.write_u32(payload_len).await?;
-        self.file.write_all(&payload).await?;
-        self.file.write_u32(payload_len).await?;
-        self.records = self.records.checked_add(1).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "finalize journal record count overflow",
-            )
-        })?;
+        let end = self
+            .end
+            .checked_add(u64::from(payload_len) + 2 * TRAILER_LEN)
+            .ok_or_else(|| io::Error::other("finalize journal extent overflow"))?;
+        let records = self
+            .records
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("finalize journal record count overflow"))?;
+
+        self.healthy = false;
+        if end > RESIDENT_BYTES as u64 {
+            if let Writer::Memory(bytes) = &self.writer {
+                let mut file = Self::open_spill().await?;
+                file.write_all(bytes).await?;
+                self.writer = Writer::File(file);
+            }
+        }
+        let len = payload_len.to_be_bytes();
+        match &mut self.writer {
+            Writer::Memory(bytes) => {
+                let end = end as usize;
+                if end > bytes.capacity() {
+                    let capacity = end.max((bytes.capacity() * 2).min(RESIDENT_BYTES));
+                    bytes.reserve_exact(capacity - bytes.len());
+                }
+                bytes.extend_from_slice(&len);
+                bytes.extend_from_slice(&payload);
+                bytes.extend_from_slice(&len);
+            }
+            Writer::File(file) => {
+                file.write_all(&len).await?;
+                file.write_all(&payload).await?;
+                file.write_all(&len).await?;
+            }
+        }
+        self.end = end;
+        self.records = records;
+        self.healthy = true;
         Ok(())
     }
 
-    pub async fn seal(mut self) -> Result<FinalizeJournalReader> {
-        self.file.flush().await?;
-        let cursor = self.file.metadata().await?.len();
+    pub async fn seal(self) -> Result<FinalizeJournalReader> {
+        if !self.healthy {
+            return Err(FinalizeJournalError::InvalidRecord(
+                "incomplete finalize journal write",
+            ));
+        }
+        let (storage, length) = match self.writer {
+            Writer::Memory(bytes) => {
+                let length = bytes.len() as u64;
+                (Storage::Memory(io::Cursor::new(bytes)), length)
+            }
+            Writer::File(mut file) => {
+                file.flush().await?;
+                let file = file.into_inner();
+                let length = file.metadata().await?.len();
+                (Storage::File(file), length)
+            }
+        };
+        if length != self.end {
+            return Err(FinalizeJournalError::InvalidRecord(
+                "finalize journal extent changed",
+            ));
+        }
         Ok(FinalizeJournalReader {
-            file: self.file,
-            cursor,
+            storage,
+            cursor: self.end,
             remaining: self.records,
             forward_cursor: 0,
         })
@@ -131,7 +225,7 @@ impl FinalizeJournal {
 }
 
 pub struct FinalizeJournalReader {
-    file: tokio::fs::File,
+    storage: Storage,
     cursor: u64,
     remaining: usize,
     forward_cursor: u64,
@@ -160,16 +254,17 @@ impl FinalizeJournalReader {
         if self.remaining == 0 {
             return Ok(None);
         }
-        self.file.seek(SeekFrom::Start(self.forward_cursor)).await?;
-        let len = self.file.read_u32().await? as usize;
+        let file = self.storage.reader();
+        file.seek(SeekFrom::Start(self.forward_cursor)).await?;
+        let len = file.read_u32().await? as usize;
         if len == 0 || len > MAX_RECORD_PAYLOAD {
             return Err(FinalizeJournalError::InvalidRecord(
                 "invalid forward record length",
             ));
         }
         let mut payload = vec![0; len];
-        self.file.read_exact(&mut payload).await?;
-        if self.file.read_u32().await? as usize != len {
+        file.read_exact(&mut payload).await?;
+        if file.read_u32().await? as usize != len {
             return Err(FinalizeJournalError::InvalidRecord(
                 "mismatched record lengths",
             ));
@@ -199,10 +294,10 @@ impl FinalizeJournalReader {
             ));
         }
 
-        self.file
-            .seek(SeekFrom::Start(self.cursor - TRAILER_LEN))
+        let file = self.storage.reader();
+        file.seek(SeekFrom::Start(self.cursor - TRAILER_LEN))
             .await?;
-        let payload_len = self.file.read_u32().await? as usize;
+        let payload_len = file.read_u32().await? as usize;
         if payload_len == 0 {
             return Err(FinalizeJournalError::InvalidRecord("empty record"));
         }
@@ -226,15 +321,15 @@ impl FinalizeJournalReader {
                     "record extends before file start",
                 ))?;
 
-        self.file.seek(SeekFrom::Start(start)).await?;
+        file.seek(SeekFrom::Start(start)).await?;
         let mut payload = vec![0_u8; payload_len];
-        self.file.read_exact(&mut payload).await?;
+        file.read_exact(&mut payload).await?;
         let metadata = decode_metadata(&payload)?;
         let header = start
             .checked_sub(TRAILER_LEN)
             .ok_or(FinalizeJournalError::InvalidRecord("missing record header"))?;
-        self.file.seek(SeekFrom::Start(header)).await?;
-        if self.file.read_u32().await? as usize != payload_len {
+        file.seek(SeekFrom::Start(header)).await?;
+        if file.read_u32().await? as usize != payload_len {
             return Err(FinalizeJournalError::InvalidRecord(
                 "mismatched record lengths",
             ));
@@ -630,6 +725,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spill_preserves_forward_and_reverse_order() {
+        let mut journal = FinalizeJournal::default();
+        let mut records = Vec::new();
+        while matches!(journal.writer, Writer::Memory(_)) {
+            let metadata = FinalizeMetadata {
+                path: path(&format!("directory-{}", records.len())),
+                source_path: path("source"),
+                source_identity: EntryIdentity::from_bytes([1; 32]),
+                target: DirectoryTarget::Create,
+                preserve_source: true,
+                unix_mode: None,
+                modified: None,
+            };
+            journal.append(&metadata).await.unwrap();
+            records.push(metadata);
+            assert!(records.len() <= RESIDENT_BYTES / (2 * TRAILER_LEN as usize));
+        }
+        let mut reader = journal.seal().await.unwrap();
+        let mut reverse = records.iter().rev();
+        reader
+            .validate_records(|record| {
+                assert_eq!(Some(&record), reverse.next());
+                std::future::ready(Ok::<_, FinalizeJournalError>(()))
+            })
+            .await
+            .unwrap();
+        assert!(reverse.next().is_none());
+        for record in records {
+            assert_eq!(reader.next_forward().await.unwrap(), Some(record));
+        }
+        assert!(reader.next_forward().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn rejects_corrupt_trailing_length() {
         let mut journal = FinalizeJournal::new().await.unwrap();
         journal
@@ -645,14 +774,11 @@ mod tests {
             .await
             .unwrap();
         let mut reader = journal.seal().await.unwrap();
-        let end = reader.cursor;
-        reader
-            .file
-            .seek(SeekFrom::Start(end - TRAILER_LEN))
-            .await
-            .unwrap();
-        reader.file.write_u32(u32::MAX).await.unwrap();
-        reader.file.flush().await.unwrap();
+        let end = reader.cursor as usize;
+        let Storage::Memory(bytes) = &mut reader.storage else {
+            panic!("one record should be resident");
+        };
+        bytes.get_mut()[end - TRAILER_LEN as usize..end].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(matches!(
             reader.next().await.unwrap_err(),
             FinalizeJournalError::RecordTooLarge { .. }
