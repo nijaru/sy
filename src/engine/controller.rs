@@ -178,6 +178,8 @@ pub struct SyncPlan {
     reader: PlanJournalReader,
     hardlinks: HardlinkPreflight,
     finalize: FinalizeJournalReader,
+    semantic_summary: SyncSummary,
+    needs_preparation: bool,
     operations: u64,
     delete: Option<DeletePlan>,
     execution_policy: ExecutionPolicy,
@@ -453,6 +455,8 @@ where
     };
     let mut collision_detector = crate::engine::namespace::NamespaceCollisionDetector::new();
     let mut operations = 0_u64;
+    let mut semantic_summary = SyncSummary::default();
+    let mut needs_preparation = false;
     let mut active_replaced_dir: Option<(RelativePath, u64)> = None;
     let mut unsupported_nonempty = None;
 
@@ -647,6 +651,9 @@ where
                 active_replaced_dir = Some((destination.path.clone(), 0));
             }
         }
+        needs_preparation |=
+            operation.source().is_directory() || matches!(operation, SyncOp::Create { .. });
+        record_semantic_operation(&mut semantic_summary, &operation)?;
         journal.append(&operation).await?;
         operations = checked_add(operations, 1, "operation")?;
     }
@@ -689,6 +696,8 @@ where
             reader: journal.seal().await?,
             hardlinks: HardlinkPreflight::NotRequested,
             finalize: finalize.seal().await?,
+            semantic_summary,
+            needs_preparation,
             operations,
             delete,
             execution_policy,
@@ -1088,6 +1097,8 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             mut reader,
             mut hardlinks,
             mut finalize,
+            semantic_summary,
+            needs_preparation,
             operations,
             delete,
             execution_policy,
@@ -1097,15 +1108,19 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         let mut summary = SyncSummary {
             planned_operations: operations,
             delete_candidates,
-            ..SyncSummary::default()
+            ..semantic_summary
         };
-        let runtime_finalize = self
-            .prepare_directories(&mut reader, &mut finalize, execution_policy, &mut summary)
-            .await?;
-        // Preparation has consumed the planned requests; only the runtime
-        // receipts authorize finalization after file work.
-        drop(finalize);
-        reader.rewind()?;
+        let runtime_finalize = if needs_preparation {
+            let runtime = self
+                .prepare_directories(&mut reader, &mut finalize, execution_policy, &mut summary)
+                .await?;
+            reader.rewind()?;
+            runtime
+        } else {
+            // No directories to prepare and no create that can require
+            // destination-root acquisition. Do not replay file decisions twice.
+            finalize
+        };
         let mut workers = JoinSet::<std::result::Result<WorkResult, E::Error>>::new();
         let completed_groups = crate::engine::hardlink_runtime::CompletedGroups::default();
 
@@ -1324,9 +1339,6 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                     .map_err(|error| ControllerError::backend("destination acquisition", error))?;
                 destination_prepared = true;
             }
-            // Count the original semantic operations, not execution strategy
-            // decisions or the second replay of the same authenticated records.
-            record_semantic_operation(summary, &operation)?;
             let directory = if next_directory
                 .as_ref()
                 .is_some_and(|record| &record.path == operation.path())
