@@ -207,22 +207,25 @@ def resolve_sy_binary(path: Path) -> Path:
     return binary
 
 
-def get_version_info(sy_binary: Path) -> dict:
-    """Record the tested artifact; repository HEAD is only harness provenance."""
+def sy_artifact(binary: Path) -> dict:
     result = subprocess.run(
-        [str(sy_binary), "--version"], capture_output=True, text=True, check=True
+        [str(binary), "--version"], capture_output=True, text=True, check=True
     )
     version = result.stdout.strip()
     if not version:
-        raise ValueError(f"sy binary returned an empty version: {sy_binary}")
-    info = {
-        "sy": version.removeprefix("sy "),
-        "sy_binary": {
-            "path": str(sy_binary),
-            "sha256": sha256_file(sy_binary),
-            "version": version,
-        },
-    }
+        raise ValueError(f"sy binary returned an empty version: {binary}")
+    return {"path": str(binary), "sha256": sha256_file(binary), "version": version}
+
+
+def get_version_info(sy_binary: Path, baseline: Path | None = None) -> dict:
+    """Record tested artifacts; repository HEAD is only harness provenance."""
+    candidate = sy_artifact(sy_binary)
+    info = {"sy": candidate["version"].removeprefix("sy "), "sy_binary": candidate}
+    if baseline is not None:
+        reference = sy_artifact(baseline)
+        if candidate["sha256"] == reference["sha256"]:
+            raise ValueError("sy candidate and baseline binaries are identical")
+        info["baseline_binary"] = reference
 
     rsync = shutil.which("rsync")
     if rsync:
@@ -360,12 +363,12 @@ RSYNC_FORMAT = "SYBENCH|%i|%b|%n"
 
 
 def transfer_evidence(tool: str, stdout: str, expected: dict) -> TransferEvidence:
-    interface = "sy --json summary" if tool == "sy" else "rsync -ii %i/%b/%n"
+    interface = "rsync -ii %i/%b/%n" if tool == "rsync" else "sy --json summary"
 
     def unavailable(reason):
         return TransferEvidence("proof_unavailable", interface, reason)
 
-    if tool == "sy":
+    if tool != "rsync":
         # Current owner: SyncReporter.finish / SyncEvent::Summary in
         # src/sync/output.rs. files_updated includes SyncOp::Metadata.
         try:
@@ -534,6 +537,7 @@ def benchmark_scenario(
     transport: str = "local",
     ssh_target: str | None = None,
     iterations: int = 3,
+    baseline_binary: Path | None = None,
 ) -> list[BenchmarkResult]:
     """Run initial, unchanged, and changed-file samples with untimed checks."""
     if iterations < 1:
@@ -545,7 +549,12 @@ def benchmark_scenario(
     if transport == "local":
         ssh_target = None
     results = []
-    tools = ["sy"] + (["rsync"] if shutil.which("rsync") else [])
+    sy_binaries = {"sy": sy_binary}
+    if baseline_binary is not None:
+        if transport != "local":
+            raise ValueError("the baseline comparison supports local runs only")
+        sy_binaries["baseline"] = baseline_binary
+    tools = list(sy_binaries) + (["rsync"] if shutil.which("rsync") else [])
 
     with tempfile.TemporaryDirectory() as tmpdir:
         source_dir = Path(tmpdir) / "source"
@@ -583,9 +592,9 @@ def benchmark_scenario(
                 phase_tools = active_tools.copy()
                 states = {tool: ToolSamples() for tool in phase_tools}
                 for sample in range(iterations):
-                    # Alternate the first tool in each pair, including when
-                    # a later phase follows a warm-cache run.
-                    order = phase_tools if sample % 2 == 0 else reversed(phase_tools)
+                    # Rotate contenders so each takes a turn in each position.
+                    first = sample % len(phase_tools)
+                    order = phase_tools[first:] + phase_tools[:first]
                     for tool in order:
                         state = states[tool]
                         if state.error:
@@ -596,8 +605,8 @@ def benchmark_scenario(
                         # Archive contents syntax for ordinary caller-owned files.
                         # sy -a does not match rsync's owner/group/device policy.
                         args = (
-                            [str(sy_binary), "-a", "--json"]
-                            if tool == "sy"
+                            [str(sy_binaries[tool]), "-a", "--json"]
+                            if tool in sy_binaries
                             else ["rsync", "-a", "-ii", f"--out-format={RSYNC_FORMAT}"]
                         ) + [f"{source_dir}{os.sep}", dest_arg]
                         if operation == "initial":
@@ -876,7 +885,7 @@ def print_results(results: list[BenchmarkResult]):
     print("-" * 75)
 
     for (scenario, op), tools in sorted(by_scenario.items()):
-        for tool_name in ["sy", "rsync"]:
+        for tool_name in ("sy", "baseline", "rsync"):
             if tool_name in tools:
                 r = tools[tool_name]
                 if r.error:
@@ -936,6 +945,9 @@ def main():
     parser.add_argument("--compare", action="store_true", help="Compare last 2 runs")
     parser.add_argument("--notes", type=str, default="", help="Notes for this run")
     parser.add_argument("--scenario", type=str, help="Run specific scenario only")
+    parser.add_argument(
+        "--baseline-binary", type=Path, help="Interleave a second sy binary (local only)"
+    )
     args = parser.parse_args()
 
     # History commands
@@ -953,9 +965,14 @@ def main():
 
     if args.iterations < 1:
         parser.error("--iterations must be positive")
+    if args.baseline_binary and args.ssh:
+        parser.error("--baseline-binary is supported for local benchmarks only")
     try:
         sy_binary = resolve_sy_binary(args.sy_binary)
-        version_info = get_version_info(sy_binary)
+        baseline = (
+            resolve_sy_binary(args.baseline_binary) if args.baseline_binary else None
+        )
+        version_info = get_version_info(sy_binary, baseline)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(f"cannot inspect sy artifact: {error}")
 
@@ -998,6 +1015,8 @@ def main():
         f"Versions: sy={version_info.get('sy', '?')}, rsync={version_info.get('rsync', '?')}"
     )
     print(f"Artifact: {sy_binary} (sha256 {version_info['sy_binary']['sha256']})")
+    if baseline is not None:
+        print(f"Baseline: {baseline} (sha256 {version_info['baseline_binary']['sha256']})")
     print("MB/s counts logical file bytes, not measured wire traffic.")
     print()
 
@@ -1014,6 +1033,7 @@ def main():
                 transport=transport,
                 ssh_target=args.ssh,
                 iterations=args.iterations,
+                baseline_binary=baseline,
             )
         except (
             OSError,
@@ -1025,7 +1045,7 @@ def main():
             sys.exit(1)
         all_results.extend(results)
 
-    for tool in ("sy", "rsync"):
+    for tool in ("sy", "baseline", "rsync"):
         artifact = version_info.get(f"{tool}_binary")
         if artifact and sha256_file(Path(artifact["path"])) != artifact["sha256"]:
             print(

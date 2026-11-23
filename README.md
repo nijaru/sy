@@ -287,6 +287,17 @@ cargo bench  # Engine and codec microbenchmarks
 ```
 
 The quick run checks the harness; it is not a representative performance study.
+For a local before/after comparison, build and preserve each release binary
+separately, then run both against the same fixture:
+
+```bash
+python3 scripts/benchmark.py --scenario small_files --iterations 6 \
+  --sy-binary /path/to/candidate/sy --baseline-binary /path/to/baseline/sy
+```
+
+The harness rotates both builds and rsync (if installed), verifies the results,
+and saves individual timings and executable hashes. It rejects identical `sy`
+binaries.
 
 ## Configuration
 

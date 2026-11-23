@@ -321,6 +321,34 @@ class BenchmarkHarnessTests(unittest.TestCase):
             **kwargs,
         )
 
+    def test_baseline_rotates_and_uses_independent_verified_destinations(self):
+        baseline = self.root / "old sy"
+        baseline.write_text(self.binary.read_text() + "\n# distinct baseline\n")
+        baseline.chmod(0o755)
+        versions = benchmark.get_version_info(self.binary, baseline)
+        self.assertNotEqual(
+            versions["sy_binary"]["sha256"], versions["baseline_binary"]["sha256"]
+        )
+        with self.assertRaisesRegex(ValueError, "binaries are identical"):
+            benchmark.get_version_info(self.binary, self.rsync)
+
+        results = self.scenario(baseline_binary=baseline)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        order = [self.binary.name, baseline.name, self.rsync.name]
+        for phase in range(3):
+            for sample in range(3):
+                offset = (phase * 3 + sample) * 3
+                self.assertEqual(
+                    [call["tool"] for call in calls[offset : offset + 3]],
+                    order[sample:] + order[:sample],
+                )
+        for offset in range(0, len(calls), 3):
+            self.assertEqual(calls[offset]["changed"], calls[offset + 1]["changed"])
+            self.assertEqual(calls[offset]["changed"], calls[offset + 2]["changed"])
+        self.assertEqual(len(results), 9)
+        self.assertTrue(all(result.error is None for result in results))
+        self.assertTrue(all(len(result.samples_ms) == 3 for result in results))
+
     def test_each_ssh_delta_sample_resets_basis_without_network(self):
         scratch = []
 
