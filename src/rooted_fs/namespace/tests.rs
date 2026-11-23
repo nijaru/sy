@@ -4,6 +4,25 @@ use crate::endpoint::ExpectedDestination;
 fn rel(path: &str) -> RelativePath {
     RelativePath::new(path).unwrap()
 }
+#[tokio::test]
+async fn cached_local_profile_does_not_authorize_a_replaced_parent() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path();
+    std::fs::create_dir(path.join("dir")).unwrap();
+    let mut root = RootedFs::open(path.to_path_buf()).await.unwrap();
+    root.verify_destination_address = true;
+    let (root, proof) = root.with_namespace_qualification().await.unwrap();
+    let parent = NamespaceParent::Directory(rel("dir"));
+    let profile = proof.qualify(parent.clone()).await.unwrap();
+    std::fs::rename(path.join("dir"), path.join("old")).unwrap();
+    std::fs::create_dir(path.join("dir")).unwrap();
+    assert_eq!(proof.qualify(parent.clone()).await.unwrap(), profile);
+    assert!(proof.seal().await.is_err());
+    assert!(proof.qualify(parent).await.is_err());
+    assert!(root.begin_staged_file_blocking(&rel("dir/file")).is_err());
+    assert_eq!(std::fs::read_dir(path.join("dir")).unwrap().count(), 0);
+}
+
 async fn qualify(root: RootedFs, parents: &[&str]) -> (RootedFs, DestinationNamespace) {
     let (root, proof) = root.with_namespace_qualification().await.unwrap();
     proof.qualify(NamespaceParent::Root).await.unwrap();

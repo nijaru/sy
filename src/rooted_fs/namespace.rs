@@ -8,6 +8,7 @@ use crate::engine::namespace::{
 use crate::fs_util::namespace::{qualify_directory, DirectoryNamespace};
 use crate::scratch_index::ScratchIndex;
 use futures::future::BoxFuture;
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
 
@@ -16,11 +17,17 @@ const MAX_RECORD: usize = MAX_PATH + 128;
 type Key = [u8; 32];
 pub(super) type Shared = Arc<Mutex<Catalogue>>;
 
+// A bounded hint for planning only. Catalogue::seal rechecks original bindings
+// and profiles against native directories before any mutation is admitted.
+type PlanningProfiles = Arc<Mutex<Option<VecDeque<(PathBuf, NamespaceSemantics)>>>>;
+const PLANNING_PROFILES: usize = 8;
+
 /// The same concrete owner is retained by the destination and qualification RPC.
 #[derive(Clone)]
 pub struct DestinationNamespace {
     owner: Shared,
     prefix: PathBuf,
+    planning_profiles: Option<PlanningProfiles>,
 }
 impl std::fmt::Debug for DestinationNamespace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -414,15 +421,37 @@ impl NamespaceQualification for DestinationNamespace {
         &'a self,
         parent: NamespaceParent,
     ) -> BoxFuture<'a, NamespaceResult<NamespaceSemantics>> {
-        let this = self.clone();
         Box::pin(async move {
+            let path = match parent {
+                NamespaceParent::Root => self.prefix.clone(),
+                NamespaceParent::Directory(path) => self.prefix.join(path.as_path()),
+            };
+            if let Some(profiles) = &self.planning_profiles {
+                let profiles = profiles.lock().map_err(|_| namespace_error(invalid()))?;
+                if let Some(profile) = profiles.as_ref().and_then(|profiles| {
+                    profiles
+                        .iter()
+                        .find_map(|(parent, semantics)| (parent == &path).then_some(*semantics))
+                }) {
+                    return Ok(profile);
+                }
+            }
+            let owner = Arc::clone(&self.owner);
+            let profiles = self.planning_profiles.clone();
             tokio::task::spawn_blocking(move || {
-                let path = match parent {
-                    NamespaceParent::Root => this.prefix,
-                    NamespaceParent::Directory(path) => this.prefix.join(path.as_path()),
-                };
-                let mut c = this.owner.lock().map_err(|_| invalid())?;
-                c.operation(|c| Ok(c.walk(&path, true)?.0.profile.semantics))
+                let mut c = owner.lock().map_err(|_| invalid())?;
+                let profile = c.operation(|c| Ok(c.walk(&path, true)?.0.profile.semantics))?;
+                if let Some(profiles) = profiles {
+                    if let Some(profiles) = profiles.lock().map_err(|_| invalid())?.as_mut() {
+                        if !profiles.iter().any(|(parent, _)| parent == &path) {
+                            if profiles.len() == PLANNING_PROFILES {
+                                profiles.pop_front();
+                            }
+                            profiles.push_back((path, profile));
+                        }
+                    }
+                }
+                Ok(profile)
             })
             .await
             .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
@@ -452,10 +481,15 @@ impl NamespaceQualification for DestinationNamespace {
     fn seal(&self) -> BoxFuture<'_, NamespaceResult<()>> {
         let this = self.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.owner.lock().map_err(|_| invalid())?.seal())
-                .await
-                .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
-                .map_err(namespace_error)
+            tokio::task::spawn_blocking(move || {
+                if let Some(profiles) = this.planning_profiles {
+                    profiles.lock().map_err(|_| invalid())?.take();
+                }
+                this.owner.lock().map_err(|_| invalid())?.seal()
+            })
+            .await
+            .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
+            .map_err(namespace_error)
         })
     }
 }
@@ -513,7 +547,17 @@ impl RootedFs {
             let owner = Arc::new(Mutex::new(c));
             self.destination_namespace = Some(Arc::clone(&owner));
             self.namespace_qualification_required = true;
-            Ok((self, DestinationNamespace { owner, prefix }))
+            let planning_profiles = self
+                .verify_destination_address
+                .then(|| Arc::new(Mutex::new(Some(VecDeque::new()))));
+            Ok((
+                self,
+                DestinationNamespace {
+                    owner,
+                    prefix,
+                    planning_profiles,
+                },
+            ))
         })
         .await
         .map_err(|e| RootedFsError::Worker(e.to_string()))?
