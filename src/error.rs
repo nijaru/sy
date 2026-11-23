@@ -83,7 +83,7 @@ pub enum SyncError {
     CommittedParentChanged { path: PathBuf, reason: String },
 
     #[error(
-        "Source changed during transfer: {path}\nThe source was modified or replaced after it was scanned; the destination was left unchanged."
+        "Source changed during transfer: {path}\nEarlier destination changes may have been committed."
     )]
     SourceChanged { path: PathBuf },
 
