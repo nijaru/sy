@@ -597,8 +597,17 @@ async fn ineligible_completion_and_failed_append_prevent_all_unlinks() {
     assert!(source.path().join("a").exists());
 }
 
-#[tokio::test]
-async fn cancelled_append_and_destination_gate_are_terminal() {
+#[test]
+fn cancelled_append_and_destination_gate_are_terminal() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(check_cancelled_append_and_destination_gate());
+}
+
+async fn check_cancelled_append_and_destination_gate() {
     let source = tempfile::tempdir().unwrap();
     std::fs::write(source.path().join("a"), b"same").unwrap();
     let root = SourceRoot::open(source.path().into()).await.unwrap();
@@ -607,9 +616,20 @@ async fn cancelled_append_and_destination_gate_are_terminal() {
     let dest = RootedFs::open(destination.path().into()).await.unwrap();
     let receipt = published(&root, &dest, &entry, "out");
     let journal = SourceRemovalJournal::default();
+    // Hold the only blocking thread so the journal's queued append cannot
+    // finish on the first poll, even on a fast filesystem.
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (entered, entering) = tokio::sync::oneshot::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _ = entered.send(());
+        let _ = wait.recv();
+    });
+    entering.await.unwrap();
     let mut append = Box::pin(journal.append_published(&entry, &receipt));
     assert!(futures::poll!(append.as_mut()).is_pending());
     drop(append);
+    drop(release);
+    blocker.await.unwrap();
     assert!(journal.append_published(&entry, &receipt).await.is_err());
     assert!(journal
         .replay(root.clone(), |_| std::future::ready(Ok(())))
