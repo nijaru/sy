@@ -379,6 +379,7 @@ pub(super) fn walk_tree_with(
         .map_err(RootedScanError::Scratch)?;
     drop(held_root);
     let mut spool = NameSpool::new_in(budget, &scratch_parent).map_err(RootedScanError::Scratch)?;
+    spool.keep_small_runs_resident();
     let mut stack = Continuations::new(spool.health()).map_err(RootedScanError::Scratch)?;
     let mut directory = rooted
         .root_fd

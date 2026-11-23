@@ -2,6 +2,7 @@
 //! decoding; sealed descriptors, not scratch EOF, authorize run exhaustion.
 use super::native_path;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -176,12 +177,19 @@ impl Default for SortBudget {
     }
 }
 
+struct ResidentRun {
+    names: Rc<Vec<OsString>>,
+    bytes: usize,
+}
+
 pub(crate) struct NameSpool {
     scratch: TempDir,
     secret: [u8; 32],
     health: Health,
     next_id: u64,
     budget: SortBudget,
+    resident: Option<HashMap<u64, ResidentRun>>,
+    resident_bytes: usize,
     #[cfg(test)]
     pub peak_records: usize,
     #[cfg(test)]
@@ -211,6 +219,8 @@ impl NameSpool {
             health: Health::new(),
             next_id: 0,
             budget,
+            resident: None,
+            resident_bytes: 0,
             #[cfg(test)]
             peak_records: 0,
             #[cfg(test)]
@@ -219,6 +229,10 @@ impl NameSpool {
             peak_readers: 0,
         })
     }
+    pub fn keep_small_runs_resident(&mut self) {
+        self.resident = Some(HashMap::new());
+    }
+
     pub fn health(&self) -> Health {
         self.health.clone()
     }
@@ -271,6 +285,43 @@ impl NameSpool {
             }
         }
         check_cancelled(cancelled)?;
+        #[cfg(test)]
+        let force_disk = TRUNCATE_SORTED_RUN.get();
+        #[cfg(not(test))]
+        let force_disk = false;
+        if !force_disk && count == 0 {
+            if let Some(runs) = &mut self.resident {
+                // Charge reserved capacity, not just live names. Bound the
+                // aggregate across continuations suspended by descent.
+                let bytes =
+                    bytes + (buffer.capacity() - buffer.len()) * std::mem::size_of::<OsString>();
+                if runs.len() < 128
+                    && bytes <= self.budget.bytes.saturating_sub(self.resident_bytes)
+                {
+                    buffer.sort_unstable();
+                    let count = buffer.len() as u64;
+                    runs.insert(
+                        id,
+                        ResidentRun {
+                            names: Rc::new(buffer),
+                            bytes,
+                        },
+                    );
+                    self.resident_bytes += bytes;
+                    return Ok(RunCursor {
+                        key: RunKey {
+                            id,
+                            pass: 0,
+                            index: 0,
+                        },
+                        count,
+                        end: count,
+                        offset: 0,
+                        ordinal: 0,
+                    });
+                }
+            }
+        }
         if !buffer.is_empty() || count == 0 {
             last = Some(self.flush_run(
                 RunKey {
@@ -332,7 +383,7 @@ impl NameSpool {
             .clone()
             .map(|index| {
                 let key = RunKey { id, pass, index };
-                NameReader::open(
+                DiskNameReader::open(
                     self.run_path(key),
                     key,
                     None,
@@ -347,7 +398,7 @@ impl NameSpool {
         }
         let mut heads = readers
             .iter_mut()
-            .map(NameReader::next)
+            .map(DiskNameReader::next)
             .collect::<io::Result<Vec<_>>>()?;
         let mut writer = self.writer(RunKey {
             id,
@@ -374,16 +425,48 @@ impl NameSpool {
     }
     pub fn open(&self, run: RunCursor) -> io::Result<NameReader> {
         self.health.check()?;
-        self.health.finish(NameReader::open(
-            self.names_path(run.key.id),
-            run.key,
-            Some(run),
-            self.secret,
-            self.health.clone(),
-        ))
+        if let Some(entry) = self
+            .resident
+            .as_ref()
+            .and_then(|runs| runs.get(&run.key.id))
+        {
+            let count = entry.names.len() as u64;
+            if run.key.pass != 0
+                || run.key.index != 0
+                || run.count != count
+                || run.end != count
+                || run.offset != run.ordinal
+                || run.ordinal > count
+            {
+                return self.health.finish(Err(invalid()));
+            }
+            return Ok(NameReader::Memory {
+                names: Rc::clone(&entry.names),
+                cursor: run,
+                health: self.health.clone(),
+            });
+        }
+        self.health.finish(
+            DiskNameReader::open(
+                self.names_path(run.key.id),
+                run.key,
+                Some(run),
+                self.secret,
+                self.health.clone(),
+            )
+            .map(NameReader::Disk),
+        )
     }
-    pub fn remove(&self, run: RunCursor) -> io::Result<()> {
+    pub fn remove(&mut self, run: RunCursor) -> io::Result<()> {
         self.health.check()?;
+        if let Some(entry) = self
+            .resident
+            .as_mut()
+            .and_then(|runs| runs.remove(&run.key.id))
+        {
+            self.resident_bytes -= entry.bytes;
+            return Ok(());
+        }
         self.health
             .finish(std::fs::remove_file(self.names_path(run.key.id)))
     }
@@ -488,13 +571,50 @@ impl RunWriter {
     }
 }
 
-pub(crate) struct NameReader {
+pub(crate) enum NameReader {
+    Disk(DiskNameReader),
+    Memory {
+        names: Rc<Vec<OsString>>,
+        cursor: RunCursor,
+        health: Health,
+    },
+}
+
+impl NameReader {
+    pub fn cursor(&self) -> RunCursor {
+        match self {
+            Self::Disk(reader) => reader.cursor,
+            Self::Memory { cursor, .. } => *cursor,
+        }
+    }
+
+    pub fn next(&mut self) -> io::Result<Option<OsString>> {
+        match self {
+            Self::Disk(reader) => reader.next(),
+            Self::Memory {
+                names,
+                cursor,
+                health,
+            } => {
+                health.check()?;
+                let Some(name) = names.get(cursor.ordinal as usize) else {
+                    return Ok(None);
+                };
+                cursor.ordinal += 1;
+                cursor.offset += 1;
+                Ok(Some(name.clone()))
+            }
+        }
+    }
+}
+
+pub(crate) struct DiskNameReader {
     reader: BufReader<File>,
     cursor: RunCursor,
     secret: [u8; 32],
     health: Health,
 }
-impl NameReader {
+impl DiskNameReader {
     fn open(
         path: PathBuf,
         key: RunKey,
@@ -538,9 +658,6 @@ impl NameReader {
             secret,
             health,
         })
-    }
-    pub fn cursor(&self) -> RunCursor {
-        self.cursor
     }
     pub fn next(&mut self) -> io::Result<Option<OsString>> {
         self.health.check()?;
@@ -607,6 +724,42 @@ fn validate_name(bytes: &[u8]) -> io::Result<OsString> {
     }
     Ok(name.into_os_string())
 }
+#[cfg(test)]
+#[test]
+fn resident_runs_resume_and_share_one_budget() {
+    let budget = SortBudget {
+        bytes: 6 * std::mem::size_of::<OsString>(),
+        records: 4,
+        fan_in: 2,
+    };
+    let mut spool = NameSpool::new(budget).unwrap();
+    spool.keep_small_runs_resident();
+    let sort = |spool: &mut NameSpool| {
+        spool
+            .sort([Ok(OsString::from("b")), Ok(OsString::from("a"))], || false)
+            .unwrap()
+    };
+    let first = sort(&mut spool);
+    assert!(!spool.names_path(first.key.id).exists());
+    let second = sort(&mut spool);
+    assert!(spool.names_path(second.key.id).is_file());
+
+    let mut reader = spool.open(first).unwrap();
+    assert_eq!(reader.next().unwrap(), Some("a".into()));
+    let cursor = reader.cursor();
+    drop(reader);
+    let mut reader = spool.open(cursor).unwrap();
+    assert_eq!(reader.next().unwrap(), Some("b".into()));
+    assert_eq!(reader.next().unwrap(), None);
+    drop(reader);
+    spool.remove(first).unwrap();
+    let third = sort(&mut spool);
+    assert!(!spool.names_path(third.key.id).exists());
+    spool.remove(second).unwrap();
+    spool.remove(third).unwrap();
+    spool.close().unwrap();
+}
+
 // Kernel randomness, never public scratch names/IDs. Functional Windows
 // synchronization is outside the rooted engine's supported contract.
 pub(crate) fn scan_secret() -> io::Result<[u8; 32]> {
