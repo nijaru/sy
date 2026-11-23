@@ -1,5 +1,5 @@
 use super::RootedFs;
-use crate::endpoint::local_identity::{metadata_identity, stat_identity};
+use crate::endpoint::local_identity::{metadata_identity, stat_identity, FileIdentity};
 use crate::engine::domain::{Entry, EntryIdentity, EntryKind, RelativePath, Timestamp};
 use crate::engine::reconcile::{BoxError, EntryStream};
 use crate::engine::scan::ScanRequest;
@@ -548,16 +548,7 @@ fn inspect_entry(
     let file_type = stat.st_mode & libc::S_IFMT;
 
     if file_type == libc::S_IFDIR {
-        let directory = open_dir_at(parent, name, relative.as_path())?;
-        let file =
-            File::from(
-                directory
-                    .try_clone()
-                    .map_err(|source| RootedScanError::Metadata {
-                        path: relative.as_path().to_path_buf(),
-                        source,
-                    })?,
-            );
+        let file = File::from(open_dir_at(parent, name, relative.as_path())?);
         let metadata = file
             .metadata()
             .map_err(|source| RootedScanError::Metadata {
@@ -575,7 +566,7 @@ fn inspect_entry(
         let entry = directory_entry_from_metadata(relative.clone(), &metadata, request)?;
         return Ok(InspectedEntry {
             entry,
-            directory: Some(directory),
+            directory: Some(file.into()),
         });
     }
 
@@ -584,10 +575,10 @@ fn inspect_entry(
         // read permission on the payload. No-follow stat observations also
         // reject a type/name replacement without opening a raced FIFO/device.
         let after = lstat_at(parent, name, relative.as_path())?;
-        let identity = stat_identity(&stat, EntryKind::File)
+        let identity = FileIdentity::from_stat(&stat)
             .ok_or_else(|| RootedScanError::NegativeSize(relative.as_path().to_path_buf()))?;
         if after.st_mode & libc::S_IFMT != libc::S_IFREG
-            || stat_identity(&after, EntryKind::File) != Some(identity)
+            || FileIdentity::from_stat(&after).as_ref() != Some(&identity)
         {
             return Err(RootedScanError::EntryChanged(
                 relative.as_path().to_path_buf(),
@@ -603,7 +594,7 @@ fn inspect_entry(
             entry.unix_mode = Some(stat_mode_u32(&stat) & 0o7777);
         }
         if request.metadata.identity {
-            entry.identity = Some(identity);
+            entry.identity = Some(identity.token(EntryKind::File));
         }
         if request.metadata.hardlink_group && stat.st_nlink > 1 {
             #[allow(clippy::unnecessary_cast)] // libc widths differ by platform.

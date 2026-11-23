@@ -18,57 +18,88 @@ pub(crate) fn metadata_identity(
     metadata: &std::fs::Metadata,
     kind: EntryKind,
 ) -> Option<EntryIdentity> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"sy-entry-identity-v2\0");
-    hasher.update(&metadata.dev().to_le_bytes());
-    hasher.update(&metadata.ino().to_le_bytes());
-    if kind == EntryKind::Directory {
-        hasher.update(&metadata.mode().to_le_bytes());
-        hasher.update(&[entry_kind_tag(kind)]);
-        return Some(EntryIdentity::from_bytes(*hasher.finalize().as_bytes()));
-    }
-    hasher.update(&metadata.nlink().to_le_bytes());
-    hasher.update(&metadata.len().to_le_bytes());
-    hasher.update(&metadata.mode().to_le_bytes());
-    hasher.update(&metadata.mtime().to_le_bytes());
-    hasher.update(&metadata.mtime_nsec().to_le_bytes());
-    hasher.update(&metadata.ctime().to_le_bytes());
-    hasher.update(&metadata.ctime_nsec().to_le_bytes());
-    hasher.update(&[entry_kind_tag(kind)]);
-    Some(EntryIdentity::from_bytes(*hasher.finalize().as_bytes()))
+    Some(if kind == EntryKind::Directory {
+        directory_identity(metadata.dev(), metadata.ino(), metadata.mode())
+    } else {
+        FileIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            links: metadata.nlink(),
+            size: metadata.len(),
+            mode: metadata.mode(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+        .token(kind)
+    })
 }
 
 #[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
-pub(crate) fn stat_identity(stat: &libc::stat, kind: EntryKind) -> Option<EntryIdentity> {
-    let dev = stat.st_dev as u64;
-    let ino = stat.st_ino as u64;
-    let mode = stat.st_mode as u32;
-
+fn directory_identity(dev: u64, ino: u64, mode: u32) -> EntryIdentity {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"sy-entry-identity-v2\0");
     hasher.update(&dev.to_le_bytes());
     hasher.update(&ino.to_le_bytes());
-    if kind == EntryKind::Directory {
-        hasher.update(&mode.to_le_bytes());
-        hasher.update(&[entry_kind_tag(kind)]);
-        return Some(EntryIdentity::from_bytes(*hasher.finalize().as_bytes()));
-    }
-    let len = u64::try_from(stat.st_size).ok()?;
-    let mtime = stat.st_mtime as i64;
-    let mtime_nsec = stat.st_mtime_nsec as i64;
-    let ctime = stat.st_ctime as i64;
-    let ctime_nsec = stat.st_ctime_nsec as i64;
-
-    hasher.update(&(stat.st_nlink as u64).to_le_bytes());
-    hasher.update(&len.to_le_bytes());
     hasher.update(&mode.to_le_bytes());
-    hasher.update(&mtime.to_le_bytes());
-    hasher.update(&mtime_nsec.to_le_bytes());
-    hasher.update(&ctime.to_le_bytes());
-    hasher.update(&ctime_nsec.to_le_bytes());
-    hasher.update(&[entry_kind_tag(kind)]);
-    Some(EntryIdentity::from_bytes(*hasher.finalize().as_bytes()))
+    hasher.update(&[entry_kind_tag(EntryKind::Directory)]);
+    EntryIdentity::from_bytes(*hasher.finalize().as_bytes())
+}
+
+/// Compare identically sourced metadata without hashing it. Token generation
+/// uses these same fields when crossing the scan/operation boundary.
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    links: u64,
+    size: u64,
+    mode: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+impl FileIdentity {
+    #[allow(clippy::unnecessary_cast)] // libc widths differ by platform.
+    pub(crate) fn from_stat(stat: &libc::stat) -> Option<Self> {
+        Some(Self {
+            dev: stat.st_dev as u64,
+            ino: stat.st_ino as u64,
+            links: stat.st_nlink as u64,
+            size: u64::try_from(stat.st_size).ok()?,
+            mode: stat.st_mode as u32,
+            modified: (stat.st_mtime as i64, stat.st_mtime_nsec as i64),
+            changed: (stat.st_ctime as i64, stat.st_ctime_nsec as i64),
+        })
+    }
+
+    pub(crate) fn token(&self, kind: EntryKind) -> EntryIdentity {
+        debug_assert_ne!(kind, EntryKind::Directory);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"sy-entry-identity-v2\0");
+        hasher.update(&self.dev.to_le_bytes());
+        hasher.update(&self.ino.to_le_bytes());
+        hasher.update(&self.links.to_le_bytes());
+        hasher.update(&self.size.to_le_bytes());
+        hasher.update(&self.mode.to_le_bytes());
+        hasher.update(&self.modified.0.to_le_bytes());
+        hasher.update(&self.modified.1.to_le_bytes());
+        hasher.update(&self.changed.0.to_le_bytes());
+        hasher.update(&self.changed.1.to_le_bytes());
+        hasher.update(&[entry_kind_tag(kind)]);
+        EntryIdentity::from_bytes(*hasher.finalize().as_bytes())
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // libc widths differ by platform.
+pub(crate) fn stat_identity(stat: &libc::stat, kind: EntryKind) -> Option<EntryIdentity> {
+    Some(if kind == EntryKind::Directory {
+        directory_identity(stat.st_dev as u64, stat.st_ino as u64, stat.st_mode as u32)
+    } else {
+        FileIdentity::from_stat(stat)?.token(kind)
+    })
 }
 
 #[cfg(not(unix))]
