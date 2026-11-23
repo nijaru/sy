@@ -202,14 +202,6 @@ fn ordinal_bounds_and_state_updates_do_not_rewrite_candidates() {
 
 #[test]
 fn partial_candidate_append_cannot_publish_count_or_revive_owner() {
-    const CHILD: &str = "SY_TEST_PARTIAL_SOURCE_HINT";
-    if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "rooted_fs::source_observations::inventory::hints_tests::partial_candidate_append_cannot_publish_count_or_revive_owner", "--test-threads=1"])
-            .env(CHILD, "1").status().unwrap();
-        assert!(status.success());
-        return;
-    }
     let fixture = tempfile::tempdir().unwrap();
     let root = File::open(fixture.path()).unwrap();
     let mut c = Catalogue::new(root.as_raw_fd()).unwrap();
@@ -218,29 +210,12 @@ fn partial_candidate_append_cannot_publish_count_or_revive_owner() {
     let candidate = key([0; 32], &observation.name);
     let old_end = c.end;
     c.begin().unwrap();
-    let mut previous = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-    // SAFETY: writable rlimit output and valid resource; this isolated child
-    // owns the signal disposition and file-size limit for its entire lifetime.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, previous.as_mut_ptr()) },
-        0
-    );
-    // SAFETY: getrlimit successfully initialized the complete value above.
-    let previous = unsafe { previous.assume_init() };
-    let limit = libc::rlimit {
-        rlim_cur: 48,
-        rlim_max: previous.rlim_max,
-    };
-    // SAFETY: SIG_IGN is a valid disposition; errors remain visible as EFBIG.
-    assert_ne!(
-        unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) },
-        libc::SIG_ERR
-    );
-    // SAFETY: valid resource and live initialized limit pointer in this child.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
-    let result = c.insert(candidate, &observation);
-    // SAFETY: restore the saved valid limit before further writes/assertions.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &previous) }, 0);
+    // Write an actual partial record, regardless of how the host filesystem
+    // handles a write that crosses RLIMIT_FSIZE.
+    let result = c.insert_with_hint_writer(candidate, &observation, |file, bytes, offset| {
+        file.write_all_at(&bytes[..16], offset)?;
+        Err(io::Error::from_raw_os_error(libc::EFBIG))
+    });
     assert!(
         matches!(result, Err(RootedFsError::Io(ref error)) if error.raw_os_error() == Some(libc::EFBIG)),
         "{result:?}"

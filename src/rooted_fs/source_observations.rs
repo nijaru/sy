@@ -611,13 +611,22 @@ impl Catalogue {
         Ok(())
     }
     fn insert(&mut self, key: [u8; 32], observation: &Observation) -> Result<()> {
+        self.insert_with_hint_writer(key, observation, File::write_all_at)
+    }
+
+    fn insert_with_hint_writer(
+        &mut self,
+        key: [u8; 32],
+        observation: &Observation,
+        write_hint: impl FnOnce(&File, &[u8], u64) -> io::Result<()>,
+    ) -> Result<()> {
         self.capture_object_versions(observation)?;
         let next_count = self.count.checked_add(1).ok_or_else(invalid)?;
         next_count.checked_mul(32).ok_or_else(invalid)?;
         self.check_original_hints()?;
         // Candidate bytes may be written first: they cannot become original
         // authority without the complete canonical write and count publication.
-        self.original_hints.write_all_at(&key, self.count * 32)?;
+        write_hint(&self.original_hints, &key, self.count * 32)?;
         self.append(
             key,
             observation,
