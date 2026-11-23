@@ -1188,57 +1188,45 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                         continue;
                     }
                 }
-                if let SyncOp::Unchanged {
-                    source,
-                    destination,
-                    comparison,
-                } = &operation
-                {
-                    let remove_after_preservation = *comparison
-                        == crate::engine::domain::ContentComparison::Blake3
-                        && source.is_file();
-                    let source = source.clone();
-                    let destination = destination.clone();
-                    let operation_path = operation.path().clone();
-                    let lowered = self
-                        .executor
-                        .lower(operation, execution_policy)
-                        .map_err(|error| ControllerError::backend("execution", error))?;
-                    if let Some(main) = lowered {
-                        summary.main_operations =
-                            checked_add(summary.main_operations, 1, "main operation")?;
-                        if self.executor.is_directory_action(main.action()) {
-                            return Err(ControllerError::InvalidDirectoryReceipt(operation_path));
-                        }
-                        let result = self
-                            .executor
-                            .execute(main)
-                            .await
-                            .map_err(|error| ControllerError::backend("execution", error))?;
-                        record_work_result(&mut summary, result)?;
-                    } else if remove_after_preservation {
-                        self.executor
-                            .remove_unchanged_source(&source, &destination, execution_policy)
-                            .await
-                            .map_err(|error| ControllerError::backend("execution", error))?;
-                    }
-                    continue;
-                }
+                let unchanged = matches!(operation, SyncOp::Unchanged { .. });
+                let removal_candidate = match &operation {
+                    SyncOp::Unchanged {
+                        source,
+                        destination,
+                        comparison: crate::engine::domain::ContentComparison::Blake3,
+                    } if source.is_file() => Some((source.clone(), destination.clone())),
+                    _ => None,
+                };
                 let operation_path = operation.path().clone();
                 let lowered = self
                     .executor
                     .lower(operation, execution_policy)
                     .map_err(|error| ControllerError::backend("execution", error))?;
                 let Some(main) = lowered else {
+                    if let Some((source, destination)) = removal_candidate {
+                        self.executor
+                            .remove_unchanged_source(&source, &destination, execution_policy)
+                            .await
+                            .map_err(|error| ControllerError::backend("execution", error))?;
+                    }
                     continue;
                 };
                 summary.main_operations =
                     checked_add(summary.main_operations, 1, "main operation")?;
-
                 if self.executor.is_directory_action(main.action()) {
                     return Err(ControllerError::InvalidDirectoryReceipt(operation_path));
                 }
 
+                // Keep unchanged-entry preservation/receipt work ordered.
+                if unchanged {
+                    let result = self
+                        .executor
+                        .execute(main)
+                        .await
+                        .map_err(|error| ControllerError::backend("execution", error))?;
+                    record_work_result(&mut summary, result)?;
+                    continue;
+                }
                 while workers.len() >= self.max_in_flight.get() {
                     collect_one::<E>(&mut workers, &mut summary).await?;
                 }
