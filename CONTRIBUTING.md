@@ -33,7 +33,11 @@ cargo deny check
 
 [CI](.github/workflows/ci.yml) owns the platform matrix, security checks and
 static-musl verification. Test filesystem behavior on Linux and macOS; a
-cross-compile is not a semantic test.
+cross-compile is not a semantic test. Run Linux filesystem tests unprivileged
+with `TMPDIR` on a native filesystem, not on a container's overlayfs writable
+layer. The ignored `physical_parents_protect_ancestors_not_independent_directories`
+test also needs the real filesystem root visible through `..`; a bind-mounted
+subdirectory is not enough.
 
 For CLI/help changes, install the matching `usage-cli` version from CI, then:
 

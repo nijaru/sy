@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-#[ignore = "requires Linux 6.12+ and TMPDIR on native ext2/3/4 or Btrfs"]
+#[ignore = "requires Linux 6.12+ and TMPDIR on ext2/3/4 or Btrfs with its native root visible"]
 fn physical_parents_protect_ancestors_not_independent_directories() {
     let fixture = tempfile::tempdir().unwrap();
     std::fs::create_dir(fixture.path().join("source")).unwrap();

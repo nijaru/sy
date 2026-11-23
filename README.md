@@ -177,9 +177,11 @@ only; synchronization is not supported there yet because native race-safe file
 identity and root-confined filesystem operations are not implemented.
 
 The table describes the 0.5 development implementation, not a release or
-cross-platform qualification claim. Local sync can still refuse writes on
-filesystems or in containers where it cannot check source/destination namespace
-identity. See the [release gates](docs/architecture-0.5.md#05-release-gates).
+cross-platform qualification claim. Local sync refuses writes when it cannot
+establish that they are independent of the source. On Linux, this can affect
+operations such as `--delete`, `-H`, and `--remove-source-files` on a container's
+overlayfs writable layer. Run those jobs on a native filesystem instead (for
+example, Btrfs on the host). See the [release gates](docs/architecture-0.5.md#05-release-gates).
 
 | Feature | Status | Notes |
 |---------|--------|-------|
