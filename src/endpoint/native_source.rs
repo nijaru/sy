@@ -143,10 +143,11 @@ impl NativeSource {
 
     pub(crate) fn verify(&self) -> Result<()> {
         self.verify_version()?;
-        if let Input::Source(read) = &self.input {
-            read.verify()
-                .map_err(super::local::map_source_rooted_fs_error)?;
-        }
+        let Input::Source(read) = &self.input else {
+            return Ok(());
+        };
+        read.verify()
+            .map_err(super::local::map_source_rooted_fs_error)?;
         // Binding replay may perform native lookups. Keep the same opening
         // version on both sides; an edit during that check is still in-window.
         self.verify_version()
@@ -156,10 +157,12 @@ impl NativeSource {
         &self,
         request: super::source_capture::CaptureRequest,
     ) -> Result<(super::io::Preservation, Option<u32>)> {
-        self.verify()?;
         if !request.preservation.xattrs && !request.preservation.acl && !request.flags {
+            // No metadata read to bracket. Opening, byte access and closing
+            // each validate the same version independently.
             return Ok((super::io::Preservation::default(), None));
         }
+        self.verify()?;
         let capture = |read: &SourceRead<'_>| {
             let xattrs = request
                 .preservation
