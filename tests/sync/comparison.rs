@@ -309,6 +309,10 @@ fn test_comparison_flags_mutually_exclusive() {
     assert!(!output.status.success());
 }
 
+fn set_mtime(path: impl AsRef<std::path::Path>, seconds: i64) {
+    filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(seconds, 0)).unwrap();
+}
+
 #[test]
 fn test_update_copies_older_dest() {
     let (source, dest) = setup_test_dir();
@@ -316,11 +320,9 @@ fn test_update_copies_older_dest() {
     // Create file in dest first (will have older time)
     fs::write(dest.path().join("file.txt"), "old content").unwrap();
 
-    // Sleep to ensure mtime differs
-    std::thread::sleep(std::time::Duration::from_millis(2100));
-
-    // Create file in source with newer time
     fs::write(source.path().join("file.txt"), "new content").unwrap();
+    set_mtime(dest.path().join("file.txt"), 1_700_000_000);
+    set_mtime(source.path().join("file.txt"), 1_700_000_002);
 
     // Run sync with --update (should copy newer source)
     let output = Command::new(sy_bin())
@@ -579,7 +581,7 @@ fn test_hard_links_preserved() {
 }
 
 #[test]
-fn test_sparse_file_delta_sync_preserves_sparseness() {
+fn test_zero_filled_file_update_preserves_content() {
     let (source, dest) = setup_test_dir();
 
     // Create sparse file (large with mostly zeros)
@@ -599,12 +601,10 @@ fn test_sparse_file_delta_sync_preserves_sparseness() {
         .unwrap();
     assert!(output.status.success());
 
-    // Sleep to ensure mtime differs
-    std::thread::sleep(std::time::Duration::from_millis(2100));
-
-    // Modify sparse file
     content[100] = 1;
     fs::write(source.path().join("sparse.bin"), &content).unwrap();
+    set_mtime(dest.path().join("sparse.bin"), 1_700_000_000);
+    set_mtime(source.path().join("sparse.bin"), 1_700_000_002);
 
     // Second sync
     let output = Command::new(sy_bin())

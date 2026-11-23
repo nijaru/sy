@@ -5,8 +5,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
-use std::thread;
-use std::time::Duration;
+
 use tempfile::TempDir;
 
 fn sy_bin() -> String {
@@ -518,7 +517,7 @@ fn test_deeply_nested_paths() {
 }
 
 #[test]
-fn test_hardlink_delta_sync() {
+fn test_hardlink_group_updates_keep_links() {
     let (source, dest) = setup_test_dir();
 
     // Create a file and a hard link to it
@@ -542,12 +541,9 @@ fn test_hardlink_delta_sync() {
         .unwrap();
     assert!(output.status.success());
 
-    // Verify both files exist and are hard linked
-    assert!(dest.path().join("original.txt").exists());
-    assert!(dest.path().join("link.txt").exists());
+    assert_hardlink_pair(dest.path());
 
     // Update the original file
-    thread::sleep(Duration::from_secs(2));
     fs::write(source.path().join("original.txt"), "updated content").unwrap();
 
     // Sync again
@@ -562,7 +558,7 @@ fn test_hardlink_delta_sync() {
         .unwrap();
     assert!(output.status.success());
 
-    // Verify both files have updated content
+    assert_hardlink_pair(dest.path());
     assert_eq!(
         fs::read_to_string(dest.path().join("original.txt")).unwrap(),
         "updated content"
@@ -573,8 +569,15 @@ fn test_hardlink_delta_sync() {
     );
 }
 
+fn assert_hardlink_pair(root: &std::path::Path) {
+    use std::os::unix::fs::MetadataExt;
+    let original = fs::metadata(root.join("original.txt")).unwrap();
+    let link = fs::metadata(root.join("link.txt")).unwrap();
+    assert_eq!((original.dev(), original.ino()), (link.dev(), link.ino()));
+}
+
 #[test]
-fn test_symlink_to_file_delta() {
+fn test_updating_symlink_target_preserves_link() {
     let (source, dest) = setup_test_dir();
 
     // Create a file and a symlink to it
@@ -600,7 +603,6 @@ fn test_symlink_to_file_delta() {
     );
 
     // Update the target file
-    thread::sleep(Duration::from_secs(2));
     fs::write(source.path().join("target.txt"), "updated target").unwrap();
 
     // Sync again
@@ -614,7 +616,10 @@ fn test_symlink_to_file_delta() {
         .unwrap();
     assert!(output.status.success());
 
-    // Verify symlink still works and has updated content
+    assert_eq!(
+        fs::read_link(dest.path().join("link.txt")).unwrap(),
+        std::path::Path::new("target.txt")
+    );
     assert_eq!(
         fs::read_to_string(dest.path().join("link.txt")).unwrap(),
         "updated target"

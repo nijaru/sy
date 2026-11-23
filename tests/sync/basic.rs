@@ -484,26 +484,6 @@ fn test_cache_flags_removed() {
 // Trailing slash behavior tests
 // These test rsync-compatible trailing slash semantics
 
-fn compute_test_destination(
-    source: &sy::path::SyncPath,
-    dest: &sy::path::SyncPath,
-) -> std::path::PathBuf {
-    let source_path = source.path();
-
-    // For directories with trailing slash, use destination as-is (copy contents)
-    if source.has_trailing_slash() {
-        return dest.path().to_path_buf();
-    }
-
-    // For directories without trailing slash, append directory name to destination
-    if let Some(dir_name) = source_path.file_name() {
-        dest.path().join(dir_name)
-    } else {
-        // Fallback: use destination as-is
-        dest.path().to_path_buf()
-    }
-}
-
 #[test]
 fn test_syncpath_trailing_slash_detection() {
     // Test trailing slash detection for local paths
@@ -519,50 +499,6 @@ fn test_syncpath_trailing_slash_detection() {
 
     let remote_with = sy::path::SyncPath::parse("user@host:/path/to/dir/");
     assert!(remote_with.has_trailing_slash());
-}
-
-#[test]
-fn test_destination_computation_without_trailing_slash() {
-    let source = sy::path::SyncPath::parse("/a/myproject");
-    let dest = sy::path::SyncPath::parse("/target");
-
-    let effective_dest = compute_test_destination(&source, &dest);
-    assert_eq!(
-        effective_dest,
-        std::path::PathBuf::from("/target/myproject")
-    );
-}
-
-#[test]
-fn test_destination_computation_with_trailing_slash() {
-    let source = sy::path::SyncPath::parse("/a/myproject/");
-    let dest = sy::path::SyncPath::parse("/target");
-
-    let effective_dest = compute_test_destination(&source, &dest);
-    assert_eq!(effective_dest, std::path::PathBuf::from("/target"));
-}
-
-#[test]
-fn test_remote_destination_computation_without_trailing_slash() {
-    let source = sy::path::SyncPath::parse("user@host:/a/myproject");
-    let dest = sy::path::SyncPath::parse("/target");
-
-    assert!(!source.has_trailing_slash());
-    let effective_dest = compute_test_destination(&source, &dest);
-    assert_eq!(
-        effective_dest,
-        std::path::PathBuf::from("/target/myproject")
-    );
-}
-
-#[test]
-fn test_remote_destination_computation_with_trailing_slash() {
-    let source = sy::path::SyncPath::parse("user@host:/a/myproject/");
-    let dest = sy::path::SyncPath::parse("/target");
-
-    assert!(source.has_trailing_slash());
-    let effective_dest = compute_test_destination(&source, &dest);
-    assert_eq!(effective_dest, std::path::PathBuf::from("/target"));
 }
 
 #[test]

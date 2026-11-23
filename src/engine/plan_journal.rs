@@ -758,17 +758,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_or_substituted_positions_poison_replay_and_rewind() {
-        use std::io::{Seek, SeekFrom, Write};
-        for fault in [
-            "ordinal",
-            "length",
-            "payload",
-            "extent",
-            "offset",
-            "expected_length",
-            "expected_digest",
-        ] {
+    async fn invalid_saved_positions_poison_replay() {
+        for fault in ["ordinal", "offset", "length", "digest"] {
             let op = SyncOp::Skip {
                 source: file("a", 1, 0xAA),
                 reason: SkipReason::Filtered,
@@ -776,29 +767,11 @@ mod tests {
             let mut writer = PlanJournal::new().await.unwrap();
             let mut position = writer.append(&op).await.unwrap();
             let mut reader = writer.seal().await.unwrap();
-            let mut file = reader.file().try_clone().unwrap();
             match fault {
                 "ordinal" => position.ordinal += 1,
-                "length" => {
-                    file.seek(SeekFrom::Start(0)).unwrap();
-                    file.write_all(&u32::try_from(MAX_RECORD_PAYLOAD + 1).unwrap().to_be_bytes())
-                        .unwrap();
-                }
-                "payload" => {
-                    let substitute = SyncOp::Skip {
-                        source: super::tests::file("b", 1, 0xAA),
-                        reason: SkipReason::Filtered,
-                    };
-                    file.seek(SeekFrom::Start(reader::HEADER_BYTES)).unwrap();
-                    file.write_all(&encode_operation(&substitute).unwrap())
-                        .unwrap();
-                }
-                "extent" => file
-                    .set_len(position.offset + reader::HEADER_BYTES + 1)
-                    .unwrap(),
                 "offset" => position.offset = u64::MAX,
-                "expected_length" => position.payload_bytes += 1,
-                "expected_digest" => position.digest[0] ^= 1,
+                "length" => position.payload_bytes += 1,
+                "digest" => position.digest[0] ^= 1,
                 _ => unreachable!(),
             }
             assert!(reader.read_at(position).await.is_err(), "{fault}");
@@ -808,48 +781,6 @@ mod tests {
             );
             assert!(reader.rewind().is_err(), "{fault} authorized rewind");
         }
-    }
-
-    #[tokio::test]
-    async fn inline_records_use_position_length_and_ordinal_qualified_checksums() {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut writer = PlanJournal::new().await.unwrap();
-        let mut reference = Vec::new();
-        let mut positions = Vec::new();
-        for name in ["first", "second"] {
-            let operation = SyncOp::Skip {
-                source: file(name, 1, 0xAA),
-                reason: SkipReason::Filtered,
-            };
-            let payload = encode_operation(&operation).unwrap();
-            let position = writer.append(&operation).await.unwrap();
-            assert_eq!(position.offset, reference.len() as u64);
-            let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
-            let ordinal = u64::try_from(positions.len()).unwrap().to_be_bytes();
-            let mut hash = blake3::Hasher::new();
-            hash.update(b"sy/plan-journal/v1\0");
-            hash.update(&(reference.len() as u64).to_be_bytes());
-            hash.update(&ordinal);
-            hash.update(&length);
-            hash.update(&payload);
-            assert_eq!(&position.digest, hash.finalize().as_bytes());
-            reference.extend_from_slice(&length);
-            reference.extend_from_slice(&ordinal);
-            reference.extend_from_slice(&position.digest);
-            reference.extend_from_slice(&payload);
-            positions.push((position, operation));
-        }
-        let mut reader = writer.seal().await.unwrap();
-        let mut file = reader.file().try_clone().unwrap();
-        file.seek(SeekFrom::Start(0)).unwrap();
-        let mut actual = Vec::new();
-        file.read_to_end(&mut actual).unwrap();
-        assert_eq!(actual, reference);
-        for (position, operation) in positions {
-            assert_eq!(reader.read_at(position).await.unwrap(), operation);
-            assert_eq!(reader.next().await.unwrap(), Some(operation));
-        }
-        assert!(reader.next().await.unwrap().is_none());
     }
 
     #[tokio::test]

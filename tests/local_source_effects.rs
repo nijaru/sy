@@ -936,10 +936,14 @@ fn forward_file_follow_copies_and_backs_up_without_adopting_physical_aliases() {
                 .args(["--copy-links", "--no-hooks", "--ignore-times", "--backup"])
                 .output()
                 .unwrap();
+            let case = || {
+                format!("target={target:?}, bridge={bridge:?}, hardlinked_old={target_alias}, relative_operand={relative_operand}")
+            };
             if unsupported_parent {
                 assert!(
                     !output.status.success(),
-                    "unqualified native parent traversal must refuse"
+                    "unqualified native parent traversal must refuse: {}",
+                    case()
                 );
                 assert_eq!(names.map(|name| identity(&destination.join(name))), old);
                 for name in names {
@@ -948,13 +952,16 @@ fn forward_file_follow_copies_and_backs_up_without_adopting_physical_aliases() {
             } else {
                 assert!(
                     output.status.success(),
-                    "{}",
+                    "{}: {}",
+                    case(),
                     String::from_utf8_lossy(&output.stderr)
                 );
                 for name in names {
                     assert_eq!(
                         std::fs::read(destination.join(name)).unwrap(),
-                        b"SOURCE DATA"
+                        b"SOURCE DATA",
+                        "{}: {name}",
+                        case()
                     );
                     assert!(!std::fs::symlink_metadata(destination.join(name))
                         .unwrap()
