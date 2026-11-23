@@ -1204,17 +1204,20 @@ impl Catalogue {
         let mut directory = rooted.root_fd.try_clone()?;
         let mut relative = PathBuf::new();
         let mut components = path.components().peekable();
+        if components.peek().is_none() {
+            return Ok(None);
+        }
+        let original_root = self.require(&relative)?;
+        if !original_root
+            .effective
+            .same_binding_as_stat(&stat_fd(directory.as_raw_fd())?)
+        {
+            return Err(RootedFsError::SourceBindingChanged(path.to_path_buf()));
+        }
         while let Some(component) = components.next() {
             let Component::Normal(name) = component else {
                 return Err(RootedFsError::InvalidRelativePath);
             };
-            let ancestor = self.require(&relative)?;
-            if !ancestor
-                .effective
-                .same_binding_as_stat(&stat_fd(directory.as_raw_fd())?)
-            {
-                return Err(RootedFsError::SourceBindingChanged(path.to_path_buf()));
-            }
             relative.push(name);
             let original = self.require(&relative)?;
             let terminal = if original.followed {
@@ -1274,6 +1277,8 @@ impl Catalogue {
                     }
                 })));
             } else {
+                // Validate the actual opened directory against the captured
+                // binding before that same descriptor becomes the next parent.
                 directory = open_dir_at(directory.as_raw_fd(), name)?;
                 if !original
                     .effective
