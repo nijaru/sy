@@ -307,15 +307,17 @@ fn forward_file_resolution_refuses_directory_links_and_lexical_shortcuts() {
         "dir/data/extra",
     ] {
         std::os::unix::fs::symlink(target, root.path().join("entry")).unwrap();
-        assert!(matches!(
-            inspect(
-                ResolutionRoot::Held(parent.as_raw_fd()),
-                parent.as_raw_fd(),
-                Path::new("entry"),
-                true
-            ),
-            Err(RootedFsError::SourceFollowUnsupported(_))
-        ));
+        let result = inspect(
+            ResolutionRoot::Held(parent.as_raw_fd()),
+            parent.as_raw_fd(),
+            Path::new("entry"),
+            true,
+        );
+        assert!(
+            matches!(result, Err(RootedFsError::SourceFollowUnsupported(_))),
+            "target={target:?}: {:?}",
+            result.err()
+        );
         std::fs::remove_file(root.path().join("entry")).unwrap();
     }
     assert_eq!(
