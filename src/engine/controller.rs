@@ -437,7 +437,9 @@ where
     D: FnMut(&Entry) -> DFut,
     DFut: Future<Output = Result<bool>>,
 {
-    reconciler.capture_inputs().await?;
+    reconciler
+        .capture_inputs(policy.mode == crate::engine::planner::ComparisonMode::Checksum)
+        .await?;
     let qualification = namespace.destination;
     let mut journal = PlanJournal::buffered();
     let mut finalize = FinalizeJournal::new().await?;
@@ -1723,7 +1725,8 @@ mod tests {
         let reconciler = OrderedReconciler::new(
             discovery(file("a", 8, 1), source_done.clone()),
             discovery(file("a", 8, 2), destination_done.clone()),
-        );
+        )
+        .with_local_metadata_streaming(true);
         preflight_sync_scoped_with_content(
             reconciler,
             ComparisonPolicy {
@@ -1742,6 +1745,37 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_metadata_planning_merges_early_but_requires_terminal_discovery() {
+        let compared = std::cell::Cell::new(false);
+        let ended = std::sync::Arc::new(AtomicBool::new(false));
+        let end = Arc::clone(&ended);
+        let source = EntryStream::new(stream::iter([Ok(file("a", 8, 1))]).chain(stream::once(
+            async move {
+                end.store(true, Ordering::SeqCst);
+                Err(Box::new(std::io::Error::other("late discovery failure")) as BoxError)
+            },
+        )));
+        let result = preflight_sync_scoped_with_content(
+            OrderedReconciler::new(source, entries(vec![file("a", 8, 2)]))
+                .with_local_metadata_streaming(true),
+            ComparisonPolicy::default(),
+            None,
+            crate::engine::namespace::NamespacePreflight::new(&TEST_NAMESPACE),
+            |_| {
+                assert!(!ended.load(Ordering::SeqCst));
+                compared.set(true);
+                true
+            },
+            |_| futures::future::ready(Ok(false)),
+            |_, _| async { panic!("metadata planning must not request content") },
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(compared.get());
+        assert!(ended.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

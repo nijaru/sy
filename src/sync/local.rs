@@ -220,11 +220,14 @@ async fn run_with_authorities(
         ),
     ));
 
+    #[cfg(not(unix))]
+    let direct_tree = false;
     let mut plan = {
         let source_authority = source_authority.clone();
         let destination_endpoint = destination_endpoint.clone();
         preflight_sync_scoped_with_content(
             OrderedReconciler::with_scope(source, destination, scope.clone())
+                .with_local_metadata_streaming(direct_tree)
                 .with_progress(reporter.planning_observer()),
             comparison_policy(config),
             delete_policy(&config.delete),

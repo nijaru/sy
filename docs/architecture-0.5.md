@@ -126,8 +126,10 @@ bounded run buffers and external merge sorting when necessary; do not replace
 an unbounded tree map with an unbounded wide-directory vector. Deep traversal
 must also bound descriptors and resident continuation state.
 
-Capture discovery in bounded buffers; spill to private files only when the
-buffers fill. Keep whole-input preflight where needed for hardlink planning,
+Merge the bounded scan streams directly for ordinary local metadata-only
+comparison. Where completed discovery is needed before comparison, capture
+in bounded buffers and spill only when they fill. Keep whole-input preflight
+before execution where needed for hardlink planning,
 destination-name collisions, deletion limits, or to release network receive
 capacity before comparison issues another RPC. These are specific dependencies,
 not a requirement to materialize every scan or every action on disk. Capture

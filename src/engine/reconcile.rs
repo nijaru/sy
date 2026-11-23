@@ -135,6 +135,7 @@ pub struct OrderedReconciler {
     destination_finished: bool,
     scope: SyncScope,
     observe: Option<Observer>,
+    stream_local_metadata: bool,
 }
 
 impl OrderedReconciler {
@@ -159,6 +160,7 @@ impl OrderedReconciler {
             destination_finished: false,
             scope,
             observe: None,
+            stream_local_metadata: false,
         }
     }
 
@@ -170,13 +172,25 @@ impl OrderedReconciler {
         self
     }
 
+    /// Merge native scan streams without copying each entry into discovery
+    /// scratch. Only use this with local producers and metadata-only planning:
+    /// remote queues and content requests require completed capture instead.
+    pub fn with_local_metadata_streaming(mut self, enabled: bool) -> Self {
+        self.stream_local_metadata = enabled;
+        self
+    }
+
     pub(crate) fn observe_comparison(&mut self, path: &std::path::Path) {
         if let Some(observe) = &mut self.observe {
             observe(PlanningPhase::Comparison, path);
         }
     }
 
-    pub(crate) async fn capture_inputs(&mut self) -> Result<(), EngineError> {
+    pub(crate) async fn capture_inputs(&mut self, needs_content: bool) -> Result<(), EngineError> {
+        if self.stream_local_metadata && !needs_content {
+            return Ok(());
+        }
+        self.stream_local_metadata = false;
         let observe = &mut self.observe;
         self.source
             .stream
@@ -288,10 +302,24 @@ impl OrderedReconciler {
     async fn fill_heads(&mut self) -> Result<(), EngineError> {
         if self.source_head.is_none() && !self.source_finished {
             self.source_head = self.source.next().await?;
+            if let (true, Some(observe), Some(entry)) = (
+                self.stream_local_metadata,
+                &mut self.observe,
+                &self.source_head,
+            ) {
+                observe(PlanningPhase::SourceDiscovery, entry.path.as_path());
+            }
             self.source_finished = self.source_head.is_none();
         }
         if self.destination_head.is_none() && !self.destination_finished {
             self.destination_head = self.destination.next().await?;
+            if let (true, Some(observe), Some(entry)) = (
+                self.stream_local_metadata,
+                &mut self.observe,
+                &self.destination_head,
+            ) {
+                observe(PlanningPhase::DestinationDiscovery, entry.path.as_path());
+            }
             self.destination_finished = self.destination_head.is_none();
         }
         Ok(())
