@@ -140,6 +140,27 @@ struct IdleDirectory {
     directory: Arc<OwnedFd>,
 }
 
+impl IdleDirectory {
+    fn remove(&self, rooted: &RootedFs) -> Result<()> {
+        rooted.verify_parent_binding_blocking(&self.destination, &self.parent)?;
+        remove_owned_staging_dir_at(
+            self.parent.as_raw_fd(),
+            self.directory.as_raw_fd(),
+            &self.name,
+        )
+    }
+
+    fn cleanup_error(&self, error: RootedFsError) -> RootedFsError {
+        RootedFsError::StagingAbortFailed {
+            file: None,
+            directory: Some(format!(
+                "{}: {error}",
+                self.destination.with_file_name(&self.name).display()
+            )),
+        }
+    }
+}
+
 impl Pool {
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<IdleDirectory>> {
         // The lock protects only Vec moves, not filesystem operations.
@@ -157,12 +178,24 @@ impl RootedFs {
         pool: Option<&Arc<Pool>>,
     ) -> Result<(OsString, Arc<OwnedFd>)> {
         if let Some(pool) = pool {
-            let idle = {
+            let (idle, evicted) = {
                 let mut idle = pool.lock();
-                idle.iter()
-                    .position(|entry| entry.destination.parent() == relative.parent())
-                    .map(|slot| idle.swap_remove(slot))
+                match idle
+                    .iter()
+                    .rposition(|entry| entry.destination.parent() == relative.parent())
+                {
+                    Some(slot) => (Some(idle.remove(slot)), None),
+                    // A copy can traverse far more directories than fit in the
+                    // pool. Let the new working set displace old idle stages.
+                    None if idle.len() == MAX_IDLE_DIRECTORIES => (None, Some(idle.remove(0))),
+                    None => (None, None),
+                }
             };
+            if let Some(evicted) = evicted {
+                evicted
+                    .remove(self)
+                    .map_err(|error| evicted.cleanup_error(error))?;
+            }
             if let Some(idle) = idle {
                 let valid: Result<bool> = (|| {
                     let current = stat_fd(parent.as_raw_fd())?;
@@ -175,9 +208,16 @@ impl RootedFs {
                 match valid {
                     Ok(true) => return Ok((idle.name, idle.directory)),
                     result => {
-                        pool.lock().push(idle);
-                        result?;
-                        return Err(RootedFsError::StagingDirectoryChanged);
+                        let operation = result
+                            .err()
+                            .unwrap_or(RootedFsError::StagingDirectoryChanged);
+                        return Err(match idle.remove(self) {
+                            Ok(()) => operation,
+                            Err(error) => RootedFsError::StagingOperationAbortFailed {
+                                operation: operation.to_string(),
+                                abort: idle.cleanup_error(error).to_string(),
+                            },
+                        });
                     }
                 }
             }
@@ -202,29 +242,62 @@ impl RootedFs {
             let idle = std::mem::take(&mut *pool.lock());
             let mut failure = None;
             for entry in idle {
-                let result = rooted
-                    .verify_parent_binding_blocking(&entry.destination, &entry.parent)
-                    .and_then(|()| {
-                        remove_owned_staging_dir_at(
-                            entry.parent.as_raw_fd(),
-                            entry.directory.as_raw_fd(),
-                            &entry.name,
-                        )
-                    });
-                if let Err(error) = result {
-                    failure.get_or_insert(RootedFsError::StagingAbortFailed {
-                        file: None,
-                        directory: Some(format!(
-                            "{}: {error}",
-                            entry.destination.with_file_name(&entry.name).display()
-                        )),
-                    });
+                if let Err(error) = entry.remove(&rooted) {
+                    failure.get_or_insert_with(|| entry.cleanup_error(error));
                 }
             }
             failure.map_or(Ok(()), Err)
         })
         .await
         .map_err(|error| RootedFsError::Worker(error.to_string()))?
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_full_pool_rotates_parents_and_does_not_remove_foreign_staging_names() {
+    let fixture = tempfile::tempdir().unwrap();
+    let mut root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
+    root.verify_destination_address = true;
+    root.staging_pool = Some(Arc::default());
+    let stage = |i| {
+        let relative = RelativePath::new(format!("d{i}/new")).unwrap();
+        root.begin_staged_file_with_expectation_blocking(&relative, ExpectedDestination::Absent)
+    };
+    for i in 0..=MAX_IDLE_DIRECTORIES {
+        std::fs::create_dir(fixture.path().join(format!("d{i}"))).unwrap();
+        stage(i).unwrap().abort().unwrap();
+    }
+    assert_eq!(
+        std::fs::read_dir(fixture.path().join("d0"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let active = stage(MAX_IDLE_DIRECTORIES).unwrap();
+    let named = fixture
+        .path()
+        .join(format!("d{MAX_IDLE_DIRECTORIES}"))
+        .join(&active.namespace.staging_dir_name);
+    active.abort().unwrap();
+    let moved = fixture.path().join("moved");
+    std::fs::rename(&named, &moved).unwrap();
+    std::fs::create_dir(&named).unwrap();
+    std::fs::write(named.join("foreign"), b"keep").unwrap();
+    assert!(matches!(
+        stage(MAX_IDLE_DIRECTORIES),
+        Err(RootedFsError::StagingOperationAbortFailed { .. })
+    ));
+    root.drain_staging().await.unwrap();
+    assert!(moved.is_dir());
+    assert_eq!(std::fs::read(named.join("foreign")).unwrap(), b"keep");
+    for i in 0..MAX_IDLE_DIRECTORIES {
+        assert_eq!(
+            std::fs::read_dir(fixture.path().join(format!("d{i}")))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 }
 
