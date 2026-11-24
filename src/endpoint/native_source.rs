@@ -52,7 +52,15 @@ impl FileVersion {
     }
 
     pub(crate) fn verify(&self, file: &File, path: &RelativePath) -> Result<()> {
-        if local_identity::metadata_identity(&file.metadata()?, EntryKind::File) != self.identity {
+        self.verify_metadata(&file.metadata()?, path)
+    }
+
+    pub(crate) fn verify_metadata(
+        &self,
+        metadata: &std::fs::Metadata,
+        path: &RelativePath,
+    ) -> Result<()> {
+        if local_identity::metadata_identity(metadata, EntryKind::File) != self.identity {
             return Err(SyncError::SourceChanged {
                 path: path.as_path().to_path_buf(),
             });

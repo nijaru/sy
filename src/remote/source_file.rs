@@ -181,25 +181,27 @@ impl SourceFile {
                 &observation.relative,
             ));
         }
-        let verify_version = || {
-            self.version
-                .verify(&self.file, &observation.relative)
-                .map_err(|error| match error {
-                    crate::error::SyncError::SourceChanged { .. } => changed(
-                        observation
-                            .rooted
-                            .changed_source_read(&observation.relative),
-                        &observation.relative,
-                    ),
-                    error => SourceFileError::Input(error),
-                })
+        let version_error = |error| match error {
+            crate::error::SyncError::SourceChanged { .. } => changed(
+                observation
+                    .rooted
+                    .changed_source_read(&observation.relative),
+                &observation.relative,
+            ),
+            error => SourceFileError::Input(error),
         };
-        verify_version()?;
+        // The candidate and the opening version describe different things,
+        // but both can be checked against the same descriptor observation.
+        self.version
+            .verify_metadata(&metadata, &observation.relative)
+            .map_err(version_error)?;
         observation
             .rooted
             .validate_source_input_file_blocking(&observation.relative, &self.file)
             .map_err(|error| changed(error, &observation.relative))?;
-        verify_version()
+        self.version
+            .verify(&self.file, &observation.relative)
+            .map_err(version_error)
     }
 }
 
