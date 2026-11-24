@@ -1,28 +1,27 @@
 # sy
 
 > [!WARNING]
-> Under active development.
+> **Work in progress.** `main` is the unfinished 0.5 rewrite. The published
+> crate is still on the older 0.4.x series; it does not include the changes
+> described here. Test on disposable copies before trusting either version
+> with important data.
 
 [![CI](https://github.com/nijaru/sy/actions/workflows/ci.yml/badge.svg)](https://github.com/nijaru/sy/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Fast file synchronization. Same mental model as rsync, built in Rust.
 
-Development on `main` tracks the unfinished 0.5 rewrite. The published
-`cargo install sy` crate is still 0.4.x; build from source to track 0.5.
+## Try the 0.5 development build
 
-## Install
-
-```bash
-cargo install sy
-```
-
-For the 0.5 development version, build from source. ACL preservation is behind
-the `acl` feature and needs platform ACL libraries (for example `libacl` on Linux):
+From a checkout of `main`:
 
 ```bash
-cargo build --release --features acl
+cargo build --release
+./target/release/sy /source /destination --dry-run
 ```
+
+To test ACL preservation, build with `cargo build --release --features acl`.
+This needs platform ACL libraries (for example, `libacl` on Linux).
 
 Static Linux/musl artifacts intentionally omit ACL support so they remain
 standalone remote-agent binaries.
