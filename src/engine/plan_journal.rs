@@ -56,6 +56,7 @@ const MAX_RESIDENT_BYTES: usize = 256 * 1024;
 /// teaching the planner about a concrete endpoint or transfer strategy.
 pub struct PlanJournal {
     storage: PlanWriter,
+    payload: Vec<u8>,
     records: u64,
     end: u64,
     healthy: bool,
@@ -90,6 +91,7 @@ impl PlanJournal {
     fn with_storage(storage: PlanWriter) -> Self {
         Self {
             storage,
+            payload: Vec::new(),
             records: 0,
             end: 0,
             healthy: true,
@@ -110,7 +112,9 @@ impl PlanJournal {
         self.ensure_healthy()?;
         // Missing, failed or cancelled appends must never become a complete plan.
         self.healthy = false;
-        let payload = encode_operation(operation)?;
+        self.payload.clear();
+        encode_operation_into(operation, &mut self.payload)?;
+        let payload = self.payload.as_slice();
         if payload.is_empty() {
             return Err(PlanJournalError::EmptyRecord);
         }
@@ -138,7 +142,7 @@ impl PlanJournal {
             offset: self.end,
             ordinal: self.records,
             payload_bytes,
-            digest: reader::record_digest(self.end, self.records, payload_bytes, &payload),
+            digest: reader::record_digest(self.end, self.records, payload_bytes, payload),
         };
         if next_end > MAX_RESIDENT_BYTES as u64 {
             if let PlanWriter::Memory(bytes) = &self.storage {
@@ -157,11 +161,11 @@ impl PlanJournal {
                     bytes.reserve_exact(capacity - bytes.len());
                 }
                 bytes.extend_from_slice(&header);
-                bytes.extend_from_slice(&payload);
+                bytes.extend_from_slice(payload);
             }
             PlanWriter::Disk(file) => {
                 file.write_all(&header).await?;
-                file.write_all(&payload).await?;
+                file.write_all(payload).await?;
             }
         }
         // Positions are logical until seal flushes and checks the complete
@@ -203,38 +207,43 @@ impl PlanJournal {
 
 pub(crate) fn encode_operation(operation: &SyncOp) -> Result<Vec<u8>> {
     let mut payload = Vec::new();
+    encode_operation_into(operation, &mut payload)?;
+    Ok(payload)
+}
+
+fn encode_operation_into(operation: &SyncOp, payload: &mut Vec<u8>) -> Result<()> {
     match operation {
         SyncOp::Create {
             source,
             destination_path,
         } => {
             payload.push(0);
-            encode_entry(&mut payload, source)?;
-            encode_relative_path(&mut payload, destination_path)?;
+            encode_entry(payload, source)?;
+            encode_relative_path(payload, destination_path)?;
         }
         SyncOp::Update {
             source,
             destination,
         } => {
             payload.push(1);
-            encode_entry(&mut payload, source)?;
-            encode_entry(&mut payload, destination)?;
+            encode_entry(payload, source)?;
+            encode_entry(payload, destination)?;
         }
         SyncOp::Replace {
             source,
             destination,
         } => {
             payload.push(2);
-            encode_entry(&mut payload, source)?;
-            encode_entry(&mut payload, destination)?;
+            encode_entry(payload, source)?;
+            encode_entry(payload, destination)?;
         }
         SyncOp::Metadata {
             source,
             destination,
         } => {
             payload.push(3);
-            encode_entry(&mut payload, source)?;
-            encode_entry(&mut payload, destination)?;
+            encode_entry(payload, source)?;
+            encode_entry(payload, destination)?;
         }
         SyncOp::Unchanged {
             source,
@@ -242,8 +251,8 @@ pub(crate) fn encode_operation(operation: &SyncOp) -> Result<Vec<u8>> {
             comparison,
         } => {
             payload.push(5);
-            encode_entry(&mut payload, source)?;
-            encode_entry(&mut payload, destination)?;
+            encode_entry(payload, source)?;
+            encode_entry(payload, destination)?;
             payload.push(match comparison {
                 ContentComparison::Unverified => 0,
                 ContentComparison::Blake3 => 1,
@@ -251,7 +260,7 @@ pub(crate) fn encode_operation(operation: &SyncOp) -> Result<Vec<u8>> {
         }
         SyncOp::Skip { source, reason } => {
             payload.push(4);
-            encode_entry(&mut payload, source)?;
+            encode_entry(payload, source)?;
             payload.push(match reason {
                 SkipReason::Filtered => 1,
                 SkipReason::ExistingOnly => 2,
@@ -260,7 +269,7 @@ pub(crate) fn encode_operation(operation: &SyncOp) -> Result<Vec<u8>> {
             });
         }
     }
-    Ok(payload)
+    Ok(())
 }
 
 pub(crate) fn decode_operation(payload: &[u8]) -> Result<SyncOp> {

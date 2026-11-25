@@ -151,22 +151,13 @@ impl PlanJournalReader {
     ) -> Result<PlanRecord> {
         let (records, end) = (self.records, self.end);
         match &self.storage {
-            PlanStorage::Memory(bytes) => self.observe(read_record(
+            PlanStorage::Memory(_) => self.observe(read_record(
                 offset,
                 ordinal,
                 records,
                 end,
                 expected,
-                |buf, at| {
-                    let start = usize::try_from(at).ok();
-                    let input = start
-                        .and_then(|start| bytes.get(start..start.checked_add(buf.len())?))
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::UnexpectedEof, "truncated plan record")
-                        })?;
-                    buf.copy_from_slice(input);
-                    Ok(())
-                },
+                &self.storage,
             )),
             PlanStorage::File(file) => {
                 let file = Arc::clone(file);
@@ -176,9 +167,14 @@ impl PlanJournalReader {
                             "plan length changed after sealing",
                         ));
                     }
-                    read_record(offset, ordinal, records, end, expected, |buf, at| {
-                        read_exact_at(&file, buf, at)
-                    })
+                    read_record(
+                        offset,
+                        ordinal,
+                        records,
+                        end,
+                        expected,
+                        &PlanStorage::File(file),
+                    )
                 })
                 .await
             }
@@ -229,7 +225,7 @@ fn read_record(
     records: u64,
     end: u64,
     expected: Option<PlanRecordPosition>,
-    mut read_at: impl FnMut(&mut [u8], u64) -> io::Result<()>,
+    storage: &PlanStorage,
 ) -> Result<PlanRecord> {
     if ordinal >= records {
         return Err(PlanJournalError::InvalidRecord(
@@ -242,8 +238,14 @@ fn read_record(
         .ok_or(PlanJournalError::InvalidRecord(
             "plan position outside sealed extent",
         ))?;
-    let mut header = [0; HEADER_BYTES as usize];
-    read_at(&mut header, offset)?;
+    let mut header_buffer = [0; HEADER_BYTES as usize];
+    let header = match storage {
+        PlanStorage::Memory(bytes) => resident_slice(bytes, offset, HEADER_BYTES as usize)?,
+        PlanStorage::File(file) => {
+            read_exact_at(file, &mut header_buffer, offset)?;
+            &header_buffer
+        }
+    };
     let payload_bytes = u32::from_be_bytes(
         header[..4]
             .try_into()
@@ -292,18 +294,33 @@ fn read_record(
             "plan position differs from record",
         ));
     }
-    let mut payload = vec![0; payload_bytes as usize];
-    read_at(&mut payload, payload_start)?;
-    if record_digest(offset, ordinal, payload_bytes, &payload) != position.digest {
+    let owned;
+    let payload = match storage {
+        PlanStorage::Memory(bytes) => resident_slice(bytes, payload_start, payload_bytes as usize)?,
+        PlanStorage::File(file) => {
+            let mut buffer = vec![0; payload_bytes as usize];
+            read_exact_at(file, &mut buffer, payload_start)?;
+            owned = buffer;
+            &owned
+        }
+    };
+    if record_digest(offset, ordinal, payload_bytes, payload) != position.digest {
         return Err(PlanJournalError::InvalidRecord(
             "plan record payload changed",
         ));
     }
-    let operation = decode_operation(&payload)?;
+    let operation = decode_operation(payload)?;
     Ok(PlanRecord {
         position,
         operation,
     })
+}
+
+fn resident_slice(bytes: &[u8], offset: u64, len: usize) -> io::Result<&[u8]> {
+    usize::try_from(offset)
+        .ok()
+        .and_then(|start| bytes.get(start..start.checked_add(len)?))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated plan record"))
 }
 
 pub(super) fn read_exact_at(file: &File, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()> {
