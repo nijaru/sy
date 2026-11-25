@@ -23,7 +23,6 @@ pub(super) fn directory(_root: RawFd, _path: &Path, logical: &Path) -> Result<Ow
 pub(super) fn directory(root: RawFd, path: &Path, logical: &Path) -> Result<OwnedFd> {
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| RootedFsError::PathContainsNul)?;
-    let unsupported = || RootedFsError::SourceFollowUnsupported(logical.to_path_buf());
     #[repr(C)]
     struct OpenHow {
         flags: u64,
@@ -37,28 +36,52 @@ pub(super) fn directory(root: RawFd, path: &Path, logical: &Path) -> Result<Owne
         // RESOLVE_NO_MAGICLINKS. No RESOLVE_IN_ROOT or silent fallback.
         resolve: 0x08 | 0x04 | 0x02,
     };
-    // SAFETY: root is held, path is live; how has the Linux open_how ABI.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root,
-            path.as_ptr(),
-            &how as *const OpenHow,
-            std::mem::size_of::<OpenHow>(),
-        ) as libc::c_int
-    };
-    if fd < 0 {
-        let error = io::Error::last_os_error();
+    retry_confined_lookup(logical, || {
+        // SAFETY: root is held, path is live; how has the Linux open_how ABI.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root,
+                path.as_ptr(),
+                &how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            ) as libc::c_int
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: native open returned a fresh nonnegative C-int descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn retry_confined_lookup(
+    logical: &Path,
+    mut lookup: impl FnMut() -> io::Result<OwnedFd>,
+) -> Result<OwnedFd> {
+    const MAX_ATTEMPTS: usize = 4;
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let error = match lookup() {
+            Ok(fd) => return Ok(fd),
+            Err(error) => error,
+        };
         match error.raw_os_error() {
-            Some(libc::EXDEV | libc::ENOSYS | libc::ENAMETOOLONG) => return Err(unsupported()),
-            // openat2 documents this specific confinement race. EINVAL remains
-            // fatal; do not turn arbitrary syscall errors into CHILD retries.
+            Some(libc::EXDEV | libc::ENOSYS | libc::ENAMETOOLONG) => {
+                return Err(RootedFsError::SourceFollowUnsupported(
+                    logical.to_path_buf(),
+                ));
+            }
+            // openat2 can report EAGAIN if concurrent renames prevent proving
+            // BENEATH. Retry the same confined lookup; success still needs
+            // the caller's original parent/child binding checks.
+            Some(libc::EAGAIN) if attempts < MAX_ATTEMPTS => continue,
             Some(libc::EAGAIN) => {
                 return Err(RootedFsError::SourceBindingChanged(logical.to_path_buf()));
             }
             _ => return Err(source_read_race(error.into(), logical)),
         }
     }
-    // SAFETY: native open returned a fresh nonnegative C-int descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
