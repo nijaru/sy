@@ -1776,6 +1776,10 @@ impl RootedFs {
         Ok(())
     }
 
+    pub(crate) fn uses_direct_source_address(&self) -> bool {
+        self.direct_source_address
+    }
+
     #[cfg(unix)]
     pub(crate) fn use_direct_source_address(&mut self) {
         self.direct_source_address = true;

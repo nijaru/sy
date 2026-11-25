@@ -151,7 +151,9 @@ impl RootedFs {
         path: &RelativePath,
         file: &'a File,
     ) -> Result<SourceRead<'a>> {
-        self.source_reference_blocking(path)?;
+        if !self.uses_direct_source_address() {
+            self.source_reference_blocking(path)?;
+        }
         SourceRead::begin(
             self.clone(),
             path.clone(),
@@ -165,7 +167,9 @@ impl RootedFs {
         path: RelativePath,
         file: File,
     ) -> Result<SourceRead<'static>> {
-        self.source_reference_blocking(&path)?;
+        if !self.uses_direct_source_address() {
+            self.source_reference_blocking(&path)?;
+        }
         SourceRead::begin(
             self.clone(),
             path,

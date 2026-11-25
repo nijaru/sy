@@ -28,6 +28,25 @@ fn rooted_opening_version_cuts_off_before_preservation_registration() {
 }
 
 #[test]
+fn direct_input_rejects_parent_substitution_with_the_same_file_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("dir")).unwrap();
+    std::fs::write(root.path().join("dir/file"), b"original").unwrap();
+    let mut rooted = RootedFs::open_blocking_for_worker(root.path().into()).unwrap();
+    rooted.use_direct_source_address();
+    crate::rooted_fs::test_source::scan_blocking(&rooted);
+    let path = RelativePath::new("dir/file").unwrap();
+    let file = rooted.open_source_input_blocking(&path).unwrap();
+    let input = NativeSource::new(file, Some(rooted), path).unwrap();
+    let changed = input.read(|_| {
+        std::fs::rename(root.path().join("dir"), root.path().join("moved"))?;
+        std::fs::create_dir(root.path().join("dir"))?;
+        std::fs::write(root.path().join("dir/file"), b"original")
+    });
+    assert!(matches!(changed, Err(SyncError::SourceChanged { .. })));
+}
+
+#[test]
 fn input_version_survives_successful_sampling_and_fallback() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("file");

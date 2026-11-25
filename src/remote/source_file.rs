@@ -142,7 +142,18 @@ impl SourceFile {
         if !cfg!(unix) {
             return Err(RootedFsError::UnsupportedPlatform.into());
         }
-        let observation = SourceObservation::capture_blocking(rooted, relative, identity, size)?;
+        let observation = if rooted.uses_direct_source_address() {
+            // The ordinary tree has no followed names or retirement authority.
+            // Validate the plan against the descriptor and its rooted name below.
+            SourceObservation {
+                rooted,
+                relative,
+                identity,
+                size,
+            }
+        } else {
+            SourceObservation::capture_blocking(rooted, relative, identity, size)?
+        };
         let file = observation
             .rooted
             .open_source_input_blocking(&observation.relative)

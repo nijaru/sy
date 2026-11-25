@@ -1242,7 +1242,52 @@ impl RootedFs {
     }
 
     pub(crate) fn open_source_input_blocking(&self, path: &RelativePath) -> Result<File> {
+        if self.uses_direct_source_address() {
+            self.verify_source_root_path_blocking()?;
+            let (parent, name) = self.direct_input_parent(path)?;
+            let before = self.direct_regular_stat(parent.as_raw_fd(), &name, path)?;
+            let file = open_file_at(parent.as_raw_fd(), &name)
+                .map_err(|error| self.direct_input_error(path, error))?;
+            if NativeObservation::from_stat(&before)?
+                != NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)?
+            {
+                return Err(self.changed_source_read(path));
+            }
+            return Ok(file);
+        }
         self.open_source_bound_file(path, BindingCheck::Input)
+    }
+
+    fn direct_input_error(&self, path: &RelativePath, error: RootedFsError) -> RootedFsError {
+        match source_read_race(error, path.as_path()) {
+            RootedFsError::SourceBindingChanged(_) => self.changed_source_read(path),
+            other => other,
+        }
+    }
+
+    fn direct_input_parent(&self, path: &RelativePath) -> Result<(OwnedFd, OsString)> {
+        self.open_parent_blocking(path.as_path())
+            .map_err(|error| self.direct_input_error(path, error))
+    }
+
+    fn direct_input_stat(&self, path: &RelativePath) -> Result<libc::stat> {
+        self.verify_source_root_path_blocking()?;
+        let (parent, name) = self.direct_input_parent(path)?;
+        self.direct_regular_stat(parent.as_raw_fd(), &name, path)
+    }
+
+    fn direct_regular_stat(
+        &self,
+        parent: RawFd,
+        name: &OsStr,
+        path: &RelativePath,
+    ) -> Result<libc::stat> {
+        let stat = stat_at_no_follow(parent, name)
+            .map_err(|error| self.direct_input_error(path, error))?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(self.changed_source_read(path));
+        }
+        Ok(stat)
     }
 
     pub(crate) fn source_input_removal_state_blocking(
@@ -1257,6 +1302,9 @@ impl RootedFs {
     }
 
     pub(crate) fn validate_source_input_binding_blocking(&self, path: &RelativePath) -> Result<()> {
+        if self.uses_direct_source_address() {
+            return self.direct_input_stat(path).map(|_| ());
+        }
         self.with_source_input_binding(path, |_, _, _| Ok(()))
     }
 
@@ -1265,6 +1313,13 @@ impl RootedFs {
         path: &RelativePath,
         file: &File,
     ) -> Result<()> {
+        if self.uses_direct_source_address() {
+            let named = NativeObservation::from_stat(&self.direct_input_stat(path)?)?;
+            if named != NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)? {
+                return Err(self.changed_source_read(path));
+            }
+            return Ok(());
+        }
         self.with_source_input_binding(path, |_, _, stat| {
             if NativeObservation::from_stat(stat)?
                 != NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)?
