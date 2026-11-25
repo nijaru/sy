@@ -1,6 +1,26 @@
 use super::*;
 
 type Index = ScratchIndex<80>;
+
+#[test]
+fn resident_index_spill_retains_updates_and_original_addresses() {
+    let mut index = Index::new().unwrap();
+    index.insert_bytes([1; 32], [1; 80]).unwrap();
+    index.buffer_small_index().unwrap();
+    index.resident_limit = 1024;
+    index.set_bytes([1; 32], [2; 80]).unwrap();
+    index.insert_bytes([3; 32], [3; 80]).unwrap();
+    assert!(index.resident.is_some());
+    for n in 4..16 {
+        index.insert_bytes([n; 32], [n; 80]).unwrap();
+    }
+    assert!(index.resident.is_none());
+    assert_eq!(index.file.metadata().unwrap().len(), index.end);
+    assert_eq!(index.get_bytes([1; 32]).unwrap(), Some([2; 80]));
+    for n in 3..16 {
+        assert_eq!(index.get_bytes([n; 32]).unwrap(), Some([n; 80]));
+    }
+}
 const RECORD_BYTES: usize = Index::RECORD_BYTES;
 fn state(n: u64) -> [u8; 80] {
     let mut value = [0; 80];

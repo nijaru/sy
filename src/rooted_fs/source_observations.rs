@@ -898,6 +898,9 @@ impl RootedFs {
             .lock()
             .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
         let catalogue = owner.active()?;
+        if self.direct_source_address && scope == SourceRootProtection::Tree {
+            catalogue.index.buffer_small_index()?;
+        }
         catalogue.begin()?;
         // An existing TREE authority may answer a narrower selected query;
         // that does not reclassify its root as a sibling-neutral anchor.

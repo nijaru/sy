@@ -122,6 +122,8 @@ impl<const N: usize> Node<N> {
 
 pub(crate) struct ScratchIndex<const N: usize> {
     pub(crate) file: File,
+    resident: Option<Vec<u8>>,
+    resident_limit: usize,
     root: Option<u64>,
     end: u64,
     healthy: bool,
@@ -166,10 +168,32 @@ impl<const N: usize> ScratchIndex<N> {
         assert!(Self::RECORD_BYTES <= BRANCH_BYTES);
         Ok(Self {
             file: tempfile::tempfile()?,
+            resident: None,
+            resident_limit: 0,
             root: None,
             end: 0,
             healthy: true,
         })
+    }
+
+    pub(crate) fn buffer_small_index(&mut self) -> io::Result<()> {
+        const LIMIT: usize = 1024 * 1024;
+        if self.resident_limit != 0 || self.end > LIMIT as u64 {
+            return Ok(());
+        }
+        self.begin()?;
+        let mut bytes = vec![0; self.end as usize];
+        #[cfg(unix)]
+        self.file.read_exact_at(&mut bytes, 0)?;
+        #[cfg(not(unix))]
+        {
+            self.file.seek(SeekFrom::Start(0))?;
+            self.file.read_exact(&mut bytes)?;
+        }
+        self.resident = Some(bytes);
+        self.resident_limit = LIMIT;
+        self.healthy = true;
+        Ok(())
     }
 
     fn begin(&mut self) -> io::Result<()> {
@@ -177,7 +201,11 @@ impl<const N: usize> ScratchIndex<N> {
             return Err(invalid(StateError::Terminal));
         }
         self.healthy = false;
-        if self.file.metadata()?.len() != self.end {
+        let len = match &self.resident {
+            Some(bytes) => bytes.len() as u64,
+            None => self.file.metadata()?.len(),
+        };
+        if len != self.end {
             return Err(invalid(StateError::Extent));
         }
         Ok(())
@@ -203,12 +231,17 @@ impl<const N: usize> ScratchIndex<N> {
         // record's bounded bytes and checksum participate in decoding.
         let available = (self.end - offset).min(BRANCH_BYTES as u64);
         let read_length = usize::try_from(available).map_err(|_| invalid(StateError::Offset))?;
-        #[cfg(unix)]
-        self.file.read_exact_at(&mut bytes[..read_length], offset)?;
-        #[cfg(not(unix))]
-        {
-            self.file.seek(SeekFrom::Start(offset))?;
-            self.file.read_exact(&mut bytes[..read_length])?;
+        if let Some(resident) = &self.resident {
+            let start = offset as usize; // The owned extent is resident.
+            bytes[..read_length].copy_from_slice(&resident[start..start + read_length]);
+        } else {
+            #[cfg(unix)]
+            self.file.read_exact_at(&mut bytes[..read_length], offset)?;
+            #[cfg(not(unix))]
+            {
+                self.file.seek(SeekFrom::Start(offset))?;
+                self.file.read_exact(&mut bytes[..read_length])?;
+            }
         }
         let length = match bytes[0] {
             0 => BRANCH_BYTES,
@@ -336,15 +369,41 @@ impl<const N: usize> ScratchIndex<N> {
         let payload = length - CHECKSUM_BYTES;
         let digest = checksum(offset, &bytes[..payload]);
         bytes[payload..length].copy_from_slice(&digest);
-        #[cfg(unix)]
-        self.file.write_all_at(&bytes[..length], offset)?;
-        #[cfg(not(unix))]
-        {
-            self.file.seek(SeekFrom::Start(offset))?;
-            self.file.write_all(&bytes[..length])?;
+        if next > self.resident_limit as u64 {
+            if let Some(resident) = self.resident.take() {
+                self.write_file_at(&resident, 0)?;
+            }
+        }
+        if let Some(resident) = &mut self.resident {
+            let next = next as usize;
+            if next > resident.len() {
+                if next > resident.capacity() {
+                    let capacity = next.max(
+                        resident
+                            .capacity()
+                            .saturating_mul(2)
+                            .min(self.resident_limit),
+                    );
+                    resident.reserve_exact(capacity - resident.len());
+                }
+                resident.resize(next, 0);
+            }
+            resident[offset as usize..next].copy_from_slice(&bytes[..length]);
+        } else {
+            self.write_file_at(&bytes[..length], offset)?;
         }
         *end = (*end).max(next);
         Ok(offset)
+    }
+
+    fn write_file_at(&mut self, bytes: &[u8], offset: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        return self.file.write_all_at(bytes, offset);
+        #[cfg(not(unix))]
+        {
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.write_all(bytes)
+        }
     }
 
     /// Duplicates are terminal, never replacements of original authority.
