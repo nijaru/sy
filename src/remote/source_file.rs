@@ -158,12 +158,10 @@ impl SourceFile {
     }
 
     pub(crate) fn validate_blocking(&self) -> Result<()> {
-        self.validate_owner_blocking()?;
-        self.observation.validate_blocking()?;
-        self.validate_owner_blocking()
-    }
-
-    fn validate_owner_blocking(&self) -> Result<()> {
+        // The held descriptor must match both the planned candidate and its
+        // opening version. Then prove the current rooted binding still
+        // describes that descriptor. A separate name-only candidate replay
+        // would recheck the same identity without strengthening this window.
         if !cfg!(unix) {
             return Err(RootedFsError::UnsupportedPlatform.into());
         }
