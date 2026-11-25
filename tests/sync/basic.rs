@@ -63,6 +63,31 @@ fn test_basic_sync() {
 }
 
 #[test]
+fn flat_tree_acquires_pending_destination_before_file_work() {
+    let source = TempDir::new().unwrap();
+    let destination_parent = TempDir::new().unwrap();
+    let destination = destination_parent.path().join("missing/nested");
+    let mut operand = source.path().as_os_str().to_os_string();
+    operand.push("/");
+    for name in ["a", "b", "c"] {
+        fs::write(source.path().join(name), name).unwrap();
+    }
+    let output = Command::new(sy_bin())
+        .arg(operand)
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for name in ["a", "b", "c"] {
+        assert_eq!(fs::read(destination.join(name)).unwrap(), name.as_bytes());
+    }
+}
+
+#[test]
 fn test_dry_run() {
     let source = TempDir::new().unwrap();
     let destination_parent = TempDir::new().unwrap();

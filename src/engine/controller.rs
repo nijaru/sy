@@ -179,7 +179,8 @@ pub struct SyncPlan {
     hardlinks: HardlinkPreflight,
     finalize: FinalizeJournalReader,
     semantic_summary: SyncSummary,
-    needs_preparation: bool,
+    has_directory_operations: bool,
+    first_create: Option<RelativePath>,
     operations: u64,
     delete: Option<DeletePlan>,
     execution_policy: ExecutionPolicy,
@@ -456,7 +457,8 @@ where
     let mut collision_detector = crate::engine::namespace::NamespaceCollisionDetector::new();
     let mut operations = 0_u64;
     let mut semantic_summary = SyncSummary::default();
-    let mut needs_preparation = false;
+    let mut has_directory_operations = false;
+    let mut first_create = None;
     let mut active_replaced_dir: Option<(RelativePath, u64)> = None;
     let mut unsupported_nonempty = None;
 
@@ -651,8 +653,10 @@ where
                 active_replaced_dir = Some((destination.path.clone(), 0));
             }
         }
-        needs_preparation |=
-            operation.source().is_directory() || matches!(operation, SyncOp::Create { .. });
+        has_directory_operations |= operation.source().is_directory();
+        if first_create.is_none() && matches!(operation, SyncOp::Create { .. }) {
+            first_create = Some(operation.path().clone());
+        }
         record_semantic_operation(&mut semantic_summary, &operation)?;
         journal.append(&operation).await?;
         operations = checked_add(operations, 1, "operation")?;
@@ -697,7 +701,8 @@ where
             hardlinks: HardlinkPreflight::NotRequested,
             finalize: finalize.seal().await?,
             semantic_summary,
-            needs_preparation,
+            has_directory_operations,
+            first_create,
             operations,
             delete,
             execution_policy,
@@ -1098,7 +1103,8 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             mut hardlinks,
             mut finalize,
             semantic_summary,
-            needs_preparation,
+            has_directory_operations,
+            first_create,
             operations,
             delete,
             execution_policy,
@@ -1110,15 +1116,23 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             delete_candidates,
             ..semantic_summary
         };
-        let runtime_finalize = if needs_preparation {
+        let runtime_finalize = if has_directory_operations {
             let runtime = self
                 .prepare_directories(&mut reader, &mut finalize, execution_policy, &mut summary)
                 .await?;
             reader.rewind()?;
             runtime
         } else {
-            // No directories to prepare and no create that can require
-            // destination-root acquisition. Do not replay file decisions twice.
+            // A flat plan needs at most root acquisition before file work.
+            // Use the first create recorded by preflight rather than replaying
+            // every file decision to find it.
+            if let Some(path) = first_create {
+                self.check_active()?;
+                self.executor
+                    .prepare_destination_for_create(&path)
+                    .await
+                    .map_err(|error| ControllerError::backend("destination acquisition", error))?;
+            }
             finalize
         };
         let mut workers = JoinSet::<std::result::Result<WorkResult, E::Error>>::new();
