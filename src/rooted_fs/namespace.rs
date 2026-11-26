@@ -589,6 +589,32 @@ impl RootedFs {
         }
         Ok(())
     }
+    /// On a sealed run the namespace walk opens and validates the exact
+    /// parent the effect will use. Do not open a second unchecked cursor.
+    pub(super) fn open_qualified_namespace_directory(
+        &self,
+        path: &Path,
+    ) -> Result<Option<OwnedFd>> {
+        if self.verify_destination_address {
+            self.verify_root_path_blocking()?;
+        }
+        let Some(owner) = &self.destination_namespace else {
+            return Ok(None);
+        };
+        let mut c = owner.lock().map_err(|_| invalid())?;
+        if !c.healthy {
+            return Err(invalid());
+        }
+        if !c.sealed {
+            return Ok(None);
+        }
+        let (_, directory) =
+            c.operation(|c| c.walk_from(&self.namespace_prefix, &self.root_fd, path, false))?;
+        directory
+            .map(Some)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound).into())
+    }
+
     /// Check the exact FD used by the effect against original ancestry AND
     /// its own native profile, not just a freshly reopened parent inode.
     pub(super) fn verify_namespace_directory(&self, path: &Path, held: RawFd) -> Result<()> {

@@ -3666,30 +3666,24 @@ impl RootedFs {
 
     #[cfg(unix)]
     fn open_parent_blocking(&self, relative: &Path) -> Result<(OwnedFd, OsString)> {
-        let mut components = relative.components().peekable();
-        if components.peek().is_none() {
+        let parent = relative
+            .parent()
+            .ok_or(RootedFsError::InvalidRelativePath)?;
+        let Some(Component::Normal(leaf)) = relative.components().next_back() else {
             return Err(RootedFsError::InvalidRelativePath);
+        };
+        if let Some(directory) = self.open_qualified_namespace_directory(parent)? {
+            return Ok((directory, leaf.to_os_string()));
         }
 
         let mut current_fd = self.root_fd.try_clone()?;
-        let mut leaf = None;
-        while let Some(component) = components.next() {
+        for component in parent.components() {
             let Component::Normal(name) = component else {
                 return Err(RootedFsError::InvalidRelativePath);
             };
-            if components.peek().is_some() {
-                current_fd = open_dir_at(current_fd.as_raw_fd(), name)?;
-            } else {
-                leaf = Some(name.to_os_string());
-            }
+            current_fd = open_dir_at(current_fd.as_raw_fd(), name)?;
         }
-
-        let leaf = leaf.ok_or(RootedFsError::InvalidRelativePath)?;
-        self.verify_namespace_directory(
-            relative.parent().unwrap_or(Path::new("")),
-            current_fd.as_raw_fd(),
-        )?;
-        Ok((current_fd, leaf))
+        Ok((current_fd, leaf.to_os_string()))
     }
 }
 
