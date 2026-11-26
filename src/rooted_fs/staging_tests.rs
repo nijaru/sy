@@ -7,6 +7,38 @@ fn relative(path: &str) -> RelativePath {
 }
 
 #[tokio::test]
+async fn ordinary_create_preserves_a_destination_arriving_after_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let mut rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
+    rooted.verify_destination_address = true;
+    let mut staged = rooted
+        .begin_staged_file_with_expectation_blocking(
+            &relative("target"),
+            ExpectedDestination::Absent,
+        )
+        .unwrap();
+    staged.file_mut().write_all(b"staged").unwrap();
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    staged.pause_publication(PublicationPause {
+        point: PublicationPausePoint::AfterAdmission,
+        reached,
+        resume: resume_rx,
+    });
+    let worker = tokio::task::spawn_blocking(move || staged.commit());
+    let reached = tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx).await;
+    let arrival = std::fs::write(&target, b"late arrival");
+    drop(resume);
+    let result = worker.await.unwrap();
+    reached.unwrap().unwrap();
+    arrival.unwrap();
+    assert!(matches!(result, Err(RootedFsError::DestinationChanged(_))));
+    assert_eq!(std::fs::read(target).unwrap(), b"late arrival");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn fresh_absent_publication_does_not_wait_for_unrelated_old_retirement() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("old"), b"old").unwrap();
