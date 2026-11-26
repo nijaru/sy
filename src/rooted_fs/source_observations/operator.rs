@@ -1246,6 +1246,8 @@ impl RootedFs {
             self.verify_source_root_path_blocking()?;
             let (parent, name) = self.direct_input_parent(path)?;
             let before = self.direct_regular_stat(parent.as_raw_fd(), &name, path)?;
+            #[cfg(test)]
+            self.pause_mutation(PublicationPausePoint::AfterSourceValidation);
             let file = open_file_at(parent.as_raw_fd(), &name)
                 .map_err(|error| self.direct_input_error(path, error))?;
             if NativeObservation::from_stat(&before)?
@@ -1360,24 +1362,34 @@ impl RootedFs {
         request: crate::engine::scan::ScanRequest,
     ) -> Result<crate::engine::domain::Entry> {
         self.with_source_follow_binding(path, request.follow_symlinks, |parent, name, stat| {
-            use super::super::scan::RootedScanError;
-            super::super::scan::source_metadata_entry(parent, name, path, request, *stat).map_err(
-                |error| match error {
-                    RootedScanError::EntryChanged(_) | RootedScanError::UnstableSymlink(_) => {
-                        RootedFsError::SourceBindingChanged(path.as_path().to_path_buf())
-                    }
-                    RootedScanError::Metadata { source, .. }
-                        if matches!(
-                            source.raw_os_error(),
-                            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
-                        ) =>
-                    {
-                        RootedFsError::SourceBindingChanged(path.as_path().to_path_buf())
-                    }
-                    error => io::Error::other(error).into(),
-                },
-            )
+            Self::source_entry_from_scan_stat(parent, name, path, request, *stat)
         })
+    }
+
+    pub(crate) fn source_entry_from_scan_stat(
+        parent: RawFd,
+        name: &OsStr,
+        path: &RelativePath,
+        request: crate::engine::scan::ScanRequest,
+        stat: libc::stat,
+    ) -> Result<crate::engine::domain::Entry> {
+        use super::super::scan::RootedScanError;
+        super::super::scan::source_metadata_entry(parent, name, path, request, stat).map_err(
+            |error| match error {
+                RootedScanError::EntryChanged(_) | RootedScanError::UnstableSymlink(_) => {
+                    RootedFsError::SourceBindingChanged(path.as_path().to_path_buf())
+                }
+                RootedScanError::Metadata { source, .. }
+                    if matches!(
+                        source.raw_os_error(),
+                        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                    ) =>
+                {
+                    RootedFsError::SourceBindingChanged(path.as_path().to_path_buf())
+                }
+                error => io::Error::other(error).into(),
+            },
+        )
     }
 
     /// A new run may observe fresh FILE data and tree children, but never

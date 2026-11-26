@@ -11,6 +11,64 @@ async fn scanned(root: &Path) -> (RootedFs, Vec<crate::engine::domain::Entry>) {
     (rooted, entries)
 }
 
+#[tokio::test]
+async fn direct_discovery_checks_held_entries_and_original_directory_at_completion() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir_all(root.join("parent/child")).unwrap();
+    std::fs::write(root.join("parent/child/file"), b"same data").unwrap();
+    let mut rooted = RootedFs::open(root.to_path_buf()).await.unwrap();
+    rooted.use_direct_source_address();
+    let attempt = rooted.start_source_scan_blocking().unwrap();
+    let parent = File::open(root.join("parent")).unwrap();
+    let child = File::open(root.join("parent/child")).unwrap();
+    for (fd, path) in [
+        (rooted.root_fd.as_raw_fd(), "parent"),
+        (parent.as_raw_fd(), "parent/child"),
+        (child.as_raw_fd(), "parent/child/file"),
+    ] {
+        rooted
+            .record_source_name_blocking(fd, Path::new(path), false)
+            .unwrap();
+    }
+    let file = RelativePath::new("parent/child/file").unwrap();
+    assert!(rooted.direct_scan_stat_blocking(&child, &file).is_ok());
+
+    // The same active directory FD can still enumerate the same file even
+    // under a different ancestor. A successful leaf observation does not
+    // authorize completing discovery through the substituted path.
+    std::fs::rename(root.join("parent"), root.join("old")).unwrap();
+    std::fs::create_dir(root.join("parent")).unwrap();
+    std::fs::rename(root.join("old/child"), root.join("parent/child")).unwrap();
+    assert!(rooted.direct_scan_stat_blocking(&child, &file).is_ok());
+    assert!(matches!(
+        rooted.complete_source_directory_blocking(Path::new("parent/child")),
+        Err(RootedFsError::SourceBindingChanged(_))
+    ));
+    attempt.finish(false, || true).unwrap();
+}
+
+#[tokio::test]
+async fn direct_discovery_refuses_a_replacement_with_identical_bytes() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::write(root.join("file"), b"same data").unwrap();
+    let mut rooted = RootedFs::open(root.to_path_buf()).await.unwrap();
+    rooted.use_direct_source_address();
+    let _attempt = rooted.start_source_scan_blocking().unwrap();
+    let parent = File::open(root).unwrap();
+    let file = RelativePath::new("file").unwrap();
+    rooted
+        .record_source_name_blocking(parent.as_raw_fd(), file.as_path(), false)
+        .unwrap();
+    std::fs::rename(root.join("file"), root.join("old")).unwrap();
+    std::fs::write(root.join("file"), b"same data").unwrap();
+    assert!(matches!(
+        rooted.direct_scan_stat_blocking(&parent, &file),
+        Err(RootedFsError::SourceBindingChanged(path)) if path == file.as_path()
+    ));
+}
+
 #[test]
 fn binding_only_stat_checks_do_not_replace_strict_version_evidence() {
     let file = tempfile::tempfile().unwrap();

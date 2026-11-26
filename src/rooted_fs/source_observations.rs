@@ -1165,6 +1165,45 @@ impl RootedFs {
         self.validate_source_observation_blocking(path)
     }
 
+    /// Read a no-follow observation from the scanner's active parent, the
+    /// same FD that captured the originals. The walker checks the complete
+    /// directory binding at EOF and when reopening a suspended continuation.
+    /// This is discovery evidence, not permission to read a payload.
+    pub(crate) fn direct_scan_stat_blocking(
+        &self,
+        parent: &File,
+        path: &RelativePath,
+    ) -> Result<libc::stat> {
+        let path = path.as_path();
+        let mut owner = self
+            .source_observations
+            .lock()
+            .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
+        let catalogue = owner.active()?;
+        catalogue.begin()?;
+        if !self.uses_direct_source_address()
+            || !catalogue.scanning
+            || catalogue.scope != Some(SourceRootProtection::Tree)
+        {
+            return Err(invalid().into());
+        }
+        let original = catalogue.require(path)?;
+        if original.followed {
+            return Err(invalid().into());
+        }
+        let (current, stat, _) = catalogue.native_result(inspect_with_stat(
+            ResolutionRoot::Held(self.root_fd.as_raw_fd()),
+            parent.as_raw_fd(),
+            path,
+            false,
+        ))?;
+        if !original.matches(&current, true) {
+            return Err(catalogue.changed(path.to_path_buf()));
+        }
+        catalogue.healthy = true;
+        Ok(stat)
+    }
+
     /// Validate every original ancestor and parent/name with bounded active
     /// directory descriptors. SOURCE never consults retirement lineage.
     pub(crate) fn validate_source_observation_blocking(&self, path: &RelativePath) -> Result<()> {

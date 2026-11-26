@@ -480,6 +480,14 @@ fn walk_tree_with_root(
     }
     let scratch_parent = directory.scratch_parent()?;
     let mut spool = NameSpool::new_in(budget, &scratch_parent)?;
+    #[cfg(unix)]
+    let direct =
+        rooted.filter(|rooted| rooted.uses_direct_source_address() && !request.follow_symlinks);
+    #[cfg(not(unix))]
+    let direct: Option<&crate::rooted_fs::RootedFs> = None;
+    if direct.is_some() {
+        spool.keep_small_runs_resident();
+    }
     let mut stack = Stack::new(spool.health())?;
     let scratch = Scratch::new(spool.scratch_path())?;
     let mut path = PathBuf::new();
@@ -498,13 +506,15 @@ fn walk_tree_with_root(
         while !sender.is_closed() {
             // SOURCE continuations reopen through the held root, no-follow.
             // Unbound lexical scanning remains a separate legacy contract.
-            drop(reopen(
-                root,
-                &path,
-                request.follow_symlinks && rooted.is_none(),
-                &mut stack,
-                rooted,
-            )?);
+            if direct.is_none() {
+                drop(reopen(
+                    root,
+                    &path,
+                    request.follow_symlinks && rooted.is_none(),
+                    &mut stack,
+                    rooted,
+                )?);
+            }
             let Some(name) = names.next()? else {
                 stack.check_top(depth)?;
                 #[cfg(unix)]
@@ -540,7 +550,20 @@ fn walk_tree_with_root(
             // SOURCE metadata uses native no-follow ancestry, even when the
             // configured spelling races. Unbound scanners retain their legacy
             // lexical contract; they are not SOURCE confinement authority.
-            let (is_directory, metadata) = if let Some(rooted) = rooted {
+            #[cfg(unix)]
+            let direct_stat = direct
+                .map(|rooted| rooted.direct_scan_stat_blocking(&directory.file, &selected))
+                .transpose()
+                .map_err(io::Error::other)?;
+            #[cfg(unix)]
+            let direct_dir = direct_stat
+                .as_ref()
+                .map(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR);
+            #[cfg(not(unix))]
+            let direct_dir = None;
+            let (is_directory, metadata) = if let Some(is_directory) = direct_dir {
+                (is_directory, None)
+            } else if let Some(rooted) = rooted {
                 let metadata = rooted
                     .source_scan_metadata_blocking(&selected, request.follow_symlinks)
                     .map_err(io::Error::other)?;
@@ -564,23 +587,51 @@ fn walk_tree_with_root(
             if scope.source_match(&relative, is_directory)? {
                 continue;
             }
-            let entry = if let Some(rooted) = rooted {
-                rooted
-                    .source_entry_metadata_blocking(&selected, request)
-                    .map_err(io::Error::other)?
-            } else {
-                engine_entry(
+            let entry = match rooted {
+                Some(rooted) => {
+                    #[cfg(unix)]
+                    if let Some(stat) = direct_stat {
+                        crate::rooted_fs::RootedFs::source_entry_from_scan_stat(
+                            directory.file.as_raw_fd(),
+                            &name,
+                            &selected,
+                            request,
+                            stat,
+                        )
+                        .map_err(io::Error::other)?
+                    } else {
+                        rooted
+                            .source_entry_metadata_blocking(&selected, request)
+                            .map_err(io::Error::other)?
+                    }
+                    #[cfg(not(unix))]
+                    rooted
+                        .source_entry_metadata_blocking(&selected, request)
+                        .map_err(io::Error::other)?
+                }
+                None => engine_entry(
                     root,
                     &absolute,
                     metadata
                         .as_ref()
                         .ok_or_else(|| io::Error::other("unbound metadata missing"))?,
                     request,
-                )?
+                )?,
             };
             let child = if is_directory && request.max_depth.is_none_or(|limit| depth + 1 < limit) {
                 let child = directory.child(&name, request.follow_symlinks && rooted.is_none())?;
                 let child_identity = child.identity()?;
+                #[cfg(unix)]
+                if let Some(stat) = direct_stat {
+                    #[allow(clippy::unnecessary_cast)] // libc field widths vary by platform.
+                    let expected = Identity(stat.st_dev as u64, stat.st_ino as u64);
+                    if child_identity != expected {
+                        return Err(io::Error::other(
+                            crate::rooted_fs::RootedFsError::SourceBindingChanged(relative),
+                        )
+                        .into());
+                    }
+                }
                 if metadata
                     .as_ref()
                     .map(|metadata| path_identity(&absolute, metadata, request.follow_symlinks))

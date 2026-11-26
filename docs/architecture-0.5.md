@@ -127,8 +127,13 @@ an unbounded tree map with an unbounded wide-directory vector. Deep traversal
 must also bound descriptors and resident continuation state.
 
 Merge the bounded scan streams directly for ordinary local metadata-only
-comparison. Where completed discovery is needed before comparison, capture
-in bounded buffers and spill only when they fill. Keep whole-input preflight
+comparison. For qualified no-follow local trees, compare each source name to
+its original observation through the active directory descriptor and reuse that
+stat for selection and the emitted candidate. Revalidate rooted directory
+bindings on resume and at directory exhaustion; neither a leaf observation nor
+an ordered prefix of the scan authorizes mutation. Where completed discovery
+is needed before comparison, capture in bounded buffers and spill only when they
+fill. Keep whole-input preflight
 before execution where needed for hardlink planning,
 destination-name collisions, deletion limits, or to release network receive
 capacity before comparison issues another RPC. These are specific dependencies,
