@@ -615,9 +615,13 @@ impl RootedFs {
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound).into())
     }
 
-    /// Check the exact FD used by the effect against original ancestry AND
-    /// its own native profile, not just a freshly reopened parent inode.
-    pub(super) fn verify_namespace_directory(&self, path: &Path, held: RawFd) -> Result<()> {
+    /// Verify original ancestry and the exact held FD in one sealed walk.
+    /// `false` means no sealed catalogue was available to prove the binding.
+    pub(super) fn verify_qualified_namespace_directory(
+        &self,
+        path: &Path,
+        held: RawFd,
+    ) -> Result<bool> {
         if self.verify_destination_address {
             self.verify_root_path_blocking()?;
         }
@@ -627,16 +631,23 @@ impl RootedFs {
                 return Err(invalid());
             }
             if !c.sealed {
-                return Ok(());
-            } // Read-only scan before qualification.
+                return Ok(false); // Read-only scan before qualification.
+            }
             c.operation(|c| {
                 let (record, _) =
                     c.walk_from(&self.namespace_prefix, &self.root_fd, path, false)?;
                 record.verify(held, &self.namespace_prefix.join(path))
             })?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
+
+    pub(super) fn verify_namespace_directory(&self, path: &Path, held: RawFd) -> Result<()> {
+        self.verify_qualified_namespace_directory(path, held)
+            .map(|_| ())
+    }
+
     pub(super) fn namespace_predicts_absent(&self, path: &Path, parent: RawFd) -> Result<bool> {
         self.require_namespace_sealed()?;
         let Some(owner) = &self.destination_namespace else {

@@ -1023,7 +1023,7 @@ impl RootedNamespaceTransaction {
             validate_source()?;
             self.verify_parent_binding()?;
             if self.reuse_staging_directory {
-                self.verify_private_cleanup_directory_blocking()?;
+                self.verify_private_directory_name_blocking()?;
             }
             self.observe_staging()?;
             // The no-replace link below is the absence check, including for
@@ -1351,25 +1351,14 @@ impl RootedNamespaceTransaction {
             self.rooted
                 .verify_backup_address_blocking(&self.destination_path)?;
         }
-        let changed = || RootedFsError::DestinationChanged(self.destination_path.clone());
-        let (parent, leaf) = self
-            .rooted
-            .open_parent_blocking(&self.destination_path)
-            .map_err(|_| changed())?;
-        if leaf != self.destination_name {
-            return Err(changed());
+        if self.destination_path.file_name() != Some(&self.destination_name) {
+            return Err(RootedFsError::DestinationChanged(
+                self.destination_path.clone(),
+            ));
         }
-        self.rooted.verify_namespace_directory(
-            self.destination_path.parent().unwrap_or(Path::new("")),
-            self.parent_fd.as_raw_fd(),
-        )?;
-        let held = stat_fd(self.parent_fd.as_raw_fd())?;
-        let current = stat_fd(parent.as_raw_fd())?;
-        if held.st_dev == current.st_dev && held.st_ino == current.st_ino {
-            Ok(())
-        } else {
-            Err(changed())
-        }
+        self.rooted
+            .verify_parent_binding_blocking(&self.destination_path, &self.parent_fd)
+            .map_err(|_| RootedFsError::DestinationChanged(self.destination_path.clone()))
     }
 
     #[cfg(unix)]
@@ -3693,11 +3682,13 @@ impl RootedFs {
 
     #[cfg(unix)]
     fn verify_parent_binding_blocking(&self, relative: &Path, held: &OwnedFd) -> Result<()> {
+        let parent = relative
+            .parent()
+            .ok_or(RootedFsError::InvalidRelativePath)?;
+        if self.verify_qualified_namespace_directory(parent, held.as_raw_fd())? {
+            return Ok(());
+        }
         let (current, _) = self.open_parent_blocking(relative)?;
-        self.verify_namespace_directory(
-            relative.parent().unwrap_or(Path::new("")),
-            held.as_raw_fd(),
-        )?;
         let current = stat_fd(current.as_raw_fd())?;
         let held = stat_fd(held.as_raw_fd())?;
         if held.st_dev != current.st_dev || held.st_ino != current.st_ino {

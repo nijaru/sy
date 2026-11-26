@@ -444,35 +444,16 @@ impl RootedNamespaceTransaction {
             // checked before touching its contents.
             return Ok(());
         }
-        self.rooted.verify_root_path_blocking()?;
         // SOURCE health is irrelevant, but every original DST ancestor still
         // matters: a foreign SOURCE directory could now enclose the same parent.
-        let mut current = self.rooted.root_fd.try_clone()?;
-        let mut prefix = PathBuf::new();
+        if qualified {
+            self.rooted.require_namespace_sealed()?;
+            if !self.rooted.verify_destination_address {
+                self.rooted.verify_root_path_blocking()?;
+            }
+        }
         self.rooted
-            .verify_namespace_directory(&prefix, current.as_raw_fd())?;
-        for component in self
-            .destination_path
-            .parent()
-            .unwrap_or(Path::new(""))
-            .components()
-        {
-            let Component::Normal(name) = component else {
-                return Err(RootedFsError::InvalidRelativePath);
-            };
-            current = open_dir_at(current.as_raw_fd(), name)?;
-            prefix.push(name);
-            self.rooted
-                .verify_namespace_directory(&prefix, current.as_raw_fd())?;
-        }
-        if !same_inode(
-            &stat_fd(current.as_raw_fd())?,
-            &stat_fd(self.parent_fd.as_raw_fd())?,
-        ) {
-            return Err(RootedFsError::DestinationChanged(
-                self.destination_path.clone(),
-            ));
-        }
+            .verify_parent_binding_blocking(&self.destination_path, &self.parent_fd)?;
         self.private_creation
             .verify_parent_blocking(self.parent_fd.as_raw_fd(), &self.destination_path)
     }
@@ -482,6 +463,12 @@ impl RootedNamespaceTransaction {
     #[cfg(unix)]
     pub(super) fn verify_private_cleanup_directory_blocking(&self) -> Result<()> {
         self.verify_private_cleanup_parent_blocking()?;
+        self.verify_private_directory_name_blocking()
+    }
+
+    /// Check the private name after the caller has just verified the parent.
+    #[cfg(unix)]
+    pub(super) fn verify_private_directory_name_blocking(&self) -> Result<()> {
         let held = stat_fd(self.staging_dir_fd.as_raw_fd())?;
         let named = stat_at_optional(self.parent_fd.as_raw_fd(), &self.staging_dir_name)?;
         if named.as_ref().is_some_and(|named| same_inode(&held, named))
