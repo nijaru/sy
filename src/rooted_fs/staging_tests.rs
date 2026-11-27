@@ -7,6 +7,52 @@ fn relative(path: &str) -> RelativePath {
 }
 
 #[tokio::test]
+async fn commit_and_finalize_refuses_a_substituted_published_name() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let displaced = root.path().join("displaced");
+    let mut rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
+    rooted.verify_destination_address = true;
+    let mut staged = rooted
+        .begin_staged_file_with_expectation_blocking(
+            &relative("target"),
+            ExpectedDestination::Absent,
+        )
+        .unwrap();
+    staged.file_mut().write_all(b"staged").unwrap();
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    rooted.pause_mutation_at(
+        0,
+        PublicationPause {
+            point: PublicationPausePoint::AfterPublication,
+            reached,
+            resume: resume_rx,
+        },
+    );
+    let worker = tokio::task::spawn_blocking(move || {
+        staged.commit_finalized_blocking(&PublicationAdmission::default())
+    });
+    let reached = tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx).await;
+    let substitute =
+        std::fs::rename(&target, &displaced).and_then(|()| std::fs::write(&target, b"foreign"));
+    drop(resume);
+    let result = worker.await.unwrap();
+    reached.unwrap().unwrap();
+    substitute.unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(RootedFsError::CommittedFinalizationFailed { .. })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+    assert_eq!(std::fs::read(&displaced).unwrap(), b"staged");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+}
+
+#[tokio::test]
 async fn ordinary_create_preserves_a_destination_arriving_after_admission() {
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("target");

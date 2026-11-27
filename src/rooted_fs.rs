@@ -813,16 +813,54 @@ impl RootedStagedFile {
         admission: Option<Arc<PublicationAdmission>>,
         validate_source: impl Fn() -> Result<()>,
     ) -> Result<RootedPublishedFile> {
+        let path = RelativePath::new(self.namespace.destination_path.clone())
+            .map_err(|_| RootedFsError::InvalidRelativePath)?;
+        let observed = self.publish_prepared_blocking(admission.as_deref(), validate_source)?;
+        RootedPublishedFile::from_committed(
+            self.file,
+            self.namespace.rooted.clone(),
+            path,
+            admission,
+            observed,
+        )
+    }
+
+    fn publish_prepared_blocking(
+        &mut self,
+        admission: Option<&PublicationAdmission>,
+        validate_source: impl Fn() -> Result<()>,
+    ) -> Result<VerifiedObservation> {
         #[cfg(unix)]
         if let Err(operation) = self.observe_original_file() {
             return Err(self.namespace.abort_after(operation));
         }
-        let Self { file, namespace } = self;
-        let rooted = namespace.rooted.clone();
-        let path = RelativePath::new(namespace.destination_path.clone())
+        self.namespace
+            .commit_prepared_in_place(admission, validate_source)
+    }
+
+    /// Publish and return the completion proof when no post-publication setters
+    /// are needed. The successful commit's closing walk has just revalidated
+    /// the exact held parent; verify the leaf there without reopening ancestry.
+    #[cfg(unix)]
+    pub(crate) fn commit_finalized_blocking(
+        mut self,
+        admission: &PublicationAdmission,
+    ) -> Result<PublishedFileProof> {
+        let path = RelativePath::new(self.namespace.destination_path.clone())
             .map_err(|_| RootedFsError::InvalidRelativePath)?;
-        let observed = namespace.commit_prepared(admission.as_deref(), validate_source)?;
-        RootedPublishedFile::from_committed(file, rooted, path, admission, observed)
+        let observed = self.publish_prepared_blocking(Some(admission), || Ok(()))?;
+        let identity = publication::verify_file_binding_at(
+            &self.file,
+            &self.namespace.parent_fd,
+            &self.namespace.destination_name,
+            &path,
+            &observed.stat,
+        )
+        .map_err(|error| RootedFsError::CommittedFinalizationFailed {
+            path: path.as_path().to_path_buf(),
+            reason: error.to_string(),
+        })?;
+        Ok(PublishedFileProof { path, identity })
     }
 
     /// Explicitly abort and report cleanup failures rather than relying on Drop.

@@ -89,8 +89,8 @@ impl RootedPublishedFile {
     }
 
     fn finalize_in_place(&mut self, flags: Option<u32>) -> Result<EntryIdentity> {
-        self.verify_binding()?;
         let identity = if let Some(flags) = flags {
+            self.verify_binding()?;
             #[cfg(target_os = "macos")]
             {
                 // Namespace admission ended with cleanup. This distinct
@@ -206,10 +206,23 @@ pub(super) fn verify_file_binding(
     path: &RelativePath,
     observation: &libc::stat,
 ) -> Result<EntryIdentity> {
+    let (parent, leaf) = rooted.open_parent_blocking(path.as_path())?;
+    verify_file_binding_at(file, &parent, &leaf, path, observation)
+}
+
+/// The caller must have just verified that `parent` is the current rooted
+/// parent of `path`, and `leaf` is its exact final component.
+#[cfg(unix)]
+pub(super) fn verify_file_binding_at(
+    file: &File,
+    parent: &std::os::fd::OwnedFd,
+    leaf: &std::ffi::OsStr,
+    path: &RelativePath,
+    observation: &libc::stat,
+) -> Result<EntryIdentity> {
     let identity = identity_from_stat(observation)
         .ok_or_else(|| RootedFsError::NotRegularFile(path.as_path().to_path_buf()))?;
-    let (parent, leaf) = rooted.open_parent_blocking(path.as_path())?;
-    let named = super::stat_at_optional(parent.as_raw_fd(), &leaf)?;
+    let named = super::stat_at_optional(parent.as_raw_fd(), leaf)?;
     if !super::staging::same_observation(observation, &stat_fd(file.as_raw_fd())?)
         || !named
             .as_ref()

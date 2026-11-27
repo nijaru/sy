@@ -207,6 +207,16 @@ pub trait StagedWriter: Send {
     }
 
     async fn commit(self: Box<Self>) -> Result<Box<dyn PendingPublication>>;
+
+    /// Publish a prepared stage through its required completion boundary.
+    /// Adapters may finish without suspending between publication and proof.
+    async fn commit_and_finalize(
+        self: Box<Self>,
+        flags: Option<u32>,
+    ) -> Result<sy::rooted_fs::PublishedFileProof> {
+        self.commit().await?.finalize(flags).await
+    }
+
     async fn abort(self: Box<Self>) -> Result<()>;
 }
 
@@ -278,7 +288,7 @@ impl PreparedFile {
     }
 
     pub async fn publish(self) -> Result<(VerificationStatus, sy::rooted_fs::PublishedFileProof)> {
-        let proof = self.writer.commit().await?.finalize(self.flags).await?;
+        let proof = self.writer.commit_and_finalize(self.flags).await?;
         Ok((self.verification, proof))
     }
 

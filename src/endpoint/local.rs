@@ -1206,10 +1206,54 @@ impl StagedWriter for LocalStagedWriter {
     }
 
     async fn commit(mut self: Box<Self>) -> Result<Box<dyn PendingPublication>> {
+        let (published, cancellation_guard) = self
+            .run_publication(|staged, admission| staged.commit_with_admission(admission))
+            .await?;
+        // Transfer the guard without closing/reopening admission. Dropping the
+        // pending owner closes it too; publication itself is not rolled back.
+        Ok(Box::new(LocalPendingPublication {
+            published,
+            rooted: self.rooted,
+            destination_path: self.destination_path,
+            cancellation_guard,
+        }))
+    }
+
+    async fn commit_and_finalize(
+        self: Box<Self>,
+        flags: Option<u32>,
+    ) -> Result<sy::rooted_fs::PublishedFileProof> {
+        #[cfg(unix)]
+        if flags.is_none() {
+            let mut writer = self;
+            let (proof, mut guard) = writer
+                .run_publication(|staged, admission| staged.commit_finalized_blocking(admission))
+                .await?;
+            guard.disarm();
+            return Ok(proof);
+        }
+        self.commit().await?.finalize(flags).await
+    }
+
+    async fn abort(mut self: Box<Self>) -> Result<()> {
+        self.abort_staged().await
+    }
+}
+
+impl LocalStagedWriter {
+    async fn run_publication<T: Send + 'static>(
+        &mut self,
+        publish: impl FnOnce(
+                sy::rooted_fs::RootedStagedFile,
+                &std::sync::Arc<crate::endpoint::publication::PublicationAdmission>,
+            ) -> sy::rooted_fs::Result<T>
+            + Send
+            + 'static,
+    ) -> Result<(T, PublicationCancellationGuard)> {
         if let Some(mut file) = self.file.take() {
             if let Err(operation) = file.flush().await {
                 drop(file);
-                return match self.abort().await {
+                return match self.abort_staged().await {
                     Ok(()) => Err(SyncError::Io(operation)),
                     Err(abort) => Err(SyncError::StagingAbortFailed {
                         operation: operation.to_string(),
@@ -1223,7 +1267,7 @@ impl StagedWriter for LocalStagedWriter {
             Ok(effect) => effect,
             Err(operation) => {
                 let operation = map_rooted_fs_error(operation);
-                return match self.abort().await {
+                return match self.abort_staged().await {
                     Ok(()) => Err(operation),
                     Err(abort) => Err(SyncError::StagingAbortFailed {
                         operation: operation.to_string(),
@@ -1241,25 +1285,22 @@ impl StagedWriter for LocalStagedWriter {
         let destination_path = self.destination_path.clone();
         let cancellation_guard =
             PublicationCancellationGuard::new(std::sync::Arc::clone(&self.admission));
-        let worker =
-            tokio::task::spawn_blocking(move || -> Result<sy::rooted_fs::RootedPublishedFile> {
-                let _effect = effect;
-                if let Err(operation) = rooted.verify_root_path_blocking() {
-                    let operation = map_rooted_fs_error(operation);
-                    return match staged.abort() {
-                        Ok(()) => Err(operation),
-                        Err(abort) => Err(SyncError::StagingAbortFailed {
-                            operation: operation.to_string(),
-                            abort: abort.to_string(),
-                        }),
-                    };
-                }
-                let published = staged
-                    .commit_with_admission(&worker_admission)
-                    .map_err(map_rooted_fs_error)?;
-                verify_committed_root(&rooted, &destination_path)?;
-                Ok(published)
-            });
+        let worker = tokio::task::spawn_blocking(move || -> Result<T> {
+            let _effect = effect;
+            if let Err(operation) = rooted.verify_root_path_blocking() {
+                let operation = map_rooted_fs_error(operation);
+                return match staged.abort() {
+                    Ok(()) => Err(operation),
+                    Err(abort) => Err(SyncError::StagingAbortFailed {
+                        operation: operation.to_string(),
+                        abort: abort.to_string(),
+                    }),
+                };
+            }
+            let published = publish(staged, &worker_admission).map_err(map_rooted_fs_error)?;
+            verify_committed_root(&rooted, &destination_path)?;
+            Ok(published)
+        });
         #[cfg(test)]
         if let Some(queued) = self.commit_queued.take() {
             let _ = queued.send(());
@@ -1267,18 +1308,10 @@ impl StagedWriter for LocalStagedWriter {
         let result = worker
             .await
             .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))?;
-        let published = result?;
-        // Transfer the guard without closing/reopening admission. Dropping the
-        // pending owner closes it too; publication itself is not rolled back.
-        Ok(Box::new(LocalPendingPublication {
-            published,
-            rooted: self.rooted,
-            destination_path: self.destination_path,
-            cancellation_guard,
-        }))
+        Ok((result?, cancellation_guard))
     }
 
-    async fn abort(mut self: Box<Self>) -> Result<()> {
+    async fn abort_staged(&mut self) -> Result<()> {
         self.drain_async_writer().await?;
         let staged = self.staged.take().ok_or_else(|| {
             SyncError::Io(std::io::Error::other(
