@@ -513,6 +513,12 @@ fn verify_literal_name(parent: RawFd, name: &OsStr, path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) enum QualifiedDirectory {
+    Unsealed,
+    PredictedAbsent,
+    Open(OwnedFd),
+}
+
 impl RootedFs {
     pub(super) fn verify_backup_address_blocking(&self, path: &Path) -> Result<()> {
         self.require_namespace_sealed()?;
@@ -595,24 +601,38 @@ impl RootedFs {
         &self,
         path: &Path,
     ) -> Result<Option<OwnedFd>> {
+        match self.resolve_qualified_namespace_directory(path)? {
+            QualifiedDirectory::Open(directory) => Ok(Some(directory)),
+            QualifiedDirectory::Unsealed => Ok(None),
+            QualifiedDirectory::PredictedAbsent => {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+            }
+        }
+    }
+
+    pub(super) fn resolve_qualified_namespace_directory(
+        &self,
+        path: &Path,
+    ) -> Result<QualifiedDirectory> {
         if self.verify_destination_address {
             self.verify_root_path_blocking()?;
         }
         let Some(owner) = &self.destination_namespace else {
-            return Ok(None);
+            return Ok(QualifiedDirectory::Unsealed);
         };
         let mut c = owner.lock().map_err(|_| invalid())?;
         if !c.healthy {
             return Err(invalid());
         }
         if !c.sealed {
-            return Ok(None);
+            return Ok(QualifiedDirectory::Unsealed);
         }
         let (_, directory) =
             c.operation(|c| c.walk_from(&self.namespace_prefix, &self.root_fd, path, false))?;
-        directory
-            .map(Some)
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound).into())
+        Ok(match directory {
+            Some(directory) => QualifiedDirectory::Open(directory),
+            None => QualifiedDirectory::PredictedAbsent,
+        })
     }
 
     /// Verify original ancestry and the exact held FD in one sealed walk.

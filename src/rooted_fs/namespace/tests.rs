@@ -60,6 +60,36 @@ async fn concurrent_owned_directory_preparation_reuses_only_confirmed_progress()
 }
 
 #[tokio::test]
+async fn local_staging_creates_only_predicted_missing_parents() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path();
+    std::fs::create_dir(path.join("observed")).unwrap();
+    let mut root = RootedFs::open(path.to_path_buf()).await.unwrap();
+    root.verify_destination_address = true;
+    let (root, _proof) = qualify(root, &["predicted/nested", "observed"]).await;
+    for file in ["predicted/nested/first", "predicted/nested/second"] {
+        let mut stage = root
+            .begin_local_staged_file_blocking(&rel(file), ExpectedDestination::Absent)
+            .unwrap();
+        std::io::Write::write_all(stage.file_mut(), b"owned").unwrap();
+        stage
+            .commit_finalized_blocking(
+                &crate::endpoint::publication::PublicationAdmission::default(),
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(path.join(file)).unwrap(), b"owned");
+    }
+
+    // A missing observed directory is not permission to run mkdir again.
+    std::fs::rename(path.join("observed"), path.join("held")).unwrap();
+    assert!(root
+        .begin_local_staged_file_blocking(&rel("observed/file"), ExpectedDestination::Absent)
+        .is_err());
+    assert!(!path.join("observed").exists());
+    assert_eq!(std::fs::read_dir(path.join("held")).unwrap().count(), 0);
+}
+
+#[tokio::test]
 async fn original_parent_replacement_with_same_leaf_refuses_native_publication() {
     for late in [false, true] {
         let fixture = tempfile::tempdir().unwrap();

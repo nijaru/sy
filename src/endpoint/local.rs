@@ -618,19 +618,10 @@ impl LocalStagedWriter {
         expectation: ExpectedDestination,
         destination_path: PathBuf,
     ) -> Result<Self> {
-        let parent = relative.parent();
         let rooted_for_staging = std::sync::Arc::clone(&rooted);
         let (staged, file) = tokio::task::spawn_blocking(move || {
-            rooted_for_staging
-                .verify_root_path_blocking()
-                .map_err(map_rooted_fs_error)?;
-            if let Some(parent) = parent {
-                rooted_for_staging
-                    .create_directories_blocking(&parent)
-                    .map_err(map_rooted_fs_error)?;
-            }
             let staged = rooted_for_staging
-                .begin_staged_file_with_expectation_blocking(
+                .begin_local_staged_file_blocking(
                     &relative,
                     rooted_expected_destination(expectation),
                 )

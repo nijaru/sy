@@ -2171,6 +2171,48 @@ impl RootedFs {
         self.begin_staged_path_blocking(relative.as_path(), expected)
     }
 
+    /// Stage a local file, creating missing parent directories only if needed.
+    pub(crate) fn begin_local_staged_file_blocking(
+        &self,
+        relative: &RelativePath,
+        expected: ExpectedDestination,
+    ) -> Result<RootedStagedFile> {
+        self.verify_root_path_blocking()?;
+        if let Some(parent) = relative.parent() {
+            #[cfg(unix)]
+            if self.verify_destination_address {
+                self.require_writable()?;
+                let gate = self.namespace_creation_gate()?;
+                let directory = {
+                    // A concurrent owned mkdir must advance its prediction
+                    // before a stage may resolve the parent.
+                    let _creation = gate
+                        .as_ref()
+                        .map(|gate| gate.lock())
+                        .transpose()
+                        .map_err(|_| RootedFsError::NamespaceCatalogueTerminal)?;
+                    self.resolve_qualified_namespace_directory(parent.as_path())?
+                };
+                if let namespace::QualifiedDirectory::Open(directory) = directory {
+                    let path = relative.as_path();
+                    let leaf = path.file_name().ok_or(RootedFsError::InvalidRelativePath)?;
+                    let transaction = self.begin_namespace_at_blocking(
+                        path,
+                        expected,
+                        StagingOrigin::Created,
+                        directory,
+                        leaf.to_os_string(),
+                    )?;
+                    return Self::create_regular_stage(transaction);
+                }
+                // Only a qualified absence or the legacy unsealed case may
+                // reach creation. A lost observed parent errors above.
+            }
+            self.create_directories_blocking(&parent)?;
+        }
+        self.begin_staged_file_with_expectation_blocking(relative, expected)
+    }
+
     /// Create all missing parent directories beneath this held root.
     #[cfg(unix)]
     pub fn create_directories_blocking(&self, relative: &RelativePath) -> Result<()> {
@@ -2972,8 +3014,13 @@ impl RootedFs {
         relative: &Path,
         expected: ExpectedDestination,
     ) -> Result<RootedStagedFile> {
-        let mut namespace =
+        let namespace =
             self.begin_namespace_blocking(relative, expected, StagingOrigin::Created)?;
+        Self::create_regular_stage(namespace)
+    }
+
+    #[cfg(unix)]
+    fn create_regular_stage(mut namespace: RootedNamespaceTransaction) -> Result<RootedStagedFile> {
         let file = match namespace.create_regular_staging_file_blocking() {
             Ok(file) => file,
             Err(error) => return Err(namespace.abort_after(error)),
@@ -2995,6 +3042,18 @@ impl RootedFs {
         // pull source. Publication itself must still obtain late admission.
         self.require_writable()?;
         let (parent_fd, destination_name) = self.open_parent_blocking(relative)?;
+        self.begin_namespace_at_blocking(relative, expected, origin, parent_fd, destination_name)
+    }
+
+    #[cfg(unix)]
+    fn begin_namespace_at_blocking(
+        &self,
+        relative: &Path,
+        expected: ExpectedDestination,
+        origin: StagingOrigin,
+        parent_fd: OwnedFd,
+        destination_name: OsString,
+    ) -> Result<RootedNamespaceTransaction> {
         let parent_fd = if relative.parent() == Some(Path::new("")) {
             // open_parent already checked this namespace. Its root duplicate
             // pins the same directory as the retained root, so share that pin.
