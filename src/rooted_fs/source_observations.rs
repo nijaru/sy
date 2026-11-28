@@ -367,20 +367,26 @@ impl SourceScanAttempt {
             .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
         let catalogue = owner.active()?;
         catalogue.begin()?;
-        let expected = match catalogue.selected {
-            Some(key) => u64::from(catalogue.entry(key)?.is_some()),
-            None => catalogue.count.checked_sub(1).ok_or_else(invalid)?,
-        };
-        if !catalogue.scanning || catalogue.seen != expected {
+        if !catalogue.scanning {
             return Err(invalid().into());
         }
-        if catalogue.selected.is_none() {
-            catalogue.check_completed_traversal()?;
+        if !catalogue.direct_scan {
+            let expected = match catalogue.selected {
+                Some(key) => u64::from(catalogue.entry(key)?.is_some()),
+                None => catalogue.count.checked_sub(1).ok_or_else(invalid)?,
+            };
+            if catalogue.seen != expected {
+                return Err(invalid().into());
+            }
+            if catalogue.selected.is_none() {
+                catalogue.check_completed_traversal()?;
+            }
         }
         if !active() {
             return Ok(());
         }
         catalogue.scanning = false;
+        catalogue.direct_scan = false;
         catalogue.completed = true;
         catalogue.healthy = true;
         self.successful = true;
@@ -420,6 +426,7 @@ pub(super) struct Catalogue {
     seen: u64,
     epoch: u64,
     scanning: bool,
+    direct_scan: bool,
     completed: bool,
     sealed: bool,
     scope: Option<SourceRootProtection>,
@@ -442,6 +449,7 @@ impl Catalogue {
             seen: 0,
             epoch: 0,
             scanning: false,
+            direct_scan: false,
             completed: false,
             sealed: false,
             scope: None,
@@ -614,13 +622,42 @@ impl Catalogue {
         self.insert_with_hint_writer(key, observation, File::write_all_at)
     }
 
+    fn insert_at(&mut self, key: [u8; 32], path: &Path, observation: &Observation) -> Result<()> {
+        self.insert_at_with_hint_writer(key, Some(path), observation, File::write_all_at)
+    }
+
     fn insert_with_hint_writer(
         &mut self,
         key: [u8; 32],
         observation: &Observation,
         write_hint: impl FnOnce(&File, &[u8], u64) -> io::Result<()>,
     ) -> Result<()> {
-        self.capture_object_versions(observation)?;
+        self.insert_at_with_hint_writer(key, None, observation, write_hint)
+    }
+
+    fn insert_at_with_hint_writer(
+        &mut self,
+        key: [u8; 32],
+        known_path: Option<&Path>,
+        observation: &Observation,
+        write_hint: impl FnOnce(&File, &[u8], u64) -> io::Result<()>,
+    ) -> Result<()> {
+        let resolved;
+        let path = match known_path {
+            Some(path) => path,
+            None => {
+                resolved = self.original_path(
+                    if self.count == 0 {
+                        [0; 32]
+                    } else {
+                        super::source_observations::key(observation.parent, &observation.name)
+                    },
+                    observation,
+                )?;
+                resolved.as_path()
+            }
+        };
+        self.capture_object_versions(path, observation)?;
         let next_count = self.count.checked_add(1).ok_or_else(invalid)?;
         next_count.checked_mul(32).ok_or_else(invalid)?;
         self.check_original_hints()?;
@@ -871,7 +908,10 @@ impl RootedFs {
                 .map_or(true, |owner| !matches!(*owner, CatalogueState::Unstarted))
     }
     pub(crate) fn start_source_scan_blocking(&self) -> Result<SourceScanAttempt> {
-        self.start_source_scan_with_scope(SourceRootProtection::Tree, None)
+        self.start_source_scan_with_scope(SourceRootProtection::Tree, None, false)
+    }
+    pub(crate) fn start_direct_source_scan_blocking(&self) -> Result<SourceScanAttempt> {
+        self.start_source_scan_with_scope(SourceRootProtection::Tree, None, true)
     }
     pub(crate) fn start_selected_source_scan_blocking(
         &self,
@@ -881,12 +921,14 @@ impl RootedFs {
         self.start_source_scan_with_scope(
             SourceRootProtection::SelectedLeafAnchor,
             Some(path_key(path.as_path())),
+            false,
         )
     }
     fn start_source_scan_with_scope(
         &self,
         scope: SourceRootProtection,
         selected: Option<[u8; 32]>,
+        direct_scan: bool,
     ) -> Result<SourceScanAttempt> {
         let attempt = SourceScanAttempt {
             rooted: self.clone(),
@@ -898,7 +940,7 @@ impl RootedFs {
             .lock()
             .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
         let catalogue = owner.active()?;
-        if self.direct_source_address && scope == SourceRootProtection::Tree {
+        if !direct_scan && self.direct_source_address && scope == SourceRootProtection::Tree {
             catalogue.index.buffer_small_index()?;
         }
         catalogue.begin()?;
@@ -917,6 +959,7 @@ impl RootedFs {
         }
         catalogue.selected = selected;
         catalogue.scanning = true;
+        catalogue.direct_scan = direct_scan && self.direct_source_address;
         catalogue.seen = 0;
         catalogue.epoch = catalogue.epoch.checked_add(1).ok_or_else(invalid)?;
         catalogue.healthy = true;
@@ -1027,7 +1070,7 @@ impl RootedFs {
             {
                 return Err(catalogue.changed(path.to_path_buf()));
             }
-            catalogue.insert(key, &observed)?;
+            catalogue.insert_at(key, path, &observed)?;
         }
         if !catalogue.scanning {
             return Err(invalid().into());
@@ -1165,10 +1208,31 @@ impl RootedFs {
         self.validate_source_observation_blocking(path)
     }
 
+    /// Read a no-follow stat for a qualified disjoint local tree directly from
+    /// the active directory descriptor without building a per-entry historical
+    /// source index. Missing or replaced entries mark the run as a source race.
+    pub(crate) fn direct_tree_stat_blocking(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        path: &RelativePath,
+    ) -> Result<libc::stat> {
+        if !self.uses_direct_source_address() {
+            return Err(invalid().into());
+        }
+        stat_at_no_follow(parent.as_raw_fd(), name).map_err(|error| {
+            match source_read_race(error, path.as_path()) {
+                RootedFsError::SourceBindingChanged(_) => self.changed_source_read(path),
+                other => other,
+            }
+        })
+    }
+
     /// Read a no-follow observation from the scanner's active parent, the
     /// same FD that captured the originals. The walker checks the complete
     /// directory binding at EOF and when reopening a suspended continuation.
     /// This is discovery evidence, not permission to read a payload.
+    #[cfg(test)]
     pub(crate) fn direct_scan_stat_blocking(
         &self,
         parent: &File,

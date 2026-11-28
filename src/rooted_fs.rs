@@ -2666,6 +2666,36 @@ impl RootedFs {
         read: impl FnOnce(&File) -> Result<T>,
     ) -> Result<T> {
         if self.is_source_authority() {
+            if self.uses_direct_source_address() {
+                self.verify_source_root_path_blocking()?;
+                if kind == EntryKind::File {
+                    let file = self.open_source_input_blocking(relative)?;
+                    let window = self.begin_source_input_read_blocking(relative, &file)?;
+                    if crate::endpoint::source_identity::metadata_identity(&file.metadata()?, kind)
+                        != Some(expected)
+                    {
+                        return Err(self.changed_source_read(relative));
+                    }
+                    let value = read(window.file())?;
+                    window.finish()?;
+                    return Ok(value);
+                }
+                let file = self.open_xattr_entry_blocking(relative.as_path(), kind)?;
+                if crate::endpoint::source_identity::metadata_identity(&file.metadata()?, kind)
+                    != Some(expected)
+                {
+                    return Err(self.changed_source_read(relative));
+                }
+                let value = read(&file)?;
+                if crate::endpoint::source_identity::metadata_identity(&file.metadata()?, kind)
+                    != Some(expected)
+                    || self.path_identity_blocking(relative)? != Some((kind, expected))
+                {
+                    return Err(self.changed_source_read(relative));
+                }
+                self.verify_source_root_path_blocking()?;
+                return Ok(value);
+            }
             let file = if kind == EntryKind::File {
                 self.open_observed_regular_blocking(relative)?
             } else {

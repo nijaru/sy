@@ -116,7 +116,11 @@ pub(crate) fn source_entry_stream(
 ) -> EntryStream {
     EntryStream::spawn_blocking(CHANNEL_CAPACITY, move |sender| {
         #[cfg(unix)]
-        let attempt = root.rooted().start_source_scan_blocking()?;
+        let attempt = if root.rooted().uses_direct_source_address() && !request.follow_symlinks {
+            root.rooted().start_direct_source_scan_blocking()?
+        } else {
+            root.rooted().start_source_scan_blocking()?
+        };
         root.validate_blocking()?;
         let result = scan_result(
             traversal::walk_tree_rooted(&root.rooted(), request, &sender, Default::default()),
@@ -176,6 +180,9 @@ fn source_scan_result(
                     .ok()
                     .and_then(|path| RelativePath::new(path).ok())
                 {
+                    if root.rooted().uses_direct_source_address() {
+                        return Box::new(root.rooted().changed_source_read(&relative)) as BoxError;
+                    }
                     match root
                         .rooted()
                         .validate_source_observation_blocking(&relative)

@@ -31,6 +31,9 @@ pub struct SourceIgnoreScope {
     canonical_root: Option<PathBuf>,
     initialized: bool,
     source_initialized: bool,
+    external_ignore_rules: bool,
+    external_git_rules: bool,
+    external_any_git: bool,
     cwd: Option<PathBuf>,
     global_file: Option<PathBuf>,
     dir_rules: RuleCache,
@@ -46,6 +49,9 @@ impl SourceIgnoreScope {
             canonical_root: None,
             initialized: false,
             source_initialized: false,
+            external_ignore_rules: false,
+            external_git_rules: false,
+            external_any_git: false,
             cwd: std::env::current_dir().ok(),
             global_file: None,
             dir_rules: VecDeque::new(),
@@ -213,7 +219,17 @@ impl SourceIgnoreScope {
                         continue;
                     }
                     let file = directory.join(name);
-                    if self.load_file(directory, &file)?.malformed {
+                    let loaded = self.load_file(directory, &file)?;
+                    let has_rules = !loaded.matcher.is_empty();
+                    let malformed = loaded.malformed;
+                    if has_rules {
+                        if name == ".ignore" {
+                            self.external_ignore_rules = true;
+                        } else {
+                            self.external_git_rules = true;
+                        }
+                    }
+                    if malformed {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("malformed parent ignore configuration: {}", file.display()),
@@ -221,9 +237,16 @@ impl SourceIgnoreScope {
                     }
                 }
                 if self.respect_gitignore {
+                    self.external_any_git |= self.has_git(directory)?;
                     if let Some(git) = resolve_git_dir(directory, self)? {
                         let file = git.join("info/exclude");
-                        if self.load_file(directory, &file)?.malformed {
+                        let loaded = self.load_file(directory, &file)?;
+                        let has_rules = !loaded.matcher.is_empty();
+                        let malformed = loaded.malformed;
+                        if has_rules {
+                            self.external_git_rules = true;
+                        }
+                        if malformed {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 format!(
@@ -246,6 +269,81 @@ impl SourceIgnoreScope {
         }
         self.source_initialized = true;
         Ok(())
+    }
+
+    /// Check once per visited directory whether any active ignore file in its
+    /// ancestor chain contains rules. When `false`, no direct child of
+    /// `relative_dir` can match, so callers can skip per-entry rule matching.
+    pub(crate) fn directory_has_rules(&mut self, relative_dir: &Path) -> io::Result<bool> {
+        self.prepare_source()?;
+        if self.external_ignore_rules {
+            return Ok(true);
+        }
+        let lexical = if relative_dir.as_os_str().is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(relative_dir)
+        };
+        let mut any_git = self.external_any_git;
+        if self.respect_gitignore {
+            for directory in lexical.ancestors() {
+                if !directory.starts_with(&self.root) {
+                    break;
+                }
+                any_git |= self.has_git(directory)?;
+            }
+        }
+        if any_git && self.external_git_rules {
+            return Ok(true);
+        }
+        let mut saw_git = false;
+        for directory in lexical.ancestors() {
+            if !directory.starts_with(&self.root) {
+                break;
+            }
+            if !self
+                .load_file(directory, &directory.join(".ignore"))?
+                .matcher
+                .is_empty()
+            {
+                return Ok(true);
+            }
+            if any_git && !saw_git {
+                if !self
+                    .load_file(directory, &directory.join(".gitignore"))?
+                    .matcher
+                    .is_empty()
+                {
+                    return Ok(true);
+                }
+                if let Some(git_dir) = resolve_git_dir(directory, self)? {
+                    if !self
+                        .load_file(directory, &git_dir.join("info/exclude"))?
+                        .matcher
+                        .is_empty()
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            saw_git |= self.respect_gitignore && self.has_git(directory)?;
+        }
+        if self.respect_gitignore {
+            if let Some(cwd) = self.cwd.clone() {
+                if any_git {
+                    if let Some(file) = self.global_file.clone() {
+                        if !self.load_file(&cwd, &file)?.matcher.is_empty() {
+                            return Ok(true);
+                        }
+                    }
+                }
+                let file = self.root.join(".gitignore");
+                if !self.load_file(&cwd, &file)?.matcher.is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Match one entry exactly as the original WalkBuilder does. The caller

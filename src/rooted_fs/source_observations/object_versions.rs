@@ -133,29 +133,28 @@ fn effective_id(original: &Observation, ordinal: u64) -> [u8; 32] {
 }
 
 impl Catalogue {
-    pub(super) fn capture_object_versions(&mut self, original: &Observation) -> Result<()> {
-        let path = self.original_path(
-            if self.count == 0 {
-                [0; 32]
-            } else {
-                key(original.parent, &original.name)
-            },
-            original,
-        )?;
-        self.check_initial_compatibility(original.named, &path)?;
+    pub(super) fn capture_object_versions(
+        &mut self,
+        path: &Path,
+        original: &Observation,
+    ) -> Result<()> {
+        self.check_initial_compatibility(original.named, path)?;
         if original.followed {
-            self.check_initial_compatibility(original.effective, &path)?;
+            self.check_initial_compatibility(original.effective, path)?;
         }
         let named = original
             .objects
             .named
             .unwrap_or_else(|| unqualified_id(self.count, false));
-        self.capture_object_version(named, original.named, &path)?;
-        self.capture_object_version(
-            effective_id(original, self.count),
-            original.effective,
-            &path,
-        )
+        self.capture_object_version(named, original.named, path)?;
+        if original.followed {
+            self.capture_object_version(
+                effective_id(original, self.count),
+                original.effective,
+                path,
+            )?;
+        }
+        Ok(())
     }
 
     // Unqualified metadata coordinates can only refuse incompatible original

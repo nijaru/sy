@@ -464,6 +464,12 @@ pub(super) fn walk_tree_with(
                 entry,
                 directory: None,
             }
+        } else if scope.is_none() && stat.st_mode & libc::S_IFMT == libc::S_IFREG {
+            // Destination scan just ran lstat_at above with no intervening work.
+            InspectedEntry {
+                entry: regular_file_entry(&stat, relative.clone(), request)?,
+                directory: None,
+            }
         } else {
             let mut inspected =
                 inspect_entry(directory.as_raw_fd(), &name, &relative, request, stat)?;
@@ -538,6 +544,45 @@ pub(super) fn source_metadata_entry(
     Ok(entry)
 }
 
+fn same_regular_stat(before: &libc::stat, after: &libc::stat) -> bool {
+    before.st_dev == after.st_dev
+        && before.st_ino == after.st_ino
+        && before.st_size == after.st_size
+        && before.st_mtime == after.st_mtime
+        && before.st_mtime_nsec == after.st_mtime_nsec
+        && before.st_ctime == after.st_ctime
+        && before.st_ctime_nsec == after.st_ctime_nsec
+        && before.st_mode == after.st_mode
+        && before.st_nlink == after.st_nlink
+}
+
+fn regular_file_entry(
+    stat: &libc::stat,
+    relative: RelativePath,
+    request: ScanRequest,
+) -> Result<Entry, RootedScanError> {
+    let (mtime, mtime_nsec, _, _) = stat_times(stat)?;
+    let modified = Timestamp::new(mtime, mtime_nsec)
+        .map_err(|_| RootedScanError::InvalidTimestamp(relative.as_path().to_path_buf()))?;
+    let size = u64::try_from(stat.st_size)
+        .map_err(|_| RootedScanError::NegativeSize(relative.as_path().to_path_buf()))?;
+    let mut entry = Entry::file(relative.clone(), size, modified);
+    if request.metadata.unix_mode {
+        entry.unix_mode = Some(stat_mode_u32(stat) & 0o7777);
+    }
+    if request.metadata.identity {
+        let identity = FileIdentity::from_stat(stat)
+            .ok_or_else(|| RootedScanError::NegativeSize(relative.as_path().to_path_buf()))?;
+        entry.identity = Some(identity.token(EntryKind::File));
+    }
+    if request.metadata.hardlink_group && stat.st_nlink > 1 {
+        #[allow(clippy::unnecessary_cast)] // libc widths differ by platform.
+        let group = hardlink_group(stat.st_dev as u64, stat.st_ino as u64);
+        entry.hardlink_group = Some(group);
+    }
+    Ok(entry)
+}
+
 fn inspect_entry(
     parent: RawFd,
     name: &OsStr,
@@ -572,37 +617,17 @@ fn inspect_entry(
 
     if file_type == libc::S_IFREG {
         // Metadata discovery needs search permission on the held parent, not
-        // read permission on the payload. No-follow stat observations also
-        // reject a type/name replacement without opening a raced FIFO/device.
+        // read permission on the payload. Re-statting the name without
+        // following detects type/object replacement without opening a raced
+        // FIFO or device.
         let after = lstat_at(parent, name, relative.as_path())?;
-        let identity = FileIdentity::from_stat(&stat)
-            .ok_or_else(|| RootedScanError::NegativeSize(relative.as_path().to_path_buf()))?;
-        if after.st_mode & libc::S_IFMT != libc::S_IFREG
-            || FileIdentity::from_stat(&after).as_ref() != Some(&identity)
-        {
+        if after.st_mode & libc::S_IFMT != libc::S_IFREG || !same_regular_stat(&stat, &after) {
             return Err(RootedScanError::EntryChanged(
                 relative.as_path().to_path_buf(),
             ));
         }
-        let (mtime, mtime_nsec, _, _) = stat_times(&stat)?;
-        let modified = Timestamp::new(mtime, mtime_nsec)
-            .map_err(|_| RootedScanError::InvalidTimestamp(relative.as_path().to_path_buf()))?;
-        let size = u64::try_from(stat.st_size)
-            .map_err(|_| RootedScanError::NegativeSize(relative.as_path().to_path_buf()))?;
-        let mut entry = Entry::file(relative.clone(), size, modified);
-        if request.metadata.unix_mode {
-            entry.unix_mode = Some(stat_mode_u32(&stat) & 0o7777);
-        }
-        if request.metadata.identity {
-            entry.identity = Some(identity.token(EntryKind::File));
-        }
-        if request.metadata.hardlink_group && stat.st_nlink > 1 {
-            #[allow(clippy::unnecessary_cast)] // libc widths differ by platform.
-            let group = hardlink_group(stat.st_dev as u64, stat.st_ino as u64);
-            entry.hardlink_group = Some(group);
-        }
         return Ok(InspectedEntry {
-            entry,
+            entry: regular_file_entry(&after, relative.clone(), request)?,
             directory: None,
         });
     }

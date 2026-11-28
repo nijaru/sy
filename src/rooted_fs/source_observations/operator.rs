@@ -1024,6 +1024,46 @@ impl RootedFs {
         read: impl FnOnce(RawFd, &OsStr, &libc::stat) -> Result<T>,
     ) -> Result<T> {
         self.verify_source_root_path_blocking()?;
+        if self.uses_direct_source_address() {
+            {
+                let mut owner = self
+                    .source_observations
+                    .lock()
+                    .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
+                if matches!(*owner, CatalogueState::Unstarted) {
+                    return Err(RootedFsError::SourceFollowUnsupported(
+                        path.as_path().to_path_buf(),
+                    ));
+                }
+                owner.active()?;
+            }
+            let (parent, name) = self.direct_input_parent(path)?;
+            let stat = stat_at_no_follow(parent.as_raw_fd(), &name)
+                .map_err(|error| self.direct_input_error(path, error))?;
+            if follow && stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                return Err(RootedFsError::SourceFollowUnsupported(
+                    path.as_path().to_path_buf(),
+                ));
+            }
+            let before = NativeObservation::from_stat(&stat)?;
+            #[cfg(test)]
+            self.pause_mutation(PublicationPausePoint::AfterSourceBinding);
+            #[cfg(test)]
+            self.pause_mutation(PublicationPausePoint::AfterSourceValidation);
+            let value = read(parent.as_raw_fd(), &name, &stat).map_err(|error| match error {
+                RootedFsError::SourceBindingChanged(_) => self.changed_source_read(path),
+                other => other,
+            })?;
+            self.verify_source_root_path_blocking()?;
+            let (after_parent, after_name) = self.direct_input_parent(path)?;
+            let after_stat = stat_at_no_follow(after_parent.as_raw_fd(), &after_name)
+                .map_err(|error| self.direct_input_error(path, error))?;
+            let after = NativeObservation::from_stat(&after_stat)?;
+            if !before.matches(after, true) {
+                return Err(self.changed_source_read(path));
+            }
+            return Ok(value);
+        }
         let mut owner = self
             .source_observations
             .lock()

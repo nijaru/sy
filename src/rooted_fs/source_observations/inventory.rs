@@ -75,9 +75,17 @@ pub(super) fn validate_original_path(path: &Path) -> Result<()> {
 impl Catalogue {
     pub(super) fn check_completed_traversal(&mut self) -> Result<()> {
         for ordinal in 0..self.count {
-            let (key, original, state) = self.original_at(ordinal)?;
+            let key = self.original_hint(ordinal)?;
+            let entry = self.entry(key)?.ok_or_else(invalid)?;
+            let state = entry.original.ok_or_else(invalid)?;
+            if state.ordinal != ordinal {
+                return Err(invalid().into());
+            }
+            if state.directory != SourceDirectoryDisposition::Traversed {
+                continue;
+            }
+            let (key, original, _) = self.decode_original(key, ordinal, entry)?;
             if original.effective.kind == libc::S_IFDIR as u64
-                && state.directory == SourceDirectoryDisposition::Traversed
                 && self.epoch_at(state_key(b"traversal", key))? != Some(self.epoch)
             {
                 return Err(invalid().into());

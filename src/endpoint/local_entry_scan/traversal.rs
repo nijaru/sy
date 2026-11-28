@@ -492,14 +492,16 @@ fn walk_tree_with_root(
     let scratch = Scratch::new(spool.scratch_path())?;
     let mut path = PathBuf::new();
     let mut depth = 0;
+    let record_rooted = if direct.is_some() { None } else { rooted };
     let mut frame = prepare(
         &directory,
         &mut spool,
         sender,
-        rooted,
+        record_rooted,
         &path,
         request.follow_symlinks,
     )?;
+    let mut dir_has_rules = scope.directory_has_rules(&path)?;
     stack.write(0, frame)?;
     let mut names = spool.open(frame.run)?;
     let result = (|| {
@@ -518,7 +520,43 @@ fn walk_tree_with_root(
             let Some(name) = names.next()? else {
                 stack.check_top(depth)?;
                 #[cfg(unix)]
-                if let Some(rooted) = rooted {
+                if let Some(direct_root) = direct {
+                    let exhausted = reopen(root, &path, false, &mut stack, Some(direct_root))
+                        .and_then(|current| {
+                            if directory.identity()? != Identity(frame.device, frame.inode)
+                                || current.identity()? != Identity(frame.device, frame.inode)
+                            {
+                                return Err(LocalScanError::DirectoryChanged(root.join(&path)));
+                            }
+                            Ok(())
+                        });
+                    if let Err(error) = exhausted {
+                        let race = match error {
+                            LocalScanError::DirectoryChanged(_) => true,
+                            LocalScanError::Walk(ref io)
+                                if matches!(
+                                    io.raw_os_error(),
+                                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                                ) =>
+                            {
+                                true
+                            }
+                            _ => false,
+                        };
+                        if race {
+                            let relative =
+                                crate::engine::domain::RelativePath::new(path.clone()).ok();
+                            let err = match relative {
+                                Some(ref rel) => direct_root.changed_source_read(rel),
+                                None => crate::rooted_fs::RootedFsError::SourceBindingChanged(
+                                    path.clone(),
+                                ),
+                            };
+                            return Err(io::Error::other(err).into());
+                        }
+                        return Err(error);
+                    }
+                } else if let Some(rooted) = rooted {
                     rooted
                         .complete_source_directory_blocking(&path)
                         .map_err(io::Error::other)?;
@@ -540,6 +578,7 @@ fn walk_tree_with_root(
                     rooted,
                 )?;
                 frame = stack.read(depth)?;
+                dir_has_rules = scope.directory_has_rules(&path)?;
                 names = spool.open(frame.run)?;
                 continue;
             };
@@ -552,7 +591,7 @@ fn walk_tree_with_root(
             // lexical contract; they are not SOURCE confinement authority.
             #[cfg(unix)]
             let direct_stat = direct
-                .map(|rooted| rooted.direct_scan_stat_blocking(&directory.file, &selected))
+                .map(|rooted| rooted.direct_tree_stat_blocking(&directory.file, &name, &selected))
                 .transpose()
                 .map_err(io::Error::other)?;
             #[cfg(unix)]
@@ -584,7 +623,7 @@ fn walk_tree_with_root(
             if !request.include_git_dir && name == ".git" {
                 continue;
             }
-            if scope.source_match(&relative, is_directory)? {
+            if dir_has_rules && scope.source_match(&relative, is_directory)? {
                 continue;
             }
             let entry = match rooted {
@@ -627,7 +666,11 @@ fn walk_tree_with_root(
                     let expected = Identity(stat.st_dev as u64, stat.st_ino as u64);
                     if child_identity != expected {
                         return Err(io::Error::other(
-                            crate::rooted_fs::RootedFsError::SourceBindingChanged(relative),
+                            direct
+                                .map(|rooted| rooted.changed_source_read(&selected))
+                                .unwrap_or_else(|| {
+                                    crate::rooted_fs::RootedFsError::SourceBindingChanged(relative)
+                                }),
                         )
                         .into());
                     }
@@ -658,10 +701,11 @@ fn walk_tree_with_root(
                     &directory,
                     &mut spool,
                     sender,
-                    rooted,
+                    record_rooted,
                     &path,
                     request.follow_symlinks,
                 )?;
+                dir_has_rules = scope.directory_has_rules(&path)?;
                 stack.write(depth, frame)?;
                 names = spool.open(frame.run)?;
             }
