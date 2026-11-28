@@ -329,6 +329,54 @@ fn help_version_spec_and_completions_share_declarations() {
 }
 
 #[test]
+fn help_orders_common_flags_and_formats_defaults_and_filter_examples() {
+    let output = binary(&["--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let flags = help.split("Flags:\n").nth(1).unwrap();
+    let ordered = [
+        "--archive",
+        "--dry-run",
+        "--diff",
+        "--delete",
+        "--dirs",
+        "--parallel",
+        "--preserve-times",
+        "--checksum",
+        "--filter",
+        "--min-size",
+        "--max-size",
+        "--backup",
+        "--compress",
+        "--bwlimit",
+        "--perf",
+        "--profile",
+    ];
+    let positions: Vec<_> = ordered
+        .iter()
+        .map(|flag| flags.find(flag).unwrap())
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let mut block = String::new();
+    for line in flags.split("\nExamples:").next().unwrap().lines() {
+        if line.starts_with("  -") || line.starts_with("      --") {
+            assert!(block.matches("(default:").count() <= 1, "{block}");
+            block.clear();
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    assert!(block.matches("(default:").count() <= 1, "{block}");
+    for default in ["10", "50%", "~", "no", "never", "preserve"] {
+        assert_eq!(help.matches(&format!("(default: {default})")).count(), 1);
+    }
+    for example in [r#""+ *.rs""#, r#""- *.log""#, r#""- target/*""#] {
+        assert!(help.contains(example), "missing intact example: {example}");
+    }
+}
+
+#[test]
 fn double_dash_preserves_hyphen_paths_and_no_public_subcommands() {
     let cli = parse(&["--", "-source/", "-dest"]);
     assert_eq!(cli.source.unwrap().path(), std::path::Path::new("-source/"));

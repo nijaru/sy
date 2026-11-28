@@ -109,83 +109,169 @@ pub struct Cli {
     #[usage(skip)]
     pub destination: Option<SyncPath>,
 
+    // Core sync
+    /// Archive mode: recurse and preserve permissions, times, and symlinks (-rlpt)
+    ///
+    /// Copies all files by default, including .git directories.
+    /// Owner, group, and device preservation are unsupported.
+    ///
+    /// Add -X (xattrs), -A (ACLs), and -H (hardlinks) separately.
+    #[usage(display_order = 0, short = 'a', long)]
+    pub archive: bool,
+
     /// Show changes without applying them (dry-run)
-    #[usage(short = 'n', long)]
+    #[usage(display_order = 10, short = 'n', long)]
     pub dry_run: bool,
 
-    /// Show detailed changes in dry-run mode (file sizes, byte changes)
-    /// Requires --dry-run to be effective
-    #[usage(long)]
+    /// Show file sizes and byte changes (requires --dry-run)
+    #[usage(display_order = 20, long)]
     pub diff: bool,
 
     /// Delete files in destination not present in source
-    #[usage(short, long)]
+    #[usage(display_order = 30, short, long)]
     pub delete: bool,
 
-    /// Force deletion even if it exceeds safety threshold (use with --delete)
-    #[usage(long)]
-    pub force_delete: bool,
-
-    /// Verbosity level (can be repeated: -v, -vv, -vvv)
-    #[usage(short, long, count)]
-    pub verbose: u8,
-
-    /// Quiet mode (only show errors)
-    #[usage(short, long)]
-    pub quiet: bool,
-
-    /// Show detailed performance summary at the end
-    #[usage(long)]
-    pub perf: bool,
-
-    /// Show file transfer statistics after sync completes
-    #[usage(long)]
-    pub stats: bool,
-
-    /// Show file sizes in human-readable format (e.g., 1K, 234M, 2G)
-    #[usage(long)]
-    pub human_readable: bool,
-
-    /// Make backups of existing destination files
-    /// Optional MODE: none, simple (default with -b)
-    #[usage(short = 'b', long, default_missing = "simple")]
-    pub backup: Option<String>,
-
-    /// Directory to store backup files (default: same as destination)
-    #[usage(long, value_hint = usage::ValueHint::DirPath)]
-    pub backup_dir: Option<PathBuf>,
-
-    /// Backup file suffix (default: ~)
-    #[usage(long, default = "~")]
-    pub suffix: String,
-
-    /// Remove source files after successful transfer (like mv)
-    #[usage(long)]
-    pub remove_source_files: bool,
-
-    /// Don't create new files on destination, only update existing
-    #[usage(long)]
-    pub existing: bool,
-
     /// Transfer directories without recursing (like rsync -d)
-    #[usage(long)]
+    #[usage(display_order = 40, long)]
     pub dirs: bool,
 
-    /// I/O timeout in seconds (for SSH connections)
-    #[usage(long)]
-    pub timeout: Option<u64>,
-
-    /// Connection timeout in seconds (for SSH connections)
-    #[usage(long)]
-    pub contimeout: Option<u64>,
-
-    /// Show what changed for each file (like rsync -i)
-    #[usage(long, short = 'i')]
-    pub itemize_changes: bool,
-
-    /// Number of parallel file transfers (default: 10)
-    #[usage(short = 'j', long, default = "10")]
+    /// Number of parallel file transfers
+    #[usage(display_order = 50, short = 'j', long, default = "10")]
     pub parallel: usize,
+
+    /// Maximum deletions allowed
+    /// - Absolute count: --max-delete=1000
+    /// - Percentage: --max-delete=50%
+    /// - 0 = unlimited
+    #[usage(verbatim_doc_comment, display_order = 60, long, default = "50%")]
+    pub max_delete: String,
+
+    /// Force deletion even if it exceeds safety threshold (use with --delete)
+    #[usage(display_order = 70, long)]
+    pub force_delete: bool,
+
+    /// Remove source files after successful transfer (like mv)
+    #[usage(display_order = 80, long)]
+    pub remove_source_files: bool,
+
+    // Preservation
+    /// Preserve permissions
+    #[usage(display_order = 90, short = 'p', long)]
+    pub preserve_permissions: bool,
+
+    /// Preserve modification times
+    #[usage(display_order = 100, short = 't', long)]
+    pub preserve_times: bool,
+
+    /// Symlink handling mode (preserve, follow, skip)
+    #[usage(display_order = 110, long, value_enum, default = "preserve")]
+    pub links: SymlinkMode,
+
+    /// Follow symlinks and copy targets (shortcut for --links follow)
+    #[usage(display_order = 120, short = 'L', long)]
+    pub copy_links: bool,
+
+    /// Preserve extended attributes (xattrs)
+    #[usage(display_order = 130, short = 'X', long)]
+    pub preserve_xattrs: bool,
+
+    /// Preserve hard links (treat multiple links to the same file as one copy)
+    #[usage(display_order = 140, short = 'H', long)]
+    pub preserve_hardlinks: bool,
+
+    /// Preserve access control lists (ACLs)
+    #[usage(display_order = 150, short = 'A', long)]
+    pub preserve_acls: bool,
+
+    /// Preserve BSD file flags (macOS only: hidden, immutable, nodump, etc.; refused on other platforms)
+    #[usage(display_order = 160, short = 'F', long)]
+    pub preserve_flags: bool,
+
+    // Comparison and verification
+    /// Skip files where destination is newer than source (rsync --update)
+    #[usage(display_order = 170, short = 'u', long)]
+    pub update: bool,
+
+    /// Don't create new files on destination, only update existing
+    #[usage(display_order = 180, long)]
+    pub existing: bool,
+
+    /// Skip files that already exist in destination (rsync --ignore-existing)
+    #[usage(display_order = 190, long)]
+    pub ignore_existing: bool,
+
+    /// Ignore modification times, always compare checksums (rsync --ignore-times)
+    #[usage(display_order = 200, long)]
+    pub ignore_times: bool,
+
+    /// Only compare file size, skip mtime checks (rsync --size-only)
+    #[usage(display_order = 210, long)]
+    pub size_only: bool,
+
+    /// Always compare checksums instead of size+mtime (slow but thorough, rsync --checksum)
+    #[usage(display_order = 220, short = 'c', long)]
+    pub checksum: bool,
+
+    /// Verify file integrity against staged BLAKE3 verification
+    ///
+    /// Modes:
+    /// - after: Verify staged content before committing each file
+    /// - only: Audit file integrity without modifying anything
+    /// - no: Disable verification
+    #[usage(
+        verbatim_doc_comment,
+        display_order = 230,
+        long,
+        value_enum,
+        default = "no"
+    )]
+    pub verify: VerifyMode,
+
+    // Filtering
+    /// Exclude files matching pattern (can be repeated)
+    /// Examples: "*.log", "node_modules", "target/"
+    #[usage(display_order = 240, long)]
+    pub exclude: Vec<String>,
+
+    /// Include files matching pattern (can be repeated, processed in order with --exclude)
+    /// Examples: "*.rs", "important.log"
+    #[usage(display_order = 250, long)]
+    pub include: Vec<String>,
+
+    /// Filter rules in rsync syntax (repeatable; first match wins)
+    /// Examples:
+    ///   "+ *.rs"     Include Rust files
+    ///   "- *.log"    Exclude log files
+    ///   "- target/*" Exclude target contents
+    #[usage(verbatim_doc_comment, display_order = 260, long, allow_hyphen_values)]
+    pub filter: Vec<String>,
+
+    /// Read exclude patterns from file (one pattern per line)
+    #[usage(display_order = 270, long, value_hint = usage::ValueHint::FilePath)]
+    pub exclude_from: Option<std::path::PathBuf>,
+
+    /// Read include patterns from file (one pattern per line)
+    #[usage(display_order = 280, long, value_hint = usage::ValueHint::FilePath)]
+    pub include_from: Option<std::path::PathBuf>,
+
+    /// Apply exclude template from ~/.config/sy/templates/ (can be repeated)
+    /// Examples: "rust", "node", "python"
+    #[usage(display_order = 290, long)]
+    pub exclude_template: Vec<String>,
+
+    /// Filter files based on .gitignore rules (opt-in)
+    ///
+    /// By default, sy copies all files like rsync/cp.
+    /// Use this flag to respect .gitignore rules for developer-friendly syncs.
+    #[usage(display_order = 300, long)]
+    pub gitignore: bool,
+
+    /// Exclude .git directories from the sync (opt-in)
+    ///
+    /// By default, sy copies .git directories like rsync/cp.
+    /// Use this flag to skip version control directories for faster syncs.
+    #[usage(display_order = 310, long)]
+    pub exclude_vcs: bool,
 
     /// Minimum file size to sync (e.g., "1MB", "500KB")
     #[usage(skip)]
@@ -195,48 +281,21 @@ pub struct Cli {
     #[usage(skip)]
     pub max_size: Option<u64>,
 
-    /// Exclude files matching pattern (can be repeated)
-    /// Examples: "*.log", "node_modules", "target/"
-    #[usage(long)]
-    pub exclude: Vec<String>,
+    // Backup
+    /// Make backups of existing destination files
+    /// Optional MODE: none, simple (default with -b)
+    #[usage(display_order = 340, short = 'b', long, default_missing = "simple")]
+    pub backup: Option<String>,
 
-    /// Include files matching pattern (can be repeated, processed in order with --exclude)
-    /// Examples: "*.rs", "important.log"
-    #[usage(long)]
-    pub include: Vec<String>,
+    /// Directory to store backup files (default: same as destination)
+    #[usage(display_order = 350, long, value_hint = usage::ValueHint::DirPath)]
+    pub backup_dir: Option<PathBuf>,
 
-    /// Filter rules in rsync syntax: "+ pattern" (include) or "- pattern" (exclude)
-    /// Can be repeated. Rules processed in order, first match wins.
-    /// Examples: "+ *.rs", "- *.log", "- target/*"
-    #[usage(long, allow_hyphen_values)]
-    pub filter: Vec<String>,
+    /// Backup file suffix
+    #[usage(display_order = 360, long, default = "~")]
+    pub suffix: String,
 
-    /// Read exclude patterns from file (one pattern per line)
-    #[usage(long, value_hint = usage::ValueHint::FilePath)]
-    pub exclude_from: Option<std::path::PathBuf>,
-
-    /// Read include patterns from file (one pattern per line)
-    #[usage(long, value_hint = usage::ValueHint::FilePath)]
-    pub include_from: Option<std::path::PathBuf>,
-
-    /// Apply exclude template from ~/.config/sy/templates/ (can be repeated)
-    /// Examples: "rust", "node", "python"
-    #[usage(long)]
-    pub exclude_template: Vec<String>,
-
-    /// Bandwidth limit in bytes per second (e.g., "1MB", "500KB")
-    #[usage(skip)]
-    pub bwlimit: Option<u64>,
-
-    /// Verify file integrity against staged BLAKE3 verification
-    ///
-    /// Modes:
-    /// - after: Verify staged content before committing each file
-    /// - only: Audit file integrity without modifying anything
-    /// - no: Disable verification (default)
-    #[usage(long, value_enum, default = "no")]
-    pub verify: VerifyMode,
-
+    // Remote and transfer
     /// Compression mode for transfers
     /// - auto: Content-based detection with sampling (default when enabled)
     /// - extension: Extension-only detection (legacy)
@@ -246,6 +305,8 @@ pub struct Cli {
     /// -z (no value) enables auto compression
     /// --compress=MODE for explicit control
     #[usage(
+        verbatim_doc_comment,
+        display_order = 370,
         short = 'z',
         long,
         value_enum,
@@ -254,107 +315,60 @@ pub struct Cli {
     )]
     pub compress: CompressionDetection,
 
-    /// Symlink handling mode (preserve, follow, skip)
-    #[usage(long, value_enum, default = "preserve")]
-    pub links: SymlinkMode,
+    /// Bandwidth limit in bytes per second (e.g., "1MB", "500KB")
+    #[usage(skip)]
+    pub bwlimit: Option<u64>,
 
-    /// Follow symlinks and copy targets (shortcut for --links follow)
-    #[usage(short = 'L', long)]
-    pub copy_links: bool,
+    /// I/O timeout in seconds (for SSH connections)
+    #[usage(display_order = 390, long)]
+    pub timeout: Option<u64>,
 
-    /// Preserve extended attributes (xattrs)
-    #[usage(short = 'X', long)]
-    pub preserve_xattrs: bool,
+    /// Connection timeout in seconds (for SSH connections)
+    #[usage(display_order = 400, long)]
+    pub contimeout: Option<u64>,
 
-    /// Preserve hard links (treat multiple links to the same file as one copy)
-    #[usage(short = 'H', long)]
-    pub preserve_hardlinks: bool,
+    // Output and profiles
+    /// Verbosity level (can be repeated: -v, -vv, -vvv)
+    #[usage(display_order = 410, short, long, count)]
+    pub verbose: u8,
 
-    /// Preserve access control lists (ACLs)
-    #[usage(short = 'A', long)]
-    pub preserve_acls: bool,
+    /// Quiet mode (only show errors)
+    #[usage(display_order = 420, short, long)]
+    pub quiet: bool,
 
-    /// Preserve BSD file flags (macOS only: hidden, immutable, nodump, etc.; refused on other platforms)
-    #[usage(short = 'F', long)]
-    pub preserve_flags: bool,
+    /// Show what changed for each file (like rsync -i)
+    #[usage(display_order = 430, long, short = 'i')]
+    pub itemize_changes: bool,
 
-    /// Preserve permissions
-    #[usage(short = 'p', long)]
-    pub preserve_permissions: bool,
+    /// Show file transfer statistics after sync completes
+    #[usage(display_order = 440, long)]
+    pub stats: bool,
 
-    /// Preserve modification times
-    #[usage(short = 't', long)]
-    pub preserve_times: bool,
+    /// Show detailed performance summary at the end
+    #[usage(display_order = 450, long)]
+    pub perf: bool,
 
-    /// Archive mode: preserve permissions, times, and symlinks (-rlpt) and copy everything
-    ///
-    /// Deliberate divergence from rsync -a (-rlptgoD): owner, group, and
-    /// device preservation were unimplemented stubs and are removed rather
-    /// than silently ignored. All files are copied by default (no .gitignore
-    /// filtering, .git directories included).
-    ///
-    /// Does NOT include: -X (xattrs), -A (ACLs), -H (hardlinks) - add those flags separately.
-    #[usage(short = 'a', long)]
-    pub archive: bool,
-
-    /// Filter files based on .gitignore rules (opt-in)
-    ///
-    /// By default, sy copies all files like rsync/cp.
-    /// Use this flag to respect .gitignore rules for developer-friendly syncs.
-    #[usage(long)]
-    pub gitignore: bool,
-
-    /// Exclude .git directories from the sync (opt-in)
-    ///
-    /// By default, sy copies .git directories like rsync/cp.
-    /// Use this flag to skip version control directories for faster syncs.
-    #[usage(long)]
-    pub exclude_vcs: bool,
-
-    /// Ignore modification times, always compare checksums (rsync --ignore-times)
-    #[usage(long)]
-    pub ignore_times: bool,
-
-    /// Only compare file size, skip mtime checks (rsync --size-only)
-    #[usage(long)]
-    pub size_only: bool,
-
-    /// Always compare checksums instead of size+mtime (slow but thorough, rsync --checksum)
-    #[usage(short = 'c', long)]
-    pub checksum: bool,
-
-    /// Skip files where destination is newer than source (rsync --update)
-    #[usage(short = 'u', long)]
-    pub update: bool,
-
-    /// Skip files that already exist in destination (rsync --ignore-existing)
-    #[usage(long)]
-    pub ignore_existing: bool,
+    /// Show file sizes in human-readable format (e.g., 1K, 234M, 2G)
+    #[usage(display_order = 460, long)]
+    pub human_readable: bool,
 
     /// Output JSON (newline-delimited JSON for scripting)
-    #[usage(long)]
+    #[usage(display_order = 470, long)]
     pub json: bool,
 
     /// Use named profile from config file
-    #[usage(long)]
+    #[usage(display_order = 480, long)]
     pub profile: Option<String>,
 
     /// List all available profiles
-    #[usage(long)]
+    #[usage(display_order = 490, long)]
     pub list_profiles: bool,
 
     /// Show details of a specific profile
-    #[usage(long)]
+    #[usage(display_order = 500, long)]
     pub show_profile: Option<String>,
 
-    /// Maximum deletions allowed
-    /// - Absolute count: --max-delete=1000
-    /// - Percentage: --max-delete=50%
-    /// - 0 = unlimited (default: 50%)
-    #[usage(long, default = "50%")]
-    pub max_delete: String,
-
-    // === rsync compatibility flags (hidden, no-op) ===
+    // rsync compatibility (hidden, no-op)
     /// Recursive (no-op: sy is always recursive, for rsync compatibility)
     #[usage(short = 'r', hide)]
     pub recursive: bool,

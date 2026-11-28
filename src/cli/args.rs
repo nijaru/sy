@@ -48,15 +48,15 @@ pub(super) struct ParsedArguments {
     destination: Option<PathBuf>,
 
     /// Minimum file size to sync (e.g., "1MB", "500KB")
-    #[usage(long)]
+    #[usage(long, display_order = 320)]
     min_size: Option<ByteSize>,
 
     /// Maximum file size to sync (e.g., "100MB", "1GB")
-    #[usage(long)]
+    #[usage(long, display_order = 330)]
     max_size: Option<ByteSize>,
 
     /// Bandwidth limit in bytes per second (e.g., "1MB", "500KB")
-    #[usage(long)]
+    #[usage(long, display_order = 380)]
     bwlimit: Option<ByteSize>,
 
     #[usage(flatten)]

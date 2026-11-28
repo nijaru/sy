@@ -376,13 +376,18 @@ impl SyncReporter {
             }
             .emit();
         } else if !self.quiet {
-            eprintln!(
-                "Performance: total {total_secs:.3}s, scan {:.3}s, transfer {:.3}s, avg {avg}/s",
-                timings.scan.as_secs_f64(),
-                timings.transfer.as_secs_f64(),
-            );
+            eprintln!("{}", human_performance(total_secs, timings, avg));
         }
     }
+}
+
+fn human_performance(total_secs: f64, timings: SyncTimings, avg: f64) -> String {
+    format!(
+        "Performance: total {total_secs:.3}s, scan {:.3}s, transfer {:.3}s, avg {}/s",
+        timings.scan.as_secs_f64(),
+        timings.transfer.as_secs_f64(),
+        crate::resource::format_bytes(avg as u64),
+    )
 }
 
 #[cfg(test)]
@@ -577,6 +582,21 @@ mod tests {
     }
 
     #[test]
+    fn human_performance_formats_speed_with_units() {
+        let timings = SyncTimings {
+            scan: Duration::from_millis(40),
+            transfer: Duration::from_millis(546),
+        };
+        assert_eq!(
+            human_performance(0.586, timings, 43_674_966.971_872_51),
+            "Performance: total 0.586s, scan 0.040s, transfer 0.546s, avg 41.65 MB/s"
+        );
+        for (speed, expected) in [(0.0, "0 B/s"), (512.5, "512 B/s"), (1536.0, "1.50 KB/s")] {
+            assert!(human_performance(1.0, timings, speed).ends_with(expected));
+        }
+    }
+
+    #[test]
     fn performance_event_serializes() {
         let event = SyncEvent::Performance {
             total_duration_secs: 2.0,
@@ -586,10 +606,12 @@ mod tests {
             files_created: 1,
             files_updated: 1,
             files_deleted: 0,
-            avg_transfer_speed: 500.0,
+            avg_transfer_speed: 43_674_966.971_872_51,
         };
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains(r#""type":"performance""#));
         assert!(json.contains(r#""scan_duration_secs":0.5"#));
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["avg_transfer_speed"], 43_674_966.971_872_51);
     }
 }
