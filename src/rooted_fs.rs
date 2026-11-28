@@ -1027,15 +1027,67 @@ impl RootedNamespaceTransaction {
         let retirement = Arc::clone(&self.rooted.retirement);
         // Only blocking workers acquire this lock; cancellation closes its
         // independent atomic admission state without waiting for native I/O.
-        let mut lineage = if self.independent_publication {
-            None
-        } else {
-            Some(
-                retirement
-                    .lock()
-                    .map_err(|_| std::io::Error::other("retirement authority lock poisoned"))?,
-            )
-        };
+        // Ordinary single-link regular-file updates on a clean lineage neither
+        // consult nor record alias ancestry and can publish concurrently.
+        let ordinary_update = self.rooted.verify_destination_address
+            && self.rooted.local_source_effects.is_none()
+            && self.group_links.is_none()
+            && !self.backup_address
+            && !self.strict_cleanup
+            && matches!(
+                self.expected_destination,
+                HeldDestinationExpectation::Unchanged(_)
+            );
+        let mut lineage =
+            if self.independent_publication {
+                None
+            } else if ordinary_update {
+                let clean = {
+                    let guard = retirement
+                        .lock()
+                        .map_err(|_| std::io::Error::other("retirement authority lock poisoned"))?;
+                    guard.is_clean()
+                };
+                if clean {
+                    if let (
+                        HeldDestinationExpectation::Unchanged(expected),
+                        Some(dest_stat),
+                        Some(staged_stat),
+                    ) = (
+                        self.expected_destination,
+                        stat_at_optional(self.parent_fd.as_raw_fd(), &self.destination_name)?,
+                        stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?,
+                    ) {
+                        if dest_stat.st_mode & libc::S_IFMT == libc::S_IFREG
+                            && dest_stat.st_nlink == 1
+                            && staged_stat.st_mode & libc::S_IFMT == libc::S_IFREG
+                            && identity_from_stat(&dest_stat) == Some(expected)
+                        {
+                            None
+                        } else {
+                            Some(retirement.lock().map_err(|_| {
+                                std::io::Error::other("retirement authority lock poisoned")
+                            })?)
+                        }
+                    } else {
+                        Some(retirement.lock().map_err(|_| {
+                            std::io::Error::other("retirement authority lock poisoned")
+                        })?)
+                    }
+                } else {
+                    Some(
+                        retirement.lock().map_err(|_| {
+                            std::io::Error::other("retirement authority lock poisoned")
+                        })?,
+                    )
+                }
+            } else {
+                Some(
+                    retirement
+                        .lock()
+                        .map_err(|_| std::io::Error::other("retirement authority lock poisoned"))?,
+                )
+            };
         let _permits = self.publish_blocking(
             session_admission.as_deref(),
             run_admission.as_deref(),
@@ -1061,6 +1113,16 @@ impl RootedNamespaceTransaction {
             && self.rooted.local_source_effects.is_none()
             && self.group_links.is_none()
             && !self.backup_address;
+        let ordinary_single_link_update = self.rooted.verify_destination_address
+            && lineage.is_none()
+            && self.rooted.local_source_effects.is_none()
+            && self.group_links.is_none()
+            && !self.backup_address
+            && !self.strict_cleanup
+            && matches!(
+                self.expected_destination,
+                HeldDestinationExpectation::Unchanged(_)
+            );
         let (permits, is_type_transition) = if ordinary_create {
             #[cfg(test)]
             self.pause_publication(PublicationPausePoint::BeforeDestinationObservation);
@@ -1086,8 +1148,47 @@ impl RootedNamespaceTransaction {
                 self.verify_private_directory_name_blocking()?;
             }
             self.observe_staging()?;
-            // The no-replace link below is the absence check, including for
-            // arrivals after admission. There is no OLD or group to observe.
+            // The no-replace link/rename below is the absence check, including
+            // for arrivals after admission. There is no OLD or group to observe.
+            (permits, false)
+        } else if ordinary_single_link_update {
+            let HeldDestinationExpectation::Unchanged(expected) = self.expected_destination else {
+                unreachable!("matched Unchanged above");
+            };
+            #[cfg(test)]
+            self.pause_publication(PublicationPausePoint::BeforeDestinationObservation);
+            #[cfg(test)]
+            self.rooted
+                .pause_mutation(PublicationPausePoint::AfterDestinationObservation);
+            #[cfg(test)]
+            self.pause_publication(PublicationPausePoint::BeforeAdmission);
+            #[cfg(test)]
+            self.rooted
+                .pause_mutation(PublicationPausePoint::BeforeAdmission);
+            validate_source()?;
+            let permits =
+                admit_publication(session_admission, run_admission, transaction_admission)?;
+            #[cfg(test)]
+            self.rooted
+                .pause_mutation(PublicationPausePoint::AfterAdmission);
+            #[cfg(test)]
+            self.pause_publication(PublicationPausePoint::AfterAdmission);
+            validate_source()?;
+            self.verify_parent_binding()?;
+            let named = stat_at_optional(self.parent_fd.as_raw_fd(), &self.destination_name)?
+                .ok_or_else(|| RootedFsError::DestinationChanged(self.destination_path.clone()))?;
+            if named.st_mode & libc::S_IFMT != libc::S_IFREG
+                || named.st_nlink != 1
+                || identity_from_stat(&named) != Some(expected)
+            {
+                return Err(RootedFsError::DestinationChanged(
+                    self.destination_path.clone(),
+                ));
+            }
+            if self.reuse_staging_directory || self.shared_staging_directory {
+                self.verify_private_directory_name_blocking()?;
+            }
+            self.observe_staging()?;
             (permits, false)
         } else {
             self.verify_parent_binding()?;
@@ -3115,6 +3216,45 @@ impl RootedFs {
         let expected_destination = if matches!(expected, ExpectedDestination::Absent) {
             verify_absent_at(parent_fd.as_raw_fd(), &destination_name, relative)?;
             HeldDestinationExpectation::Absent
+        } else if let ExpectedDestination::Unchanged(expected_id) = expected {
+            let clean = {
+                let lineage = self
+                    .retirement
+                    .lock()
+                    .map_err(|_| std::io::Error::other("retirement authority lock poisoned"))?;
+                lineage.is_clean()
+            };
+            if clean {
+                let observed = stat_at_optional(parent_fd.as_raw_fd(), &destination_name)?
+                    .and_then(|stat| identity_from_stat(&stat));
+                if observed == Some(expected_id) {
+                    HeldDestinationExpectation::Unchanged(expected_id)
+                } else {
+                    let mut lineage = self
+                        .retirement
+                        .lock()
+                        .map_err(|_| std::io::Error::other("retirement authority lock poisoned"))?;
+                    capture_destination_expectation(
+                        parent_fd.as_raw_fd(),
+                        &destination_name,
+                        relative,
+                        expected,
+                        &mut lineage,
+                    )?
+                }
+            } else {
+                let mut lineage = self
+                    .retirement
+                    .lock()
+                    .map_err(|_| std::io::Error::other("retirement authority lock poisoned"))?;
+                capture_destination_expectation(
+                    parent_fd.as_raw_fd(),
+                    &destination_name,
+                    relative,
+                    expected,
+                    &mut lineage,
+                )?
+            }
         } else {
             let mut lineage = self
                 .retirement

@@ -225,6 +225,10 @@ pub(super) struct RetirementLineage {
 }
 
 impl RetirementLineage {
+    pub(super) fn is_clean(&self) -> bool {
+        !self.failed && self.disk.is_none()
+    }
+
     pub(super) fn resolve(&mut self, identity: EntryIdentity) -> io::Result<EntryIdentity> {
         self.check()?;
         let Some(disk) = self.disk.as_mut() else {
