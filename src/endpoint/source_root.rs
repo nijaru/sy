@@ -118,6 +118,10 @@ impl SourceRoot {
         self.rooted.clone()
     }
 
+    pub(crate) fn rooted_ref(&self) -> &RootedFs {
+        &self.rooted
+    }
+
     /// A narrow clone for deferred unlink. Reads retain the original authority
     /// and remain valid after cutoff; no destination lineage is imported.
     pub(crate) fn for_removal(

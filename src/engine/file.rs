@@ -386,6 +386,229 @@ pub(crate) fn validate_endpoints(
     Ok(())
 }
 
+pub(crate) fn can_use_direct_local_fast_path(
+    source_endpoint: &Source<'_>,
+    destination_endpoint: &Destination<'_>,
+    source: &Entry,
+    old: Option<&Entry>,
+    options: &FileOptions,
+    backup: Option<&FileBackup>,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let (Source::Native(root), Destination::Native(destination)) =
+            (source_endpoint, destination_endpoint)
+        else {
+            return false;
+        };
+        let reflink_candidate =
+            cfg!(target_os = "linux") && old.is_some() && source.size >= 16 * 1024 * 1024;
+        source.is_file()
+            && source.identity.is_some()
+            && root.rooted_ref().uses_direct_source_address()
+            && destination.acquired_rooted_fs().is_some()
+            && !options.verify
+            && !options.remove_source_files
+            && !options.follow_symlinks
+            && options.rate_limiter.is_none()
+            && backup.is_none()
+            && !options.capture.preservation.xattrs
+            && !options.capture.preservation.acl
+            && !options.capture.flags
+            && !(options.hardlinks && source.hardlink_group.is_some())
+            && !reflink_candidate
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            source_endpoint,
+            destination_endpoint,
+            source,
+            old,
+            options,
+            backup,
+        );
+        false
+    }
+}
+
+#[cfg(unix)]
+type DirectLocalPrepared = (
+    PreparedFile,
+    TransferSummary,
+    Option<crate::endpoint::source_input::CopiedInput>,
+);
+
+#[cfg(unix)]
+async fn prepare_direct_local_file(
+    root: &crate::endpoint::source_root::SourceRoot,
+    destination: &crate::endpoint::local::LocalEndpoint,
+    source: &Entry,
+    destination_path: &RelativePath,
+    expected: ExpectedDestination,
+    metadata_intent: MetadataIntent,
+) -> Result<Option<DirectLocalPrepared>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let source_rooted = root.rooted();
+    let dest_rooted = Arc::new(
+        destination
+            .acquired_rooted_fs()
+            .expect("fast path requires acquired destination root")
+            .clone(),
+    );
+    let source_capture = source_rooted
+        .admit_source_capture()
+        .await
+        .map_err(crate::endpoint::local::map_source_rooted_fs_error)?;
+    let source_path = source.path.clone();
+    let expected_source_identity = source
+        .identity
+        .ok_or(RemoteTransferError::MissingSourceIdentity)?;
+    let source_size = source.size;
+    let dest_relative = destination_path.clone();
+    let dest_full_path = destination.root().join(destination_path.as_path());
+    let dest_capabilities = *destination.capabilities();
+    let source_capabilities = *root.endpoint().capabilities();
+
+    tokio::task::spawn_blocking(move || -> Result<Option<DirectLocalPrepared>> {
+        // Validate destination root first, matching the general executor path.
+        dest_rooted
+            .verify_root_path_blocking()
+            .map_err(crate::endpoint::local::map_rooted_fs_error)?;
+
+        let file = source_rooted
+            .open_source_input_blocking(&source_path)
+            .map_err(crate::endpoint::local::map_source_rooted_fs_error)?;
+        let metadata = file.metadata().map_err(crate::error::SyncError::Io)?;
+        if !metadata.is_file()
+            || metadata.len() != source_size
+            || crate::endpoint::source_identity::metadata_identity(
+                &metadata,
+                crate::engine::domain::EntryKind::File,
+            ) != Some(expected_source_identity)
+        {
+            return Err(crate::endpoint::local::map_source_rooted_fs_error(
+                source_rooted.changed_source_read(&source_path),
+            )
+            .into());
+        }
+        let version = crate::endpoint::FileVersion::capture_from_metadata(&metadata)?;
+
+        // Check sparseness using the metadata we just captured; only probe
+        // SEEK_DATA/SEEK_HOLE when allocated blocks indicate potential holes.
+        if source_capabilities.sparse && dest_capabilities.sparse {
+            let allocated = metadata.blocks().saturating_mul(512);
+            if source_size > 4096
+                && allocated < source_size.saturating_sub(4096)
+                && crate::endpoint::local::sparse_extent_map_has_holes(
+                    file.as_raw_fd(),
+                    source_size,
+                )
+                .unwrap_or(false)
+            {
+                return Ok(None);
+            }
+        }
+
+        let resolved = metadata_intent.resolve(version.metadata())?;
+        let read = source_rooted
+            .begin_direct_source_input_read_blocking(&source_path, &file)
+            .map_err(crate::endpoint::local::map_source_rooted_fs_error)?;
+
+        let mut staged = dest_rooted
+            .begin_local_staged_file_blocking(
+                &dest_relative,
+                crate::endpoint::local::rooted_expected_destination(expected),
+            )
+            .map_err(crate::endpoint::local::map_rooted_fs_error)?;
+
+        let abort_stage = |staged: crate::rooted_fs::RootedStagedFile,
+                           operation: crate::error::SyncError|
+         -> FileError {
+            match staged.abort() {
+                Ok(()) => operation.into(),
+                Err(abort) => crate::error::SyncError::StagingAbortFailed {
+                    operation: operation.to_string(),
+                    abort: abort.to_string(),
+                }
+                .into(),
+            }
+        };
+
+        let bytes_written = match crate::endpoint::local::copy_fresh_native_file_blocking(
+            read.file(),
+            staged.file_mut(),
+        ) {
+            Ok(bytes) if bytes == source_size => bytes,
+            Ok(_) => {
+                let operation = crate::endpoint::local::map_source_rooted_fs_error(
+                    source_rooted.changed_source_read(&source_path),
+                );
+                return Err(abort_stage(staged, operation));
+            }
+            Err(error) => {
+                return Err(abort_stage(staged, crate::error::SyncError::Io(error)));
+            }
+        };
+
+        // Finish and verify the SOURCE read window, then close SOURCE before
+        // applying metadata or sealing DESTINATION staging.
+        let source_verified = read
+            .finish()
+            .map_err(crate::endpoint::local::map_source_rooted_fs_error)
+            .and_then(|()| {
+                version.verify(&file, &source_path).map_err(|error| {
+                    if matches!(error, crate::error::SyncError::SourceChanged { .. }) {
+                        crate::endpoint::local::map_source_rooted_fs_error(
+                            source_rooted.changed_source_read(&source_path),
+                        )
+                    } else {
+                        error
+                    }
+                })
+            });
+        if let Err(operation) = source_verified {
+            return Err(abort_stage(staged, operation));
+        }
+        drop(file);
+        drop(source_capture);
+
+        if let Err(error) = staged
+            .apply_metadata_blocking(resolved.unix_mode, resolved.modified)
+            .and_then(|()| staged.prepare_publication_blocking())
+        {
+            return Err(abort_stage(
+                staged,
+                crate::endpoint::local::map_rooted_fs_error(error),
+            ));
+        }
+
+        let closed = crate::endpoint::source_input::ClosedInput {
+            version: version.identity_bytes(),
+            preservation: None,
+        };
+        let writer = crate::endpoint::local::LocalStagedWriter::from_prepared_staged(
+            dest_rooted,
+            dest_full_path,
+            staged,
+        );
+        Ok(Some((
+            PreparedFile::unverified(Box::new(writer), None),
+            TransferSummary {
+                file_size: source_size,
+                digest: [0; 32],
+                literal_bytes: bytes_written,
+                reused_bytes: 0,
+            },
+            closed.with_integrity(None),
+        )))
+    })
+    .await
+    .map_err(|error| crate::error::SyncError::Io(std::io::Error::other(error.to_string())))?
+}
+
 /// Prepare one planned ordinary file. Pair selection below is byte strategy,
 /// not directional synchronization policy; no branch may publish.
 pub(crate) async fn prepare_file(
@@ -454,6 +677,39 @@ pub(crate) async fn prepare_file(
     }
     let (stage, source_receipt) = match (source_endpoint, destination_endpoint) {
         (Source::Native(root), Destination::Native(destination)) => {
+            #[cfg(unix)]
+            if can_use_direct_local_fast_path(
+                &Source::Native(root),
+                &Destination::Native(destination),
+                source,
+                old,
+                &options,
+                None,
+            ) {
+                if let Some((file, summary, input)) = prepare_direct_local_file(
+                    root,
+                    destination,
+                    source,
+                    destination_path,
+                    expected,
+                    metadata,
+                )
+                .await?
+                {
+                    return Ok(PreparedFileOperation {
+                        admission: options.run_admission,
+                        stage: DestinationStage::Native {
+                            file,
+                            summary,
+                            input,
+                        },
+                        source_receipt: None,
+                        source: source.clone(),
+                        destination: destination_path.clone(),
+                        update: old.is_some(),
+                    });
+                }
+            }
             let source_endpoint = root.endpoint();
             let capture =
                 SourceCapture::open_candidate(root.clone(), source.clone(), options.capture)

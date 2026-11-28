@@ -142,7 +142,8 @@ impl SourceFile {
         if !cfg!(unix) {
             return Err(RootedFsError::UnsupportedPlatform.into());
         }
-        let observation = if rooted.uses_direct_source_address() {
+        let direct = rooted.uses_direct_source_address();
+        let observation = if direct {
             // The ordinary tree has no followed names or retirement authority.
             // Validate the plan against the descriptor and its rooted name below.
             SourceObservation {
@@ -158,7 +159,30 @@ impl SourceFile {
             .rooted
             .open_source_input_blocking(&observation.relative)
             .map_err(|error| changed(error, &observation.relative))?;
-        let version = crate::endpoint::FileVersion::capture(&file)?;
+        let metadata = file.metadata()?;
+        let version = crate::endpoint::FileVersion::capture_from_metadata(&metadata)?;
+        if direct {
+            // open_source_input_blocking just verified the rooted no-follow
+            // path and descriptor binding; validate candidate identity/size
+            // against the same descriptor observation without re-walking.
+            if !metadata.is_file()
+                || metadata.len() != observation.size
+                || crate::endpoint::source_identity::metadata_identity(&metadata, EntryKind::File)
+                    != Some(observation.identity)
+            {
+                return Err(changed(
+                    observation
+                        .rooted
+                        .changed_source_read(&observation.relative),
+                    &observation.relative,
+                ));
+            }
+            return Ok(Self {
+                observation,
+                file,
+                version,
+            });
+        }
         let source = Self {
             observation,
             file,

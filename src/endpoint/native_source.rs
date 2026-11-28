@@ -37,12 +37,16 @@ pub(crate) struct FileVersion {
 impl FileVersion {
     pub(crate) fn capture(file: &File) -> Result<Self> {
         let metadata = file.metadata()?;
+        Self::capture_from_metadata(&metadata)
+    }
+
+    pub(crate) fn capture_from_metadata(metadata: &std::fs::Metadata) -> Result<Self> {
         if !metadata.is_file() {
             return Err(SyncError::Config(
                 "native source is not a regular file".into(),
             ));
         }
-        let identity = local_identity::metadata_identity(&metadata, EntryKind::File);
+        let identity = local_identity::metadata_identity(metadata, EntryKind::File);
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
@@ -50,7 +54,7 @@ impl FileVersion {
             #[cfg(unix)]
             owner: (metadata.uid(), metadata.gid()),
             #[cfg(target_os = "macos")]
-            flags: std::os::macos::fs::MetadataExt::st_flags(&metadata),
+            flags: std::os::macos::fs::MetadataExt::st_flags(metadata),
             metadata: super::FileMetadata {
                 size: metadata.len(),
                 modified: metadata.modified()?,
@@ -60,6 +64,14 @@ impl FileVersion {
                 mode: metadata.mode(),
             },
         })
+    }
+
+    pub(crate) fn metadata(&self) -> &super::FileMetadata {
+        &self.metadata
+    }
+
+    pub(crate) fn identity_bytes(&self) -> Option<[u8; 32]> {
+        self.identity.map(|identity| *identity.as_bytes())
     }
 
     pub(crate) fn verify(&self, file: &File, path: &RelativePath) -> Result<()> {

@@ -629,11 +629,17 @@ struct RootedNamespaceTransaction {
     #[cfg(unix)]
     parent_fd: Arc<OwnedFd>,
     #[cfg(unix)]
+    staging_parent_fd: Arc<OwnedFd>,
+    #[cfg(unix)]
     staging_dir_fd: Arc<OwnedFd>,
     #[cfg(unix)]
     staging_dir_name: OsString,
     #[cfg(unix)]
     reuse_staging_directory: bool,
+    #[cfg(unix)]
+    shared_staging_directory: bool,
+    #[cfg(unix)]
+    parent_is_setgid: bool,
     #[cfg(unix)]
     private_creation: local_source_effects::PrivateCreationAdmission,
     #[cfg(unix)]
@@ -831,8 +837,10 @@ impl RootedStagedFile {
         validate_source: impl Fn() -> Result<()>,
     ) -> Result<VerifiedObservation> {
         #[cfg(unix)]
-        if let Err(operation) = self.prepare_publication_blocking() {
-            return Err(self.namespace.abort_after(operation));
+        if self.namespace.sealed.is_none() {
+            if let Err(operation) = self.prepare_publication_blocking() {
+                return Err(self.namespace.abort_after(operation));
+            }
         }
         // Preparation just checked both descriptors and the private binding.
         // The namespace owner checks the same seal again after admission.
@@ -985,9 +993,13 @@ impl RootedNamespaceTransaction {
 
     #[cfg(unix)]
     fn remove_private_directory_blocking(&self) -> Result<()> {
+        if self.shared_staging_directory {
+            // The shared root staging directory is removed once in drain_staging.
+            return Ok(());
+        }
         self.verify_private_cleanup_parent_blocking()?;
         remove_owned_staging_dir_at(
-            self.parent_fd.as_raw_fd(),
+            self.staging_parent_fd.as_raw_fd(),
             self.staging_dir_fd.as_raw_fd(),
             &self.staging_dir_name,
         )
@@ -1070,7 +1082,7 @@ impl RootedNamespaceTransaction {
             self.pause_publication(PublicationPausePoint::AfterAdmission);
             validate_source()?;
             self.verify_parent_binding()?;
-            if self.reuse_staging_directory {
+            if self.reuse_staging_directory || self.shared_staging_directory {
                 self.verify_private_directory_name_blocking()?;
             }
             self.observe_staging()?;
@@ -1192,7 +1204,10 @@ impl RootedNamespaceTransaction {
                 })?;
                 old.verify(&named, &self.destination_path)?;
             }
-            if self.rooted.local_source_effects.is_some() || self.reuse_staging_directory {
+            if self.rooted.local_source_effects.is_some()
+                || self.reuse_staging_directory
+                || self.shared_staging_directory
+            {
                 // Directory renames preserve the staged FILE seal and link count.
                 self.verify_private_cleanup_directory_blocking()?;
             }
@@ -1326,7 +1341,8 @@ impl RootedNamespaceTransaction {
     ) -> Result<()> {
         let mut staged_link_removed = false;
         let mut cleanup = || -> Result<()> {
-            if self.remove_owned_contents()? {
+            let removed = self.remove_owned_contents()?;
+            if removed {
                 staged_link_removed = matches!(
                     self.expected_destination,
                     HeldDestinationExpectation::Absent
@@ -1348,7 +1364,11 @@ impl RootedNamespaceTransaction {
                 ));
             }
             self.retired_destination = None;
-            self.release_private_directory_blocking()
+            if self.shared_staging_directory && removed {
+                Ok(())
+            } else {
+                self.release_private_directory_blocking()
+            }
         };
         let cleanup_result = cleanup();
         if staged_link_removed {
@@ -3047,8 +3067,10 @@ impl RootedFs {
             Ok(file) => file,
             Err(error) => return Err(namespace.abort_after(error)),
         };
-        if let Err(error) = verify_staging_file_group(namespace.parent_fd.as_raw_fd(), &file) {
-            return Err(namespace.abort_after(error));
+        if namespace.parent_is_setgid {
+            if let Err(error) = verify_staging_file_group(namespace.parent_fd.as_raw_fd(), &file) {
+                return Err(namespace.abort_after(error));
+            }
         }
         Ok(RootedStagedFile { file, namespace })
     }
@@ -3111,13 +3133,11 @@ impl RootedFs {
             object: None,
             path: relative,
         })?;
-        let temp_name = OsString::from("contents");
-
         let reusable = matches!(expected, ExpectedDestination::Absent)
             && matches!(origin, StagingOrigin::Created);
         let pool = self.staging_pool.as_ref().filter(|_| reusable);
-        let (staging_dir_name, staging_dir_fd) =
-            self.checkout_staging_directory(relative, &parent_fd, pool)?;
+        let allow_shared = matches!(origin, StagingOrigin::Created);
+        let checked = self.checkout_staging_directory(relative, &parent_fd, pool, allow_shared)?;
         Ok(RootedNamespaceTransaction {
             #[cfg(test)]
             publication_pause: None,
@@ -3126,11 +3146,14 @@ impl RootedFs {
             independent_publication: matches!(expected, ExpectedDestination::Absent)
                 && matches!(origin, StagingOrigin::Created),
             parent_fd,
-            staging_dir_fd,
-            staging_dir_name,
-            reuse_staging_directory: pool.is_some(),
+            staging_parent_fd: checked.staging_parent_fd,
+            staging_dir_fd: checked.staging_dir_fd,
+            staging_dir_name: checked.staging_dir_name,
+            reuse_staging_directory: checked.reuse_staging_directory,
+            shared_staging_directory: checked.shared_staging_directory,
+            parent_is_setgid: checked.parent_is_setgid,
             private_creation,
-            temp_name,
+            temp_name: checked.temp_name,
             destination_name,
             destination_path: relative.to_path_buf(),
             retired_destination: None,

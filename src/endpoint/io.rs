@@ -283,6 +283,16 @@ impl PreparedFile {
         }
     }
 
+    /// Adopt a sealed stage when content verification was not requested.
+    #[cfg(unix)]
+    pub(crate) fn unverified(writer: Box<dyn StagedWriter>, flags: Option<u32>) -> Self {
+        Self {
+            writer,
+            verification: VerificationStatus::NotRequested,
+            flags,
+        }
+    }
+
     pub fn verification(&self) -> VerificationStatus {
         self.verification
     }

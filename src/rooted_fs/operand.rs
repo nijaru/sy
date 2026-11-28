@@ -659,7 +659,8 @@ mod tests {
         let a = begin("a");
         let b = begin("b");
         let directory = a.namespace.staging_dir_name.clone();
-        assert_ne!(directory, b.namespace.staging_dir_name);
+        assert_eq!(directory, b.namespace.staging_dir_name);
+        assert_ne!(a.namespace.temp_name, b.namespace.temp_name);
         a.commit().unwrap();
         let c = begin("c");
         assert_eq!(c.namespace.staging_dir_name, directory);

@@ -63,6 +63,29 @@ impl<'a> SourceRead<'a> {
         }
     }
 
+    fn begin_opened_direct(
+        rooted: RootedFs,
+        path: RelativePath,
+        file: ReadFile<'a>,
+    ) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            let lease = rooted.source_activity.read(file.file())?;
+            Ok(Self {
+                lease,
+                file,
+                rooted,
+                binding: ReadBinding::Input,
+                path,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rooted, path, file);
+            Err(RootedFsError::UnsupportedPlatform)
+        }
+    }
+
     pub(crate) fn file(&self) -> &File {
         self.file.file()
     }
@@ -160,6 +183,20 @@ impl RootedFs {
             ReadFile::Borrowed(file),
             ReadBinding::Input,
         )
+    }
+
+    /// Begin a read lease for a direct-tree source descriptor that was just
+    /// opened and verified by `open_source_input_blocking`. Completion still
+    /// runs the full `finish()` binding and lease check after byte reads.
+    pub(crate) fn begin_direct_source_input_read_blocking<'a>(
+        &self,
+        path: &RelativePath,
+        file: &'a File,
+    ) -> Result<SourceRead<'a>> {
+        if !self.uses_direct_source_address() {
+            return self.begin_source_input_read_blocking(path, file);
+        }
+        SourceRead::begin_opened_direct(self.clone(), path.clone(), ReadFile::Borrowed(file))
     }
 
     pub(crate) fn begin_owned_source_input_read_blocking(

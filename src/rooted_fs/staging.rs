@@ -130,7 +130,32 @@ impl RootedStagedFile {
 const MAX_IDLE_DIRECTORIES: usize = 16;
 
 #[derive(Default)]
-pub(super) struct Pool(std::sync::Mutex<Vec<IdleDirectory>>);
+pub(super) struct Pool(std::sync::Mutex<PoolState>);
+
+#[derive(Default)]
+struct PoolState {
+    idle: Vec<IdleDirectory>,
+    shared_root: Option<SharedRootStaging>,
+    #[cfg(test)]
+    disable_shared_root: bool,
+}
+
+struct SharedRootStaging {
+    name: OsString,
+    directory: Arc<OwnedFd>,
+    dev: libc::dev_t,
+    gid: libc::gid_t,
+}
+
+pub(super) struct CheckedOutStage {
+    pub(super) staging_parent_fd: Arc<OwnedFd>,
+    pub(super) staging_dir_name: OsString,
+    pub(super) staging_dir_fd: Arc<OwnedFd>,
+    pub(super) temp_name: OsString,
+    pub(super) reuse_staging_directory: bool,
+    pub(super) shared_staging_directory: bool,
+    pub(super) parent_is_setgid: bool,
+}
 
 struct IdleDirectory {
     parent: Arc<OwnedFd>,
@@ -161,13 +186,38 @@ impl IdleDirectory {
     }
 }
 
+impl SharedRootStaging {
+    fn remove(&self, rooted: &RootedFs) -> Result<()> {
+        if rooted.verify_destination_address {
+            rooted.verify_root_path_blocking()?;
+        }
+        remove_owned_staging_dir_at(
+            rooted.root_fd.as_raw_fd(),
+            self.directory.as_raw_fd(),
+            &self.name,
+        )
+    }
+
+    fn cleanup_error(&self, error: RootedFsError) -> RootedFsError {
+        RootedFsError::StagingAbortFailed {
+            file: None,
+            directory: Some(format!("{}: {error}", Path::new(&self.name).display())),
+        }
+    }
+}
+
 impl Pool {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<IdleDirectory>> {
-        // The lock protects only Vec moves, not filesystem operations.
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        // The lock protects only PoolState moves, not filesystem operations.
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+fn next_shared_file_name() -> OsString {
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    OsString::from(format!("f-{id}"))
 }
 
 impl RootedFs {
@@ -176,10 +226,139 @@ impl RootedFs {
         relative: &Path,
         parent: &Arc<OwnedFd>,
         pool: Option<&Arc<Pool>>,
-    ) -> Result<(OsString, Arc<OwnedFd>)> {
+        allow_shared: bool,
+    ) -> Result<CheckedOutStage> {
+        let parent_stat = stat_fd(parent.as_raw_fd())?;
+        let parent_is_setgid = parent_stat.st_mode & libc::S_ISGID != 0;
+
+        if allow_shared
+            && self.verify_destination_address
+            && self.local_source_effects.is_none()
+            && !parent_is_setgid
+        {
+            if let Some(shared_pool) = self.staging_pool.as_ref() {
+                let root_stat = if Arc::ptr_eq(parent, &self.root_fd) {
+                    parent_stat
+                } else {
+                    stat_fd(self.root_fd.as_raw_fd())?
+                };
+                let eligible = parent_stat.st_dev == root_stat.st_dev
+                    && parent_stat.st_gid == root_stat.st_gid
+                    && (root_stat.st_mode & libc::S_ISGID) == 0;
+                if eligible {
+                    let (existing, disabled) = {
+                        let state = shared_pool.lock();
+                        #[cfg(test)]
+                        let disabled = state.disable_shared_root;
+                        #[cfg(not(test))]
+                        let disabled = false;
+                        let existing = state.shared_root.as_ref().map(|shared| {
+                            (
+                                shared.name.clone(),
+                                Arc::clone(&shared.directory),
+                                shared.dev,
+                                shared.gid,
+                            )
+                        });
+                        (existing, disabled)
+                    };
+                    if !disabled {
+                        if let Some((name, directory, dev, gid)) = existing {
+                            if dev == parent_stat.st_dev && gid == parent_stat.st_gid {
+                                let held = stat_fd(directory.as_raw_fd())?;
+                                let named = stat_at_optional(self.root_fd.as_raw_fd(), &name)?;
+                                if named.is_some_and(|named| same_inode(&held, &named)) {
+                                    return Ok(CheckedOutStage {
+                                        staging_parent_fd: Arc::clone(&self.root_fd),
+                                        staging_dir_name: name,
+                                        staging_dir_fd: directory,
+                                        temp_name: next_shared_file_name(),
+                                        reuse_staging_directory: false,
+                                        shared_staging_directory: true,
+                                        parent_is_setgid: false,
+                                    });
+                                }
+                                return Err(RootedFsError::StagingDirectoryChanged);
+                            }
+                        } else {
+                            let mut created = None;
+                            for _ in 0..TEMP_CREATE_ATTEMPTS {
+                                let name = next_temp_name();
+                                match create_private_staging_dir_at(
+                                    self,
+                                    self.root_fd.as_raw_fd(),
+                                    &name,
+                                ) {
+                                    Ok(directory) => {
+                                        created = Some((name, Arc::new(directory)));
+                                        break;
+                                    }
+                                    Err(RootedFsError::Io(error))
+                                        if error.raw_os_error() == Some(libc::EEXIST) => {}
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            let (created_name, created_dir) = created
+                                .ok_or(RootedFsError::StagingNameExhausted(TEMP_CREATE_ATTEMPTS))?;
+                            let created_stat = stat_fd(created_dir.as_raw_fd())?;
+                            let installed = {
+                                let mut state = shared_pool.lock();
+                                if let Some(existing) = &state.shared_root {
+                                    Err((existing.name.clone(), Arc::clone(&existing.directory)))
+                                } else {
+                                    state.shared_root = Some(SharedRootStaging {
+                                        name: created_name.clone(),
+                                        directory: Arc::clone(&created_dir),
+                                        dev: created_stat.st_dev,
+                                        gid: created_stat.st_gid,
+                                    });
+                                    Ok((created_name.clone(), Arc::clone(&created_dir)))
+                                }
+                            };
+                            match installed {
+                                Ok((name, directory)) => {
+                                    return Ok(CheckedOutStage {
+                                        staging_parent_fd: Arc::clone(&self.root_fd),
+                                        staging_dir_name: name,
+                                        staging_dir_fd: directory,
+                                        temp_name: next_shared_file_name(),
+                                        reuse_staging_directory: false,
+                                        shared_staging_directory: true,
+                                        parent_is_setgid: false,
+                                    });
+                                }
+                                Err((name, directory)) => {
+                                    let _ = remove_owned_staging_dir_at(
+                                        self.root_fd.as_raw_fd(),
+                                        created_dir.as_raw_fd(),
+                                        &created_name,
+                                    );
+                                    let held = stat_fd(directory.as_raw_fd())?;
+                                    let named = stat_at_optional(self.root_fd.as_raw_fd(), &name)?;
+                                    if named.is_some_and(|named| same_inode(&held, &named)) {
+                                        return Ok(CheckedOutStage {
+                                            staging_parent_fd: Arc::clone(&self.root_fd),
+                                            staging_dir_name: name,
+                                            staging_dir_fd: directory,
+                                            temp_name: next_shared_file_name(),
+                                            reuse_staging_directory: false,
+                                            shared_staging_directory: true,
+                                            parent_is_setgid: false,
+                                        });
+                                    }
+                                    return Err(RootedFsError::StagingDirectoryChanged);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(pool) = pool {
             let (idle, evicted) = {
-                let mut idle = pool.lock();
+                let mut state = pool.lock();
+                let idle = &mut state.idle;
                 match idle
                     .iter()
                     .rposition(|entry| entry.destination.parent() == relative.parent())
@@ -198,15 +377,24 @@ impl RootedFs {
             }
             if let Some(idle) = idle {
                 let valid: Result<bool> = (|| {
-                    let current = stat_fd(parent.as_raw_fd())?;
                     let original = stat_fd(idle.parent.as_raw_fd())?;
                     let directory = stat_fd(idle.directory.as_raw_fd())?;
                     let named = stat_at_optional(parent.as_raw_fd(), &idle.name)?;
-                    Ok(same_inode(&current, &original)
+                    Ok(same_inode(&parent_stat, &original)
                         && named.is_some_and(|named| same_inode(&named, &directory)))
                 })();
                 match valid {
-                    Ok(true) => return Ok((idle.name, idle.directory)),
+                    Ok(true) => {
+                        return Ok(CheckedOutStage {
+                            staging_parent_fd: Arc::clone(parent),
+                            staging_dir_name: idle.name,
+                            staging_dir_fd: idle.directory,
+                            temp_name: OsString::from("contents"),
+                            reuse_staging_directory: true,
+                            shared_staging_directory: false,
+                            parent_is_setgid,
+                        });
+                    }
                     result => {
                         let operation = result
                             .err()
@@ -225,7 +413,17 @@ impl RootedFs {
         for _ in 0..TEMP_CREATE_ATTEMPTS {
             let name = next_temp_name();
             match create_private_staging_dir_at(self, parent.as_raw_fd(), &name) {
-                Ok(directory) => return Ok((name, Arc::new(directory))),
+                Ok(directory) => {
+                    return Ok(CheckedOutStage {
+                        staging_parent_fd: Arc::clone(parent),
+                        staging_dir_name: name,
+                        staging_dir_fd: Arc::new(directory),
+                        temp_name: OsString::from("contents"),
+                        reuse_staging_directory: pool.is_some(),
+                        shared_staging_directory: false,
+                        parent_is_setgid,
+                    });
+                }
                 Err(RootedFsError::Io(error)) if error.raw_os_error() == Some(libc::EEXIST) => {}
                 Err(error) => return Err(error),
             }
@@ -239,11 +437,19 @@ impl RootedFs {
         };
         let rooted = self.clone();
         tokio::task::spawn_blocking(move || {
-            let idle = std::mem::take(&mut *pool.lock());
+            let (idle, shared_root) = {
+                let mut state = pool.lock();
+                (std::mem::take(&mut state.idle), state.shared_root.take())
+            };
             let mut failure = None;
             for entry in idle {
                 if let Err(error) = entry.remove(&rooted) {
                     failure.get_or_insert_with(|| entry.cleanup_error(error));
+                }
+            }
+            if let Some(shared) = shared_root {
+                if let Err(error) = shared.remove(&rooted) {
+                    failure.get_or_insert_with(|| shared.cleanup_error(error));
                 }
             }
             failure.map_or(Ok(()), Err)
@@ -259,7 +465,9 @@ async fn a_full_pool_rotates_parents_and_does_not_remove_foreign_staging_names()
     let fixture = tempfile::tempdir().unwrap();
     let mut root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
     root.verify_destination_address = true;
-    root.staging_pool = Some(Arc::default());
+    let pool = Arc::new(Pool::default());
+    pool.lock().disable_shared_root = true;
+    root.staging_pool = Some(pool);
     let stage = |i| {
         let relative = RelativePath::new(format!("d{i}/new")).unwrap();
         root.begin_staged_file_with_expectation_blocking(&relative, ExpectedDestination::Absent)
@@ -301,8 +509,80 @@ async fn a_full_pool_rotates_parents_and_does_not_remove_foreign_staging_names()
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn shared_root_staging_shares_one_dir_across_parents_and_refuses_tampering() {
+    use std::io::Write;
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(fixture.path().join("a/sub")).unwrap();
+    std::fs::create_dir_all(fixture.path().join("b/sub")).unwrap();
+    std::fs::write(fixture.path().join("b/sub/existing"), b"old").unwrap();
+    let mut root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
+    root.verify_destination_address = true;
+    root.staging_pool = Some(Arc::default());
+    let existing_id = root
+        .path_identity_blocking(&RelativePath::new("b/sub/existing").unwrap())
+        .unwrap()
+        .unwrap()
+        .1;
+
+    let mut s1 = root
+        .begin_staged_file_with_expectation_blocking(
+            &RelativePath::new("a/sub/new").unwrap(),
+            ExpectedDestination::Absent,
+        )
+        .unwrap();
+    let mut s2 = root
+        .begin_staged_file_with_expectation_blocking(
+            &RelativePath::new("b/sub/existing").unwrap(),
+            ExpectedDestination::Unchanged(existing_id),
+        )
+        .unwrap();
+    assert_eq!(s1.namespace.staging_dir_name, s2.namespace.staging_dir_name);
+    assert_ne!(s1.namespace.temp_name, s2.namespace.temp_name);
+    let shared_path = fixture.path().join(&s1.namespace.staging_dir_name);
+    assert!(shared_path.is_dir());
+    assert_eq!(
+        std::fs::read_dir(fixture.path().join("a/sub"))
+            .unwrap()
+            .count(),
+        0
+    );
+    s1.file_mut().write_all(b"created").unwrap();
+    s2.file_mut().write_all(b"updated").unwrap();
+    s1.commit().unwrap();
+    s2.commit().unwrap();
+    assert_eq!(
+        std::fs::read(fixture.path().join("a/sub/new")).unwrap(),
+        b"created"
+    );
+    assert_eq!(
+        std::fs::read(fixture.path().join("b/sub/existing")).unwrap(),
+        b"updated"
+    );
+
+    // Replacing the shared root staging directory must fail without deleting the foreign directory.
+    let moved = fixture.path().join("moved-stage");
+    std::fs::rename(&shared_path, &moved).unwrap();
+    std::fs::create_dir(&shared_path).unwrap();
+    std::fs::write(shared_path.join("foreign"), b"keep").unwrap();
+    assert!(matches!(
+        root.begin_staged_file_with_expectation_blocking(
+            &RelativePath::new("a/sub/another").unwrap(),
+            ExpectedDestination::Absent,
+        ),
+        Err(RootedFsError::StagingDirectoryChanged)
+    ));
+    assert!(root.drain_staging().await.is_err());
+    assert!(moved.is_dir());
+    assert_eq!(std::fs::read(shared_path.join("foreign")).unwrap(), b"keep");
+}
+
 impl RootedNamespaceTransaction {
     pub(super) fn release_private_directory_blocking(&mut self) -> Result<()> {
+        if self.shared_staging_directory {
+            return self.verify_private_cleanup_directory_blocking();
+        }
         if self.reuse_staging_directory {
             self.verify_private_cleanup_directory_blocking()?;
             let pool = self
@@ -310,7 +590,8 @@ impl RootedNamespaceTransaction {
                 .staging_pool
                 .as_ref()
                 .expect("reusable stage requires a pool");
-            let mut idle = pool.lock();
+            let mut state = pool.lock();
+            let idle = &mut state.idle;
             if idle.len() < MAX_IDLE_DIRECTORIES {
                 idle.push(IdleDirectory {
                     parent: Arc::clone(&self.parent_fd),
@@ -434,6 +715,13 @@ impl RootedNamespaceTransaction {
 
     #[cfg(unix)]
     pub(super) fn verify_private_cleanup_parent_blocking(&self) -> Result<()> {
+        if self.shared_staging_directory {
+            return if self.rooted.verify_destination_address {
+                self.rooted.verify_root_path_blocking()
+            } else {
+                Ok(())
+            };
+        }
         let qualified = matches!(
             self.private_creation,
             local_source_effects::PrivateCreationAdmission::Qualified(_)
@@ -470,7 +758,7 @@ impl RootedNamespaceTransaction {
     #[cfg(unix)]
     pub(super) fn verify_private_directory_name_blocking(&self) -> Result<()> {
         let held = stat_fd(self.staging_dir_fd.as_raw_fd())?;
-        let named = stat_at_optional(self.parent_fd.as_raw_fd(), &self.staging_dir_name)?;
+        let named = stat_at_optional(self.staging_parent_fd.as_raw_fd(), &self.staging_dir_name)?;
         if named.as_ref().is_some_and(|named| same_inode(&held, named))
             || (named.is_none() && held.st_nlink == 0)
         {

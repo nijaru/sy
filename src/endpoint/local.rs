@@ -381,7 +381,9 @@ fn file_metadata_from_fs(meta: &fs::Metadata) -> FileMetadata {
     }
 }
 
-fn rooted_expected_destination(expected: ExpectedDestination) -> sy::endpoint::ExpectedDestination {
+pub(crate) fn rooted_expected_destination(
+    expected: ExpectedDestination,
+) -> sy::endpoint::ExpectedDestination {
     match expected {
         ExpectedDestination::Absent => sy::endpoint::ExpectedDestination::Absent,
         ExpectedDestination::Unchanged(identity) => sy::endpoint::ExpectedDestination::Unchanged(
@@ -614,6 +616,25 @@ impl PendingPublication for LocalPendingPublication {
 }
 
 impl LocalStagedWriter {
+    #[cfg(unix)]
+    pub(crate) fn from_prepared_staged(
+        rooted: std::sync::Arc<sy::rooted_fs::RootedFs>,
+        destination_path: PathBuf,
+        staged: sy::rooted_fs::RootedStagedFile,
+    ) -> Self {
+        Self {
+            rooted,
+            destination_path,
+            staged: Some(staged),
+            admission: std::sync::Arc::new(
+                crate::endpoint::publication::PublicationAdmission::default(),
+            ),
+            file: None,
+            #[cfg(test)]
+            commit_queued: None,
+        }
+    }
+
     pub(crate) async fn new(
         rooted: std::sync::Arc<sy::rooted_fs::RootedFs>,
         relative: sy::engine::domain::RelativePath,
@@ -774,6 +795,41 @@ pub(crate) fn write_xattrs_blocking(
     Ok(())
 }
 
+/// Copy from a freshly opened source descriptor at offset 0 into a brand-new
+/// 0-byte O_EXCL staging inode without redundant seek/truncate syscalls.
+#[cfg(unix)]
+pub(crate) fn copy_fresh_native_file_blocking(
+    source: &std::fs::File,
+    destination: &mut std::fs::File,
+) -> std::io::Result<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: both descriptors refer to open regular files held for this
+        // call. `state` must be null for fcopyfile; COPYFILE_DATA copies bytes
+        // only, leaving requested metadata and preservation to finalization.
+        let result = unsafe {
+            libc::fcopyfile(
+                source.as_raw_fd(),
+                destination.as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_DATA,
+            )
+        };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        destination.metadata().map(|metadata| metadata.len())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut source = source;
+        std::io::copy(&mut source, destination)
+    }
+}
+
 /// Copy from a held source descriptor into the still-private staging inode.
 /// macOS `fcopyfile` keeps the operating system's native copy path available
 /// without reopening a user-visible destination pathname.
@@ -862,7 +918,10 @@ fn seek_extent(
 /// Quickly identify at least one reported hole without walking a fragmented
 /// file's entire extent map. Unsupported or conservative maps select whole copy.
 #[cfg(unix)]
-fn sparse_extent_map_has_holes(fd: std::os::fd::RawFd, file_len: u64) -> std::io::Result<bool> {
+pub(crate) fn sparse_extent_map_has_holes(
+    fd: std::os::fd::RawFd,
+    file_len: u64,
+) -> std::io::Result<bool> {
     if file_len == 0 {
         return Ok(false);
     }

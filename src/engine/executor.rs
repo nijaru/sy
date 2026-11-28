@@ -275,7 +275,24 @@ impl SyncExecutor {
             return Err(ExecutionError::UnsealedHardlinks);
         }
         let permit = self.scheduler.acquire(resources).await?;
-        self.endpoints.validate_destination().await?;
+        let skip_pre_validate = match &action {
+            Action::TransferFile {
+                source,
+                destination,
+                ..
+            } => crate::engine::file::can_use_direct_local_fast_path(
+                &self.endpoints.source(),
+                &self.endpoints.destination(),
+                source,
+                destination.as_ref(),
+                &self.file_options(),
+                self.backup.as_ref(),
+            ),
+            _ => false,
+        };
+        if !skip_pre_validate {
+            self.endpoints.validate_destination().await?;
+        }
         match action {
             Action::CreateDirectory {
                 source,
