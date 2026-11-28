@@ -158,7 +158,7 @@ fn validate_file(
 
 pub(crate) fn validate_path(rooted: &RootedFs, entry: &Entry) -> Result<()> {
     rooted.verify_source_root_path_blocking()?;
-    rooted.validate_source_observation_blocking(&entry.path)?;
+    rooted.validate_source_path_blocking(&entry.path)?;
     if entry.identity.is_none()
         || rooted.path_identity_blocking(&entry.path)? != entry.identity.map(|id| (entry.kind, id))
     {

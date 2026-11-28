@@ -185,7 +185,7 @@ impl SyncSession {
             LocalSource::Unacquired => None,
             LocalSource::Terminal => {
                 return Err(super::policy::map_io(
-                    sy::rooted_fs::RootedFsError::SourceCatalogueTerminal,
+                    sy::rooted_fs::RootedFsError::SourceRunTerminal,
                 ))
             }
         };
@@ -393,7 +393,7 @@ impl SyncSession {
                 Ok(bound.clone())
             }
             PushSource::Terminal => Err(super::policy::map_io(
-                sy::rooted_fs::RootedFsError::SourceCatalogueTerminal,
+                sy::rooted_fs::RootedFsError::SourceRunTerminal,
             )),
         }
     }
@@ -574,70 +574,34 @@ mod tests {
 
     #[cfg(all(unix, feature = "ssh"))]
     #[tokio::test]
-    async fn repeated_push_rejects_foreign_operator_before_connection() {
+    async fn repeated_push_rejects_replaced_root_before_connection() {
         use futures::TryStreamExt;
         use sy::endpoint::source_root::SourceRoot;
-        for case in ["root", "ancestor", "link"] {
-            let fixture = TempDir::new().unwrap();
-            let ancestor = fixture.path().join("ancestor");
-            let root = ancestor.join("tree");
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(root.join("file"), b"original").unwrap();
-            let operand = if case == "link" {
-                let link = fixture.path().join("selected");
-                std::os::unix::fs::symlink("ancestor/tree", &link).unwrap();
-                link.join(".")
-            } else {
-                root.clone()
-            };
-            let mut config = test_config();
-            config.delete = DeleteMode::Enabled {
-                limit: crate::sync::config::DeleteLimit::Unlimited,
-                force: false,
-            };
-            let session = push_session(&operand, config);
-            // Exercise the real session acquisition and first scan without an
-            // SSH peer. Only the connection boundary is deliberately absent.
-            let bound = session.push_source().await.unwrap();
-            let source = SourceRoot::from_rooted(bound.rooted).unwrap();
-            source
-                .entries(Default::default())
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
-            match case {
-                "root" => {
-                    std::fs::rename(&root, fixture.path().join("held")).unwrap();
-                    // An empty replacement must not authorize --delete.
-                    std::fs::create_dir(&root).unwrap();
-                }
-                "ancestor" => {
-                    let held = fixture.path().join("held");
-                    std::fs::rename(&ancestor, &held).unwrap();
-                    std::fs::create_dir(&ancestor).unwrap();
-                    std::fs::rename(held.join("tree"), &root).unwrap();
-                }
-                "link" => {
-                    let link = fixture.path().join("selected");
-                    std::fs::remove_file(&link).unwrap();
-                    std::os::unix::fs::symlink(&root, &link).unwrap();
-                }
-                _ => unreachable!(),
-            }
-            // This assertion also makes the regression probe safe: fresh
-            // acquisition fails here rather than ever reaching OpenSSH.
-            assert_source_root_changed(session.push_source().await.unwrap_err(), source.path());
-            assert_source_root_changed(session.sync().await.unwrap_err(), source.path());
-            if case == "root" {
-                assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-                assert_eq!(
-                    std::fs::read(fixture.path().join("held/file")).unwrap(),
-                    b"original"
-                );
-            } else {
-                assert_eq!(std::fs::read(root.join("file")).unwrap(), b"original");
-            }
-        }
+        let fixture = TempDir::new().unwrap();
+        let root = fixture.path().join("tree");
+        let held = fixture.path().join("held");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"original").unwrap();
+        let mut config = test_config();
+        config.delete = DeleteMode::Enabled {
+            limit: crate::sync::config::DeleteLimit::Unlimited,
+            force: false,
+        };
+        let session = push_session(&root, config);
+        let bound = session.push_source().await.unwrap();
+        let source = SourceRoot::from_rooted(bound.rooted).unwrap();
+        source
+            .entries(Default::default())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        std::fs::rename(&root, &held).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        // A substituted empty tree must not authorize deletion or reach SSH.
+        assert_source_root_changed(session.push_source().await.unwrap_err(), source.path());
+        assert_source_root_changed(session.sync().await.unwrap_err(), source.path());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert_eq!(std::fs::read(held.join("file")).unwrap(), b"original");
     }
 
     #[tokio::test]
@@ -670,10 +634,6 @@ mod tests {
             .unwrap();
         assert_eq!(entries.len(), 2);
         next.validate().await.unwrap();
-        assert!(original
-            .rooted()
-            .open_regular_blocking(&sy::engine::domain::RelativePath::new("second").unwrap())
-            .is_err());
     }
 
     #[cfg(unix)]
@@ -712,41 +672,6 @@ mod tests {
         );
         assert!(!dest.path().join("file").exists());
         assert!(authority.validate().await.is_err());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn local_refresh_preserves_source_role_for_original_ancestor_change() {
-        let fixture = TempDir::new().unwrap();
-        let ancestor = fixture.path().join("ancestor");
-        let parent = ancestor.join("parent");
-        let source = parent.join("source");
-        let dest = TempDir::new().unwrap();
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::write(source.join("file"), b"original").unwrap();
-        let session = SyncSession::for_local_paths(&source, dest.path(), true, test_config())
-            .await
-            .unwrap();
-        session.sync().await.unwrap();
-        std::fs::write(source.join("arrival"), b"fresh child").unwrap();
-        session.sync().await.unwrap();
-        assert_eq!(
-            std::fs::read(dest.path().join("arrival")).unwrap(),
-            b"fresh child"
-        );
-        let held = fixture.path().join("held");
-        std::fs::rename(&ancestor, &held).unwrap();
-        std::fs::create_dir(&ancestor).unwrap();
-        // ROOT and immediate parent stay genuine; only the higher original
-        // operator ancestor changes. Verification must not label it DEST.
-        std::fs::rename(held.join("parent"), &parent).unwrap();
-        assert_source_root_changed(session.verify().await.unwrap_err(), &source);
-        assert_eq!(std::fs::read(source.join("file")).unwrap(), b"original");
-        assert_eq!(
-            std::fs::read(dest.path().join("file")).unwrap(),
-            b"original"
-        );
-        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 2);
     }
 
     #[cfg(unix)]
@@ -794,7 +719,7 @@ mod tests {
                 // before queued replay can detect our later root replacement.
                 if let Some(original) = &original {
                     assert!(matches!(original.validate_blocking(),
-                        Err(RootedFsError::SourceCatalogueTerminal)), "completed owner remained usable");
+                        Err(RootedFsError::SourceRunTerminal)), "completed owner remained usable");
                 }
                 let held = source.path().with_extension("held");
                 std::fs::rename(source.path(), &held).unwrap();
@@ -805,7 +730,7 @@ mod tests {
                 for error in [session.sync().await.unwrap_err(), session.verify().await.unwrap_err()] {
                     assert!(matches!(error, SyncError::Io(ref error)
                         if matches!(error.get_ref().and_then(|cause| cause.downcast_ref::<RootedFsError>()),
-                            Some(RootedFsError::SourceCatalogueTerminal))), "{case}: {error:?}");
+                            Some(RootedFsError::SourceRunTerminal))), "{case}: {error:?}");
                 }
                 if let Some(original) = original {
                     assert!(original.validate().await.is_err(), "{case}: old owner revived");

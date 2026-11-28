@@ -19,39 +19,29 @@ impl ReadFile<'_> {
     }
 }
 
-enum ReadBinding {
-    Original(crate::engine::domain::SourceReference),
-    Input,
-}
-
 pub(crate) struct SourceRead<'a> {
     // Strict metadata version captured from the actual opened read handle.
     #[cfg(unix)]
-    opening: source_observations::NativeObservation,
+    opening: source_access::NativeObservation,
+    #[cfg(unix)]
+    binding: [u8; 32],
     file: ReadFile<'a>,
     rooted: RootedFs,
-    binding: ReadBinding,
     path: RelativePath,
 }
 
 impl<'a> SourceRead<'a> {
-    fn begin(
-        rooted: RootedFs,
-        path: RelativePath,
-        file: ReadFile<'a>,
-        binding: ReadBinding,
-    ) -> Result<Self> {
+    fn begin(rooted: RootedFs, path: RelativePath, file: ReadFile<'a>) -> Result<Self> {
         #[cfg(unix)]
         {
             // Keep this baseline through all byte and preservation reads.
-            let opening = source_observations::NativeObservation::from_stat(&stat_fd(
-                file.file().as_raw_fd(),
-            )?)?;
+            let opening =
+                source_access::NativeObservation::from_stat(&stat_fd(file.file().as_raw_fd())?)?;
             let read = Self {
+                binding: rooted.source_input_binding_blocking(&path)?,
                 opening,
                 file,
                 rooted,
-                binding,
                 path,
             };
             read.verify()?;
@@ -59,7 +49,7 @@ impl<'a> SourceRead<'a> {
         }
         #[cfg(not(unix))]
         {
-            let _ = (rooted, path, file, binding);
+            let _ = (rooted, path, file);
             Err(RootedFsError::UnsupportedPlatform)
         }
     }
@@ -71,14 +61,13 @@ impl<'a> SourceRead<'a> {
     ) -> Result<Self> {
         #[cfg(unix)]
         {
-            let opening = source_observations::NativeObservation::from_stat(&stat_fd(
-                file.file().as_raw_fd(),
-            )?)?;
+            let opening =
+                source_access::NativeObservation::from_stat(&stat_fd(file.file().as_raw_fd())?)?;
             Ok(Self {
+                binding: rooted.source_input_binding_blocking(&path)?,
                 opening,
                 file,
                 rooted,
-                binding: ReadBinding::Input,
                 path,
             })
         }
@@ -99,24 +88,17 @@ impl<'a> SourceRead<'a> {
         #[cfg(unix)]
         {
             if self.opening
-                != source_observations::NativeObservation::from_stat(&stat_fd(
-                    self.file().as_raw_fd(),
-                )?)?
+                != source_access::NativeObservation::from_stat(&stat_fd(self.file().as_raw_fd())?)?
             {
                 return Err(self.rooted.changed_source_read(&self.path));
             }
-            match self.binding {
-                ReadBinding::Original(reference) => self
-                    .rooted
-                    .validate_source_reader_reference_blocking(reference, self.file())?,
-                ReadBinding::Input => self
-                    .rooted
-                    .validate_source_input_file_blocking(&self.path, self.file())?,
+            if self.rooted.source_input_binding_blocking(&self.path)? != self.binding {
+                return Err(self.rooted.changed_source_read(&self.path));
             }
+            self.rooted
+                .validate_source_input_file_blocking(&self.path, self.file())?;
             if self.opening
-                != source_observations::NativeObservation::from_stat(&stat_fd(
-                    self.file().as_raw_fd(),
-                )?)?
+                != source_access::NativeObservation::from_stat(&stat_fd(self.file().as_raw_fd())?)?
             {
                 return Err(self.rooted.changed_source_read(&self.path));
             }
@@ -151,32 +133,18 @@ impl<'a> SourceRead<'a> {
 }
 
 impl RootedFs {
-    pub(crate) fn begin_original_source_read_blocking<'a>(
+    pub(crate) fn begin_source_read_if_source_blocking<'a>(
         &self,
         path: &RelativePath,
         file: &'a File,
     ) -> Result<Option<SourceRead<'a>>> {
         #[cfg(unix)]
         if self.is_source_authority() {
-            return self.begin_source_read_blocking(path, file).map(Some);
+            return self.begin_source_input_read_blocking(path, file).map(Some);
         }
         #[cfg(not(unix))]
         let _ = (path, file);
         Ok(None)
-    }
-
-    pub(crate) fn begin_source_read_blocking<'a>(
-        &self,
-        path: &RelativePath,
-        file: &'a File,
-    ) -> Result<SourceRead<'a>> {
-        let reference = self.source_reference_blocking(path)?;
-        SourceRead::begin(
-            self.clone(),
-            path.clone(),
-            ReadFile::Borrowed(file),
-            ReadBinding::Original(reference),
-        )
     }
 
     pub(crate) fn begin_source_input_read_blocking<'a>(
@@ -184,15 +152,7 @@ impl RootedFs {
         path: &RelativePath,
         file: &'a File,
     ) -> Result<SourceRead<'a>> {
-        if !self.uses_direct_source_address() {
-            self.source_reference_blocking(path)?;
-        }
-        SourceRead::begin(
-            self.clone(),
-            path.clone(),
-            ReadFile::Borrowed(file),
-            ReadBinding::Input,
-        )
+        SourceRead::begin(self.clone(), path.clone(), ReadFile::Borrowed(file))
     }
 
     /// Begin a read window for a direct-tree source descriptor that was just
@@ -214,15 +174,7 @@ impl RootedFs {
         path: RelativePath,
         file: File,
     ) -> Result<SourceRead<'static>> {
-        if !self.uses_direct_source_address() {
-            self.source_reference_blocking(&path)?;
-        }
-        SourceRead::begin(
-            self.clone(),
-            path,
-            ReadFile::Owned(file),
-            ReadBinding::Input,
-        )
+        SourceRead::begin(self.clone(), path, ReadFile::Owned(file))
     }
 }
 

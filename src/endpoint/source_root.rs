@@ -12,8 +12,8 @@ pub struct SourceRoot {
     rooted: RootedFs,
 }
 
-/// Cancellation/panic cutoff is nonblocking even while native SOURCE replay
-/// holds the catalogue lock. It never substitutes for an owned work join.
+/// Cancellation/panic cutoff is nonblocking and never substitutes for an owned
+/// work join.
 pub(crate) struct SourceRunAttempt {
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     finished: bool,
@@ -35,7 +35,7 @@ impl Drop for SourceRunAttempt {
 impl SourceRoot {
     pub(crate) fn attempt(&self) -> rooted_fs::Result<SourceRunAttempt> {
         Ok(SourceRunAttempt {
-            cancelled: self.rooted.source_run_cancellation(false)?,
+            cancelled: self.rooted.source_run_cancellation()?,
             finished: false,
         })
     }
@@ -59,9 +59,7 @@ impl SourceRoot {
         Self::from_rooted(RootedFs::open_local_source_blocking(path)?)
     }
 
-    /// Start a new observation run through the original acquired operator
-    /// authority. An unscanned classification is consumed unchanged; completed
-    /// runs get fresh child observations, never fresh operator provenance.
+    /// Reuse the held root for a new run after successful completed work.
     pub async fn begin_run(&self) -> rooted_fs::Result<Self> {
         let root = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -71,8 +69,7 @@ impl SourceRoot {
         .map_err(|error| rooted_fs::RootedFsError::Worker(error.to_string()))?
     }
 
-    /// Explicit new observation attempt after a classified source race. This
-    /// never revives the failed owner or reacquires the operator operand.
+    /// Start a fresh attempt after a classified race, retaining the held root.
     pub async fn retry_after_source_change(&self) -> rooted_fs::Result<Self> {
         let root = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -129,7 +126,7 @@ impl SourceRoot {
     }
 
     pub fn validate_blocking(&self) -> rooted_fs::Result<()> {
-        self.rooted.verify_root_path_blocking()
+        self.rooted.verify_source_root_path_blocking()
     }
 
     pub async fn validate(&self) -> rooted_fs::Result<()> {
@@ -168,46 +165,6 @@ mod tests {
     use crate::endpoint::{existing, Endpoint};
     use crate::rooted_fs::RootedFsError;
     use futures::StreamExt;
-
-    #[tokio::test]
-    async fn unchanged_source_root_under_foreign_operator_ancestor_is_not_original_binding() {
-        use std::os::unix::fs::MetadataExt;
-        let fixture = tempfile::tempdir().unwrap();
-        let ancestor = fixture.path().join("ancestor");
-        let parent = ancestor.join("parent");
-        let path = parent.join("source");
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::write(path.join("file"), b"original SOURCE").unwrap();
-        let root = SourceRoot::open(path.clone()).await.unwrap();
-        let entries: Vec<_> = root
-            .entries(Default::default())
-            .map(|entry| entry.unwrap())
-            .collect()
-            .await;
-        assert_eq!(entries.len(), 1);
-        let original = std::fs::metadata(&path).unwrap();
-        let original_parent = std::fs::metadata(&parent).unwrap();
-        let parked = fixture.path().join("original-ancestor");
-        std::fs::rename(&ancestor, &parked).unwrap();
-        std::fs::create_dir(&ancestor).unwrap();
-        std::fs::rename(parked.join("parent"), &parent).unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().ino(), original.ino());
-        assert_eq!(
-            std::fs::metadata(&parent).unwrap().ino(),
-            original_parent.ino()
-        );
-        assert!(matches!(root.validate().await,
-            Err(RootedFsError::RootChanged(changed)) if changed == path));
-        assert!(root
-            .endpoint()
-            .open_native_file(Path::new("file"))
-            .await
-            .is_err());
-        assert_eq!(
-            std::fs::read(path.join("file")).unwrap(),
-            b"original SOURCE"
-        );
-    }
 
     #[tokio::test]
     async fn persistent_root_replacement_preserves_original_authority_despite_identical_leaves() {

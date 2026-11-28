@@ -407,6 +407,7 @@ impl<const N: usize> ScratchIndex<N> {
     }
 
     /// Duplicates are terminal, never replacements of original authority.
+    #[cfg(test)]
     pub(crate) fn insert_bytes(&mut self, key: [u8; 32], state: [u8; N]) -> io::Result<()> {
         self.put_bytes(key, state, false)
     }

@@ -1,10 +1,5 @@
 //! Native parent semantics with the genuine SOURCE ROOT as confinement floor.
-//! A recorded predecessor is corroboration, never a substitute for this result.
 use super::*;
-
-#[cfg(test)]
-#[path = "beneath_tests.rs"]
-mod tests;
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn directory(_root: RawFd, _path: &Path, logical: &Path) -> Result<OwnedFd> {

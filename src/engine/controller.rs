@@ -1357,24 +1357,28 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             return combine_owned_result(Err(error), self.drain_staging().await);
         }
 
-        self.drain_staging().await?;
         let mut finalize = runtime_finalize;
 
-        if let Some(delete) = delete {
-            let mut replay = delete.into_replay();
-            while let Some(action) = replay.next_action().await? {
-                self.check_active()?;
-                let outcome = self
-                    .executor
-                    .execute_delete(action)
-                    .await
-                    .map_err(|error| ControllerError::backend("execution", error))?;
-                if outcome == RemovalOutcome::Removed {
-                    summary.deleted_entries =
-                        checked_add(summary.deleted_entries, 1, "deleted entry")?;
+        let deletion_result = async {
+            if let Some(delete) = delete {
+                let mut replay = delete.into_replay();
+                while let Some(action) = replay.next_action().await? {
+                    self.check_active()?;
+                    let outcome = self
+                        .executor
+                        .execute_delete(action)
+                        .await
+                        .map_err(|error| ControllerError::backend("execution", error))?;
+                    if outcome == RemovalOutcome::Removed {
+                        summary.deleted_entries =
+                            checked_add(summary.deleted_entries, 1, "deleted entry")?;
+                    }
                 }
             }
+            Ok(())
         }
+        .await;
+        combine_owned_result(deletion_result, self.drain_staging().await)?;
 
         while let Some(metadata) = finalize.next().await? {
             self.check_active()?;
@@ -2041,7 +2045,7 @@ mod tests {
         assert!(matches!(
             source
                 .rooted()
-                .validate_source_observation_blocking(&original[1].path),
+                .validate_source_path_blocking(&original[1].path),
             Err(RootedFsError::SourceRaceCutoff)
         ));
         std::fs::write(source_dir.path().join("arrival"), b"fresh child").unwrap();
@@ -2112,7 +2116,7 @@ mod tests {
         assert!(matches!(
             source
                 .rooted()
-                .validate_source_observation_blocking(&original[1].path),
+                .validate_source_path_blocking(&original[1].path),
             Err(RootedFsError::SourceRaceCutoff)
         ));
         assert!(

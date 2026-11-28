@@ -21,7 +21,7 @@ fn rooted_opening_version_cuts_off_before_preservation_registration() {
     });
     assert!(matches!(result, Err(SyncError::SourceChanged { .. })));
     assert!(matches!(
-        rooted.validate_catalogued_source_blocking(&relative),
+        rooted.validate_source_path_blocking(&relative),
         Err(crate::rooted_fs::RootedFsError::SourceRaceCutoff)
     ));
     assert_eq!(std::fs::read(path).unwrap(), b"original");

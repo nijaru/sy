@@ -34,8 +34,7 @@ async fn incompatible_metadata_input_cuts_off_basic_and_extended_capture_owners(
         assert!(matches!(result, Err(SyncError::SourceChanged { .. })));
         assert!(
             matches!(
-                root.rooted()
-                    .validate_catalogued_source_blocking(&candidate.path),
+                root.rooted().validate_source_path_blocking(&candidate.path),
                 Err(crate::rooted_fs::RootedFsError::SourceRaceCutoff)
             ),
             "extended={extended}"

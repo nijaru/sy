@@ -238,29 +238,9 @@ fn reopen(
     Ok(directory)
 }
 
-fn prepare(
-    directory: &Directory,
-    spool: &mut NameSpool,
-    sender: &Sender,
-    rooted: Option<&crate::rooted_fs::RootedFs>,
-    path: &Path,
-    follow: bool,
-) -> io::Result<Frame> {
+fn prepare(directory: &Directory, spool: &mut NameSpool, sender: &Sender) -> io::Result<Frame> {
     let identity = directory.identity()?;
-    // Native enumeration establishes originals; scratch names may only refer
-    // back to these records, never establish a new binding after spilling.
-    let names = directory.names()?.map(|name| {
-        let name = name?;
-        #[cfg(unix)]
-        if let Some(rooted) = rooted {
-            rooted
-                .record_source_name_blocking(directory.file.as_raw_fd(), &path.join(&name), follow)
-                .map_err(io::Error::other)?;
-        }
-        #[cfg(not(unix))]
-        let _ = (rooted, path, follow);
-        Ok(name)
-    });
+    let names = directory.names()?;
     let run = spool.sort(names, || sender.is_closed())?;
     Ok(Frame {
         run,
@@ -344,12 +324,6 @@ fn selected_leaf_with_root(
             path: relative.as_path().to_path_buf(),
         });
     }
-    #[cfg(unix)]
-    if let Some(rooted) = rooted {
-        rooted
-            .begin_source_observations_blocking()
-            .map_err(io::Error::other)?;
-    }
     let directory = match rooted.map_or_else(|| Directory::root(root), Directory::held) {
         Ok(directory) => directory,
         Err(error) if missing_allowed && error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -357,16 +331,6 @@ fn selected_leaf_with_root(
     };
     let expected = directory.identity()?;
     let absolute = root.join(relative.as_path());
-    #[cfg(unix)]
-    if let Some(rooted) = rooted {
-        rooted
-            .record_source_name_blocking(
-                directory.file.as_raw_fd(),
-                relative.as_path(),
-                request.follow_symlinks,
-            )
-            .map_err(io::Error::other)?;
-    }
     #[cfg(unix)]
     if let Some(rooted) = rooted {
         let metadata = rooted
@@ -468,12 +432,6 @@ fn walk_tree_with_root(
     mut scope: SourceIgnoreScope,
     rooted: Option<&crate::rooted_fs::RootedFs>,
 ) -> Result<(), LocalScanError> {
-    #[cfg(unix)]
-    if let Some(rooted) = rooted {
-        rooted
-            .begin_source_observations_blocking()
-            .map_err(io::Error::other)?;
-    }
     scope.prepare_source()?;
     if request.max_depth == Some(0) {
         return Ok(());
@@ -492,15 +450,7 @@ fn walk_tree_with_root(
     let scratch = Scratch::new(spool.scratch_path())?;
     let mut path = PathBuf::new();
     let mut depth = 0;
-    let record_rooted = if direct.is_some() { None } else { rooted };
-    let mut frame = prepare(
-        &directory,
-        &mut spool,
-        sender,
-        record_rooted,
-        &path,
-        request.follow_symlinks,
-    )?;
+    let mut frame = prepare(&directory, &mut spool, sender)?;
     let mut dir_has_rules = scope.directory_has_rules(&path)?;
     stack.write(0, frame)?;
     let mut names = spool.open(frame.run)?;
@@ -556,10 +506,14 @@ fn walk_tree_with_root(
                         }
                         return Err(error);
                     }
-                } else if let Some(rooted) = rooted {
-                    rooted
-                        .complete_source_directory_blocking(&path)
-                        .map_err(io::Error::other)?;
+                } else {
+                    drop(reopen(
+                        root,
+                        &path,
+                        request.follow_symlinks && rooted.is_none(),
+                        &mut stack,
+                        rooted,
+                    )?);
                 }
                 drop(names);
                 spool.remove(frame.run)?;
@@ -697,14 +651,7 @@ fn walk_tree_with_root(
                 directory = child;
                 path = relative;
                 depth += 1;
-                frame = prepare(
-                    &directory,
-                    &mut spool,
-                    sender,
-                    record_rooted,
-                    &path,
-                    request.follow_symlinks,
-                )?;
+                frame = prepare(&directory, &mut spool, sender)?;
                 dir_has_rules = scope.directory_has_rules(&path)?;
                 stack.write(depth, frame)?;
                 names = spool.open(frame.run)?;

@@ -23,12 +23,10 @@ pub mod operand;
 mod publication;
 mod retained_metadata;
 #[cfg(unix)]
-mod source_observations;
+mod source_access;
 mod source_policy;
 pub(crate) mod source_read;
 mod staging;
-#[cfg(unix)]
-pub(crate) mod storage_identity;
 mod symlink;
 #[cfg(unix)]
 use symlink::open_symlink_at;
@@ -144,32 +142,20 @@ pub enum RootedFsError {
     #[error("source link following has no confined resolution authority: {0}")]
     SourceFollowUnsupported(PathBuf),
 
-    #[error("--remove-source-files does not support followed SOURCE names: {0}")]
-    SourceFollowRemovalUnsupported(PathBuf),
-
-    #[error("source name has no original scanner observation: {0}")]
-    SourceUnobserved(PathBuf),
-
     #[error("source work cut off by an already detected native source race")]
     SourceRaceCutoff,
 
-    #[error("source observation catalogue is terminal")]
-    SourceCatalogueTerminal,
+    #[error("source run is terminal")]
+    SourceRunTerminal,
 
-    #[error("local SOURCE requires operator provenance captured at original acquisition")]
+    #[error("local SOURCE requires a held operand captured at initial acquisition")]
     SourceOperatorUncaptured,
-
-    #[error("source protection inventory requires a completed scan")]
-    SourceInventoryIncomplete,
 
     #[error("in-place metadata update refused for a shared symlink: {0}")]
     SharedSymlinkMetadata(PathBuf),
 
     #[error("overlapping local source and destination operands: {0}")]
     OverlappingLocalRoots(PathBuf),
-
-    #[error("source reference does not bind this original catalogue/path")]
-    SourceReferenceMismatch,
 
     #[error("destination namespace catalogue is terminal")]
     NamespaceCatalogueTerminal,
@@ -303,7 +289,7 @@ pub struct RootedFs {
     #[cfg(unix)]
     direct_source_address: bool,
     #[cfg(unix)]
-    source_observations: Arc<std::sync::Mutex<source_observations::CatalogueState>>,
+    source: Arc<source_access::SourceState>,
     // Clones retain their run's proof; beginning another run never rebinds them.
     #[cfg(unix)]
     destination_namespace: Option<namespace::Shared>,
@@ -1770,7 +1756,7 @@ impl RootedFs {
 
     #[cfg(unix)]
     pub(crate) fn open_local_source_blocking(root: PathBuf) -> Result<Self> {
-        let source = source_observations::operator::acquire(root, true, true)?;
+        let source = operand::acquire_local_source(root, true, true)?;
         match source.shape {
             operand::SourceShape::Directory { .. } => Ok(source.rooted),
             operand::SourceShape::Leaf { .. } => {
@@ -1785,10 +1771,7 @@ impl RootedFs {
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn source_run_cancellation(
-        &self,
-        _source_race: bool,
-    ) -> Result<Arc<std::sync::atomic::AtomicBool>> {
+    pub(crate) fn source_run_cancellation(&self) -> Result<Arc<std::sync::atomic::AtomicBool>> {
         Err(RootedFsError::UnsupportedPlatform)
     }
 
@@ -1810,7 +1793,7 @@ impl RootedFs {
     pub(crate) fn same_source_run(&self, other: &Self) -> bool {
         #[cfg(unix)]
         {
-            Arc::ptr_eq(&self.source_observations, &other.source_observations)
+            Arc::ptr_eq(&self.source, &other.source)
         }
         #[cfg(not(unix))]
         {
@@ -1829,18 +1812,18 @@ impl RootedFs {
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn validate_catalogued_source_blocking(&self, _path: &RelativePath) -> Result<()> {
-        Err(RootedFsError::UnsupportedPlatform)
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn validate_source_observation_blocking(&self, _path: &RelativePath) -> Result<()> {
+    pub(crate) fn validate_source_path_blocking(&self, _path: &RelativePath) -> Result<()> {
         Err(RootedFsError::UnsupportedPlatform)
     }
 
     #[cfg(not(unix))]
     pub(crate) fn changed_source_read(&self, _path: &RelativePath) -> RootedFsError {
         RootedFsError::UnsupportedPlatform
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn source_input_binding_blocking(&self, _path: &RelativePath) -> Result<[u8; 32]> {
+        Err(RootedFsError::UnsupportedPlatform)
     }
 
     #[cfg(not(unix))]
@@ -1873,23 +1856,6 @@ impl RootedFs {
         _size: u64,
         _flags: bool,
     ) -> Result<(crate::endpoint::FileMetadata, Option<u32>)> {
-        Err(RootedFsError::UnsupportedPlatform)
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn validate_source_reader_reference_blocking(
-        &self,
-        _reference: crate::engine::domain::SourceReference,
-        _file: &std::fs::File,
-    ) -> Result<()> {
-        Err(RootedFsError::UnsupportedPlatform)
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn source_reference_blocking(
-        &self,
-        _path: &RelativePath,
-    ) -> Result<crate::engine::domain::SourceReference> {
         Err(RootedFsError::UnsupportedPlatform)
     }
 
@@ -1928,14 +1894,31 @@ impl RootedFs {
     }
 
     pub(crate) fn verify_source_root_path_blocking(&self) -> Result<()> {
+        #[cfg(unix)]
+        if self.is_source_authority() {
+            self.check_source_run()?;
+        }
         if self.source_path_continuity {
-            self.verify_root_path_blocking()?;
+            if let Err(error) = self.verify_root_path_blocking() {
+                #[cfg(unix)]
+                self.source
+                    .failed
+                    .store(source_access::SourceState::ROOT_CHANGED, Ordering::Release);
+                return Err(error);
+            }
         }
         Ok(())
     }
 
     pub(crate) fn uses_direct_source_address(&self) -> bool {
-        self.direct_source_address
+        #[cfg(unix)]
+        {
+            self.direct_source_address
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     #[cfg(unix)]
@@ -2083,8 +2066,7 @@ impl RootedFs {
         scanned: EntryIdentity,
     ) -> Result<std::fs::Metadata> {
         if self.is_source_authority() {
-            let reference = self.source_reference_blocking(relative)?;
-            self.validate_source_reader_reference_blocking(reference, file)?;
+            self.validate_source_input_file_blocking(relative, file)?;
             let metadata = file.metadata()?;
             if !metadata.is_file()
                 || crate::endpoint::source_identity::metadata_identity(&metadata, EntryKind::File)
@@ -2094,14 +2076,14 @@ impl RootedFs {
             }
             #[cfg(test)]
             self.pause_file_observation();
-            self.validate_source_reader_reference_blocking(reference, file)?;
+            self.validate_source_input_file_blocking(relative, file)?;
             return Ok(metadata);
         }
         let mut lineage = self
             .retirement
             .lock()
             .map_err(|_| std::io::Error::other("retirement authority lock poisoned"))?;
-        self.validate_source_observation_blocking(relative)?;
+        self.validate_source_path_blocking(relative)?;
         let expected = lineage.resolve(scanned)?;
         let metadata = file.metadata()?;
         if !metadata.is_file()
@@ -2207,10 +2189,10 @@ impl RootedFs {
         &self,
         relative: &RelativePath,
     ) -> Result<crate::endpoint::FileMetadata> {
-        self.validate_source_observation_blocking(relative)?;
+        self.validate_source_path_blocking(relative)?;
         let (parent, leaf) = self.open_parent_blocking(relative.as_path())?;
         let stat = stat_at_no_follow(parent.as_raw_fd(), &leaf)?;
-        self.validate_source_observation_blocking(relative)?;
+        self.validate_source_path_blocking(relative)?;
         Self::metadata_from_stat(&stat)
     }
 
@@ -2310,11 +2292,7 @@ impl RootedFs {
     /// a divergent pathname.
     #[cfg(unix)]
     pub fn verify_root_path_blocking(&self) -> Result<()> {
-        if self.source_path_continuity && !self.direct_source_address {
-            self.validate_operator_address_blocking()
-        } else {
-            verify_root_path_identity(&self.root_path, self.root_fd.as_raw_fd())
-        }
+        verify_root_path_identity(&self.root_path, self.root_fd.as_raw_fd())
     }
 
     #[cfg(not(unix))]
@@ -2768,7 +2746,7 @@ impl RootedFs {
             } else {
                 self.open_xattr_entry_blocking(relative.as_path(), kind)?
             };
-            let window = self.begin_source_read_blocking(relative, &file)?;
+            let window = self.begin_source_input_read_blocking(relative, &file)?;
             if crate::endpoint::source_identity::metadata_identity(&file.metadata()?, kind)
                 != Some(expected)
             {
@@ -2848,7 +2826,7 @@ impl RootedFs {
                 relative.as_path().to_path_buf(),
             ));
         }
-        if let Some(read) = self.begin_original_source_read_blocking(relative, file)? {
+        if let Some(read) = self.begin_source_read_if_source_blocking(relative, file)? {
             let value = read.xattrs()?;
             read.finish()?;
             return Ok(value);
@@ -2895,7 +2873,7 @@ impl RootedFs {
                 relative.as_path().to_path_buf(),
             ));
         }
-        if let Some(read) = self.begin_original_source_read_blocking(relative, file)? {
+        if let Some(read) = self.begin_source_read_if_source_blocking(relative, file)? {
             let value = read.acl()?;
             read.finish()?;
             return Ok(value);
@@ -3063,7 +3041,7 @@ impl RootedFs {
             staging_pool: None,
             source_path_continuity: false,
             direct_source_address: false,
-            source_observations: Arc::new(std::sync::Mutex::new(Default::default())),
+            source: Arc::default(),
             destination_namespace: None,
             namespace_qualification_required: false,
             namespace_prefix: PathBuf::new(),
@@ -3084,7 +3062,7 @@ impl RootedFs {
 
     #[cfg(unix)]
     fn open_regular_path_blocking(&self, relative: &Path) -> Result<File> {
-        self.validate_source_binding_blocking(relative, true)?;
+        self.validate_source_binding_blocking(relative)?;
         let (parent, leaf) = self.open_parent_blocking(relative)?;
         let file = open_file_at(parent.as_raw_fd(), &leaf)?;
         if !file.metadata()?.file_type().is_file() {
@@ -3093,8 +3071,7 @@ impl RootedFs {
         let path = RelativePath::new(relative.to_path_buf())
             .map_err(|_| RootedFsError::InvalidRelativePath)?;
         if self.is_source_authority() {
-            let reference = self.source_reference_blocking(&path)?;
-            self.validate_source_reader_reference_blocking(reference, &file)?;
+            self.validate_source_input_file_blocking(&path, &file)?;
         }
         Ok(file)
     }

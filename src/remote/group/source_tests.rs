@@ -18,21 +18,18 @@ async fn send(sender: &RouterSender, inbox: &StreamInbox, kind: FrameKind, paylo
 }
 
 #[tokio::test]
-async fn candidate_probe_closes_before_ack_and_refuses_rebound_members_and_parent_aliases() {
-    for outcome in [
-        "complete",
-        "changed-parent",
-        "original-parent-alias",
-        "bad-seal",
-    ] {
+async fn candidate_probe_closes_before_ack_and_refuses_rebound_members() {
+    for outcome in ["complete", "changed-parent", "bad-seal"] {
         let root = tempfile::tempdir().unwrap();
-        for name in ["owner", "dir", "alternate"] {
+        for name in ["owner", "dir"] {
             std::fs::create_dir(root.path().join(name)).unwrap();
         }
         std::fs::write(root.path().join("owner/first"), b"original").unwrap();
-        for name in ["dir/second", "alternate/first"] {
-            std::fs::hard_link(root.path().join("owner/first"), root.path().join(name)).unwrap();
-        }
+        std::fs::hard_link(
+            root.path().join("owner/first"),
+            root.path().join("dir/second"),
+        )
+        .unwrap();
         let rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
         crate::rooted_fs::test_source::scan(&rooted).await;
         let identity = rooted
@@ -114,18 +111,8 @@ async fn candidate_probe_closes_before_ack_and_refuses_rebound_members_and_paren
             std::fs::rename(root.path().join("dir"), root.path().join("held-dir")).unwrap();
             std::fs::create_dir(root.path().join("dir")).unwrap();
             std::fs::write(root.path().join("dir/second"), b"original").unwrap();
-        } else if outcome == "original-parent-alias" {
-            std::fs::rename(root.path().join("owner"), root.path().join("held-owner")).unwrap();
-            std::fs::rename(root.path().join("alternate"), root.path().join("owner")).unwrap();
-            assert_eq!(
-                crate::endpoint::source_identity::metadata_identity(
-                    &std::fs::metadata(root.path().join("owner/first")).unwrap(),
-                    crate::engine::domain::EntryKind::File,
-                ),
-                Some(identity),
-                "matching leaf observation does not qualify a rebound parent"
-            );
         }
+
         send(
             &sender,
             &inbox,

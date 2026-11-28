@@ -164,7 +164,7 @@ pub(crate) async fn observed_hash(
         };
         file.verify()?;
         let read = hashing_root
-            .begin_original_source_read_blocking(&entry.path, file.file())
+            .begin_source_read_if_source_blocking(&entry.path, file.file())
             .map_err(map_io)?;
         validate(file.file())?;
         let digest = crate::endpoint::existing::hash_observed_bytes(

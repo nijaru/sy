@@ -139,7 +139,6 @@ impl DestinationRoot {
         source: &crate::endpoint::source_root::SourceRoot,
         scope: &crate::engine::domain::SyncScope,
         follow: bool,
-        retain_source_observations: bool,
     ) -> Result<(Self, crate::endpoint::source_root::SourceRoot)> {
         let mut destination = self.clone();
         let source = source.clone();
@@ -153,13 +152,8 @@ impl DestinationRoot {
                 Self::Pending(pending) => &mut pending.ancestor,
             };
             anchor.verify_destination_address = true;
-            if !retain_source_observations {
-                anchor.staging_pool = Some(Arc::default());
-            }
-            let source = if scope == crate::engine::domain::SyncScope::Tree
-                && !follow
-                && !retain_source_observations
-            {
+            anchor.staging_pool = Some(Arc::default());
+            let source = if scope == crate::engine::domain::SyncScope::Tree && !follow {
                 source.with_direct_address()
             } else {
                 source
@@ -168,6 +162,17 @@ impl DestinationRoot {
         })
         .await
         .map_err(|error| RootedFsError::Worker(error.to_string()))?
+    }
+
+    /// Hardlink creator custody uses an exclusive staging directory throughout
+    /// group publication and bounded final replay.
+    pub fn with_private_staging(mut self) -> Self {
+        #[cfg(unix)]
+        match &mut self {
+            Self::Present(rooted) => rooted.staging_pool = None,
+            Self::Pending(pending) => pending.ancestor.staging_pool = None,
+        }
+        self
     }
 
     /// Explicit backup directories protect the entire source scope, including
@@ -361,7 +366,7 @@ impl DestinationRoot {
 }
 
 impl BoundSource {
-    /// Local SOURCE binds the native operator transcript during this first
+    /// Local SOURCE binds a held directory during this first
     /// acquisition. Remote `open` below intentionally retains held-root lifetime.
     pub async fn open_local(path: PathBuf, contents: bool) -> Result<Self> {
         Self::acquire_local(path, contents, false).await
@@ -375,7 +380,7 @@ impl BoundSource {
         tokio::task::spawn_blocking(move || {
             #[cfg(unix)]
             {
-                source_observations::operator::acquire(path, contents, follow)
+                acquire_local_source(path, contents, follow)
             }
             #[cfg(not(unix))]
             {
@@ -437,10 +442,6 @@ fn source_blocking(path: PathBuf, contents: bool) -> Result<BoundSource> {
                 };
                 (rooted, SourceShape::Directory { basename })
             }
-            DestinationClassification::Leaf {
-                parent,
-                present: true,
-            } if !requires_directory => (parent, SourceShape::Leaf { name: name(&path)? }),
             DestinationClassification::Leaf { present: true, .. } => {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR).into());
             }
@@ -718,34 +719,19 @@ mod tests {
         let boundary = destination_root_blocking(target.clone()).unwrap();
         let enclosing = destination_root_blocking(base.clone()).unwrap();
         assert!(enclosing
-            .qualify_local_copy(
-                &source,
-                &crate::engine::domain::SyncScope::Tree,
-                false,
-                false
-            )
+            .qualify_local_copy(&source, &crate::engine::domain::SyncScope::Tree, false,)
             .await
             .is_err());
         let nested = destination_root_blocking(source_path.join("nested")).unwrap();
         assert!(nested
-            .qualify_local_copy(
-                &source,
-                &crate::engine::domain::SyncScope::Tree,
-                false,
-                false
-            )
+            .qualify_local_copy(&source, &crate::engine::domain::SyncScope::Tree, false,)
             .await
             .is_err());
         let alias = base.join("alias");
         std::os::unix::fs::symlink(&source_path, &alias).unwrap();
         let alias_root = SourceRoot::open(alias.clone()).await.unwrap();
         assert!(boundary
-            .qualify_local_copy(
-                &alias_root,
-                &crate::engine::domain::SyncScope::Tree,
-                false,
-                false
-            )
+            .qualify_local_copy(&alias_root, &crate::engine::domain::SyncScope::Tree, false,)
             .await
             .is_err());
         let alias_trailing = SourceRoot::open(PathBuf::from(format!("{}/", alias.display())))
@@ -755,7 +741,6 @@ mod tests {
             .qualify_local_copy(
                 &alias_trailing,
                 &crate::engine::domain::SyncScope::Tree,
-                false,
                 false,
             )
             .await
@@ -770,7 +755,6 @@ mod tests {
             .qualify_local_copy(
                 &via_parent_alias,
                 &crate::engine::domain::SyncScope::Tree,
-                false,
                 false,
             )
             .await
@@ -789,30 +773,19 @@ mod tests {
                 &inside_dest_source,
                 &crate::engine::domain::SyncScope::Tree,
                 false,
-                false,
             )
             .await
             .is_err());
 
         let (qualified, direct_source) = boundary
-            .qualify_local_copy(
-                &source,
-                &crate::engine::domain::SyncScope::Tree,
-                false,
-                false,
-            )
+            .qualify_local_copy(&source, &crate::engine::domain::SyncScope::Tree, false)
             .await
             .unwrap();
         direct_source.validate().await.unwrap();
         qualified.acquire_local().await.unwrap();
         let (destination, _) = destination_root_blocking(target.clone())
             .unwrap()
-            .qualify_local_copy(
-                &source,
-                &crate::engine::domain::SyncScope::Tree,
-                false,
-                false,
-            )
+            .qualify_local_copy(&source, &crate::engine::domain::SyncScope::Tree, false)
             .await
             .unwrap();
         let rooted = destination.acquire_local().await.unwrap();
@@ -845,12 +818,7 @@ mod tests {
         let source = SourceRoot::open(source).await.unwrap();
         let (binding, _) = destination_root_blocking(destination.clone())
             .unwrap()
-            .qualify_local_copy(
-                &source,
-                &crate::engine::domain::SyncScope::Tree,
-                false,
-                false,
-            )
+            .qualify_local_copy(&source, &crate::engine::domain::SyncScope::Tree, false)
             .await
             .unwrap();
         let root = binding.acquire_local().await.unwrap();
@@ -958,4 +926,97 @@ impl PendingRoot {
     fn acquire_blocking(self, _local: bool) -> Result<RootedFs> {
         Err(RootedFsError::UnsupportedPlatform)
     }
+}
+
+/// Initial local operand acquisition follows only operator-selected ancestors.
+/// Descendant link policy belongs to direct SOURCE operations after this point.
+#[cfg(unix)]
+pub(super) fn acquire_local_source(
+    path: PathBuf,
+    contents: bool,
+    follow: bool,
+) -> Result<BoundSource> {
+    let mut source = source_blocking(path.clone(), contents)?;
+    if follow {
+        if let SourceShape::Leaf { name: selected } = &source.shape {
+            let parent = source.rooted.root_fd.as_raw_fd();
+            let name = selected.as_path().as_os_str();
+            let named = stat_at_no_follow(parent, name)?;
+            if named.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                let target = super::source_access::target_at(parent, name)?;
+                // Resolve the explicitly selected target once. This may be
+                // outside the selected link's parent; descendants never gain
+                // this exception. Bind and check the actual target descriptor.
+                let resolved = std::fs::canonicalize(&path)?;
+                let target_parent =
+                    RootedFs::open_blocking(super::operand::parent(&resolved).to_path_buf())?;
+                let leaf = resolved
+                    .file_name()
+                    .ok_or(RootedFsError::InvalidRelativePath)?;
+                let effective = stat_at_no_follow(target_parent.root_fd.as_raw_fd(), leaf)?;
+                let leaf_c = component_cstring(name)?;
+                let mut after = MaybeUninit::<libc::stat>::zeroed();
+                // SAFETY: held parent, live selected pathname and writable stat.
+                if unsafe { libc::fstatat(parent, leaf_c.as_ptr(), after.as_mut_ptr(), 0) } < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                // SAFETY: successful fstatat initialized all native fields.
+                let after = unsafe { after.assume_init() };
+                if source_access::NativeObservation::from_stat(&after)?
+                    != source_access::NativeObservation::from_stat(&effective)?
+                    || source_access::NativeObservation::from_stat(&named)?
+                        != source_access::NativeObservation::from_stat(&stat_at_no_follow(
+                            parent, name,
+                        )?)?
+                {
+                    return Err(RootedFsError::RootChanged(path));
+                }
+                match effective.st_mode & libc::S_IFMT {
+                    libc::S_IFDIR => {
+                        let fd = open_dir_at(target_parent.root_fd.as_raw_fd(), leaf)?;
+                        if !source_access::NativeObservation::from_stat(&effective)?.same_binding(
+                            source_access::NativeObservation::from_stat(&stat_fd(fd.as_raw_fd())?)?,
+                        ) {
+                            return Err(RootedFsError::RootChanged(path));
+                        }
+                        source = BoundSource {
+                            rooted: RootedFs::from_operand_fd(path.clone(), fd),
+                            shape: SourceShape::Directory {
+                                basename: if contents {
+                                    None
+                                } else {
+                                    Some(
+                                        RelativePath::new(PathBuf::from(
+                                            path.file_name()
+                                                .ok_or(RootedFsError::InvalidRelativePath)?,
+                                        ))
+                                        .map_err(|_| RootedFsError::InvalidRelativePath)?,
+                                    )
+                                },
+                            },
+                        };
+                    }
+                    libc::S_IFREG => {
+                        source.rooted.source = Arc::new(source_access::SourceState {
+                            selected_link: Some(Arc::new(source_access::SelectedSourceLink {
+                                name: name.to_owned(),
+                                target,
+                                named: source_access::NativeObservation::from_stat(&named)?,
+                                parent: target_parent.root_fd.try_clone()?,
+                                leaf: leaf.to_owned(),
+                            })),
+                            ..Default::default()
+                        });
+                    }
+                    _ => return Err(RootedFsError::NotRegularFile(path)),
+                }
+            }
+        }
+    }
+    // Session journals may be created before scanning. Validate scratch now,
+    // using the actual acquired root, before any temporary files can touch it.
+    let guard = File::from(source.rooted.root_fd.try_clone()?);
+    crate::engine::scan_sort::validate_scratch_root(&guard, &tempfile::env::temp_dir())?;
+    source.rooted.source_path_continuity = true;
+    Ok(source)
 }

@@ -382,14 +382,16 @@ tests, notes and dependencies as their replacements become usable.
    selected leaves, backups, mirror deletion, link following, hardlink groups
    and source removal. Destination writes use operation-local binding checks;
    the legacy local-source-effects replay, mount-frontier checks and capture
-   exclusion locks are removed. Phase 1B-ii still needs to simplify source
-   observation catalogues without weakening per-file capture or verified removal.
+   exclusion locks are removed. Phase 1B-ii removes the remaining historical
+   source catalogue, disk inventory, operator transcripts and storage-identity
+   proofs. All local modes use direct held-root operations and per-file stat
+   windows, including backups, hardlinks, link following and verified removal.
    Verify on Linux and macOS, including ordinary local copies inside a Linux
    container. Compare changed and unchanged small-file runs before tuning byte
    algorithms. Ordinary copies can reuse bounded private staging directories;
-   copies retaining source observations for backups, hardlinks or removal keep
-   per-operation staging. The controller joins workers and removes pooled
-   directories before restoring directory timestamps.
+   hardlink groups keep private staging for creator custody. The controller
+   joins workers and removes pooled directories after deletion backups and
+   before restoring directory timestamps.
    Hardlink publication checks creator custody, the exact link count, and
    the current destination name without reopening earlier members. Keep
    bounded replay at finalization and source removal. If any binding is
@@ -427,9 +429,10 @@ for `sy` vs 70 ms for rsync 3.5.2 on initial copy. The unchanged pass took
 462 ms vs 49 ms. A single 102.4 MB file took 13 ms vs 78 ms on initial copy;
 that does not offset the small-tree cost. That baseline predates removal of
 local-source-effects admission and its mount-frontier walk. Repeat the desktop
-comparison before attributing a speedup or tuning the remaining source catalogue,
-operator replay or scratch index. The current implementation still needs Linux
-and macOS qualification and comparable changed/unchanged runs.
+comparison before attributing a speedup to the source catalogue and operator
+replay removal or tuning the remaining destination scratch index. The current
+implementation still needs Linux and macOS qualification and comparable
+changed/unchanged runs.
 
 ## 0.5 release gates
 

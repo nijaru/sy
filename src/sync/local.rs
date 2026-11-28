@@ -112,12 +112,15 @@ async fn run_with_authorities(
                 &source_authority,
                 &scope,
                 config.preserve.symlink_mode == SymlinkMode::Follow,
-                config.preserve.hardlinks || config.remove_source_files || config.backup.is_some(),
             )
             .await
             .map_err(map_io)?;
         (
-            destination_endpoint.with_destination_authority(qualified),
+            destination_endpoint.with_destination_authority(if config.preserve.hardlinks {
+                qualified.with_private_staging()
+            } else {
+                qualified
+            }),
             source,
         )
     };
@@ -165,7 +168,6 @@ async fn run_with_authorities(
                         destination: backup,
                     },
                     false,
-                    true,
                 )
                 .await
                 .map_err(map_io)?;

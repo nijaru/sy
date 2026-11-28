@@ -205,7 +205,7 @@ struct NativeTransferResult {
 
 enum NativeCopyAttempt {
     Prepared(NativeTransferResult),
-    Unsupported(NativeSource),
+    Unsupported(Box<NativeSource>),
 }
 
 /// Completed byte and metadata preparation, with no retained SOURCE input.
@@ -766,7 +766,7 @@ async fn prepare_file_inner(
                         TransferStrategy::NativeSparseCopy,
                     ));
                 }
-                NativeCopyAttempt::Unsupported(file) => file,
+                NativeCopyAttempt::Unsupported(file) => *file,
             };
         }
 
@@ -797,7 +797,7 @@ async fn prepare_file_inner(
                 NativeCopyAttempt::Prepared(result) => {
                     return Ok(prepared_transfer(result, TransferStrategy::ReflinkPatch));
                 }
-                NativeCopyAttempt::Unsupported(file) => file,
+                NativeCopyAttempt::Unsupported(file) => *file,
             };
         }
 
@@ -977,7 +977,7 @@ async fn reflink_patch(
         final_flags,
     } = policy;
     let ExpectedDestination::Unchanged(scanned_identity) = expected_destination else {
-        return Ok(NativeCopyAttempt::Unsupported(source_file));
+        return Ok(NativeCopyAttempt::Unsupported(Box::new(source_file)));
     };
     let Some((destination_basis, expected_destination_identity)) = (match dest
         .open_native_basis(dest_path, scanned_identity)
@@ -991,10 +991,10 @@ async fn reflink_patch(
         }
         Err(error) => {
             tracing::debug!("could not open reflink basis, falling back to whole copy: {error}");
-            return Ok(NativeCopyAttempt::Unsupported(source_file));
+            return Ok(NativeCopyAttempt::Unsupported(Box::new(source_file)));
         }
     }) else {
-        return Ok(NativeCopyAttempt::Unsupported(source_file));
+        return Ok(NativeCopyAttempt::Unsupported(Box::new(source_file)));
     };
     let destination_path = dest_path.to_path_buf();
 
@@ -1035,10 +1035,10 @@ async fn reflink_patch(
     .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))??;
     let ratio = match ratio {
         Ok(Some(ratio)) if ratio.use_delta => ratio,
-        Ok(_) => return Ok(NativeCopyAttempt::Unsupported(source_file)),
+        Ok(_) => return Ok(NativeCopyAttempt::Unsupported(Box::new(source_file))),
         Err(error) => {
             tracing::debug!("reflink change sampling failed: {error}");
-            return Ok(NativeCopyAttempt::Unsupported(source_file));
+            return Ok(NativeCopyAttempt::Unsupported(Box::new(source_file)));
         }
     };
     tracing::debug!(
@@ -1094,7 +1094,7 @@ async fn reflink_patch(
     }
     let Some(bytes_written) = bytes_written else {
         writer.abort().await?;
-        return Ok(NativeCopyAttempt::Unsupported(source_file));
+        return Ok(NativeCopyAttempt::Unsupported(Box::new(source_file)));
     };
 
     let prepared = crate::endpoint::io::prepare_staged_file(
@@ -1177,7 +1177,7 @@ async fn native_sparse_staged_copy(
     };
     let Some(bytes_written) = bytes_written else {
         writer.abort().await?;
-        return Ok(NativeCopyAttempt::Unsupported(source_file));
+        return Ok(NativeCopyAttempt::Unsupported(Box::new(source_file)));
     };
 
     let source_size = match source_file.file().metadata() {
@@ -1312,7 +1312,7 @@ mod tests {
             Err(SyncError::SourceChanged { .. })
         ));
         assert!(matches!(
-            rooted.validate_catalogued_source_blocking(&relative),
+            rooted.validate_source_path_blocking(&relative),
             Err(crate::rooted_fs::RootedFsError::SourceRaceCutoff)
         ));
         assert_eq!(std::fs::read(path).unwrap(), b"changed and longer");
@@ -1776,19 +1776,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            if follow {
-                let SyncError::Io(error) = error else {
-                    panic!("lost original SOURCE cause")
-                };
-                assert!(matches!(
-                    error
-                        .get_ref()
-                        .and_then(|cause| cause.downcast_ref::<crate::rooted_fs::RootedFsError>()),
-                    Some(crate::rooted_fs::RootedFsError::RootChanged(_))
-                ));
-            } else {
-                assert!(matches!(error, SyncError::SourceChanged { .. }), "{error}");
-            }
+            assert!(matches!(error, SyncError::SourceChanged { .. }), "{error}");
             assert_eq!(std::fs::read(fixture.dest_file()).unwrap(), b"OLD!");
             assert_eq!(fixture.dest_entries(), 1, "abort cleans only its own stage");
         }

@@ -115,12 +115,6 @@ pub(crate) fn source_entry_stream(
     request: ScanRequest,
 ) -> EntryStream {
     EntryStream::spawn_blocking(CHANNEL_CAPACITY, move |sender| {
-        #[cfg(unix)]
-        let attempt = if root.rooted().uses_direct_source_address() && !request.follow_symlinks {
-            root.rooted().start_direct_source_scan_blocking()?
-        } else {
-            root.rooted().start_source_scan_blocking()?
-        };
         root.validate_blocking()?;
         let result = scan_result(
             traversal::walk_tree_rooted(&root.rooted(), request, &sender, Default::default()),
@@ -130,8 +124,6 @@ pub(crate) fn source_entry_stream(
         if result.is_ok() {
             root.validate_blocking()?;
         }
-        #[cfg(unix)]
-        attempt.finish(result.is_ok(), || !sender.is_closed())?;
         result
     })
 }
@@ -143,8 +135,6 @@ pub(crate) fn selected_source_stream(
     missing_allowed: bool,
 ) -> EntryStream {
     EntryStream::spawn_blocking(1, move |sender| {
-        #[cfg(unix)]
-        let attempt = root.rooted().start_selected_source_scan_blocking(&path)?;
         root.validate_blocking()?;
         let result = traversal::selected_leaf_rooted(
             &root.rooted(),
@@ -158,8 +148,6 @@ pub(crate) fn selected_source_stream(
         if result.is_ok() {
             root.validate_blocking()?;
         }
-        #[cfg(unix)]
-        attempt.finish(result.is_ok(), || !sender.is_closed())?;
         result
     })
 }
@@ -183,10 +171,7 @@ fn source_scan_result(
                     if root.rooted().uses_direct_source_address() {
                         return Box::new(root.rooted().changed_source_read(&relative)) as BoxError;
                     }
-                    match root
-                        .rooted()
-                        .validate_source_observation_blocking(&relative)
-                    {
+                    match root.rooted().validate_source_path_blocking(&relative) {
                         Err(change @ sy::rooted_fs::RootedFsError::SourceBindingChanged(_))
                         | Err(change @ sy::rooted_fs::RootedFsError::RootChanged(_)) => {
                             return Box::new(change) as BoxError

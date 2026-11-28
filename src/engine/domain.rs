@@ -210,38 +210,6 @@ impl fmt::Debug for EntryIdentity {
     }
 }
 
-/// An immutable observation in one SOURCE run, not a stat fingerprint or an
-/// authority by itself. The SOURCE owner authenticates membership and role.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SourceReference {
-    run: [u8; 32],
-    ordinal: u64,
-}
-
-impl SourceReference {
-    pub const fn new(run: [u8; 32], ordinal: u64) -> Self {
-        Self { run, ordinal }
-    }
-
-    pub const fn run(&self) -> &[u8; 32] {
-        &self.run
-    }
-
-    pub const fn ordinal(self) -> u64 {
-        self.ordinal
-    }
-}
-
-impl fmt::Debug for SourceReference {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SourceReference")
-            .field("run", &"<opaque>")
-            .field("ordinal", &self.ordinal)
-            .finish()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
     File,

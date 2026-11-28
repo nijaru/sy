@@ -29,6 +29,7 @@ pub(crate) struct SourceObservation {
     relative: RelativePath,
     identity: EntryIdentity,
     size: u64,
+    binding: [u8; 32],
 }
 
 impl SourceObservation {
@@ -38,8 +39,9 @@ impl SourceObservation {
         identity: EntryIdentity,
         size: u64,
     ) -> Result<Self> {
-        rooted.source_reference_blocking(&relative)?;
+        let binding = rooted.source_input_binding_blocking(&relative)?;
         let observation = Self {
+            binding,
             rooted,
             relative,
             identity,
@@ -50,6 +52,9 @@ impl SourceObservation {
     }
 
     pub(crate) fn validate_blocking(&self) -> Result<()> {
+        if self.rooted.source_input_binding_blocking(&self.relative)? != self.binding {
+            return Err(self.rooted.changed_source_read(&self.relative).into());
+        }
         self.validate_member_blocking(&self.relative, self.identity)
     }
 
@@ -142,47 +147,13 @@ impl SourceFile {
         if !cfg!(unix) {
             return Err(RootedFsError::UnsupportedPlatform.into());
         }
-        let direct = rooted.uses_direct_source_address();
-        let observation = if direct {
-            // The ordinary tree has no followed names or retirement authority.
-            // Validate the plan against the descriptor and its rooted name below.
-            SourceObservation {
-                rooted,
-                relative,
-                identity,
-                size,
-            }
-        } else {
-            SourceObservation::capture_blocking(rooted, relative, identity, size)?
-        };
+        let observation = SourceObservation::capture_blocking(rooted, relative, identity, size)?;
         let file = observation
             .rooted
             .open_source_input_blocking(&observation.relative)
             .map_err(|error| changed(error, &observation.relative))?;
         let metadata = file.metadata()?;
         let version = crate::endpoint::FileVersion::capture_from_metadata(&metadata)?;
-        if direct {
-            // open_source_input_blocking just verified the rooted no-follow
-            // path and descriptor binding; validate candidate identity/size
-            // against the same descriptor observation without re-walking.
-            if !metadata.is_file()
-                || metadata.len() != observation.size
-                || crate::endpoint::source_identity::metadata_identity(&metadata, EntryKind::File)
-                    != Some(observation.identity)
-            {
-                return Err(changed(
-                    observation
-                        .rooted
-                        .changed_source_read(&observation.relative),
-                    &observation.relative,
-                ));
-            }
-            return Ok(Self {
-                observation,
-                file,
-                version,
-            });
-        }
         let source = Self {
             observation,
             file,
@@ -200,6 +171,16 @@ impl SourceFile {
         if !cfg!(unix) {
             return Err(RootedFsError::UnsupportedPlatform.into());
         }
+        self.observation
+            .validate_blocking()
+            .map_err(|error| match error {
+                SourceFileError::Rooted(RootedFsError::SourceBindingChanged(_)) => {
+                    SourceFileError::Changed {
+                        path: self.observation.relative.as_path().to_path_buf(),
+                    }
+                }
+                other => other,
+            })?;
         let metadata = self.file.metadata()?;
         let observation = &self.observation;
         if !metadata.is_file()
@@ -568,7 +549,9 @@ mod tests {
                     std::os::unix::fs::symlink(&target, &link).unwrap();
                     assert!(matches!(
                         original.validate_blocking(),
-                        Err(SourceFileError::Rooted(RootedFsError::RootChanged(_)))
+                        Err(SourceFileError::Rooted(
+                            RootedFsError::SourceBindingChanged(_)
+                        ))
                     ));
                 } else {
                     assert!(SourceFile::capture_blocking(
@@ -597,11 +580,6 @@ mod tests {
         .unwrap();
         let rooted = RootedFs::open_blocking_for_worker(root.path().to_path_buf()).unwrap();
         let path = relative("file");
-        let (_, identity) = rooted.path_identity_blocking(&path).unwrap().unwrap();
-        assert!(matches!(
-            SourceObservation::capture_blocking(rooted.clone(), path.clone(), identity, 8),
-            Err(SourceFileError::Rooted(RootedFsError::SourceUnobserved(_)))
-        ));
         crate::rooted_fs::test_source::scan_blocking(&rooted);
         let (_, identity) = rooted.path_identity_blocking(&path).unwrap().unwrap();
         let source =

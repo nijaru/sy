@@ -105,6 +105,7 @@ pub struct NativeSource {
     version: FileVersion,
     path: RelativePath,
     preservation: Option<[u8; 32]>,
+    binding: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for NativeSource {
@@ -128,7 +129,13 @@ impl NativeSource {
         path: RelativePath,
         version: FileVersion,
     ) -> Result<Self> {
+        let binding = rooted
+            .as_ref()
+            .map(|rooted| rooted.source_input_binding_blocking(&path))
+            .transpose()
+            .map_err(super::local::map_source_rooted_fs_error)?;
         let input = Self {
+            binding,
             input: Input::Unopened { file, rooted },
             version,
             path,
@@ -161,6 +168,24 @@ impl NativeSource {
     }
 
     fn verify_version(&self) -> Result<()> {
+        if let (
+            Some(binding),
+            Input::Unopened {
+                rooted: Some(rooted),
+                ..
+            },
+        ) = (self.binding, &self.input)
+        {
+            if rooted
+                .source_input_binding_blocking(&self.path)
+                .map_err(super::local::map_source_rooted_fs_error)?
+                != binding
+            {
+                return Err(super::local::map_source_rooted_fs_error(
+                    rooted.changed_source_read(&self.path),
+                ));
+            }
+        }
         let result = self.version.verify(self.file(), &self.path);
         if matches!(&result, Err(SyncError::SourceChanged { .. })) {
             let changed = match &self.input {

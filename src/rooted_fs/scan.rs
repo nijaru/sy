@@ -85,12 +85,12 @@ impl RootedFs {
     }
 
     pub(crate) fn source_entry_stream(&self, request: ScanRequest) -> EntryStream {
+        self.source
+            .session
+            .store(true, std::sync::atomic::Ordering::Release);
         let rooted = self.clone();
         EntryStream::spawn_blocking(CHANNEL_CAPACITY, move |sender| {
-            let attempt = rooted.start_source_scan_blocking()?;
-            let result = scan_worker(rooted, request, sender.clone(), true);
-            attempt.finish(result.is_ok(), || !sender.is_closed())?;
-            result
+            scan_worker(rooted, request, sender, true)
         })
     }
 
@@ -99,6 +99,9 @@ impl RootedFs {
         path: RelativePath,
         request: ScanRequest,
     ) -> EntryStream {
+        self.source
+            .session
+            .store(true, std::sync::atomic::Ordering::Release);
         self.selected_entry_stream_with_policy(path, request, true)
     }
 
@@ -120,15 +123,9 @@ impl RootedFs {
     ) -> EntryStream {
         let rooted = self.clone();
         EntryStream::spawn_blocking(1, move |sender| {
-            let attempt = source
-                .then(|| rooted.start_selected_source_scan_blocking(&path))
-                .transpose()?;
             let result = (|| {
                 if request.respect_gitignore && !source {
                     return Err(Box::new(RootedScanError::GitignoreUnsupported) as BoxError);
-                }
-                if source {
-                    rooted.begin_source_observations_blocking()?;
                 }
                 let mut scope = source.then(|| {
                     crate::engine::ignore_scope::SourceIgnoreScope::with_remote_authority(
@@ -160,13 +157,6 @@ impl RootedFs {
                     Err(error) => return Err(Box::new(error)),
                     Ok(stat) => stat,
                 };
-                if source {
-                    rooted.record_source_name_blocking(
-                        rooted.root_fd.as_raw_fd(),
-                        path.as_path(),
-                        request.follow_symlinks,
-                    )?;
-                }
                 if let Some(scope) = &mut scope {
                     if (!request.include_git_dir && name == OsStr::new(".git"))
                         || scope.source_match(
@@ -193,9 +183,6 @@ impl RootedFs {
                 let _ = sender.blocking_send(Ok(inspected.entry));
                 Ok(())
             })();
-            if let Some(attempt) = attempt {
-                attempt.finish(result.is_ok(), || !sender.is_closed())?;
-            }
             result
         })
     }
@@ -209,9 +196,6 @@ fn scan_worker(
 ) -> Result<(), BoxError> {
     if request.respect_gitignore && !source {
         return Err(Box::new(RootedScanError::GitignoreUnsupported));
-    }
-    if source {
-        rooted.begin_source_observations_blocking()?;
     }
     let mut scope = source.then(|| {
         crate::engine::ignore_scope::SourceIgnoreScope::with_remote_authority(
@@ -304,19 +288,15 @@ fn prepare_directory(
     spool: &mut NameSpool,
     cancelled: &impl Fn() -> bool,
     source: Option<&RootedFs>,
-    follow: bool,
 ) -> Result<Continuation, RootedScanError> {
     let (device, inode) = directory_identity(directory, path)?;
     let names = DirectoryStream::open(directory.as_raw_fd())
         .map_err(RootedScanError::ReadDirectory)?
         .map(|name| {
             let name = name?;
-            if let Some(source) = source {
+            if source.is_some() {
                 let relative = path.join(&name);
                 validate_path_bound(&relative).map_err(io::Error::other)?;
-                source
-                    .record_source_name_blocking(directory.as_raw_fd(), &relative, follow)
-                    .map_err(io::Error::other)?;
             }
             Ok(name)
         });
@@ -393,7 +373,6 @@ pub(super) fn walk_tree_with(
         &mut spool,
         &cancelled,
         scope.as_ref().map(|_| rooted),
-        request.follow_symlinks,
     )?;
     stack
         .write(depth, frame)
@@ -403,11 +382,7 @@ pub(super) fn walk_tree_with(
     while !cancelled() {
         let Some(name) = names.next().map_err(RootedScanError::Scratch)? else {
             stack.check_top(depth).map_err(RootedScanError::Scratch)?;
-            if scope.is_some() {
-                rooted
-                    .complete_source_directory_blocking(&path)
-                    .map_err(|error| RootedScanError::SourceIgnore(io::Error::other(error)))?;
-            }
+            drop(reopen_directory(rooted, &path, &mut stack)?);
             drop(names);
             spool.remove(frame.run).map_err(RootedScanError::Scratch)?;
             if depth == 0 {
@@ -434,7 +409,7 @@ pub(super) fn walk_tree_with(
         let stat = lstat_at(directory.as_raw_fd(), &name, relative.as_path())?;
         if scope.is_some() {
             rooted
-                .validate_source_observation_blocking(&relative)
+                .validate_source_path_blocking(&relative)
                 .map_err(|error| RootedScanError::SourceIgnore(io::Error::other(error)))?;
         }
         if !request.include_git_dir && name.as_bytes() == b".git" {
@@ -498,7 +473,6 @@ pub(super) fn walk_tree_with(
                     &mut spool,
                     &cancelled,
                     scope.as_ref().map(|_| rooted),
-                    request.follow_symlinks,
                 )?;
                 stack
                     .write(depth, frame)
@@ -1153,7 +1127,6 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("original"), b"source").unwrap();
         let rooted = RootedFs::open_blocking(root.path().into()).unwrap();
-        rooted.begin_source_observations_blocking().unwrap();
         let mut scope = crate::engine::ignore_scope::SourceIgnoreScope::new(root.path(), false);
         scope.prepare_source().unwrap();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);

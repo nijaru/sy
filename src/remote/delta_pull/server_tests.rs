@@ -513,7 +513,7 @@ async fn source_unreadability_is_mandatory_and_never_repaired() {
 }
 
 #[tokio::test]
-async fn original_scan_binding_is_required_before_delta_reads_and_old_survives() {
+async fn changed_candidate_or_symlink_parent_is_refused_before_delta_reads_and_old_survives() {
     use crate::engine::scan::{EntryMetadataRequest, ScanRequest};
     use futures::TryStreamExt;
     for parent in [false, true] {
@@ -577,7 +577,7 @@ async fn original_scan_binding_is_required_before_delta_reads_and_old_survives()
         });
         if parent {
             std::fs::rename(source.path().join("dir"), source.path().join("held")).unwrap();
-            std::fs::rename(source.path().join("alternate"), source.path().join("dir")).unwrap();
+            std::os::unix::fs::symlink("held", source.path().join("dir")).unwrap();
             assert_eq!(
                 request(source.path(), "dir/file").source.identity(),
                 *source_entry.identity.unwrap().as_bytes()
