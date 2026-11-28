@@ -27,15 +27,6 @@ pub enum DeleteError {
     Cancelled(#[source] crate::rooted_fs::RootedFsError),
 }
 
-impl DeleteError {
-    pub fn is_source_change(&self) -> bool {
-        match self {
-            Self::Destination(error) => error.is_source_change(),
-            _ => false,
-        }
-    }
-}
-
 pub(crate) async fn execute_delete(
     destination: Destination<'_>,
     action: &DeleteAction,

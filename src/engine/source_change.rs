@@ -1,5 +1,5 @@
-//! Positive classification for retrying a joined SOURCE race. Unknown worker,
-//! cleanup, publication and transport failures never become retry permission.
+//! Typed SOURCE-change classification. Unknown worker, cleanup, publication
+//! and transport failures remain distinct from changed input.
 use crate::error::SyncError;
 use crate::remote::runtime::RemoteSessionError;
 use crate::remote::transfer::RemoteTransferError;

@@ -3,7 +3,6 @@ use colored::Colorize;
 use sy::cli::{self, Cli, VerifyMode};
 use sy::config::Config;
 use sy::filter::FilterEngine;
-use sy::hooks::{HookContext, HookExecutor, HookType};
 use sy::path::SyncPath;
 use sy::resource::format_bytes;
 use sy::sync;
@@ -146,15 +145,6 @@ async fn run(cli: &mut Cli) -> Result<()> {
     let (source, destination) = match (&cli.source, &cli.destination) {
         (Some(src), Some(dest)) => (src, dest),
         _ => return Err(anyhow::anyhow!("Source and destination paths are required")),
-    };
-
-    // Create hook executor (unless disabled)
-    let hook_executor = if cli.no_hooks {
-        None
-    } else {
-        HookExecutor::new()
-            .ok()
-            .map(|e| e.with_abort_on_failure(cli.abort_on_hook_failure))
     };
 
     // Print header (skip if JSON mode)
@@ -411,27 +401,6 @@ Or install from local source with: cargo install --path . --features acl"#
     }
     .with_scan_options(cli.scan_options());
 
-    // Execute pre-sync hook
-    if let Some(ref executor) = hook_executor {
-        let pre_context = HookContext {
-            source: source.to_string(),
-            destination: destination.to_string(),
-            files_scanned: 0,
-            files_created: 0,
-            files_updated: 0,
-            files_deleted: 0,
-            files_skipped: 0,
-            bytes_transferred: 0,
-            duration_secs: 0,
-            dry_run: cli.dry_run,
-        };
-
-        if let Err(e) = executor.execute(HookType::PreSync, &pre_context) {
-            tracing::error!("Pre-sync hook failed: {}", e);
-            return Err(e.into());
-        }
-    }
-
     // Verify-only mode
     if cli.verify == VerifyMode::Only {
         if !cli.quiet && !cli.json {
@@ -533,57 +502,10 @@ Or install from local source with: cargo install --path . --features acl"#
         std::process::exit(exit_code);
     }
 
-    // Watch mode or regular sync
-    if cli.watch {
-        #[cfg(feature = "watch")]
-        {
-            if !source.is_local() {
-                anyhow::bail!("Watch mode currently only supports local sources.");
-            }
-
-            // Reuse the configured session, including filters and scan options.
-            let watch_session = sync::watch_session::WatchSession::new(
-                session,
-                source.path().to_path_buf(),
-                std::time::Duration::from_millis(500),
-            );
-
-            watch_session.watch().await?;
-            return Ok(()); // Watch mode handles its own output
-        }
-        #[cfg(not(feature = "watch"))]
-        {
-            anyhow::bail!(
-                "Watch mode requires the 'watch' feature. Enable it with --features watch"
-            );
-        }
-    }
-
     if !cli.quiet && !cli.json && !cli.dry_run {
         println!("Mode: {:?}\n", session.select_strategy());
     }
     let stats = session.sync().await?;
-
-    // Execute post-sync hook
-    if let Some(ref executor) = hook_executor {
-        let post_context = HookContext {
-            source: source.to_string(),
-            destination: destination.to_string(),
-            files_scanned: stats.files_scanned as usize,
-            files_created: stats.files_created as usize,
-            files_updated: stats.files_updated as usize,
-            files_deleted: stats.files_deleted,
-            files_skipped: stats.files_skipped,
-            bytes_transferred: stats.bytes_transferred,
-            duration_secs: stats.duration.as_secs(),
-            dry_run: cli.dry_run,
-        };
-
-        if let Err(e) = executor.execute(HookType::PostSync, &post_context) {
-            tracing::error!("Post-sync hook failed: {}", e);
-            // Don't abort after successful sync, just warn
-        }
-    }
 
     // Print summary (skip if JSON mode - already emitted JSON summary)
     if (!cli.quiet && !cli.json) || cli.stats {

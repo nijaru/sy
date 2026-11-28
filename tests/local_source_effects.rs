@@ -7,7 +7,6 @@ fn sync(source: &Path, destination: &Path, flags: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_sy"))
         .arg(format!("{}/", source.display()))
         .arg(destination)
-        .arg("--no-hooks")
         .args(flags)
         .output()
         .unwrap()
@@ -99,7 +98,7 @@ fn native_name_aliases_cannot_replace_source_or_a_followed_target() {
             let output = Command::new(env!("CARGO_BIN_EXE_sy"))
                 .arg(&operand)
                 .arg(&destination)
-                .args(["--ignore-times", "--no-hooks"])
+                .args(["--ignore-times"])
                 .args(followed.then_some("--copy-links"))
                 .output()
                 .unwrap();
@@ -305,7 +304,7 @@ fn guarded_hardlink_groups_fit_low_fd_budget_without_per_member_pins() {
     command
         .arg(format!("{}/", source.display()))
         .arg(&destination)
-        .args(["-H", "--no-hooks", "--json"]);
+        .args(["-H", "--json"]);
     // SAFETY: the child performs only setrlimit before exec; no allocation,
     // locks, or access to parent state occurs in the post-fork hook.
     unsafe {
@@ -426,7 +425,7 @@ fn backup_cannot_overwrite_an_excluded_original_source_name() {
             Command::new(env!("CARGO_BIN_EXE_sy"))
                 .arg(format!("{}/", source.display()))
                 .arg(&destination)
-                .args(["--no-hooks", "--exclude", "a~", "--backup", "--backup-dir"])
+                .args(["--exclude", "a~", "--backup", "--backup-dir"])
                 .arg(&source)
                 .output()
                 .unwrap(),
@@ -647,7 +646,7 @@ fn selected_apfs_leaf_copies_and_independent_old_backup_use_native_admission() {
             }
             let before = identity(&source);
             let mut command = Command::new(env!("CARGO_BIN_EXE_sy"));
-            command.arg(&source).arg(&target).arg("--no-hooks");
+            command.arg(&source).arg(&target);
             if changed_old {
                 command.arg("--backup");
             }
@@ -690,7 +689,7 @@ fn selected_followed_file_copies_and_backs_up_without_changing_link_or_target() 
         command
             .arg(&selected)
             .arg(&output_path)
-            .args(["--copy-links", "--no-hooks"]);
+            .args(["--copy-links"]);
         if changed_old {
             command.arg("--backup");
         }
@@ -737,7 +736,7 @@ fn copied_followed_file_removal_retires_only_selected_link() {
         let result = Command::new(env!("CARGO_BIN_EXE_sy"))
             .arg(&selected)
             .arg(&output)
-            .args(["--copy-links", "--remove-source-files", "--no-hooks"])
+            .args(["--copy-links", "--remove-source-files"])
             .args(backup.then_some("--backup"))
             .output()
             .unwrap();
@@ -786,11 +785,10 @@ fn followed_source_removal_preserves_retained_data_backups_and_preview() {
             .exists()
             .then(|| (identity(&output), std::fs::read(&output).unwrap()));
         let mut command = Command::new(env!("CARGO_BIN_EXE_sy"));
-        command.arg(&selected).arg(&output).args([
-            "--copy-links",
-            "--remove-source-files",
-            "--no-hooks",
-        ]);
+        command
+            .arg(&selected)
+            .arg(&output)
+            .args(["--copy-links", "--remove-source-files"]);
         match scenario {
             "backup" => {
                 command.arg("--backup");
@@ -853,11 +851,10 @@ fn source_removal_follow_policy_keeps_regular_and_skipped_bindings_distinct() {
         }
         let original = identity(&selected);
         let mut command = Command::new(env!("CARGO_BIN_EXE_sy"));
-        command.arg(&selected).arg(&output).args([
-            "--copy-links",
-            "--remove-source-files",
-            "--no-hooks",
-        ]);
+        command
+            .arg(&selected)
+            .arg(&output)
+            .args(["--copy-links", "--remove-source-files"]);
         if followed {
             command.arg("--ignore-existing");
         }
@@ -933,7 +930,7 @@ fn forward_file_follow_copies_and_backs_up_without_adopting_physical_aliases() {
                 });
             let output = command
                 .arg(&destination)
-                .args(["--copy-links", "--no-hooks", "--ignore-times", "--backup"])
+                .args(["--copy-links", "--ignore-times", "--backup"])
                 .output()
                 .unwrap();
             let case = || {
@@ -1036,13 +1033,7 @@ fn sibling_file_follow_copies_and_backs_up_with_physical_source_protection() {
         let output = Command::new(env!("CARGO_BIN_EXE_sy"))
             .arg(format!("{}/", source.display()))
             .arg(&destination)
-            .args([
-                "--copy-links",
-                "--no-hooks",
-                "--ignore-times",
-                "--backup",
-                "-X",
-            ])
+            .args(["--copy-links", "--ignore-times", "--backup", "-X"])
             .output()
             .unwrap();
         assert!(
@@ -1133,14 +1124,10 @@ fn selected_followed_file_preserves_requested_target_metadata() {
     std::os::unix::fs::symlink(&target, &selected).unwrap();
     let before = [identity(&selected), identity(&target)];
     let mut command = Command::new(env!("CARGO_BIN_EXE_sy"));
-    command.arg(&selected).arg(&output_path).args([
-        "--copy-links",
-        "--no-hooks",
-        "-p",
-        "-t",
-        "-X",
-        "-F",
-    ]);
+    command
+        .arg(&selected)
+        .arg(&output_path)
+        .args(["--copy-links", "-p", "-t", "-X", "-F"]);
     #[cfg(feature = "acl")]
     command.arg("-A");
     let output = command.output().unwrap();
@@ -1195,7 +1182,7 @@ fn followed_selected_target_alias_retirement_preserves_source_and_backup_bytes()
         let output = Command::new(env!("CARGO_BIN_EXE_sy"))
             .arg(&selected)
             .arg(&output_path)
-            .args(["--copy-links", "--no-hooks", "--backup", "--ignore-times"])
+            .args(["--copy-links", "--backup", "--ignore-times"])
             .output()
             .unwrap();
         assert!(
@@ -1232,7 +1219,6 @@ fn ordinary_selected_copy_into_existing_directory_is_admitted() {
     let output = Command::new(env!("CARGO_BIN_EXE_sy"))
         .arg(&source)
         .arg(&destination)
-        .arg("--no-hooks")
         .output()
         .unwrap();
     assert!(
@@ -1266,7 +1252,7 @@ fn selected_backup_cannot_replace_source_or_waive_old_reads() {
         let output = Command::new(env!("CARGO_BIN_EXE_sy"))
             .arg(&source)
             .arg(&target)
-            .args(["--no-hooks", "--backup"])
+            .args(["--backup"])
             .output()
             .unwrap();
         if protected_slot {
@@ -1298,7 +1284,7 @@ fn selected_source_alias_is_replaced_without_source_data_writes() {
     let output = Command::new(env!("CARGO_BIN_EXE_sy"))
         .arg(&source)
         .arg(&target)
-        .args(["--no-hooks", "--ignore-times"])
+        .args(["--ignore-times"])
         .output()
         .unwrap();
     assert!(
@@ -1328,7 +1314,6 @@ fn selected_mode000_source_is_not_a_byte_read_waiver() {
     let output = Command::new(env!("CARGO_BIN_EXE_sy"))
         .arg(&source)
         .arg(&target)
-        .arg("--no-hooks")
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -1527,7 +1512,7 @@ fn hardlink_publication_backs_up_every_potential_member_using_original_roots() {
         command
             .arg(format!("{}/", source.display()))
             .arg(&destination)
-            .args(["--no-hooks", "-H", "-p", "--size-only", "--backup"]);
+            .args(["-H", "-p", "--size-only", "--backup"]);
         if retained_external {
             command.arg("--backup-dir").arg(&backup);
         }

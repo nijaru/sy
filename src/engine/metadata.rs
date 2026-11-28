@@ -37,16 +37,6 @@ pub enum MetadataError {
     Admission(#[from] crate::rooted_fs::RootedFsError),
 }
 
-impl MetadataError {
-    pub(crate) fn is_source_change(&self) -> bool {
-        match self {
-            Self::Source(error) => error.is_source_change(),
-            Self::Destination(error) => error.is_source_change(),
-            _ => false,
-        }
-    }
-}
-
 type Result<T> = std::result::Result<T, MetadataError>;
 
 pub(crate) struct MetadataOptions {

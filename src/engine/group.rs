@@ -55,26 +55,6 @@ enum GroupCause {
 }
 type Result<T> = std::result::Result<T, GroupCause>;
 
-impl GroupOperationError {
-    pub(crate) fn is_source_change(&self) -> bool {
-        use super::source_change;
-        match &self.0 {
-            GroupCause::File(error) => error.is_source_change(),
-            GroupCause::Source(error) => error.is_source_change(),
-            GroupCause::Destination(error) => error.is_source_change(),
-            GroupCause::Rooted(error) => source_change::rooted(error),
-            GroupCause::Candidate(crate::remote::group::GroupError::Source(error)) => match error {
-                crate::remote::source_file::SourceFileError::Changed { .. } => true,
-                crate::remote::source_file::SourceFileError::Rooted(error) => {
-                    source_change::rooted(error)
-                }
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-}
-
 #[must_use = "prepared groups must be published or aborted"]
 pub(crate) struct PreparedGroup {
     state: PreparedGroupState,

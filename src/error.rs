@@ -110,9 +110,6 @@ pub enum SyncError {
         available: u64,
     },
 
-    #[error("Hook execution failed: {0}\nCheck your hook script for errors or use --no-hooks to disable.")]
-    Hook(String),
-
     #[error("operation failed ({operation}); SSH cleanup also failed ({cleanup:#})")]
     OperationAndCleanup {
         #[source]

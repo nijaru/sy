@@ -40,15 +40,6 @@ impl SourceRoot {
         })
     }
 
-    /// Arm only a cancellation cutoff for a retained failed owner. This does
-    /// not make its DATA observations usable or authorize retry by itself.
-    pub(crate) fn retry_attempt(&self) -> rooted_fs::Result<SourceRunAttempt> {
-        Ok(SourceRunAttempt {
-            cancelled: self.rooted.source_run_cancellation(true)?,
-            finished: false,
-        })
-    }
-
     /// Retain the authority already captured during operand classification.
     pub fn from_rooted(rooted: RootedFs) -> rooted_fs::Result<Self> {
         if !rooted.is_local_source_authority() {
@@ -89,10 +80,6 @@ impl SourceRoot {
         })
         .await
         .map_err(|error| rooted_fs::RootedFsError::Worker(error.to_string()))?
-    }
-
-    pub(crate) fn same_run(&self, other: &Self) -> bool {
-        self.rooted.same_source_run(&other.rooted)
     }
 
     pub(crate) async fn retire_failed_run(&self, source_race: bool) -> rooted_fs::Result<()> {

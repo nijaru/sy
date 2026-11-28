@@ -25,15 +25,6 @@ pub enum LinkError {
     #[error("connected-to-connected link operations are unsupported")]
     ConnectedToConnected,
 }
-impl LinkError {
-    pub(crate) fn is_source_change(&self) -> bool {
-        match self {
-            Self::Source(error) => error.is_source_change(),
-            Self::Destination(error) => error.is_source_change(),
-            _ => false,
-        }
-    }
-}
 type Result<T> = std::result::Result<T, LinkError>;
 
 #[must_use = "publish the captured link or discard it without destination effects"]

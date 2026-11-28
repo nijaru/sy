@@ -849,7 +849,6 @@ async fn prepared_retained_push_does_not_reopen_source_and_joins_abort_or_cancel
                     .await
                     .err()
                     .expect("cancelled publication");
-                assert!(!error.is_source_change());
                 assert_eq!(
                     error.to_string(),
                     crate::rooted_fs::RootedFsError::CommitCancelled.to_string()

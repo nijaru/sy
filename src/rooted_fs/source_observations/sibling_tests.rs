@@ -116,8 +116,8 @@ async fn sibling_target_change_is_a_child_race_not_an_operator_root_replacement(
         inventory.check_all_fixture_bindings(),
         Err(RootedFsError::SourceBindingChanged(_))
     ));
-    // There is no active work in this native owner test; production watch needs
-    // its separately qualified join/drain token before calling this primitive.
+    // This native owner test has completed its scan and has no active work
+    // before exercising the new-observation primitive.
     let next = rooted.retry_source_run_blocking().unwrap();
     let next_source = SourceRoot::from_rooted(next.clone()).unwrap();
     next_source

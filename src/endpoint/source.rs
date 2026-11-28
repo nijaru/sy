@@ -22,17 +22,6 @@ pub enum SourceError {
     Preservation(#[from] crate::remote::transfer::RemoteTransferError),
 }
 
-impl SourceError {
-    pub(crate) fn is_source_change(&self) -> bool {
-        use crate::engine::source_change;
-        match self {
-            Self::Local(error) => source_change::local(error),
-            Self::Session(error) => source_change::session(error),
-            Self::Preservation(_) => false,
-        }
-    }
-}
-
 impl Source<'_> {
     pub(crate) fn validate_link(&self) -> Result<(), SourceError> {
         if let Self::Connected(endpoint) = self {

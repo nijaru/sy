@@ -326,7 +326,7 @@ async fn cli_delta_pull_keeps_sparse_logical_bytes_and_eof_integrity() {
         Command::new(env!("CARGO_BIN_EXE_sy"))
             .arg(remote)
             .arg(&destination)
-            .args(["--json", "--no-hooks"])
+            .args(["--json"])
             .env("PATH", std::env::join_paths(paths).unwrap())
             .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
             .kill_on_drop(true)

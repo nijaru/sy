@@ -28,15 +28,6 @@ pub enum DirectoryError {
     #[error("connected-to-connected directory work is unsupported")]
     ConnectedToConnected,
 }
-impl DirectoryError {
-    pub(crate) fn is_source_change(&self) -> bool {
-        match self {
-            Self::Source(error) => error.is_source_change(),
-            Self::Destination(error) => error.is_source_change(),
-            _ => false,
-        }
-    }
-}
 type Result<T> = std::result::Result<T, DirectoryError>;
 
 pub(crate) struct DirectoryOptions {

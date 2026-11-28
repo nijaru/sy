@@ -18,7 +18,6 @@ fn compression_options_preserve_local_copy_bytes() {
             .arg(format!("{}/", source.path().display()))
             .arg(dest.path())
             .arg(format!("--compress={mode}"))
-            .arg("--no-hooks")
             .output()
             .unwrap();
 

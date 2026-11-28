@@ -57,7 +57,6 @@ fn short_aliases_and_bundles() {
         ("-a", "--archive", |c| c.archive),
         ("-c", "--checksum", |c| c.checksum),
         ("-u", "--update", |c| c.update),
-        ("-w", "--watch", |c| c.watch),
     ];
     for &(short, long, enabled) in switches {
         assert!(enabled(&parse(&[short])), "{short}");
@@ -87,20 +86,12 @@ fn supported_long_switches() {
         "--size-only",
         "--ignore-existing",
         "--json",
-        "--no-hooks",
-        "--abort-on-hook-failure",
         "--list-profiles",
     ]);
     assert!(cli.diff && cli.force_delete && cli.perf && cli.stats && cli.human_readable);
     assert!(cli.remove_source_files && cli.existing && cli.dirs);
     assert!(cli.gitignore && cli.exclude_vcs && cli.ignore_times && cli.size_only);
-    assert!(
-        cli.ignore_existing
-            && cli.json
-            && cli.no_hooks
-            && cli.abort_on_hook_failure
-            && cli.list_profiles
-    );
+    assert!(cli.ignore_existing && cli.json && cli.list_profiles);
 }
 
 #[test]
@@ -227,6 +218,10 @@ fn optional_values_and_enum_choices() {
 fn parse_errors_are_nonzero_and_do_not_start_sync() {
     for words in [
         vec!["--unknown"],
+        vec!["-w"],
+        vec!["--watch"],
+        vec!["--no-hooks"],
+        vec!["--abort-on-hook-failure"],
         vec!["--delete=false"],
         vec!["--quiet=true"],
         vec!["--verbose=3"],
@@ -263,7 +258,6 @@ fn semantic_conflicts_remain_application_errors() {
         vec!["host:/src", "/dest", "--ignore-times", "--size-only"],
         vec!["host:/src", "/dest", "--diff"],
         vec!["host:/src", "/dest", "--min-size=2M", "--max-size=1M"],
-        vec!["host:/src", "/dest", "--verify=only", "--watch"],
         vec!["host:/src", "/dest", "--verify=only", "--dry-run"],
         vec!["host:/src", "/dest", "--remove-source-files"],
         vec!["host:/src", "/dest", "--links=follow"],
@@ -286,6 +280,13 @@ fn help_version_spec_and_completions_share_declarations() {
             && long.contains("--max-delete")
     );
     assert!(long.contains("--verify=after"));
+    let spec = Arguments::to_kdl();
+    let completions = harness::candidates(Arguments::spec(), "sy --");
+    for flag in ["--watch", "--no-hooks", "--abort-on-hook-failure"] {
+        assert!(!long.contains(flag), "{flag} remains in help");
+        assert!(!spec.contains(flag), "{flag} remains in the CLI spec");
+        assert!(!completions.iter().any(|candidate| candidate == flag));
+    }
     assert!(!long.contains("__serve") && !long.contains("__complete"));
     assert!(binary(&["--help", "--delete=false"]).status.success());
     for flag in ["-h", "--help"] {
@@ -368,7 +369,6 @@ fn native_paths_survive_parser() {
             source.as_os_str(),
             destination.as_os_str(),
             OsStr::new("--quiet"),
-            OsStr::new("--no-hooks"),
         ])
         .output()
         .unwrap();
@@ -437,7 +437,6 @@ fn native_paths_survive_real_copy() {
             source.as_os_str(),
             destination.as_os_str(),
             OsStr::new("--quiet"),
-            OsStr::new("--no-hooks"),
         ])
         .output()
         .unwrap();

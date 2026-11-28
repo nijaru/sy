@@ -915,7 +915,7 @@ async fn destination_directory_syntax_cannot_authorize_leaf_replacement() {
                     Duration::from_secs(15),
                     tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
                         .args([source_arg, destination_arg])
-                        .args(["-a", "--quiet", "--no-hooks"])
+                        .args(["-a", "--quiet"])
                         .env("PATH", &search_path)
                         .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
                         .env("SY_TEST_SSH_LOG", &log)
@@ -1423,7 +1423,6 @@ async fn run_copy(
     command
         .args([source, destination])
         .args(flags)
-        .arg("--no-hooks")
         .env("PATH", search_path)
         .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
         .env("SY_TEST_SSH_LOG", &log)

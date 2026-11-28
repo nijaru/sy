@@ -39,20 +39,6 @@ pub enum DestinationError {
     BackupPath(RelativePath),
 }
 
-impl DestinationError {
-    pub(crate) fn is_source_change(&self) -> bool {
-        use crate::engine::source_change;
-        match self {
-            Self::Local(error) => source_change::local(error),
-            Self::Rooted(error) => source_change::rooted(error),
-            Self::Session(error) => source_change::session(error),
-            Self::Group(_) | Self::Preservation(_) | Self::BackupPath(_) | Self::Existing(_) => {
-                false
-            }
-        }
-    }
-}
-
 type Result<T> = std::result::Result<T, DestinationError>;
 
 impl Destination<'_> {

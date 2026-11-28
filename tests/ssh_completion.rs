@@ -53,7 +53,6 @@ impl FakeSsh {
         command
             .args([source, destination])
             .args(flags)
-            .arg("--no-hooks")
             .env("PATH", &self.path)
             .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
             .env("SY_TEST_PID", self.root.path().join("pid"))

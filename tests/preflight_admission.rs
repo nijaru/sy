@@ -11,7 +11,7 @@ fn sync(source: &Path, destination: &Path, flags: &[&str]) -> Output {
         .arg(source)
         .arg(destination)
         .args(flags)
-        .args(["--quiet", "--no-hooks"])
+        .args(["--quiet"])
         .output()
         .unwrap()
 }

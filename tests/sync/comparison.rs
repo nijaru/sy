@@ -388,7 +388,6 @@ fn test_w_short_flag_recognized() {
 
     fs::write(source.path().join("file.txt"), "content").unwrap();
 
-    // -w is --watch flag; for sync test use -v (verbose) instead
     let output = Command::new(sy_bin())
         .args([
             &format!("{}/", source.path().display()),

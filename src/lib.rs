@@ -18,7 +18,6 @@ pub mod engine;
 pub mod filter;
 pub mod fs_util;
 #[doc(hidden)]
-pub mod hooks;
 pub mod path;
 #[doc(hidden)]
 pub mod protocol;

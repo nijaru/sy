@@ -8,7 +8,7 @@ fn sync(source: &Path, destination: &Path, flags: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_sy"))
         .arg(format!("{}/", source.display()))
         .arg(destination)
-        .args(["--no-hooks", "-t", "--checksum", "--delete", "--json"])
+        .args(["-t", "--checksum", "--delete", "--json"])
         .args(flags)
         .output()
         .unwrap()

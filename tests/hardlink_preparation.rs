@@ -13,7 +13,7 @@ fn cli(source: &Path, destination: &Path, home: &Path, remove: bool) {
             "hardlink-preparation-test",
         ])
         .arg(env!("CARGO_BIN_EXE_sy"))
-        .args(["-rHpt", "-j1", "--no-hooks"])
+        .args(["-rHpt", "-j1"])
         .arg(format!("{}/", source.display()))
         .arg(destination)
         .env("HOME", home)

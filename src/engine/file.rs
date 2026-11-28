@@ -49,8 +49,8 @@ pub enum FileError {
 }
 
 impl FileError {
-    /// A changed input can dirty a watch run. Cleanup/publication/transport
-    /// uncertainty is not a reason to blindly retry a SOURCE capture.
+    /// Classify source changes without treating cleanup, publication or
+    /// transport uncertainty as a changed SOURCE capture.
     pub fn is_source_change(&self) -> bool {
         use super::source_change::{local, rooted, session, transfer};
         match self {

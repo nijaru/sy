@@ -111,7 +111,7 @@ use std::process::Command;
 
 fn run(source: &Path, destination: &Path, home: &Path, flags: &[&str]) {
     let output = Command::new(env!("CARGO_BIN_EXE_sy"))
-        .args(["-rH", "--no-hooks", "-j4"])
+        .args(["-rH", "-j4"])
         .args(flags)
         .arg(format!("{}/", source.display()))
         .arg(destination)
@@ -319,7 +319,7 @@ fn source_xattr_override_does_not_read_discarded_old_values() {
         let source_before = observe(&source.join("a"));
         let old_before = observe(&outside);
         let output = Command::new(env!("CARGO_BIN_EXE_sy"))
-            .args(["-rH", "--no-hooks"])
+            .args(["-rH"])
             .arg(if source_xattrs { "-X" } else { "-p" })
             .arg(format!("{}/", source.display()))
             .arg(&destination)

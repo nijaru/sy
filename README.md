@@ -59,6 +59,9 @@ sy user@host:/remote /local
 sy [OPTIONS] <SOURCE> <DESTINATION>
 ```
 
+Each invocation runs once. Use an external watcher or script for repeated syncs
+or commands before and after a sync.
+
 ### Common Flags
 
 | Flag | Description |

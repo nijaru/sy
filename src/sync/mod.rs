@@ -18,8 +18,6 @@ mod selected;
 pub mod session;
 pub mod stats;
 mod verification;
-#[cfg(feature = "watch")]
-pub mod watch_session;
 
 pub use config::{parse_delete_limit, ComparisonConfig, DeleteMode, PreserveConfig, SyncConfig};
 #[allow(unused_imports)]

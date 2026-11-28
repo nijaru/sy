@@ -12,7 +12,7 @@ fn depth_safe_directory_deletion_does_not_require_empty_directories_at_preflight
         command
             .arg(format!("{}/", source.path().display()))
             .arg(destination.path())
-            .args(["--delete", "--max-delete=100%", "--json", "--no-hooks"]);
+            .args(["--delete", "--max-delete=100%", "--json"]);
         if backup {
             command.arg("--backup");
         }
@@ -78,13 +78,7 @@ fn deletion_events_report_confirmed_file_and_link_removals_with_backups() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_sy"))
         .arg(format!("{}/", source.path().display()))
         .arg(destination.path())
-        .args([
-            "--delete",
-            "--max-delete=100%",
-            "--backup",
-            "--json",
-            "--no-hooks",
-        ])
+        .args(["--delete", "--max-delete=100%", "--backup", "--json"])
         .output()
         .unwrap();
     assert!(

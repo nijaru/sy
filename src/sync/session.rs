@@ -88,18 +88,6 @@ enum LocalSource {
     Terminal,
 }
 
-/// Constructed only after the LOCAL engine returned and all owned work joined.
-/// The exact failed owner travels with the outcome; it is not an effect lease.
-pub(super) struct DrainedSourceRace {
-    source: sy::endpoint::source_root::SourceRoot,
-    pub(super) cause: SyncError,
-}
-
-pub(super) enum WatchSyncOutcome {
-    Complete(SyncStats),
-    SourceRace(DrainedSourceRace),
-}
-
 pub struct SyncSession {
     source: EndpointPair,
     dest: EndpointPair,
@@ -184,28 +172,18 @@ impl SyncSession {
     async fn acquire_local_source(
         &self,
         owner: &mut LocalSource,
-        retry: Option<DrainedSourceRace>,
     ) -> Result<(
         sy::endpoint::source_root::SourceRoot,
         sy::endpoint::source_root::SourceRunAttempt,
     )> {
         use sy::endpoint::local::map_source_rooted_fs_error;
         use sy::endpoint::source_root::SourceRoot;
-        let retained_attempt = match (&*owner, &retry) {
-            (LocalSource::Captured(original), Some(race)) if original.same_run(&race.source) => {
-                Some(
-                    original
-                        .retry_attempt()
-                        .map_err(map_source_rooted_fs_error)?,
-                )
-            }
-            (LocalSource::Captured(original), None) => {
-                // A failed race is not usable by ordinary sync. Reject it before
-                // consuming the retained owner needed by the explicit retry.
+        let retained_attempt = match &*owner {
+            LocalSource::Captured(original) => {
                 Some(original.attempt().map_err(map_source_rooted_fs_error)?)
             }
-            (LocalSource::Unacquired, None) => None,
-            _ => {
+            LocalSource::Unacquired => None,
+            LocalSource::Terminal => {
                 return Err(super::policy::map_io(
                     sy::rooted_fs::RootedFsError::SourceCatalogueTerminal,
                 ))
@@ -213,21 +191,12 @@ impl SyncSession {
         };
         // Set the irreversible state and arm the old owner's nonblocking
         // cutoff BEFORE any acquisition/replay await. Drop cannot join native
-        // work; it denies reuse and never claims a drained retry outcome.
+        // work; it denies reuse of an interrupted acquisition.
         let previous = std::mem::replace(owner, LocalSource::Terminal);
-        let source = match (previous, retry) {
-            (LocalSource::Captured(original), Some(_)) => {
-                original.retry_after_source_change().await
-            }
-            (LocalSource::Captured(original), None) => original.begin_run().await,
-            (LocalSource::Unacquired, None) => {
-                SourceRoot::open(self.source.path().to_path_buf()).await
-            }
-            _ => {
-                return Err(super::policy::map_io(
-                    sy::rooted_fs::RootedFsError::SourceCatalogueTerminal,
-                ))
-            }
+        let source = match previous {
+            LocalSource::Captured(original) => original.begin_run().await,
+            LocalSource::Unacquired => SourceRoot::open(self.source.path().to_path_buf()).await,
+            LocalSource::Terminal => unreachable!("terminal source rejected before acquisition"),
         }
         .map_err(map_source_rooted_fs_error)?;
         let attempt = source.attempt().map_err(map_source_rooted_fs_error)?;
@@ -241,33 +210,15 @@ impl SyncSession {
     #[cfg(test)]
     async fn local_source(&self) -> Result<sy::endpoint::source_root::SourceRoot> {
         let mut owner = self.local_source.lock().await;
-        let (source, attempt) = self.acquire_local_source(&mut owner, None).await?;
+        let (source, attempt) = self.acquire_local_source(&mut owner).await?;
         attempt.finish();
         Ok(source)
     }
 
     async fn direct_local(&self) -> Result<SyncStats> {
-        match self.local_attempt(None).await? {
-            WatchSyncOutcome::Complete(stats) => Ok(stats),
-            WatchSyncOutcome::SourceRace(race) => Err(race.cause),
-        }
-    }
-
-    pub(super) async fn sync_for_watch(
-        &self,
-        retry: Option<DrainedSourceRace>,
-    ) -> Result<WatchSyncOutcome> {
-        if self.select_strategy() != SyncStrategy::DirectLocal {
-            // Reaping OpenSSH does not prove terminal remote native drain.
-            return self.sync().await.map(WatchSyncOutcome::Complete);
-        }
-        self.local_attempt(retry).await
-    }
-
-    async fn local_attempt(&self, retry: Option<DrainedSourceRace>) -> Result<WatchSyncOutcome> {
-        // Serialize acquisition, execution, drain and successor installation.
+        // Serialize acquisition, execution and drain.
         let mut owner = self.local_source.lock().await;
-        let (source, attempt) = self.acquire_local_source(&mut owner, retry).await?;
+        let (source, attempt) = self.acquire_local_source(&mut owner).await?;
         // Preflight closes both producers; execute_until joins the controller,
         // native workers and removal owner. Composite errors remain intact.
         let result = super::local::run_acquired(
@@ -278,24 +229,12 @@ impl SyncSession {
             self.scope.clone(),
         )
         .await;
-        let outcome = match result {
-            Ok(stats) => Ok(WatchSyncOutcome::Complete(stats)),
-            Err(cause) => {
-                let eligible = super::local::is_drained_source_race(&cause);
-                let retired = source.retire_failed_run(eligible).await;
-                if eligible {
-                    retired.map_err(super::policy::map_io)?;
-                    Ok(WatchSyncOutcome::SourceRace(DrainedSourceRace {
-                        source,
-                        cause,
-                    }))
-                } else {
-                    Err(cause)
-                }
-            }
-        };
+        if result.is_err() {
+            // A failed one-shot run never authorizes reuse of its observations.
+            let _ = source.retire_failed_run(false).await;
+        }
         attempt.finish();
-        outcome
+        result
     }
 
     /// Verify local source and destination trees through the same strict,
@@ -310,7 +249,7 @@ impl SyncSession {
         })?;
 
         let mut owner = self.local_source.lock().await;
-        let (source_authority, attempt) = self.acquire_local_source(&mut owner, None).await?;
+        let (source_authority, attempt) = self.acquire_local_source(&mut owner).await?;
         source_authority
             .validate()
             .await
@@ -487,8 +426,7 @@ impl SyncSession {
         )
         .await;
         if result.is_err() {
-            // No remote terminal-native-drain certificate exists. Even a data
-            // race retires this owner permanently; it cannot enable watch retry.
+            // A failed push permanently retires this source owner.
             let _ = source.retire_failed_run(false).await;
         }
         attempt.finish();
@@ -740,7 +678,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn watch_race_outcome_waits_for_native_work_and_retries_exact_failed_owner() {
+    async fn source_race_waits_for_native_work_and_retires_failed_owner() {
         use sy::rooted_fs::{PublicationPause, PublicationPausePoint};
         let source = TempDir::new().unwrap();
         let dest = TempDir::new().unwrap();
@@ -758,7 +696,7 @@ mod tests {
             },
         );
         let running = session.clone();
-        let mut attempt = tokio::spawn(async move { running.sync_for_watch(None).await });
+        let mut attempt = tokio::spawn(async move { running.sync().await });
         wait.await.unwrap();
         std::fs::write(source.path().join("file"), b"new source data").unwrap();
         assert!(
@@ -767,27 +705,12 @@ mod tests {
         );
         assert!(!dest.path().join("file").exists());
         resume.send(()).unwrap();
-        let WatchSyncOutcome::SourceRace(race) = attempt.await.unwrap().unwrap() else {
-            panic!("expected classified joined race")
-        };
-        assert!(authority.same_run(&race.source));
+        assert!(attempt.await.unwrap().is_err());
         assert!(
             session.sync().await.is_err(),
-            "ordinary sync remains fail-fast"
+            "failed source owner is terminal"
         );
-        std::fs::write(source.path().join("arrival"), b"new child").unwrap();
-        assert!(matches!(
-            session.sync_for_watch(Some(race)).await.unwrap(),
-            WatchSyncOutcome::Complete(_)
-        ));
-        assert_eq!(
-            std::fs::read(dest.path().join("file")).unwrap(),
-            b"new source data"
-        );
-        assert_eq!(
-            std::fs::read(dest.path().join("arrival")).unwrap(),
-            b"new child"
-        );
+        assert!(!dest.path().join("file").exists());
         assert!(authority.validate().await.is_err());
     }
 
@@ -830,7 +753,7 @@ mod tests {
     #[test]
     fn cancelled_local_acquisition_never_recaptures_or_revives_source() {
         use sy::endpoint::source_root::SourceRoot;
-        use sy::rooted_fs::{PublicationPause, PublicationPausePoint, RootedFsError};
+        use sy::rooted_fs::RootedFsError;
         // Occupy the only blocking worker: acquisition/replay is genuinely
         // queued at its native boundary, without adding production test hooks.
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -839,40 +762,17 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            for case in ["initial-sync", "initial-verify", "completed", "source-race"] {
+            for case in ["initial-sync", "initial-verify", "completed"] {
                 let source = TempDir::new().unwrap();
                 let dest = TempDir::new().unwrap();
                 std::fs::write(source.path().join("file"), b"original").unwrap();
                 let session = local_session(&source, &dest, test_config());
-                let mut retry = None;
                 let original: Option<SourceRoot> = match case {
                     "completed" => {
                         session.sync().await.unwrap();
                         let owner = session.local_source.lock().await;
                         let LocalSource::Captured(original) = &*owner else { panic!("missing owner") };
                         Some(original.clone())
-                    }
-                    "source-race" => {
-                        let original = session.local_source().await.unwrap();
-                        let (reached, wait) = tokio::sync::oneshot::channel();
-                        let (resume, receive) = std::sync::mpsc::channel();
-                        original.rooted().pause_mutation_at(0, PublicationPause {
-                            point: PublicationPausePoint::AfterSourceValidation,
-                            reached,
-                            resume: receive,
-                        });
-                        let change = async {
-                            wait.await.unwrap();
-                            std::fs::write(source.path().join("file"), b"new DATA").unwrap();
-                            resume.send(()).unwrap();
-                        };
-                        let (outcome, ()) = tokio::join!(session.sync_for_watch(None), change);
-                        let WatchSyncOutcome::SourceRace(race) = outcome.unwrap() else {
-                            panic!("expected drained SOURCE race")
-                        };
-                        assert!(original.same_run(&race.source));
-                        retry = Some(race);
-                        Some(original)
                     }
                     _ => None,
                 };
@@ -886,7 +786,6 @@ mod tests {
                 let mut attempt: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>>>> =
                     match case {
                         "initial-verify" => Box::pin(async { session.verify().await.map(|_| ()) }),
-                        "source-race" => Box::pin(async { session.sync_for_watch(retry).await.map(|_| ()) }),
                         _ => Box::pin(async { session.sync().await.map(|_| ()) }),
                     };
                 assert!(futures::poll!(&mut attempt).is_pending());
@@ -894,13 +793,8 @@ mod tests {
                 // Prove cutoff while the ORIGINAL spelling is still intact,
                 // before queued replay can detect our later root replacement.
                 if let Some(original) = &original {
-                    if case == "source-race" {
-                        assert!(matches!(original.retry_attempt(),
-                            Err(RootedFsError::SourceCatalogueTerminal)), "failed proof retained retry authority");
-                    } else {
-                        assert!(matches!(original.validate_blocking(),
-                            Err(RootedFsError::SourceCatalogueTerminal)), "completed owner remained usable");
-                    }
+                    assert!(matches!(original.validate_blocking(),
+                        Err(RootedFsError::SourceCatalogueTerminal)), "completed owner remained usable");
                 }
                 let held = source.path().with_extension("held");
                 std::fs::rename(source.path(), &held).unwrap();
@@ -919,7 +813,7 @@ mod tests {
                     assert!(original.retry_after_source_change().await.is_err());
                 }
                 assert_eq!(std::fs::read(held.join("file")).unwrap(),
-                    if case == "source-race" { b"new DATA".as_slice() } else { b"original".as_slice() });
+                    b"original");
                 assert_eq!(std::fs::read(source.path().join("file")).unwrap(), b"replacement");
                 assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), usize::from(case == "completed"));
                 std::fs::remove_dir_all(held).unwrap();
