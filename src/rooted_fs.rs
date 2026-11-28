@@ -17,6 +17,8 @@ mod group;
 mod group_links;
 pub(crate) use group::{RootedFinalizedGroup, RootedStagedGroup};
 pub mod backup;
+#[cfg(unix)]
+pub(crate) mod batch;
 #[cfg(all(test, unix))]
 mod group_tests;
 pub mod operand;
@@ -603,6 +605,8 @@ struct RootedNamespaceTransaction {
     independent_publication: bool,
     #[cfg(unix)]
     parent_fd: Arc<OwnedFd>,
+    #[cfg(unix)]
+    batch_parent: Option<Arc<batch::BatchDirectory>>,
     #[cfg(unix)]
     staging_parent_fd: Arc<OwnedFd>,
     #[cfg(unix)]
@@ -1472,6 +1476,9 @@ impl RootedNamespaceTransaction {
             return Err(RootedFsError::DestinationChanged(
                 self.destination_path.clone(),
             ));
+        }
+        if let Some(parent) = &self.batch_parent {
+            return parent.verify(&self.rooted);
         }
         self.rooted
             .verify_parent_binding_blocking(&self.destination_path, &self.parent_fd)
@@ -3137,6 +3144,24 @@ impl RootedFs {
         } else {
             Arc::new(parent_fd)
         };
+        self.begin_namespace_in_parent_blocking(
+            relative,
+            expected,
+            origin,
+            parent_fd,
+            destination_name,
+        )
+    }
+
+    #[cfg(unix)]
+    fn begin_namespace_in_parent_blocking(
+        &self,
+        relative: &Path,
+        expected: ExpectedDestination,
+        origin: StagingOrigin,
+        parent_fd: Arc<OwnedFd>,
+        destination_name: OsString,
+    ) -> Result<RootedNamespaceTransaction> {
         let expected_destination = if matches!(expected, ExpectedDestination::Absent) {
             verify_absent_at(parent_fd.as_raw_fd(), &destination_name, relative)?;
             HeldDestinationExpectation::Absent
@@ -3205,6 +3230,7 @@ impl RootedFs {
             independent_publication: matches!(expected, ExpectedDestination::Absent)
                 && matches!(origin, StagingOrigin::Created),
             parent_fd,
+            batch_parent: None,
             staging_parent_fd: checked.staging_parent_fd,
             staging_dir_fd: checked.staging_dir_fd,
             staging_dir_name: checked.staging_dir_name,
@@ -4725,7 +4751,8 @@ fn rename_noreplace_at(
     let error = std::io::Error::last_os_error();
     if matches!(
         error.raw_os_error(),
-        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOTSUP)
+        // Linux defines ENOTSUP as EOPNOTSUPP.
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
     ) {
         return Ok(false);
     }

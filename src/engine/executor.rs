@@ -12,6 +12,10 @@ use crate::engine::work::{WorkItem, WorkResult};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(unix)]
+mod batch;
+#[cfg(all(test, unix))]
+mod batch_tests;
 #[cfg(test)]
 mod delta_policy_tests;
 mod group;
@@ -615,6 +619,38 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
     }
     fn supports_whole_hardlink_groups(&self) -> bool {
         self.hardlinks
+    }
+    fn directory_batch_key<'a>(
+        &self,
+        action: &'a Action,
+    ) -> Option<(&'a std::path::Path, &'a std::path::Path)> {
+        #[cfg(unix)]
+        {
+            self.batch_key(action)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = action;
+            None
+        }
+    }
+    fn execute_directory_batch_blocking(
+        &self,
+        items: Vec<WorkItem<Action>>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Vec<crate::engine::controller::DirectoryBatchResult<Action, ExecutionError>> {
+        #[cfg(unix)]
+        {
+            self.batch_blocking(items, runtime)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = runtime;
+            items
+                .into_iter()
+                .map(crate::engine::controller::DirectoryBatchResult::Fallback)
+                .collect()
+        }
     }
     fn is_directory_action(&self, action: &Action) -> bool {
         matches!(action, Action::CreateDirectory { .. })

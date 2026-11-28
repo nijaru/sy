@@ -107,22 +107,27 @@ impl NamespaceSemantics {
     /// strict form transforms only ASCII names under proven-folded axes.
     /// Non-ASCII transformations have no qualified native Unicode profile, so
     /// their matches are ambiguity, not proof of filesystem equivalence.
-    fn key(self, child: &OsStr, lenient: bool) -> Vec<u8> {
+    fn append_key(self, bytes: &mut Vec<u8>, child: &OsStr, lenient: bool) {
+        #[cfg(unix)]
+        if child.as_encoded_bytes().is_ascii() {
+            fold_component(bytes, child, self.folds_case(lenient), false);
+            return;
+        }
         // Native folding capabilities do not specify a Unicode table/version
         // or every filesystem collation detail. Only ASCII transformations
         // can establish a strict key; Unicode matches remain conservative.
         if !lenient && !child.as_encoded_bytes().is_ascii() {
-            return native_path::encode(child);
+            bytes.extend_from_slice(&native_path::encode(child));
+            return;
         }
         let fold_case = self.folds_case(lenient);
         let fold_norm = self.folds_normalization(lenient);
         if !fold_case && !fold_norm {
-            return native_path::encode(child);
+            bytes.extend_from_slice(&native_path::encode(child));
+            return;
         }
 
-        let mut bytes = Vec::new();
-        fold_component(&mut bytes, child, fold_case, fold_norm);
-        bytes
+        fold_component(bytes, child, fold_case, fold_norm);
     }
 }
 
@@ -352,21 +357,30 @@ impl Default for SpillBudget {
 /// One alias-check record: parent-scoped keys and the full native diagnostic path.
 /// Both keys start with an exact, length-tagged containing-parent spelling.
 /// Ancestor aliases are checked as children in their own containing directory.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone)]
 struct SortRecord {
     lenient_key: Vec<u8>,
-    strict_key: Vec<u8>,
+    strict_key: Option<Vec<u8>>,
     path: Vec<u8>,
 }
 
 impl SortRecord {
     fn new(semantics: NamespaceSemantics, path: &RelativePath) -> Result<Self> {
-        let native = path.as_path();
-        let parent = native
+        let parent = path
+            .as_path()
             .parent()
             .ok_or(NamespacePreflightError::InvalidRecord(
                 "relative path has no containing parent",
             ))?;
+        Self::with_parent(semantics, path, &native_path::encode(parent.as_os_str()))
+    }
+
+    fn with_parent(
+        semantics: NamespaceSemantics,
+        path: &RelativePath,
+        parent_bytes: &[u8],
+    ) -> Result<Self> {
+        let native = path.as_path();
         let child = native
             .file_name()
             .ok_or(NamespacePreflightError::InvalidRecord(
@@ -379,7 +393,6 @@ impl SortRecord {
                 path.clone(),
             ));
         }
-        let parent_bytes = native_path::encode(parent.as_os_str());
         if parent_bytes.len() > MAX_RECORD_BYTES {
             return Err(NamespacePreflightError::RecordTooLarge {
                 actual: parent_bytes.len(),
@@ -387,17 +400,32 @@ impl SortRecord {
             });
         }
         let scoped_key = |lenient| {
-            let mut key = (parent_bytes.len() as u32).to_be_bytes().to_vec();
-            key.extend_from_slice(&parent_bytes);
-            key.extend_from_slice(&semantics.key(child, lenient));
+            let mut key =
+                Vec::with_capacity(4 + parent_bytes.len() + child.as_encoded_bytes().len());
+            key.extend_from_slice(&(parent_bytes.len() as u32).to_be_bytes());
+            key.extend_from_slice(parent_bytes);
+            semantics.append_key(&mut key, child, lenient);
             key
         };
+        let lenient_key = scoped_key(true);
+        // ASCII normalization is already NFD. An unknown case axis matters
+        // only when there are uppercase ASCII bytes to fold.
+        let identical_ascii = cfg!(unix)
+            && child.as_encoded_bytes().is_ascii()
+            && (semantics.case != Folding::Unspecified
+                || !child.as_encoded_bytes().iter().any(u8::is_ascii_uppercase));
+        let strict_key = if identical_ascii {
+            None
+        } else {
+            let strict = scoped_key(false);
+            (strict != lenient_key).then_some(strict)
+        };
         let record = Self {
-            lenient_key: scoped_key(true),
-            strict_key: scoped_key(false),
+            lenient_key,
+            strict_key,
             path: native_path::encode(native.as_os_str()),
         };
-        let size = record.lenient_key.len() + record.strict_key.len() + record.path.len() + 12;
+        let size = record.encoded_len();
         if size > MAX_RECORD_BYTES {
             return Err(NamespacePreflightError::RecordTooLarge {
                 actual: size,
@@ -408,14 +436,28 @@ impl SortRecord {
     }
 
     fn encoded_len(&self) -> usize {
-        self.lenient_key.len() + self.strict_key.len() + self.path.len() + 12
+        self.lenient_key.len() + self.strict_key.as_ref().map_or(0, Vec::len) + self.path.len() + 12
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
-        for field in [&self.lenient_key, &self.strict_key, &self.path] {
+        // A zero-length strict field means identical; scoped keys have >=4 bytes.
+        for field in [
+            self.lenient_key.as_slice(),
+            self.strict_key.as_deref().unwrap_or_default(),
+            self.path.as_slice(),
+        ] {
             out.extend_from_slice(&(field.len() as u32).to_be_bytes());
             out.extend_from_slice(field);
         }
+    }
+
+    fn same_strict_key(&self, other: &Self) -> bool {
+        (self.strict_key.is_none() && other.strict_key.is_none())
+            || self.strict_key() == other.strict_key()
+    }
+
+    fn strict_key(&self) -> &[u8] {
+        self.strict_key.as_deref().unwrap_or(&self.lenient_key)
     }
 
     fn relative_path(&self) -> Result<RelativePath> {
@@ -490,7 +532,7 @@ mod codec {
             let path = self.field().await?;
             let record = super::SortRecord {
                 lenient_key,
-                strict_key,
+                strict_key: (!strict_key.is_empty()).then_some(strict_key),
                 path,
             };
             if record.encoded_len() > MAX_RECORD_BYTES {
@@ -546,7 +588,7 @@ impl AliasScanner {
                 }
                 // Distinct names alias under lenient folding. Equal strict keys
                 // prove the alias under every interpretation of unknown axes.
-                if previous.strict_key == record.strict_key {
+                if previous.same_strict_key(&record) {
                     return Err(NamespaceCollision {
                         existing: previous.relative_path()?,
                         colliding: record.relative_path()?,
@@ -678,6 +720,7 @@ pub struct NamespaceCollisionDetector {
     // repeating ancestor recordings and parent qualifications across siblings.
     last_parent: Option<(usize, Option<RelativePath>, NamespaceSemantics)>,
     last_ancestors: Option<(usize, RelativePath)>,
+    parent_bytes: Vec<u8>,
     #[cfg(test)]
     peak_buffered_bytes: usize,
     #[cfg(test)]
@@ -706,6 +749,7 @@ impl NamespaceCollisionDetector {
             levels: Vec::new(),
             last_parent: None,
             last_ancestors: None,
+            parent_bytes: Vec::new(),
             #[cfg(test)]
             peak_buffered_bytes: 0,
             #[cfg(test)]
@@ -723,7 +767,13 @@ impl NamespaceCollisionDetector {
         let qual_id = std::ptr::from_ref(qualification).cast::<()>() as usize;
         let parent = path.parent();
         let semantics = match &self.last_parent {
-            Some((id, cached_parent, semantics)) if *id == qual_id && *cached_parent == parent => {
+            Some((id, cached_parent, semantics))
+                if *id == qual_id
+                    && cached_parent
+                        .as_ref()
+                        .map(|path| path.as_path().as_os_str())
+                        == parent.as_ref().map(|path| path.as_path().as_os_str()) =>
+            {
                 *semantics
             }
             _ => {
@@ -732,11 +782,17 @@ impl NamespaceCollisionDetector {
                     None => NamespaceParent::Root,
                 };
                 let semantics = qualification.qualify(ns_parent).await?;
+                self.parent_bytes = parent.as_ref().map_or_else(Vec::new, |parent| {
+                    native_path::encode(parent.as_path().as_os_str())
+                });
                 self.last_parent = Some((qual_id, parent.clone(), semantics));
                 semantics
             }
         };
-        self.push_record(path, semantics).await?;
+        if !semantics.is_byte_exact() {
+            let record = SortRecord::with_parent(semantics, path, &self.parent_bytes)?;
+            self.push_sort_record(record).await?;
+        }
 
         let mut current = parent;
         while let Some(ancestor) = current {
@@ -774,6 +830,10 @@ impl NamespaceCollisionDetector {
             return Ok(());
         }
         let record = SortRecord::new(semantics, path)?;
+        self.push_sort_record(record).await
+    }
+
+    async fn push_sort_record(&mut self, record: SortRecord) -> Result<()> {
         self.buffered_bytes += record.encoded_len();
         self.buffer.push(record);
         #[cfg(test)]
@@ -965,18 +1025,184 @@ impl NamespaceCollisionDetector {
     }
 }
 
+impl PartialEq for SortRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for SortRecord {}
+
+impl Ord for SortRecord {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.lenient_key
+            .cmp(&other.lenient_key)
+            .then_with(|| {
+                if self.strict_key.is_none() && other.strict_key.is_none() {
+                    Ordering::Equal
+                } else {
+                    self.strict_key().cmp(other.strict_key())
+                }
+            })
+            .then_with(|| self.path.cmp(&other.path))
+    }
+}
+impl PartialOrd for SortRecord {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 fn scan_buffered(mut records: Vec<SortRecord>) -> Result<()> {
     records.sort_unstable();
-    let mut scanner = AliasScanner::new();
-    for record in records {
-        scanner.observe(record)?;
+    let mut ambiguity = None;
+    let mut previous: Option<&SortRecord> = None;
+    for record in &records {
+        if let Some(prior) = previous {
+            if prior.lenient_key != record.lenient_key {
+                if let Some(error) = ambiguity.take() {
+                    return Err(error);
+                }
+            } else {
+                // Match the spill scanner: duplicate paths must not replace
+                // the previous observation, even across different profiles.
+                if prior.path == record.path {
+                    continue;
+                }
+                if prior.same_strict_key(record) {
+                    return Err(NamespaceCollision {
+                        existing: prior.relative_path()?,
+                        colliding: record.relative_path()?,
+                    }
+                    .into());
+                }
+                if ambiguity.is_none() {
+                    ambiguity = Some(
+                        NamespaceAmbiguity {
+                            existing: prior.relative_path()?,
+                            colliding: record.relative_path()?,
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+        previous = Some(record);
     }
-    scanner.finish()
+    ambiguity.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_keys_match_full_folding_for_every_axis() {
+        for case in [Folding::Exact, Folding::Folded, Folding::Unspecified] {
+            for normalization in [Folding::Exact, Folding::Folded, Folding::Unspecified] {
+                let semantics = NamespaceSemantics {
+                    case,
+                    normalization,
+                };
+                for name in [
+                    "ABC.txt",
+                    "abc.txt",
+                    "123-_.",
+                    "Straße",
+                    "Σςσ",
+                    "café",
+                    "cafe\u{301}",
+                ] {
+                    let path = rel(&format!("parent/{name}"));
+                    let record = SortRecord::new(semantics, &path).unwrap();
+                    for lenient in [false, true] {
+                        let mut expected = (native_path::encode(OsStr::new("parent")).len() as u32)
+                            .to_be_bytes()
+                            .to_vec();
+                        expected.extend_from_slice(&native_path::encode(OsStr::new("parent")));
+                        if !lenient && !name.is_ascii() {
+                            expected.extend_from_slice(&native_path::encode(OsStr::new(name)));
+                        } else {
+                            let folded = match (
+                                semantics.folds_case(lenient),
+                                semantics.folds_normalization(lenient),
+                            ) {
+                                (true, true) => {
+                                    name.nfd().default_case_fold().nfd().collect::<String>()
+                                }
+                                (true, false) => name.chars().default_case_fold().collect(),
+                                (false, true) => name.nfd().collect(),
+                                (false, false) => {
+                                    expected
+                                        .extend_from_slice(&native_path::encode(OsStr::new(name)));
+                                    String::new()
+                                }
+                            };
+                            expected.extend_from_slice(folded.as_bytes());
+                        }
+                        assert_eq!(
+                            if lenient {
+                                record.lenient_key.as_slice()
+                            } else {
+                                record.strict_key()
+                            },
+                            expected,
+                            "{semantics:?}: {name}"
+                        );
+                    }
+                    if cfg!(unix) && name.is_ascii() && case != Folding::Unspecified {
+                        assert!(record.strict_key.is_none());
+                    }
+                    let mut encoded = Vec::new();
+                    record.encode(&mut encoded);
+                    assert_eq!(record.encoded_len(), encoded.len());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_strict_keys_round_trip_through_spill_codec() {
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+        let records = [
+            SortRecord::new(insensitive(), &rel("dir/ASCII")).unwrap(),
+            SortRecord::new(NamespaceSemantics::UNSPECIFIED, &rel("dir/ASCII")).unwrap(),
+            SortRecord::new(insensitive(), &rel("dir/Straße")).unwrap(),
+        ];
+        let mut bytes = Vec::new();
+        for record in &records {
+            record.encode(&mut bytes);
+        }
+        file.write_all(&bytes).await.unwrap();
+        use tokio::io::AsyncSeekExt;
+        file.rewind().await.unwrap();
+        let mut reader = codec::RecordReader::new(&mut file);
+        for record in records {
+            assert_eq!(reader.record().await.unwrap(), Some(record));
+        }
+        assert_eq!(reader.record().await.unwrap(), None);
+    }
+
+    #[test]
+    fn buffered_and_spill_scanners_keep_the_same_duplicate_observation() {
+        let mut records = vec![
+            SortRecord::new(NamespaceSemantics::UNSPECIFIED, &rel("dir/A")).unwrap(),
+            SortRecord::new(insensitive(), &rel("dir/A")).unwrap(),
+            SortRecord::new(insensitive(), &rel("dir/a")).unwrap(),
+        ];
+        assert!(matches!(
+            scan_buffered(records.clone()),
+            Err(NamespacePreflightError::Ambiguity(_))
+        ));
+        records.sort_unstable();
+        let mut scanner = AliasScanner::new();
+        for record in records {
+            scanner.observe(record).unwrap();
+        }
+        assert!(matches!(
+            scanner.finish(),
+            Err(NamespacePreflightError::Ambiguity(_))
+        ));
+    }
 
     fn rel(path: &str) -> RelativePath {
         RelativePath::new(path).unwrap()

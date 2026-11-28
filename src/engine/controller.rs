@@ -18,7 +18,8 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::task::JoinSet;
+mod workers;
+use workers::{dispatch_batch, DirectoryPool, WorkerSet as JoinSet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControllerError {
@@ -874,6 +875,13 @@ pub struct SyncSummary {
     pub reused_bytes: u64,
 }
 
+/// Native workers return unstarted exceptions to the ordinary async executor.
+#[doc(hidden)]
+pub enum DirectoryBatchResult<A, E> {
+    Completed(std::result::Result<WorkResult, E>),
+    Fallback(WorkItem<A>),
+}
+
 /// Executor interface shared by every v3 direction. The controller owns the
 /// safety ordering — preorder directories, bounded concurrent leaves,
 /// reverse-order deletes, reverse-order finalize — and executors own
@@ -901,6 +909,25 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
         policy: ExecutionPolicy,
     ) -> std::result::Result<Option<WorkItem<Self::Action>>, Self::Error>;
     fn is_directory_action(&self, action: &Self::Action) -> bool;
+
+    /// Both source and destination parents form the batch key (selected leaf
+    /// operands can have different names). None uses the ordinary executor.
+    fn directory_batch_key<'a>(
+        &self,
+        _action: &'a Self::Action,
+    ) -> Option<(&'a std::path::Path, &'a std::path::Path)> {
+        None
+    }
+    fn execute_directory_batch_blocking(
+        &self,
+        items: Vec<WorkItem<Self::Action>>,
+        _runtime: &tokio::runtime::Handle,
+    ) -> Vec<DirectoryBatchResult<Self::Action, Self::Error>> {
+        items
+            .into_iter()
+            .map(DirectoryBatchResult::Fallback)
+            .collect()
+    }
 
     /// Completed preflight selected the first Create. Initial permanent root
     /// acquisition belongs to the retained execution owner, not its caller.
@@ -1210,12 +1237,23 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         };
         let mut workers = JoinSet::<std::result::Result<WorkResult, E::Error>>::new();
         let completed_groups = crate::engine::hardlink_runtime::CompletedGroups::default();
+        let mut pool: Option<DirectoryPool<E>> = None;
+        let mut batch = Vec::<WorkItem<E::Action>>::new();
 
         let main_result: Result<()> = async {
             while let Some(record) = reader.next_record().await? {
                 self.check_active()?;
                 let operation = record.operation;
                 if operation.source().is_directory() {
+                    dispatch_batch(
+                        &self.executor,
+                        self.max_in_flight.get(),
+                        &mut workers,
+                        &mut pool,
+                        &mut batch,
+                        &mut summary,
+                    )
+                    .await?;
                     continue;
                 }
                 if self.executor.supports_whole_hardlink_groups()
@@ -1244,6 +1282,15 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                             )
                             .into());
                         }
+                        dispatch_batch(
+                            &self.executor,
+                            self.max_in_flight.get(),
+                            &mut workers,
+                            &mut pool,
+                            &mut batch,
+                            &mut summary,
+                        )
+                        .await?;
                         // One live group owns its inode. Drain ordinary work so
                         // group admission cannot nest behind occupied budgets.
                         while !workers.is_empty() {
@@ -1307,6 +1354,15 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                     .lower(operation, execution_policy)
                     .map_err(|error| ControllerError::backend("execution", error))?;
                 let Some(main) = lowered else {
+                    dispatch_batch(
+                        &self.executor,
+                        self.max_in_flight.get(),
+                        &mut workers,
+                        &mut pool,
+                        &mut batch,
+                        &mut summary,
+                    )
+                    .await?;
                     if let Some((source, destination)) = removal_candidate {
                         self.executor
                             .remove_unchanged_source(&source, &destination, execution_policy)
@@ -1321,6 +1377,39 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                     return Err(ControllerError::InvalidDirectoryReceipt(operation_path));
                 }
 
+                let key = self.executor.directory_batch_key(main.action());
+                if !batch.is_empty()
+                    && (key.is_none()
+                        || key
+                            != batch
+                                .first()
+                                .and_then(|item| self.executor.directory_batch_key(item.action())))
+                {
+                    dispatch_batch(
+                        &self.executor,
+                        self.max_in_flight.get(),
+                        &mut workers,
+                        &mut pool,
+                        &mut batch,
+                        &mut summary,
+                    )
+                    .await?;
+                }
+                if key.is_some() {
+                    batch.push(main);
+                    if batch.len() == 64 {
+                        dispatch_batch(
+                            &self.executor,
+                            self.max_in_flight.get(),
+                            &mut workers,
+                            &mut pool,
+                            &mut batch,
+                            &mut summary,
+                        )
+                        .await?;
+                    }
+                    continue;
+                }
                 // Keep unchanged-entry preservation/receipt work ordered.
                 if unchanged {
                     let result = self
@@ -1338,6 +1427,15 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                 workers.spawn(async move { executor.execute(main).await });
             }
 
+            dispatch_batch(
+                &self.executor,
+                self.max_in_flight.get(),
+                &mut workers,
+                &mut pool,
+                &mut batch,
+                &mut summary,
+            )
+            .await?;
             while !workers.is_empty() {
                 collect_one::<E>(&mut workers, &mut summary).await?;
             }
@@ -1354,9 +1452,23 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             // filesystem work. Finish every worker before releasing session
             // ownership; failed main work never authorizes delete/finalize.
             let error = join_failed_workers(&mut workers, error).await;
-            return combine_owned_result(Err(error), self.drain_staging().await);
+            let joined = if let Some(pool) = pool.take() {
+                pool.join().await
+            } else {
+                Ok(())
+            };
+            let result = combine_owned_result(Err(error), joined);
+            return combine_owned_result(result, self.drain_staging().await);
         }
 
+        if let Some(pool) = pool.take() {
+            // All file publications have drained. Closing the pool queue stops
+            // its admission before joining; run admission still owns later
+            // delete/finalize work. Failure/cancellation closes both earlier.
+            if let Err(error) = pool.join().await {
+                return combine_owned_result(Err(error), self.drain_staging().await);
+            }
+        }
         let mut finalize = runtime_finalize;
 
         let deletion_result = async {
