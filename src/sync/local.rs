@@ -15,7 +15,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use sy::engine::controller::{
-    preflight_sync_scoped_with_content, preview_sync, ControllerError, SyncController, SyncSummary,
+    preflight_with_options, preview_sync, ControllerError, PlanOptions, SyncController, SyncSummary,
 };
 use sy::engine::domain::{Entry, SyncScope};
 use sy::engine::executor::SyncExecutor;
@@ -225,12 +225,19 @@ async fn run_with_authorities(
     let mut plan = {
         let source_authority = source_authority.clone();
         let destination_endpoint = destination_endpoint.clone();
-        preflight_sync_scoped_with_content(
+        preflight_with_options(
             OrderedReconciler::with_scope(source, destination, scope.clone())
                 .with_local_metadata_streaming(direct_tree)
                 .with_progress(reporter.planning_observer()),
-            comparison_policy(config),
-            delete_policy(&config.delete),
+            PlanOptions {
+                comparison: comparison_policy(config),
+                delete: delete_policy(&config.delete),
+                retain_unchanged_leaves: !direct_tree
+                    || config.dry_run
+                    || config.preserve.xattrs
+                    || config.preserve.acls
+                    || config.preserve.flags,
+            },
             preflight,
             move |entry| {
                 entry_in_size_scope(entry, min_size, max_size)

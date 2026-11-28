@@ -380,7 +380,7 @@ fn is_descendant_of(path: &RelativePath, ancestor: &RelativePath) -> bool {
 /// still in the no-mutation phase. A failure therefore prevents a plan,
 /// delete replay, and all namespace or file mutations.
 pub async fn preflight_sync_scoped_with_content<F, Fut, D, DFut>(
-    mut reconciler: OrderedReconciler,
+    reconciler: OrderedReconciler,
     policy: ComparisonPolicy,
     delete_policy: Option<DeletePolicy>,
     namespace: crate::engine::namespace::NamespacePreflight<'_>,
@@ -394,10 +394,46 @@ where
     D: FnMut(&Entry) -> DFut,
     DFut: Future<Output = Result<bool>>,
 {
+    preflight_with_options(
+        reconciler,
+        PlanOptions {
+            comparison: policy,
+            delete: delete_policy,
+            retain_unchanged_leaves: true,
+        },
+        namespace,
+        plan_in_scope,
+        delete_in_scope,
+        compare_content,
+    )
+    .await
+}
+
+pub struct PlanOptions {
+    pub comparison: ComparisonPolicy,
+    pub delete: Option<DeletePolicy>,
+    /// Required for preview, optional metadata work, hardlink groups and
+    /// source retirement. Counts always include these semantic operations.
+    pub retain_unchanged_leaves: bool,
+}
+
+pub async fn preflight_with_options<F, Fut, D, DFut>(
+    mut reconciler: OrderedReconciler,
+    options: PlanOptions,
+    namespace: crate::engine::namespace::NamespacePreflight<'_>,
+    plan_in_scope: impl FnMut(&Entry) -> bool,
+    delete_in_scope: D,
+    compare_content: F,
+) -> Result<SyncPlan>
+where
+    F: FnMut(Entry, Entry) -> Fut,
+    Fut: Future<Output = Result<bool>>,
+    D: FnMut(&Entry) -> DFut,
+    DFut: Future<Output = Result<bool>>,
+{
     let result = collect_preflight_plan(
         &mut reconciler,
-        policy,
-        delete_policy,
+        options,
         &namespace,
         plan_in_scope,
         delete_in_scope,
@@ -424,8 +460,7 @@ mod local_source_effects;
 
 async fn collect_preflight_plan<F, Fut, D, DFut>(
     reconciler: &mut OrderedReconciler,
-    policy: ComparisonPolicy,
-    delete_policy: Option<DeletePolicy>,
+    options: PlanOptions,
     namespace: &crate::engine::namespace::NamespacePreflight<'_>,
     mut plan_in_scope: impl FnMut(&Entry) -> bool,
     mut delete_in_scope: D,
@@ -440,6 +475,11 @@ where
     D: FnMut(&Entry) -> DFut,
     DFut: Future<Output = Result<bool>>,
 {
+    let PlanOptions {
+        comparison: policy,
+        delete: delete_policy,
+        retain_unchanged_leaves,
+    } = options;
     reconciler
         .capture_inputs(policy.mode == crate::engine::planner::ComparisonMode::Checksum)
         .await?;
@@ -658,8 +698,15 @@ where
             first_create = Some(operation.path().clone());
         }
         record_semantic_operation(&mut semantic_summary, &operation)?;
-        journal.append(&operation).await?;
         operations = checked_add(operations, 1, "operation")?;
+        // Both names already participated in collision checking. Execution
+        // needs neither the unchanged leaf nor a placeholder journal record.
+        if retain_unchanged_leaves
+            || operation.source().is_directory()
+            || !matches!(operation, SyncOp::Unchanged { .. })
+        {
+            journal.append(&operation).await?;
+        }
     }
 
     if let Some((path, count)) = active_replaced_dir.take() {
@@ -2400,6 +2447,36 @@ mod tests {
             plan.reader.next().await.unwrap(),
             Some(SyncOp::Unchanged { source, .. }) if source.path == path("c")
         ));
+        assert!(plan.reader.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn execution_only_plan_counts_unchanged_leaves_without_journaling_them() {
+        let source = entries(vec![file("a", 1, 1), file("c", 3, 1)]);
+        let destination = entries(vec![file("c", 3, 1)]);
+        let mut plan = preflight_with_options(
+            OrderedReconciler::with_scope(
+                source,
+                destination,
+                crate::engine::domain::SyncScope::Tree,
+            ),
+            PlanOptions {
+                comparison: ComparisonPolicy::default(),
+                delete: None,
+                retain_unchanged_leaves: false,
+            },
+            crate::engine::namespace::NamespacePreflight::new(&TEST_NAMESPACE),
+            |_| true,
+            |_| std::future::ready(Ok(true)),
+            |_, _| std::future::ready(Ok(false)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.operations(), 2);
+        assert_eq!(plan.semantic_summary.files_skipped, 1);
+        assert!(
+            matches!(plan.reader.next().await.unwrap(), Some(SyncOp::Create { source, .. }) if source.path == path("a"))
+        );
         assert!(plan.reader.next().await.unwrap().is_none());
     }
 
