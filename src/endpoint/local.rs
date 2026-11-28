@@ -538,6 +538,8 @@ pub(crate) struct LocalStagedWriter {
     destination_path: PathBuf,
     staged: Option<sy::rooted_fs::RootedStagedFile>,
     admission: std::sync::Arc<crate::endpoint::publication::PublicationAdmission>,
+    // Only streaming writes need a Tokio duplicate. Whole, sparse and
+    // reflink strategies populate the held native creator directly.
     file: Option<tokio::fs::File>,
     #[cfg(test)]
     commit_queued: Option<tokio::sync::oneshot::Sender<()>>,
@@ -619,15 +621,13 @@ impl LocalStagedWriter {
         destination_path: PathBuf,
     ) -> Result<Self> {
         let rooted_for_staging = std::sync::Arc::clone(&rooted);
-        let (staged, file) = tokio::task::spawn_blocking(move || {
-            let staged = rooted_for_staging
+        let staged = tokio::task::spawn_blocking(move || {
+            rooted_for_staging
                 .begin_local_staged_file_blocking(
                     &relative,
                     rooted_expected_destination(expectation),
                 )
-                .map_err(map_rooted_fs_error)?;
-            let file = staged.try_clone_file().map_err(map_rooted_fs_error)?;
-            Ok::<_, SyncError>((staged, file))
+                .map_err(map_rooted_fs_error)
         })
         .await
         .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))??;
@@ -639,7 +639,7 @@ impl LocalStagedWriter {
             admission: std::sync::Arc::new(
                 crate::endpoint::publication::PublicationAdmission::default(),
             ),
-            file: Some(tokio::fs::File::from_std(file)),
+            file: None,
             #[cfg(test)]
             commit_queued: None,
         })
@@ -717,13 +717,29 @@ impl LocalStagedWriter {
         .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))?
     }
 
-    fn file_mut(&mut self) -> Result<&mut tokio::fs::File> {
-        self.file.as_mut().ok_or_else(|| {
-            SyncError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "staged writer is already closed",
-            ))
-        })
+    fn streaming_file(&mut self) -> Result<&mut tokio::fs::File> {
+        if self.file.is_none() {
+            let staged = self
+                .staged
+                .as_ref()
+                .ok_or_else(|| SyncError::Config("staged writer is already closed".to_string()))?;
+            // This duplicates a descriptor, not a filesystem lookup or byte
+            // I/O. Do not move staging across a new cancellable await just to
+            // duplicate it: a failed or cancelled write still needs abort.
+            let file = staged.try_clone_file().map_err(map_rooted_fs_error)?;
+            self.file = Some(tokio::fs::File::from_std(file));
+        }
+        Ok(self
+            .file
+            .as_mut()
+            .expect("streaming duplicate initialized above"))
+    }
+
+    async fn flush_streaming(&mut self) -> Result<()> {
+        if let Some(file) = &mut self.file {
+            file.flush().await?;
+        }
+        Ok(())
     }
 }
 
@@ -1091,7 +1107,7 @@ fn read_up_to(mut file: &std::fs::File, buffer: &mut [u8]) -> std::io::Result<us
 #[async_trait]
 impl StagedWriter for LocalStagedWriter {
     async fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.file_mut()?.write_all(data).await?;
+        self.streaming_file()?.write_all(data).await?;
         Ok(())
     }
 
@@ -1100,7 +1116,7 @@ impl StagedWriter for LocalStagedWriter {
         metadata: &super::io::StagedMetadata,
         preservation: &crate::endpoint::io::Preservation,
     ) -> Result<()> {
-        self.file_mut()?.flush().await?;
+        self.flush_streaming().await?;
         let modified = metadata
             .modified
             .map(|modified| {
@@ -1123,7 +1139,7 @@ impl StagedWriter for LocalStagedWriter {
     }
 
     async fn staged_hash(&mut self) -> Result<Option<blake3::Hash>> {
-        self.file_mut()?.flush().await?;
+        self.flush_streaming().await?;
         self.with_staged(|staged| staged.staged_hash_blocking())
             .await
             .map(Some)
@@ -1133,7 +1149,7 @@ impl StagedWriter for LocalStagedWriter {
         &mut self,
         source: crate::endpoint::io::NativeSource,
     ) -> Result<(crate::endpoint::io::NativeSource, u64)> {
-        self.file_mut()?.flush().await?;
+        self.flush_streaming().await?;
         // SOURCE errors keep their own role mapping; the outer worker still
         // owns destination/root errors and the private staged transaction.
         self.with_staged(move |staged| {
@@ -1148,7 +1164,7 @@ impl StagedWriter for LocalStagedWriter {
     ) -> Result<(crate::endpoint::io::NativeSource, Option<u64>)> {
         #[cfg(unix)]
         {
-            self.file_mut()?.flush().await?;
+            self.flush_streaming().await?;
             self.with_staged(move |staged| {
                 Ok(source.read(|file| copy_sparse_native_file_blocking(file, staged.file_mut())))
             })
@@ -1171,7 +1187,7 @@ impl StagedWriter for LocalStagedWriter {
         std::fs::File,
         Option<u64>,
     )> {
-        self.file_mut()?.flush().await?;
+        self.flush_streaming().await?;
         self.with_staged(move |staged| {
             let copied = source.read(|file| {
                 reflink_patch_native_files_blocking(
@@ -1187,7 +1203,7 @@ impl StagedWriter for LocalStagedWriter {
     }
 
     async fn prepare_publication(&mut self) -> Result<()> {
-        self.file_mut()?.flush().await?;
+        self.flush_streaming().await?;
         self.with_staged(|staged| staged.prepare_publication_blocking())
             .await
     }
@@ -2765,6 +2781,44 @@ mod tests {
         writer.write(b"new").await.unwrap();
         writer.abort().await.unwrap();
         assert_eq!(fs::read(dir.path().join("file")).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn native_stage_needs_no_async_writer_and_streaming_can_follow_native_copy() {
+        use crate::engine::domain::RelativePath;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::write(&source, b"native").unwrap();
+        let rooted = std::sync::Arc::new(
+            sy::rooted_fs::RootedFs::open(root.path().into())
+                .await
+                .unwrap(),
+        );
+        let target = root.path().join("target");
+        let mut writer = LocalStagedWriter::new(
+            rooted,
+            RelativePath::new("target").unwrap(),
+            ExpectedDestination::Absent,
+            target.clone(),
+        )
+        .await
+        .unwrap();
+        let input = super::super::io::NativeSource::new(
+            std::fs::File::open(source).unwrap(),
+            None,
+            RelativePath::new("source").unwrap(),
+        )
+        .unwrap();
+        let (input, bytes) = writer.copy_from_native_file(input).await.unwrap();
+        assert_eq!(bytes, 6);
+        input.finish().unwrap();
+        assert!(writer.file.is_none());
+        assert!(!target.exists());
+        writer.write(b" and streamed").await.unwrap();
+        assert!(writer.file.is_some());
+        writer.prepare_publication().await.unwrap();
+        Box::new(writer).commit_and_finalize(None).await.unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), b"native and streamed");
     }
 
     #[tokio::test]
