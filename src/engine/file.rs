@@ -458,21 +458,6 @@ pub(crate) async fn prepare_file(
             let capture =
                 SourceCapture::open_candidate(root.clone(), source.clone(), options.capture)
                     .await?;
-            let expected = match expected {
-                ExpectedDestination::Unchanged(identity) => {
-                    let rooted = destination.rooted_fs(false).await?.as_ref().clone();
-                    ExpectedDestination::Unchanged(
-                        tokio::task::spawn_blocking(move || {
-                            rooted.retired_destination_identity_blocking(identity)
-                        })
-                        .await
-                        .map_err(|error| {
-                            crate::rooted_fs::RootedFsError::Worker(error.to_string())
-                        })??,
-                    )
-                }
-                expected => expected,
-            };
             let prepared = crate::endpoint::transfer::prepare_captured_file(
                 &source_endpoint,
                 source.path.as_path(),

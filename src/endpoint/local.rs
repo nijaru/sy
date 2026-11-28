@@ -1660,7 +1660,11 @@ impl Endpoint for LocalEndpoint {
     }
 
     #[cfg(target_os = "linux")]
-    async fn open_native_basis(&self, path: &Path) -> Result<Option<std::fs::File>> {
+    async fn open_native_basis(
+        &self,
+        path: &Path,
+        expected: crate::engine::domain::EntryIdentity,
+    ) -> Result<Option<(std::fs::File, crate::engine::domain::EntryIdentity)>> {
         let relative = self.relative_path(path)?;
         let rooted = self.rooted_fs(false).await.map_err(map_rooted_fs_error)?;
         tokio::task::spawn_blocking(move || {
@@ -1670,10 +1674,13 @@ impl Endpoint for LocalEndpoint {
             let file = rooted
                 .open_regular_blocking(&relative)
                 .map_err(|error| map_rooted_read_error(&rooted, error))?;
+            let expected = rooted
+                .retired_destination_identity_blocking(expected)
+                .map_err(map_rooted_fs_error)?;
             rooted
                 .verify_root_path_blocking()
                 .map_err(|error| map_rooted_read_error(&rooted, error))?;
-            Ok(Some(file))
+            Ok(Some((file, expected)))
         })
         .await
         .map_err(|error| SyncError::Io(std::io::Error::other(error)))?

@@ -976,10 +976,13 @@ async fn reflink_patch(
         preservation,
         final_flags,
     } = policy;
-    let ExpectedDestination::Unchanged(expected_destination_identity) = expected_destination else {
+    let ExpectedDestination::Unchanged(scanned_identity) = expected_destination else {
         return Ok(NativeCopyAttempt::Unsupported(source_file));
     };
-    let Some(destination_basis) = (match dest.open_native_basis(dest_path).await {
+    let Some((destination_basis, expected_destination_identity)) = (match dest
+        .open_native_basis(dest_path, scanned_identity)
+        .await
+    {
         Ok(file) => file,
         Err(SyncError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(SyncError::DestinationChanged {
@@ -2814,6 +2817,47 @@ mod tests {
         } else {
             None
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_basis_uses_only_owned_retirement_to_advance_a_scan_identity() {
+        let fixture = Fixture::new();
+        let target = fixture.dest_file();
+        std::fs::write(&target, b"old bytes").unwrap();
+        std::fs::hard_link(&target, fixture.dest_root.path().join("alias")).unwrap();
+        let scanned = crate::endpoint::local_identity::identity_for_metadata(
+            &std::fs::metadata(&target).unwrap(),
+        )
+        .unwrap();
+        let endpoint = fixture.dest_endpoint();
+        let mut alias = endpoint
+            .begin_write(Path::new("alias"), ExpectedDestination::Unchanged(scanned))
+            .await
+            .unwrap();
+        alias.write(b"replacement").await.unwrap();
+        alias.commit_and_finalize(None).await.unwrap();
+
+        let (basis, expected) = endpoint
+            .open_native_basis(Path::new(NAME), scanned)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(expected, scanned);
+        verify_open_destination_identity(&basis, expected, &target).unwrap();
+
+        // A fresh native observation is not authority to translate a foreign
+        // edit, even though the original old inode remains at this path.
+        std::fs::write(&target, b"foreign edit").unwrap();
+        let (basis, expected) = endpoint
+            .open_native_basis(Path::new(NAME), scanned)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            verify_open_destination_identity(&basis, expected, &target),
+            Err(SyncError::DestinationChanged { .. })
+        ));
     }
 
     /// A large, mostly-unchanged update is eligible for reflink patching on COW

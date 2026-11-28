@@ -227,10 +227,14 @@ pub trait Endpoint: Send + Sync {
         Ok(None)
     }
 
-    /// Open a read-only native destination basis for a delta strategy. Unlike
-    /// SOURCE capture, its version is the expected destination observation;
-    /// the strategy must validate that observation around its basis reads.
-    async fn open_native_basis(&self, _path: &Path) -> Result<Option<std::fs::File>> {
+    /// Open a read-only native destination basis for a delta strategy. Return
+    /// the expected identity after any exact endpoint-owned retirement; the
+    /// strategy checks the held descriptor against it before and after reads.
+    async fn open_native_basis(
+        &self,
+        _path: &Path,
+        _expected: crate::engine::domain::EntryIdentity,
+    ) -> Result<Option<(std::fs::File, crate::engine::domain::EntryIdentity)>> {
         Ok(None)
     }
 
