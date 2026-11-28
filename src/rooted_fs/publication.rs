@@ -95,17 +95,10 @@ impl RootedPublishedFile {
             {
                 // Namespace admission ended with cleanup. This distinct
                 // metadata mutation needs late admission of its own.
-                let (parent, leaf) = self.rooted.open_parent_blocking(self.path.as_path())?;
-                let _permits = self.rooted.admit_mutation_with_transaction_blocking(
-                    self.admission.as_deref(),
-                    super::SourceEffect {
-                        kind: super::SourceEffectKind::PrivateLeafMetadata,
-                        parent: parent.as_raw_fd(),
-                        name: &leaf,
-                        object: Some(self.file.as_raw_fd()),
-                        path: self.path.as_path(),
-                    },
-                )?;
+
+                let _permits = self
+                    .rooted
+                    .admit_mutation_with_transaction_blocking(self.admission.as_deref())?;
                 self.verify_binding()?;
                 if !super::apply_bsd_flags_fd(&self.file, flags)? {
                     // No native effect can justify advancing ctime. Retain

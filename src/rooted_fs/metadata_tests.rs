@@ -62,7 +62,6 @@ async fn basic_metadata_changes_unreadable_old_through_its_observed_fd() {
 #[tokio::test]
 async fn symlink_metadata_noop_preserves_source_alias_and_unreadable_referent() {
     use crate::engine::namespace::NamespaceQualification;
-    use crate::rooted_fs::local_source_effects::LocalSourceEffects;
     use futures::TryStreamExt;
     use std::os::unix::fs::MetadataExt;
 
@@ -91,7 +90,6 @@ async fn symlink_metadata_noop_preserves_source_alias_and_unreadable_referent() 
             .unwrap();
         let mut rooted = RootedFs::open(destination_path).await.unwrap();
         if qualified {
-            let effects = LocalSourceEffects::seal(&source).await.unwrap();
             let (bound, namespace) = rooted.with_namespace_qualification().await.unwrap();
             namespace
                 .qualify(crate::engine::namespace::NamespaceParent::Root)
@@ -99,7 +97,6 @@ async fn symlink_metadata_noop_preserves_source_alias_and_unreadable_referent() 
                 .unwrap();
             namespace.seal().await.unwrap();
             rooted = bound;
-            rooted.local_source_effects = Some(effects);
         }
         let state = |path: &Path| {
             let m = std::fs::symlink_metadata(path).unwrap();

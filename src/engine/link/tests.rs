@@ -147,14 +147,10 @@ async fn closed_link_capture_is_private_readless_and_cancellable_in_all_placemen
                 let mut candidate = entry(root.entries(ScanRequest::default()), "link").await;
                 let mut endpoint = LocalEndpoint::new(destination_dir.path().into());
                 if placement == 0 {
-                    let effects =
-                        crate::rooted_fs::local_source_effects::LocalSourceEffects::seal(&root)
-                            .await
-                            .unwrap();
                     let (qualified, namespace) =
                         endpoint.with_namespace_qualification().await.unwrap();
                     namespace.seal().await.unwrap();
-                    endpoint = qualified.with_local_source_effects(effects).await.unwrap();
+                    endpoint = qualified;
                 }
                 let connected = if placement != 0 {
                     let config = RouterConfig {

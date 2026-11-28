@@ -37,19 +37,9 @@ pub struct PendingRoot {
     ancestor: RootedFs,
     path: PathBuf,
     missing: Vec<OsString>,
-    #[cfg(unix)]
-    source_creation: Arc<std::sync::Mutex<pending::CreationState>>,
 }
 
 impl PendingRoot {
-    #[cfg(unix)]
-    pub(super) fn bind_local_source_effects(
-        &mut self,
-        effects: local_source_effects::LocalSourceEffects,
-    ) {
-        self.ancestor.local_source_effects = Some(effects);
-    }
-
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -68,7 +58,6 @@ impl DestinationRoot {
         };
         rooted.mutation_admission = main.mutation_admission.clone();
         rooted.run_admission = main.run_admission.clone();
-        rooted.local_source_effects = main.local_source_effects.clone();
         rooted.retirement = Arc::clone(&main.retirement);
         #[cfg(test)]
         {
@@ -125,8 +114,6 @@ impl DestinationRoot {
                 let prefix: PathBuf = pending.missing.iter().collect();
                 let (ancestor, proof) = pending.ancestor.with_namespace_prefix(prefix).await?;
                 pending.ancestor = ancestor;
-                // A new run's namespace proof cannot inherit old declarations.
-                pending.source_creation = Arc::default();
                 Ok((Self::Pending(pending), proof))
             }
         }
@@ -144,114 +131,213 @@ impl DestinationRoot {
         }
     }
 
-    /// Check the roots of an ordinary local tree copy. This catches direct
-    /// overlap, not arbitrary mount aliases. Publication still checks the
-    /// held destination's address and the expected binding of each name.
+    /// Refuse obvious local overlap once, before discovery or parent creation.
+    /// This compares held identities and ordinary ancestor paths, not mount views.
     #[cfg(unix)]
-    pub async fn qualify_local_tree_copy(
+    pub async fn qualify_local_copy(
         &self,
         source: &crate::endpoint::source_root::SourceRoot,
-    ) -> Result<Option<(Self, crate::endpoint::source_root::SourceRoot)>> {
+        scope: &crate::engine::domain::SyncScope,
+        follow: bool,
+        retain_source_observations: bool,
+    ) -> Result<(Self, crate::endpoint::source_root::SourceRoot)> {
         let mut destination = self.clone();
         let source = source.clone();
+        let scope = scope.clone();
         tokio::task::spawn_blocking(move || {
-            use std::os::unix::fs::MetadataExt;
-
-            let existing = matches!(destination, Self::Present(_));
+            let rooted = source.rooted();
+            rooted.verify_root_path_blocking()?;
+            destination.reject_local_overlap_blocking(&rooted, &scope, follow)?;
             let anchor = match &mut destination {
                 Self::Present(rooted) => rooted,
                 Self::Pending(pending) => &mut pending.ancestor,
             };
-            let rooted = source.rooted();
-            rooted.verify_root_path_blocking()?;
-            anchor.verify_root_path_blocking()?;
-            let source_path = std::fs::canonicalize(rooted.root_path())?;
-            let abs_source = std::path::absolute(rooted.root_path())?;
-            let ancestor = std::fs::canonicalize(anchor.root_path())?;
-            let held = stat_fd(rooted.root_fd.as_raw_fd())?;
-            #[allow(clippy::unnecessary_cast)] // Unix dev/ino widths differ.
-            let source_id = (held.st_dev as u64, held.st_ino as u64);
-            for directory in ancestor.ancestors() {
-                let observed = std::fs::metadata(directory)?;
-                if (observed.dev(), observed.ino()) == source_id {
-                    return Ok(None);
-                }
-            }
-            let destination_id = if existing {
-                let held = stat_fd(anchor.root_fd.as_raw_fd())?;
-                #[allow(clippy::unnecessary_cast)] // Unix dev/ino widths differ.
-                let id = (held.st_dev as u64, held.st_ino as u64);
-                for directory in source_path.ancestors() {
-                    let observed = std::fs::metadata(directory)?;
-                    if (observed.dev(), observed.ino()) == id {
-                        return Ok(None);
-                    }
-                }
-                Some(id)
-            } else {
-                None
-            };
-            // A symlink at the source root itself or inside the destination
-            // namespace cannot qualify as a direct tree address. Ancestor
-            // symlinks strictly outside destination (such as macOS /var ->
-            // /private/var or /tmp -> /private/tmp) are safe once verified.
-            if source_path != abs_source {
-                let mut prefix = PathBuf::new();
-                let components: Vec<_> = abs_source.components().collect();
-                let last_index = components.len().saturating_sub(1);
-                for (index, component) in components.iter().enumerate() {
-                    prefix.push(component.as_os_str());
-                    if matches!(component, Component::Normal(_))
-                        && std::fs::symlink_metadata(&prefix)?.file_type().is_symlink()
-                    {
-                        // Never accept a symlink at the source root leaf itself
-                        // (including when the operator passed a trailing slash).
-                        if index == last_index {
-                            return Ok(None);
-                        }
-                        if let Some(dest_id) = destination_id {
-                            let link_parent = prefix
-                                .parent()
-                                .filter(|p| !p.as_os_str().is_empty())
-                                .unwrap_or(Path::new("/"));
-                            let real_parent = std::fs::canonicalize(link_parent)?;
-                            for directory in real_parent.ancestors() {
-                                let observed = std::fs::metadata(directory)?;
-                                if (observed.dev(), observed.ino()) == dest_id {
-                                    return Ok(None);
-                                }
-                            }
-                            let link_target = std::fs::canonicalize(&prefix)?;
-                            for directory in link_target.ancestors() {
-                                let observed = std::fs::metadata(directory)?;
-                                if (observed.dev(), observed.ino()) == dest_id {
-                                    return Ok(None);
-                                }
-                            }
-                        } else {
-                            // Pending destination: ensure no ancestor symlink
-                            // resolves inside the pending destination's existing
-                            // ancestor at or beneath the first missing component.
-                            let link_parent = prefix
-                                .parent()
-                                .filter(|p| !p.as_os_str().is_empty())
-                                .unwrap_or(Path::new("/"));
-                            let real_parent = std::fs::canonicalize(link_parent)?;
-                            if real_parent.starts_with(&ancestor) && real_parent != ancestor {
-                                return Ok(None);
-                            }
-                        }
-                    }
-                }
-            }
-            rooted.verify_root_path_blocking()?;
-            anchor.verify_root_path_blocking()?;
             anchor.verify_destination_address = true;
-            anchor.staging_pool = Some(Arc::default());
-            Ok(Some((destination, source.with_direct_address())))
+            if !retain_source_observations {
+                anchor.staging_pool = Some(Arc::default());
+            }
+            let source = if scope == crate::engine::domain::SyncScope::Tree
+                && !follow
+                && !retain_source_observations
+            {
+                source.with_direct_address()
+            } else {
+                source
+            };
+            Ok((destination, source))
         })
         .await
         .map_err(|error| RootedFsError::Worker(error.to_string()))?
+    }
+
+    /// Explicit backup directories protect the entire source scope, including
+    /// selected leaves. Called before backups or destination writes are admitted.
+    #[cfg(unix)]
+    pub async fn reject_local_backup_overlap(
+        &self,
+        source: &crate::endpoint::source_root::SourceRoot,
+        selected: Option<RelativePath>,
+        follow: bool,
+    ) -> Result<()> {
+        let destination = self.clone();
+        let source = source.rooted();
+        tokio::task::spawn_blocking(move || {
+            use std::os::unix::fs::MetadataExt;
+            let Some(selected) = selected else {
+                return destination.reject_local_overlap_blocking(
+                    &source,
+                    &crate::engine::domain::SyncScope::Tree,
+                    follow,
+                );
+            };
+            let named = std::fs::canonicalize(source.root_path())?.join(selected.as_path());
+            let effective = follow.then(|| std::fs::canonicalize(&named)).transpose()?;
+            let target = destination.local_address_blocking()?;
+            let target_id = match &destination {
+                Self::Present(rooted) => {
+                    let stat = stat_fd(rooted.root_fd.as_raw_fd())?;
+                    #[allow(clippy::unnecessary_cast)] // Native dev_t widths differ across Unix.
+                    let id = (stat.st_dev as u64, stat.st_ino as u64);
+                    Some(id)
+                }
+                Self::Pending(_) => None,
+            };
+            // Protect the selected link itself as well as any explicitly
+            // followed data. Parent siblings never expand the main sync scope.
+            for path in std::iter::once(&named).chain(effective.as_ref()) {
+                if target.starts_with(path) || path.starts_with(&target) {
+                    return Err(RootedFsError::OverlappingLocalRoots(target));
+                }
+                if let Some(target_id) = target_id {
+                    for parent in parent(path).ancestors() {
+                        let stat = std::fs::metadata(parent)?;
+                        if (stat.dev(), stat.ino()) == target_id {
+                            return Err(RootedFsError::OverlappingLocalRoots(target));
+                        }
+                    }
+                }
+            }
+            destination.reject_operator_overlap_blocking(&source, &target, false)?;
+            source.verify_root_path_blocking()?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| RootedFsError::Worker(error.to_string()))?
+    }
+
+    #[cfg(unix)]
+    fn local_address_blocking(&self) -> Result<PathBuf> {
+        match self {
+            Self::Present(rooted) => {
+                rooted.verify_root_path_blocking()?;
+                Ok(std::fs::canonicalize(rooted.root_path())?)
+            }
+            Self::Pending(pending) => {
+                pending.ancestor.verify_root_path_blocking()?;
+                let mut path = std::fs::canonicalize(pending.ancestor.root_path())?;
+                path.extend(&pending.missing);
+                Ok(path)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn reject_local_overlap_blocking(
+        &self,
+        source: &RootedFs,
+        scope: &crate::engine::domain::SyncScope,
+        follow: bool,
+    ) -> Result<()> {
+        use crate::engine::domain::SyncScope;
+        use std::os::unix::fs::MetadataExt;
+        let destination = self.local_address_blocking()?;
+        let source_root = std::fs::canonicalize(source.root_path())?;
+        let (source_path, target) = match scope {
+            SyncScope::Tree => (source_root, destination.clone()),
+            SyncScope::SelectedLeaf {
+                source: name,
+                destination: output,
+            } => (
+                source_root.join(name.as_path()),
+                destination.join(output.as_path()),
+            ),
+        };
+        let refused = || RootedFsError::OverlappingLocalRoots(target.clone());
+        if source_path == target
+            || target.starts_with(&source_path)
+            || source_path.starts_with(&target)
+        {
+            return Err(refused());
+        }
+        let source_stat = if follow {
+            std::fs::metadata(&source_path)?
+        } else {
+            std::fs::symlink_metadata(&source_path)?
+        };
+        let source_id = (source_stat.dev(), source_stat.ino());
+        // Check comparable object identities too (case/normalization aliases,
+        // hardlinks, and directory aliases with ordinary native ancestry).
+        for ancestor in target.ancestors() {
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(stat) if (stat.dev(), stat.ino()) == source_id => return Err(refused()),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if let Self::Present(rooted) = self {
+            let stat = stat_fd(rooted.root_fd.as_raw_fd())?;
+            #[allow(clippy::unnecessary_cast)] // Native dev_t widths differ across Unix.
+            let destination_id = (stat.st_dev as u64, stat.st_ino as u64);
+            if matches!(scope, SyncScope::Tree) {
+                for ancestor in source_path.ancestors() {
+                    let observed = std::fs::metadata(ancestor)?;
+                    if (observed.dev(), observed.ino()) == destination_id {
+                        return Err(refused());
+                    }
+                }
+            }
+        }
+        self.reject_operator_overlap_blocking(
+            source,
+            &target,
+            matches!(scope, SyncScope::Tree) && (!follow || requires_directory(source.root_path())),
+        )?;
+        source.verify_root_path_blocking()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn reject_operator_overlap_blocking(
+        &self,
+        source: &RootedFs,
+        destination: &Path,
+        reject_root_link: bool,
+    ) -> Result<()> {
+        // A logical operator prefix may live in DEST even if a link redirects
+        // SOURCE outside it. Refuse that view up front. Ancestor aliases such as
+        // macOS /var -> /private/var remain valid outside the destination scope.
+        let address = std::path::absolute(source.root_path())?;
+        let mut prefix = PathBuf::new();
+        for component in address.components() {
+            prefix.push(component.as_os_str());
+            if std::fs::symlink_metadata(&prefix)?.file_type().is_symlink() {
+                if reject_root_link && prefix == address {
+                    return Err(RootedFsError::OverlappingLocalRoots(
+                        destination.to_path_buf(),
+                    ));
+                }
+                let parent = std::fs::canonicalize(parent(&prefix))?;
+                let resolved = std::fs::canonicalize(&prefix)?;
+                if parent.starts_with(destination) || resolved.starts_with(destination) {
+                    return Err(RootedFsError::OverlappingLocalRoots(
+                        destination.to_path_buf(),
+                    ));
+                }
+            }
+        }
+        source.verify_root_path_blocking()?;
+        Ok(())
     }
 
     pub async fn acquire(self) -> Result<RootedFs> {
@@ -535,7 +621,6 @@ fn destination_root_blocking(path: PathBuf) -> Result<DestinationRoot> {
                     ancestor: rooted,
                     path,
                     missing,
-                    source_creation: Arc::default(),
                 }));
             }
             DestinationClassification::Leaf { present: true, .. } => {
@@ -556,7 +641,6 @@ fn destination_root_blocking(path: PathBuf) -> Result<DestinationRoot> {
                     ancestor,
                     path,
                     missing,
-                    source_creation: Arc::default(),
                 }));
             }
             DestinationClassification::MissingParent => {
@@ -634,32 +718,48 @@ mod tests {
         let boundary = destination_root_blocking(target.clone()).unwrap();
         let enclosing = destination_root_blocking(base.clone()).unwrap();
         assert!(enclosing
-            .qualify_local_tree_copy(&source)
+            .qualify_local_copy(
+                &source,
+                &crate::engine::domain::SyncScope::Tree,
+                false,
+                false
+            )
             .await
-            .unwrap()
-            .is_none());
+            .is_err());
         let nested = destination_root_blocking(source_path.join("nested")).unwrap();
         assert!(nested
-            .qualify_local_tree_copy(&source)
+            .qualify_local_copy(
+                &source,
+                &crate::engine::domain::SyncScope::Tree,
+                false,
+                false
+            )
             .await
-            .unwrap()
-            .is_none());
+            .is_err());
         let alias = base.join("alias");
         std::os::unix::fs::symlink(&source_path, &alias).unwrap();
         let alias_root = SourceRoot::open(alias.clone()).await.unwrap();
         assert!(boundary
-            .qualify_local_tree_copy(&alias_root)
+            .qualify_local_copy(
+                &alias_root,
+                &crate::engine::domain::SyncScope::Tree,
+                false,
+                false
+            )
             .await
-            .unwrap()
-            .is_none());
+            .is_err());
         let alias_trailing = SourceRoot::open(PathBuf::from(format!("{}/", alias.display())))
             .await
             .unwrap();
         assert!(boundary
-            .qualify_local_tree_copy(&alias_trailing)
+            .qualify_local_copy(
+                &alias_trailing,
+                &crate::engine::domain::SyncScope::Tree,
+                false,
+                false,
+            )
             .await
-            .unwrap()
-            .is_none());
+            .is_err());
 
         // An ancestor symlink strictly outside destination (like macOS /var -> /private/var)
         // qualifies once its target and symlink entry are verified disjoint from destination.
@@ -667,10 +767,14 @@ mod tests {
         std::os::unix::fs::symlink(&base, &parent_alias).unwrap();
         let via_parent_alias = SourceRoot::open(parent_alias.join("source")).await.unwrap();
         assert!(boundary
-            .qualify_local_tree_copy(&via_parent_alias)
+            .qualify_local_copy(
+                &via_parent_alias,
+                &crate::engine::domain::SyncScope::Tree,
+                false,
+                false,
+            )
             .await
-            .unwrap()
-            .is_some());
+            .is_ok());
 
         // A symlink inside destination pointing out to source must still be rejected.
         let dest_dir = base.join("dest-with-link");
@@ -681,23 +785,35 @@ mod tests {
             .unwrap();
         let dest_with_link = destination_root_blocking(dest_dir).unwrap();
         assert!(dest_with_link
-            .qualify_local_tree_copy(&inside_dest_source)
+            .qualify_local_copy(
+                &inside_dest_source,
+                &crate::engine::domain::SyncScope::Tree,
+                false,
+                false,
+            )
             .await
-            .unwrap()
-            .is_none());
+            .is_err());
 
         let (qualified, direct_source) = boundary
-            .qualify_local_tree_copy(&source)
+            .qualify_local_copy(
+                &source,
+                &crate::engine::domain::SyncScope::Tree,
+                false,
+                false,
+            )
             .await
-            .unwrap()
             .unwrap();
         direct_source.validate().await.unwrap();
         qualified.acquire_local().await.unwrap();
         let (destination, _) = destination_root_blocking(target.clone())
             .unwrap()
-            .qualify_local_tree_copy(&source)
+            .qualify_local_copy(
+                &source,
+                &crate::engine::domain::SyncScope::Tree,
+                false,
+                false,
+            )
             .await
-            .unwrap()
             .unwrap();
         let rooted = destination.acquire_local().await.unwrap();
         std::fs::rename(&target, base.join("moved")).unwrap();
@@ -729,9 +845,13 @@ mod tests {
         let source = SourceRoot::open(source).await.unwrap();
         let (binding, _) = destination_root_blocking(destination.clone())
             .unwrap()
-            .qualify_local_tree_copy(&source)
+            .qualify_local_copy(
+                &source,
+                &crate::engine::domain::SyncScope::Tree,
+                false,
+                false,
+            )
             .await
-            .unwrap()
             .unwrap();
         let root = binding.acquire_local().await.unwrap();
         let begin = |name| {

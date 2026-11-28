@@ -85,9 +85,7 @@ impl Destination<'_> {
             Self::Native(endpoint) => {
                 let rooted = endpoint.rooted_fs(false).await?.as_ref().clone();
                 let path = path.clone();
-                let effect = rooted.admit_visible_effect().await?;
                 tokio::task::spawn_blocking(move || {
-                    let _effect = effect;
                     rooted.verify_root_path_blocking()?;
                     let identity = rooted.apply_metadata_action_blocking(
                         &path,
@@ -136,9 +134,7 @@ impl Destination<'_> {
             Self::Native(endpoint) => {
                 let rooted = endpoint.rooted_fs(false).await?.as_ref().clone();
                 let path = path.clone();
-                let effect = rooted.admit_visible_effect().await?;
                 tokio::task::spawn_blocking(move || {
-                    let _effect = effect;
                     rooted.verify_root_path_blocking()?;
                     let identity = rooted.create_directory_blocking(&path)?;
                     super::local::verify_committed_root(
@@ -164,9 +160,7 @@ impl Destination<'_> {
             Self::Native(endpoint) => {
                 let rooted = endpoint.rooted_fs(false).await?.as_ref().clone();
                 let path = path.clone();
-                let effect = rooted.admit_visible_effect().await?;
                 tokio::task::spawn_blocking(move || {
-                    let _effect = effect;
                     rooted.verify_root_path_blocking()?;
                     rooted.finalize_directory_blocking(
                         &path,
@@ -221,9 +215,7 @@ impl Destination<'_> {
                 let rooted = endpoint.rooted_fs(false).await?.as_ref().clone();
                 let path = path.clone();
                 let target = target.to_path_buf();
-                let effect = rooted.admit_visible_effect().await?;
                 tokio::task::spawn_blocking(move || {
-                    let _effect = effect;
                     rooted.verify_root_path_blocking()?;
                     let expected = expected.map_or(
                         super::ExpectedDestination::Absent,
@@ -267,9 +259,7 @@ impl Destination<'_> {
                 let rooted = endpoint.rooted_fs(false).await?.as_ref().clone();
                 let source = source.clone();
                 let root = root.cloned();
-                let effect = rooted.admit_visible_effect().await?;
                 tokio::task::spawn_blocking(move || {
-                    let _effect = effect;
                     rooted.verify_root_path_blocking()?;
                     rooted.backup_file_with_root_blocking(
                         &source,
@@ -304,9 +294,7 @@ impl Destination<'_> {
             Self::Native(endpoint) => {
                 let rooted = endpoint.rooted_fs(false).await?.as_ref().clone();
                 let path = path.clone();
-                let effect = rooted.admit_visible_effect().await?;
                 tokio::task::spawn_blocking(move || {
-                    let _effect = effect;
                     rooted.verify_root_path_blocking()?;
                     let outcome = rooted.remove_destination_blocking(
                         &path,

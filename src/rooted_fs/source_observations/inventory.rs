@@ -4,14 +4,11 @@
 use super::*;
 #[cfg(test)]
 mod hints_tests;
-mod native_scope;
+
 mod state;
 #[cfg(test)]
 mod test_support;
 pub(super) use state::OriginalState;
-#[cfg(test)]
-#[path = "inventory_tests.rs"]
-mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceRootProtection {
@@ -23,22 +20,6 @@ pub(crate) enum SourceRootProtection {
 pub(crate) enum SourceDirectoryDisposition {
     Traversed,
     Opaque,
-}
-
-/// Additional native policy proof for a held footprint. An object key is not
-/// ancestry evidence, and a completed check is never a reusable effect permit.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::rooted_fs) enum SourcePolicyCheck {
-    None,
-    OperatorLinks(NativeObjectKey),
-    DirectoryAncestors(NativeObjectKey),
-}
-
-#[derive(Clone)]
-pub(crate) struct SourceInventory {
-    rooted: RootedFs,
-    count: u64,
-    native_domain: Option<[u8; 24]>,
 }
 
 pub(super) fn state_key(domain: &[u8], key: [u8; 32]) -> [u8; 32] {
@@ -186,6 +167,7 @@ impl Catalogue {
         Ok(names.into_iter().rev().collect())
     }
 
+    #[cfg(test)]
     fn check_inventory_root(&mut self, rooted: &RootedFs) -> Result<Observation> {
         let (_, root, _) = self.original_at(0)?;
         if !root
@@ -201,31 +183,6 @@ impl Catalogue {
 }
 
 impl RootedFs {
-    /// Call only after draining/joining the successful owned SOURCE producer,
-    /// and before admitting any destination effects. Sealing never repairs data.
-    pub(crate) fn seal_source_inventory_blocking(&self) -> Result<SourceInventory> {
-        self.verify_source_root_path_blocking()?;
-        let mut owner = self
-            .source_observations
-            .lock()
-            .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
-        let catalogue = owner.active()?;
-        catalogue.begin()?;
-        if catalogue.scanning || !catalogue.completed {
-            catalogue.healthy = true;
-            return Err(RootedFsError::SourceInventoryIncomplete);
-        }
-        let native_domain = catalogue.qualify_native_domain()?;
-        catalogue.sealed = true;
-        let count = catalogue.count;
-        catalogue.healthy = true;
-        Ok(SourceInventory {
-            rooted: self.clone(),
-            count,
-            native_domain,
-        })
-    }
-
     /// Called at actual traversal EOF, never at the decision to descend. A
     /// captured directory defaults to opaque, including depth-zero TREE roots.
     pub(crate) fn complete_source_directory_blocking(&self, path: &Path) -> Result<()> {
@@ -259,6 +216,38 @@ impl RootedFs {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct SourceInventory {
+    rooted: RootedFs,
+    count: u64,
+}
+#[cfg(test)]
+impl RootedFs {
+    /// Call only after draining/joining the successful owned SOURCE producer,
+    /// and before admitting any destination effects. Sealing never repairs data.
+    pub(crate) fn seal_source_inventory_blocking(&self) -> Result<SourceInventory> {
+        self.verify_source_root_path_blocking()?;
+        let mut owner = self
+            .source_observations
+            .lock()
+            .map_err(|_| RootedFsError::SourceCatalogueTerminal)?;
+        let catalogue = owner.active()?;
+        catalogue.begin()?;
+        if catalogue.scanning || !catalogue.completed {
+            catalogue.healthy = true;
+            return Err(RootedFsError::SourceInventoryIncomplete);
+        }
+        catalogue.sealed = true;
+        let count = catalogue.count;
+        catalogue.healthy = true;
+        Ok(SourceInventory {
+            rooted: self.clone(),
+            count,
+        })
+    }
+}
+#[cfg(test)]
 impl SourceInventory {
     /// Exact count includes the root (TREE subtree or selected binding anchor).
     #[cfg(test)]
@@ -269,34 +258,6 @@ impl SourceInventory {
     /// Allocation can record the current sealed owner, never an effect permit.
     pub(in crate::rooted_fs) fn validate_lifetime_blocking(&self) -> Result<()> {
         self.with_original_batch(|_, _| Ok(()))
-    }
-
-    /// Used only with independent evidence of exclusive FILE allocation after
-    /// this owner was sealed. Certify the creator's current physical prefix;
-    /// birth alone does not keep a relocated destination outside SOURCE.
-    pub(in crate::rooted_fs) fn excludes_private_creator_blocking(
-        &self,
-        creator: RawFd,
-    ) -> Result<bool> {
-        self.with_original_batch(|c, root| {
-            if c.scope != Some(SourceRootProtection::Tree) {
-                return Ok(false);
-            }
-            let Some(source) = root.object_key else {
-                return Ok(false);
-            };
-            if object_key(self.rooted.root_fd.as_raw_fd(), None)? != Some(source) {
-                return Ok(false);
-            }
-            let Some(creator_key) =
-                super::super::local_source_effects::native_object::effect_key(creator, None)?
-            else {
-                return Ok(false);
-            };
-            Ok(self
-                .excludes_tree_parent(source, creator, creator_key)?
-                .is_some())
-        })
     }
 
     /// Both ordinary replay and native exclusion own the same original-address,

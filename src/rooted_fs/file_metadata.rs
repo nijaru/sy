@@ -52,29 +52,14 @@ impl RootedFs {
                 return self.retired_destination_identity_blocking(expected);
             }
             if before.st_nlink == 1 {
-                // This is a strategy qualification BEFORE setters, not recovery
-                // from a failed (possibly partly applied) metadata operation.
-                let qualified = self.require_source_effect_blocking(SourceEffect {
-                    kind: SourceEffectKind::InodeMetadata,
-                    parent: parent.as_raw_fd(),
-                    name: &leaf,
-                    object: None,
-                    path: relative.as_path(),
-                });
-                match qualified {
-                    Ok(()) => {
-                        return self.apply_observed_preservation_blocking(
-                            relative,
-                            kind,
-                            expected,
-                            unix_mode,
-                            modified,
-                            preservation,
-                        );
-                    }
-                    Err(RootedFsError::SourceEffectUnqualified(_)) => {}
-                    Err(error) => return Err(error),
-                }
+                return self.apply_observed_preservation_blocking(
+                    relative,
+                    kind,
+                    expected,
+                    unix_mode,
+                    modified,
+                    preservation,
+                );
             }
             let isolated = self.prepare_metadata_isolation_blocking(
                 MetadataObservation {

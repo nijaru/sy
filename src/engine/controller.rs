@@ -455,8 +455,6 @@ where
 }
 
 mod backup_preflight;
-#[cfg(unix)]
-mod local_source_effects;
 
 async fn collect_preflight_plan<F, Fut, D, DFut>(
     reconciler: &mut OrderedReconciler,
@@ -1920,19 +1918,12 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        let effects = crate::rooted_fs::local_source_effects::LocalSourceEffects::seal(&source)
-            .await
-            .unwrap();
         let (destination, namespace) =
             crate::endpoint::local::LocalEndpoint::new(destination_dir.path().to_path_buf())
                 .with_namespace_qualification()
                 .await
                 .unwrap();
         namespace.seal().await.unwrap();
-        let destination = destination
-            .with_local_source_effects(effects)
-            .await
-            .unwrap();
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let (release, held) = std::sync::mpsc::channel();
         let held = Arc::new(std::sync::Mutex::new(held));
@@ -2068,13 +2059,6 @@ mod tests {
                 .await
                 .unwrap();
         namespace.seal().await.unwrap();
-        let effects = crate::rooted_fs::local_source_effects::LocalSourceEffects::seal(&next)
-            .await
-            .unwrap();
-        let destination = destination
-            .with_local_source_effects(effects)
-            .await
-            .unwrap();
         for entry in fresh {
             transfer_file(
                 &next.endpoint(),

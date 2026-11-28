@@ -11,12 +11,7 @@ pub(crate) struct CapturedLink {
 
 impl CapturedLink {
     pub(crate) async fn open_candidate(rooted: RootedFs, candidate: Entry) -> Result<Self> {
-        let capture = rooted
-            .admit_source_capture()
-            .await
-            .map_err(super::local::map_source_rooted_fs_error)?;
         tokio::task::spawn_blocking(move || {
-            let _capture = capture;
             let expected = candidate
                 .identity
                 .filter(|_| candidate.kind == EntryKind::Symlink)

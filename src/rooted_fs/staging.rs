@@ -1,6 +1,4 @@
 //! Separate private-entry cleanup ownership from its prepared publication seal.
-#[cfg(unix)]
-use super::local_source_effects::LocalSourceEffects;
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -20,7 +18,7 @@ pub(super) struct OwnedStagingEntry {
 /// registration and a private hardlink do not establish exclusive allocation.
 #[cfg(unix)]
 pub(super) enum StagingObjectOrigin {
-    Allocated { source: Option<LocalSourceEffects> },
+    Allocated,
     Borrowed,
 }
 
@@ -58,50 +56,7 @@ pub(super) fn same_observation(before: &libc::stat, after: &libc::stat) -> bool 
 
 impl RootedStagedFile {
     #[cfg(unix)]
-    pub(super) fn validate_private_source_effect_blocking(&self) -> Result<()> {
-        let Some(effects) = &self.namespace.rooted.local_source_effects else {
-            return Ok(());
-        };
-        let observed = self.observe_original_file()?;
-        let owned = self
-            .namespace
-            .staged
-            .as_ref()
-            .ok_or_else(|| self.namespace.staging_changed())?;
-        let independent = match &owned.origin {
-            StagingObjectOrigin::Allocated {
-                source: Some(birth),
-            } if birth.same_source(effects) && self.namespace.group_links.is_none() => {
-                effects.validate_lifetime_blocking()?;
-                self.verify_private_link_topology(&observed)?;
-                #[cfg(test)]
-                self.namespace
-                    .rooted
-                    .pause_mutation(PublicationPausePoint::AfterSourceValidation);
-                effects
-                    .excludes_private_creator_blocking(self.namespace.staging_dir_fd.as_raw_fd())?
-            }
-            _ => false,
-        };
-        if !independent {
-            self.namespace
-                .rooted
-                .require_source_effect_blocking(SourceEffect {
-                    kind: if self.namespace.group_links.is_some() {
-                        // The group owner accounts for every retained link.
-                        SourceEffectKind::PrivateLeafMetadata
-                    } else {
-                        // Registration or another SOURCE owner is not creator
-                        // evidence. Ordinary inode admission requires nlink=1.
-                        SourceEffectKind::InodeMetadata
-                    },
-                    parent: self.namespace.staging_dir_fd.as_raw_fd(),
-                    name: &self.namespace.temp_name,
-                    object: Some(self.file.as_raw_fd()),
-                    path: &self.namespace.destination_path,
-                })?;
-        }
-        // Either SOURCE proof can outlive the original private-DIR binding.
+    pub(super) fn validate_private_staging_blocking(&self) -> Result<()> {
         self.namespace.verify_group_links_blocking()?;
         self.namespace.verify_private_cleanup_directory_blocking()?;
         self.verify_private_link_topology(&self.observe_original_file()?)
@@ -231,11 +186,7 @@ impl RootedFs {
         let parent_stat = stat_fd(parent.as_raw_fd())?;
         let parent_is_setgid = parent_stat.st_mode & libc::S_ISGID != 0;
 
-        if allow_shared
-            && self.verify_destination_address
-            && self.local_source_effects.is_none()
-            && !parent_is_setgid
-        {
+        if allow_shared && self.verify_destination_address && !parent_is_setgid {
             if let Some(shared_pool) = self.staging_pool.as_ref() {
                 let root_stat = if Arc::ptr_eq(parent, &self.root_fd) {
                     parent_stat
@@ -638,14 +589,9 @@ impl RootedNamespaceTransaction {
         Ok(())
     }
 
-    /// Mint allocation evidence at O_EXCL, under the current sealed SOURCE
-    /// owner. Retain the genuine FD before a fallible writer-FD duplication.
+    /// Retain the genuine O_EXCL creator FD before fallible writer-FD duplication.
     #[cfg(unix)]
     pub(super) fn create_regular_staging_file_blocking(&mut self) -> Result<File> {
-        let source = self.rooted.local_source_effects.clone();
-        if let Some(source) = &source {
-            source.validate_lifetime_blocking()?;
-        }
         let file = create_staging_file_at(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?;
         #[cfg(test)]
         self.rooted
@@ -654,7 +600,7 @@ impl RootedNamespaceTransaction {
         self.staged = Some(OwnedStagingEntry {
             file: Arc::new(file),
             created,
-            origin: StagingObjectOrigin::Allocated { source },
+            origin: StagingObjectOrigin::Allocated,
         });
         self.cleanup_owned = Some(created);
         let named = stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?;
@@ -716,34 +662,13 @@ impl RootedNamespaceTransaction {
     #[cfg(unix)]
     pub(super) fn verify_private_cleanup_parent_blocking(&self) -> Result<()> {
         if self.shared_staging_directory {
-            return if self.rooted.verify_destination_address {
-                self.rooted.verify_root_path_blocking()
-            } else {
-                Ok(())
-            };
+            return self.rooted.verify_root_path_blocking();
         }
-        let qualified = matches!(
-            self.private_creation,
-            local_source_effects::PrivateCreationAdmission::Qualified(_)
-        );
-        if !qualified && !self.rooted.verify_destination_address {
-            // Without a SOURCE scope, retained private ownership survives parent
-            // relocation. The private directory's own named binding is still
-            // checked before touching its contents.
+        if !self.rooted.verify_destination_address && !self.strict_cleanup {
             return Ok(());
         }
-        // SOURCE health is irrelevant, but every original DST ancestor still
-        // matters: a foreign SOURCE directory could now enclose the same parent.
-        if qualified {
-            self.rooted.require_namespace_sealed()?;
-            if !self.rooted.verify_destination_address {
-                self.rooted.verify_root_path_blocking()?;
-            }
-        }
         self.rooted
-            .verify_parent_binding_blocking(&self.destination_path, &self.parent_fd)?;
-        self.private_creation
-            .verify_parent_blocking(self.parent_fd.as_raw_fd(), &self.destination_path)
+            .verify_parent_binding_blocking(&self.destination_path, &self.parent_fd)
     }
 
     /// A held creator directory alone is insufficient: it may have been moved
@@ -818,7 +743,7 @@ impl RootedNamespaceTransaction {
                     && self.disposition == NamespaceDisposition::Owned
                     && held.st_nlink
                         != match owned.origin {
-                            StagingObjectOrigin::Allocated { .. } => 1,
+                            StagingObjectOrigin::Allocated => 1,
                             StagingObjectOrigin::Borrowed => owned.created.st_nlink,
                         })
             {
@@ -827,16 +752,6 @@ impl RootedNamespaceTransaction {
                 // and the exact owned -1 transition in abort_blocking.
                 return Err(self.staging_changed());
             }
-        } else {
-            // Creation does not authorize retirement, even when the private
-            // container is genuinely ours.
-            self.rooted.require_source_effect_blocking(SourceEffect {
-                kind: SourceEffectKind::NamespaceRetirement,
-                parent: self.staging_dir_fd.as_raw_fd(),
-                name: &self.temp_name,
-                object: None,
-                path: &self.destination_path,
-            })?;
         }
         // Retiring the original creator ends the group's custody and needs
         // the all-member check. Removing this member's own private alias (or

@@ -83,9 +83,7 @@ pub(crate) async fn observed_flags(
     let expected = source
         .identity
         .ok_or_else(|| ExistingDestinationError::MissingObservation(source.path.clone()))?;
-    let capture = root.rooted().admit_source_capture().await?;
     tokio::task::spawn_blocking(move || {
-        let _capture = capture;
         root.validate_blocking()?;
         let value =
             root.rooted()
@@ -102,9 +100,7 @@ pub(crate) async fn observed_xattrs(
     root: super::source_root::SourceRoot,
     source: Entry,
 ) -> Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
-    let capture = root.rooted().admit_source_capture().await?;
     tokio::task::spawn_blocking(move || {
-        let _capture = capture;
         root.validate_blocking()?;
         let value = observed_xattrs_blocking(&root.rooted(), &source)?;
         root.validate_blocking()?;
@@ -118,9 +114,7 @@ pub(crate) async fn observed_acl(
     root: super::source_root::SourceRoot,
     source: Entry,
 ) -> Result<Option<String>> {
-    let capture = root.rooted().admit_source_capture().await?;
     tokio::task::spawn_blocking(move || {
-        let _capture = capture;
         root.validate_blocking()?;
         let value = observed_acl_blocking(&root.rooted(), &source)?;
         root.validate_blocking()?;
@@ -135,13 +129,9 @@ pub(crate) async fn fingerprint(
     entry: Entry,
     options: FingerprintOptions,
 ) -> Result<ExistingFingerprint> {
-    let capture = rooted.admit_source_capture().await?;
-    tokio::task::spawn_blocking(move || {
-        let _capture = capture;
-        fingerprint_blocking(&rooted, &entry, options)
-    })
-    .await
-    .map_err(|error| ExistingDestinationError::Worker(error.to_string()))?
+    tokio::task::spawn_blocking(move || fingerprint_blocking(&rooted, &entry, options))
+        .await
+        .map_err(|error| ExistingDestinationError::Worker(error.to_string()))?
 }
 
 fn validate_file(

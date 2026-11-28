@@ -458,10 +458,6 @@ async fn prepare_direct_local_file(
             .expect("fast path requires acquired destination root")
             .clone(),
     );
-    let source_capture = source_rooted
-        .admit_source_capture()
-        .await
-        .map_err(crate::endpoint::local::map_source_rooted_fs_error)?;
     let source_path = source.path.clone();
     let expected_source_identity = source
         .identity
@@ -574,7 +570,6 @@ async fn prepare_direct_local_file(
             return Err(abort_stage(staged, operation));
         }
         drop(file);
-        drop(source_capture);
 
         if let Err(error) = staged
             .apply_metadata_blocking(resolved.unix_mode, resolved.modified)

@@ -6,7 +6,6 @@ enum Backend {
     Ext,
     Xfs,
     Btrfs,
-    Tmpfs,
 }
 
 #[repr(C)]
@@ -39,14 +38,6 @@ impl Backend {
             (Self::Xfs, 0x81, 12) => (
                 *b"xfs\0",
                 u64::from_ne_bytes(h.bytes[..8].try_into().ok()?),
-                0,
-            ),
-            // Linux v6.12 mm/shmem.c::shmem_encode_fh: generation, low
-            // inode word, high inode word. This is DEST identity only.
-            (Self::Tmpfs, 1, 12) => (
-                *b"tmpf",
-                u64::from(u32::from_ne_bytes(h.bytes[4..8].try_into().ok()?))
-                    | (u64::from(u32::from_ne_bytes(h.bytes[8..12].try_into().ok()?)) << 32),
                 0,
             ),
             (Self::Btrfs, 0x4d, 20) => (
@@ -129,20 +120,12 @@ pub(in crate::rooted_fs) fn object_key(
     fd: RawFd,
     name: Option<&OsStr>,
 ) -> Result<Option<NativeObjectKey>> {
-    key(fd, name, false)
-}
-
-/// DEST observations must never extend SOURCE capture or following authority.
-#[cfg(target_os = "linux")]
-pub(in crate::rooted_fs) fn effect_key(
-    fd: RawFd,
-    name: Option<&OsStr>,
-) -> Result<Option<NativeObjectKey>> {
-    key(fd, name, true)
+    key(fd, name)
 }
 
 #[cfg(target_os = "linux")]
-fn key(fd: RawFd, name: Option<&OsStr>, destination: bool) -> Result<Option<NativeObjectKey>> {
+#[cfg(target_os = "linux")]
+fn key(fd: RawFd, name: Option<&OsStr>) -> Result<Option<NativeObjectKey>> {
     let mut fs = MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: fd is held and fs is writable statfs storage.
     if unsafe { libc::fstatfs(fd, fs.as_mut_ptr()) } != 0 {
@@ -155,7 +138,6 @@ fn key(fd: RawFd, name: Option<&OsStr>, destination: bool) -> Result<Option<Nati
         value if value == i128::from(libc::EXT4_SUPER_MAGIC) => Backend::Ext,
         value if value == i128::from(libc::XFS_SUPER_MAGIC) => Backend::Xfs,
         value if value == i128::from(libc::BTRFS_SUPER_MAGIC) => Backend::Btrfs,
-        value if destination && value == i128::from(libc::TMPFS_MAGIC) => Backend::Tmpfs,
         _ => return Ok(None),
     };
     let Some(parent) = handle(fd, None)? else {
@@ -176,20 +158,6 @@ fn key(fd: RawFd, name: Option<&OsStr>, destination: bool) -> Result<Option<Nati
         return Ok(None);
     }
     Ok(backend.key(&named))
-}
-
-/// Corroborate a self-parent termination without mistaking chroot for a native
-/// domain root. ext2/3/4 reserve inode 2; Btrfs subvolume roots are inode 256.
-/// XFS root inode numbers are not fixed: unknown self-parentage must refuse.
-pub(in crate::rooted_fs::local_source_effects) fn directory_domain_root(
-    object: NativeObjectKey,
-) -> bool {
-    let mut inode = [0; 8];
-    inode.copy_from_slice(&object.0[24..]);
-    matches!(
-        (&object.0[..4], u64::from_ne_bytes(inode)),
-        (b"extN", 2) | (b"btrf", 256)
-    )
 }
 
 #[cfg(test)]

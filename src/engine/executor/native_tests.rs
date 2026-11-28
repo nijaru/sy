@@ -497,9 +497,6 @@ async fn closed_copied_source_version_is_not_replaced_by_terminal_observation() 
             .await
             .unwrap()
             .remove(0);
-        let effects = crate::rooted_fs::local_source_effects::LocalSourceEffects::seal(&source)
-            .await
-            .unwrap();
         let (destination, namespace) =
             crate::endpoint::local::LocalEndpoint::new(output.path().into())
                 .with_namespace_qualification()
@@ -510,10 +507,6 @@ async fn closed_copied_source_version_is_not_replaced_by_terminal_observation() 
             .await
             .unwrap();
         namespace.seal().await.unwrap();
-        let destination = destination
-            .with_local_source_effects(effects)
-            .await
-            .unwrap();
         let executor = SyncExecutor::new(
             crate::endpoint::execution::EndpointPair::Local {
                 source,

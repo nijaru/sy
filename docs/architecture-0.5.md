@@ -377,20 +377,19 @@ tests, notes and dependencies as their replacements become usable.
    prepared regular files, and v4 adapter are in the tree. Run the CLI and real
    agent contract suite in both feature modes on Linux and macOS. Fix failures
    without weakening the assertions for binding, capture, or cleanup.
-2. **Remove per-write source proofs from ordinary local copy.** The old
-   whole-source census is gone, but the current implementation still replays
-   source bindings and checks the mount frontier during local write admission.
-   Ordinary copies between disjoint local trees now use setup-time overlap
-   checks and operation-local destination binding checks for both new and
-   existing destinations. Selected files, link following, hardlink groups,
-   backups, mirror deletion and source removal still use the legacy path.
-   Preserve the checks specific to each of those operations when replacing it. Verify on Linux and macOS, including
-   ordinary local copies inside a Linux container. Compare the changed and
-   unchanged small-file runs before tuning copy algorithms. New names in the
-   ordinary local path can reuse a bounded pool of empty private staging
-   directories within their destination parents. The controller joins workers
-   and removes the pooled directories before restoring directory timestamps.
-   The effect on copy time still needs a desktop comparison.
+2. **Qualify local overlap refusal and simplify source observations.** All
+   local modes now refuse obvious overlapping operands at setup, including
+   selected leaves, backups, mirror deletion, link following, hardlink groups
+   and source removal. Destination writes use operation-local binding checks;
+   the legacy local-source-effects replay, mount-frontier checks and capture
+   exclusion locks are removed. Phase 1B-ii still needs to simplify source
+   observation catalogues without weakening per-file capture or verified removal.
+   Verify on Linux and macOS, including ordinary local copies inside a Linux
+   container. Compare changed and unchanged small-file runs before tuning byte
+   algorithms. Ordinary copies can reuse bounded private staging directories;
+   copies retaining source observations for backups, hardlinks or removal keep
+   per-operation staging. The controller joins workers and removes pooled
+   directories before restoring directory timestamps.
    Hardlink publication checks creator custody, the exact link count, and
    the current destination name without reopening earlier members. Keep
    bounded replay at finalization and source removal. If any binding is
@@ -426,20 +425,11 @@ The first desktop comparison (Btrfs, five local archive samples per case,
 verified output) found a release blocker: 1,000 × 1 KiB files took about 10.2 s
 for `sy` vs 70 ms for rsync 3.5.2 on initial copy. The unchanged pass took
 462 ms vs 49 ms. A single 102.4 MB file took 13 ms vs 78 ms on initial copy;
-that does not offset the small-tree cost. Start the next performance pass with
-repeated source catalogue and operator replay in local admission, plus the
-mount-frontier walk. A short user-space profile shows work in each, not a
-complete wall-time attribution or a reason to weaken binding checks. Local
-effect admission now checks both continuity and namespace exclusion in its
-closing operator replay. The opening replay and mount checks remain. Linux
-reuses the held procfs source binding within one frontier and ancestry check
-and reuses mount-path decode storage. It does not reuse either observation
-across effects. Scratch-index mutations now keep validated branch slots in
-encoded form instead of expanding and re-encoding all 64 offsets for a child
-update. Operator replay uses a bounded ordered array of record locators
-instead of looking up every step in the per-entry radix index; the records
-are still read and checked before use. Measure these changes against the
-recorded baseline before attributing a speedup or doing more index tuning.
+that does not offset the small-tree cost. That baseline predates removal of
+local-source-effects admission and its mount-frontier walk. Repeat the desktop
+comparison before attributing a speedup or tuning the remaining source catalogue,
+operator replay or scratch index. The current implementation still needs Linux
+and macOS qualification and comparable changed/unchanged runs.
 
 ## 0.5 release gates
 

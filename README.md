@@ -124,6 +124,13 @@ sy /source /dest --exclude "*" --include "*.rs"
 
 ### Backup & Safety
 
+Local sync refuses obvious self-sync and overlapping operands before discovery,
+including dry runs, hardlink and link-following modes, deletion, backups and
+source removal. An explicit local backup directory must also be disjoint from
+SOURCE. These checks compare ordinary paths and native identities; they do not
+claim to detect every bind-mount or remote alias.
+
+
 ```bash
 # Backup before overwrite
 sy /source /dest --backup

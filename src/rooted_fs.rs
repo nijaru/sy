@@ -19,16 +19,9 @@ pub(crate) use group::{RootedFinalizedGroup, RootedStagedGroup};
 pub mod backup;
 #[cfg(all(test, unix))]
 mod group_tests;
-#[cfg(unix)]
-pub mod local_source_effects;
-mod retained_metadata;
-#[cfg(unix)]
-use local_source_effects::{SourceEffect, SourceEffectKind};
-mod capture_effects;
 pub mod operand;
 mod publication;
-#[cfg(unix)]
-mod source_activity;
+mod retained_metadata;
 #[cfg(unix)]
 mod source_observations;
 mod source_policy;
@@ -163,17 +156,17 @@ pub enum RootedFsError {
     #[error("source observation catalogue is terminal")]
     SourceCatalogueTerminal,
 
-    #[error("source IO admission is terminal")]
-    SourceActivityTerminal,
-
     #[error("local SOURCE requires operator provenance captured at original acquisition")]
     SourceOperatorUncaptured,
 
     #[error("source protection inventory requires a completed scan")]
     SourceInventoryIncomplete,
 
-    #[error("LOCAL destination effect cannot be proved independent of original SOURCE under strict root confinement: {0}")]
-    SourceEffectUnqualified(PathBuf),
+    #[error("in-place metadata update refused for a shared symlink: {0}")]
+    SharedSymlinkMetadata(PathBuf),
+
+    #[error("overlapping local source and destination operands: {0}")]
+    OverlappingLocalRoots(PathBuf),
 
     #[error("source reference does not bind this original catalogue/path")]
     SourceReferenceMismatch,
@@ -304,8 +297,6 @@ pub type Result<T> = std::result::Result<T, RootedFsError>;
 pub struct RootedFs {
     mutation_admission: RootedMutationAdmission,
     run_admission: Option<Arc<PublicationAdmission>>,
-    #[cfg(unix)]
-    local_source_effects: Option<local_source_effects::LocalSourceEffects>,
     // Local source runs reject a divergent configured name as well as retaining
     // the FD. Negotiated remote roots instead intentionally survive relocation.
     source_path_continuity: bool,
@@ -313,8 +304,6 @@ pub struct RootedFs {
     direct_source_address: bool,
     #[cfg(unix)]
     source_observations: Arc<std::sync::Mutex<source_observations::CatalogueState>>,
-    #[cfg(unix)]
-    source_activity: Arc<source_activity::Activity>,
     // Clones retain their run's proof; beginning another run never rebinds them.
     #[cfg(unix)]
     destination_namespace: Option<namespace::Shared>,
@@ -641,8 +630,6 @@ struct RootedNamespaceTransaction {
     #[cfg(unix)]
     parent_is_setgid: bool,
     #[cfg(unix)]
-    private_creation: local_source_effects::PrivateCreationAdmission,
-    #[cfg(unix)]
     temp_name: OsString,
     #[cfg(unix)]
     destination_name: OsString,
@@ -760,7 +747,7 @@ impl RootedStagedFile {
     ) -> Result<()> {
         #[cfg(unix)]
         {
-            self.validate_private_source_effect_blocking()?;
+            self.validate_private_staging_blocking()?;
             apply_fd_metadata(self.file.as_raw_fd(), unix_mode, modified)
         }
         #[cfg(not(unix))]
@@ -789,7 +776,7 @@ impl RootedStagedFile {
                 bsd_flags: None,
             };
             preservation.validate()?;
-            self.validate_private_source_effect_blocking()?;
+            self.validate_private_staging_blocking()?;
             preservation.apply(&self.file, unix_mode, modified)
         }
         #[cfg(not(unix))]
@@ -1030,7 +1017,6 @@ impl RootedNamespaceTransaction {
         // Ordinary single-link regular-file updates on a clean lineage neither
         // consult nor record alias ancestry and can publish concurrently.
         let ordinary_update = self.rooted.verify_destination_address
-            && self.rooted.local_source_effects.is_none()
             && self.group_links.is_none()
             && !self.backup_address
             && !self.strict_cleanup
@@ -1110,12 +1096,10 @@ impl RootedNamespaceTransaction {
         let ordinary_create = self.rooted.verify_destination_address
             && self.independent_publication
             && lineage.is_none()
-            && self.rooted.local_source_effects.is_none()
             && self.group_links.is_none()
             && !self.backup_address;
         let ordinary_single_link_update = self.rooted.verify_destination_address
             && lineage.is_none()
-            && self.rooted.local_source_effects.is_none()
             && self.group_links.is_none()
             && !self.backup_address
             && !self.strict_cleanup
@@ -1254,7 +1238,6 @@ impl RootedNamespaceTransaction {
                     } else {
                         RetirementStep::Unlink
                     },
-                    self.rooted.local_source_effects.as_ref(),
                 )?,
                 None => {
                     // Preserve capture's last native absence check. There can be
@@ -1267,7 +1250,7 @@ impl RootedNamespaceTransaction {
             // blocking namespace/lineage checks, never by adopting a fresh identity.
             validate_source()?;
             staging_check?;
-            self.validate_publication_source_effect_blocking()?;
+
             let permits =
                 admit_publication(session_admission, run_admission, transaction_admission)?;
             #[cfg(test)]
@@ -1287,15 +1270,10 @@ impl RootedNamespaceTransaction {
             let staging_check = self.observe_staging();
             validate_source()?;
             staging_check?;
-            self.validate_publication_source_effect_blocking()?;
-            // Repeat selected SOURCE/data validation after effect admission. Check
-            // the group creator and this destination name after the callback.
-            if self.rooted.local_source_effects.is_some() {
-                validate_source()?;
-            }
+
+            // Recheck creator custody and the current name after the callback.
             self.verify_group_creator_blocking()?;
-            // SOURCE census can block after the preceding OLD observations. Never
-            // retire an inode that acquired a foreign alias during that validation.
+            // Creator validation may perform I/O. Recheck OLD before retirement.
             self.verify_parent_binding()?;
             self.verify_expected_destination_with_lineage(lineage.as_deref_mut())?;
             if let Some(old) = &self.retired_destination {
@@ -1305,10 +1283,7 @@ impl RootedNamespaceTransaction {
                 })?;
                 old.verify(&named, &self.destination_path)?;
             }
-            if self.rooted.local_source_effects.is_some()
-                || self.reuse_staging_directory
-                || self.shared_staging_directory
-            {
+            if self.reuse_staging_directory || self.shared_staging_directory {
                 // Directory renames preserve the staged FILE seal and link count.
                 self.verify_private_cleanup_directory_blocking()?;
             }
@@ -1431,16 +1406,6 @@ impl RootedNamespaceTransaction {
     }
 
     #[cfg(unix)]
-    fn validate_publication_source_effect_blocking(&self) -> Result<()> {
-        self.rooted.require_source_effect_blocking(SourceEffect {
-            kind: SourceEffectKind::LeafPublication,
-            parent: self.parent_fd.as_raw_fd(),
-            name: &self.destination_name,
-            object: None,
-            path: &self.destination_path,
-        })
-    }
-
     #[cfg(unix)]
     fn finish_commit_blocking(
         &mut self,
@@ -1703,21 +1668,17 @@ impl RootedFs {
     }
 
     #[cfg(unix)]
-    fn admit_mutation_blocking(
-        &self,
-        effect: SourceEffect<'_>,
-    ) -> Result<[Option<PublicationPermit<'_>>; 3]> {
-        self.admit_mutation_with_transaction_blocking(None, effect)
+    fn admit_mutation_blocking(&self) -> Result<[Option<PublicationPermit<'_>>; 3]> {
+        self.admit_mutation_with_transaction_blocking(None)
     }
 
     #[cfg(unix)]
     fn admit_mutation_with_transaction_blocking<'a>(
         &'a self,
         transaction: Option<&'a PublicationAdmission>,
-        effect: SourceEffect<'_>,
     ) -> Result<[Option<PublicationPermit<'a>>; 3]> {
         self.require_writable()?;
-        self.require_source_effect_blocking(effect)?;
+
         self.admit_validated_observation_blocking(transaction)
     }
 
@@ -2509,13 +2470,7 @@ impl RootedFs {
             }
             self.validate_source_input_file_blocking(relative, &target)?;
             self.verify_parent_binding_blocking(relative.as_path(), &parent)?;
-            let _permit = self.admit_mutation_blocking(SourceEffect {
-                kind: SourceEffectKind::NamespaceRetirement,
-                parent: parent.as_raw_fd(),
-                name: &leaf,
-                object: Some(link.as_raw_fd()),
-                path: relative.as_path(),
-            })?;
+            let _permit = self.admit_mutation_blocking()?;
             self.verify_source_root_path_blocking()?;
             self.validate_source_input_file_blocking(relative, &target)?;
             if identity_from_stat(&stat_at_no_follow(parent.as_raw_fd(), &leaf)?)
@@ -2537,13 +2492,7 @@ impl RootedFs {
         }
         let (member, before) = self.open_source_member_blocking(relative.as_path(), expected)?;
         self.verify_parent_binding_blocking(relative.as_path(), &member.parent)?;
-        let _permit = self.admit_mutation_blocking(SourceEffect {
-            kind: SourceEffectKind::NamespaceRetirement,
-            parent: member.parent.as_raw_fd(),
-            name: &member.leaf,
-            object: Some(member.file.as_raw_fd()),
-            path: relative.as_path(),
-        })?;
+        let _permit = self.admit_mutation_blocking()?;
         self.verify_source_root_path_blocking()?;
         self.validate_source_input_file_blocking(relative, &member.file)?;
         if hardlink_state_from_stat(&stat_fd(member.file.as_raw_fd())?, relative.as_path())?
@@ -3110,13 +3059,11 @@ impl RootedFs {
         Self {
             mutation_admission: RootedMutationAdmission::Unrestricted,
             run_admission: None,
-            local_source_effects: None,
             verify_destination_address: false,
             staging_pool: None,
             source_path_continuity: false,
             direct_source_address: false,
             source_observations: Arc::new(std::sync::Mutex::new(Default::default())),
-            source_activity: Arc::new(source_activity::Activity::default()),
             destination_namespace: None,
             namespace_qualification_required: false,
             namespace_prefix: PathBuf::new(),
@@ -3268,17 +3215,6 @@ impl RootedFs {
                 &mut lineage,
             )?
         };
-        let private_creation = self.admit_private_creation_blocking(SourceEffect {
-            kind: if matches!(origin, StagingOrigin::Created) {
-                SourceEffectKind::LeafPublication
-            } else {
-                SourceEffectKind::Unknown
-            },
-            parent: parent_fd.as_raw_fd(),
-            name: &destination_name,
-            object: None,
-            path: relative,
-        })?;
         let reusable = matches!(expected, ExpectedDestination::Absent)
             && matches!(origin, StagingOrigin::Created);
         let pool = self.staging_pool.as_ref().filter(|_| reusable);
@@ -3298,7 +3234,6 @@ impl RootedFs {
             reuse_staging_directory: checked.reuse_staging_directory,
             shared_staging_directory: checked.shared_staging_directory,
             parent_is_setgid: checked.parent_is_setgid,
-            private_creation,
             temp_name: checked.temp_name,
             destination_name,
             destination_path: relative.to_path_buf(),
@@ -3389,13 +3324,7 @@ impl RootedFs {
             // and ctime. Admit that syscall separately; it does not authorize
             // the later destination publication after cancellation.
             {
-                let _permit = self.admit_mutation_blocking(SourceEffect {
-                    kind: SourceEffectKind::LinkCountChange,
-                    parent: source_parent.as_raw_fd(),
-                    name: &source_leaf,
-                    object: Some(source_file.as_raw_fd()),
-                    path: source,
-                })?;
+                let _permit = self.admit_mutation_blocking()?;
                 link_at(
                     source_parent.as_raw_fd(),
                     &source_leaf,
@@ -3641,13 +3570,7 @@ impl RootedFs {
                     if let Some(address) = backup_address {
                         self.verify_backup_address_blocking(address)?;
                     }
-                    let _permit = self.admit_mutation_blocking(SourceEffect {
-                        kind: SourceEffectKind::DirectoryNamespaceChange,
-                        parent: current_fd.as_raw_fd(),
-                        name,
-                        object: None,
-                        path: &prefix,
-                    })?;
+                    let _permit = self.admit_mutation_blocking()?;
                     if let Some(address) = backup_address {
                         self.verify_backup_address_blocking(address)?;
                     }
@@ -3690,13 +3613,7 @@ impl RootedFs {
         self.require_writable()?;
         self.namespace_predicts_absent(relative, parent.as_raw_fd())?;
         self.verify_parent_binding_blocking(relative, &parent)?;
-        let _permit = self.admit_mutation_blocking(SourceEffect {
-            kind: SourceEffectKind::DirectoryNamespaceChange,
-            parent: parent.as_raw_fd(),
-            name: &leaf,
-            object: None,
-            path: relative,
-        })?;
+        let _permit = self.admit_mutation_blocking()?;
         self.verify_parent_binding_blocking(relative, &parent)?;
         let result = unsafe {
             // SAFETY: `parent` remains open and `leaf_c` is a live single
@@ -3827,16 +3744,9 @@ impl RootedFs {
                 ),
                 lineage,
                 RetirementStep::Unlink,
-                self.local_source_effects.as_ref(),
             )?,
         };
-        self.require_source_effect_blocking(SourceEffect {
-            kind: SourceEffectKind::NamespaceRetirement,
-            parent: parent.as_raw_fd(),
-            name: &leaf,
-            object: None,
-            path: relative,
-        })?;
+
         let _permit = admit()?;
         if let Some(old) = &retired {
             self.verify_parent_binding_blocking(relative, &parent)?;
@@ -4043,7 +3953,7 @@ fn open_dir_at(parent: RawFd, component: &OsStr) -> Result<OwnedFd> {
 
 #[cfg(unix)]
 fn create_private_staging_dir_at(
-    rooted: &RootedFs,
+    _rooted: &RootedFs,
     parent: RawFd,
     component: &OsStr,
 ) -> Result<OwnedFd> {
@@ -4057,7 +3967,7 @@ fn create_private_staging_dir_at(
         return Err(std::io::Error::last_os_error().into());
     }
     #[cfg(test)]
-    rooted.pause_mutation(PublicationPausePoint::AfterPrivateDirectoryCreation);
+    _rooted.pause_mutation(PublicationPausePoint::AfterPrivateDirectoryCreation);
 
     let created = match stat_at_no_follow(parent, component) {
         Ok(metadata) => metadata,
@@ -4089,13 +3999,6 @@ fn create_private_staging_dir_at(
     };
     let opened = match stat_fd(directory.as_raw_fd()) {
         Ok(metadata) => metadata,
-        Err(error) if rooted.local_source_effects.is_some() => {
-            return Err(RootedFsError::StagingPreparationCleanupFailed {
-                operation: error.to_string(),
-                cleanup: "acquired directory is not SOURCE-qualified; left its name untouched"
-                    .into(),
-            });
-        }
         Err(error) => {
             return Err(cleanup_staging_directory_preparation(
                 error,
@@ -4108,17 +4011,6 @@ fn create_private_staging_dir_at(
     if opened.st_dev != created.st_dev || opened.st_ino != created.st_ino {
         return Err(RootedFsError::StagingDirectoryChanged);
     }
-    // mkdir does not return a creator FD. A first stat/open may have acquired a
-    // substituted SOURCE directory, so parent admission cannot authorize its
-    // ACL isolation, child creation, or failure cleanup. Failed qualification
-    // deliberately leaves the unowned name untouched.
-    rooted.require_source_effect_blocking(SourceEffect {
-        kind: SourceEffectKind::PrivateDirectoryMetadata,
-        parent,
-        name: component,
-        object: Some(directory.as_raw_fd()),
-        path: Path::new(component),
-    })?;
     if let Err(error) = make_staging_directory_private(parent, directory.as_raw_fd()) {
         return match remove_owned_staging_dir_at(parent, directory.as_raw_fd(), component) {
             Ok(()) => Err(error),

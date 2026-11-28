@@ -381,7 +381,7 @@ fn backup_destination_cannot_overwrite_selected_source() {
 
 #[cfg(unix)]
 #[test]
-fn replacing_selected_source_alias_creates_an_independent_destination() {
+fn selected_source_inode_alias_is_refused_before_any_publication() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let root = tempdir().unwrap();
     let source = root.path().join("source");
@@ -390,11 +390,9 @@ fn replacing_selected_source_alias_creates_an_independent_destination() {
     std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640)).unwrap();
     std::fs::hard_link(&source, &destination).unwrap();
     let before = std::fs::metadata(&source).unwrap();
-    success(run(
-        &source,
-        &destination,
-        &["--ignore-times", "--verify=after"],
-    ));
+    let output = run(&source, &destination, &["--ignore-times", "--verify=after"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("overlapping local"));
     let after = std::fs::metadata(&source).unwrap();
     let published = std::fs::metadata(&destination).unwrap();
     assert_eq!(std::fs::read(&source).unwrap(), b"source content");
@@ -405,7 +403,7 @@ fn replacing_selected_source_alias_creates_an_independent_destination() {
         (after.mtime(), after.mtime_nsec()),
         (before.mtime(), before.mtime_nsec())
     );
-    assert_ne!(
+    assert_eq!(
         (after.dev(), after.ino()),
         (published.dev(), published.ino())
     );

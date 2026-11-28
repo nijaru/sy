@@ -178,31 +178,3 @@ fn source_references_reject_foreign_runs_and_missing_ordinals_without_rebasing()
         .validate_source_reader_reference_blocking(reference, &file)
         .unwrap();
 }
-
-#[test]
-fn a_finished_window_releases_admission_even_when_its_file_stays_open() {
-    let (_fixture, source, path) = fixture();
-    let file = source.open_source_following_blocking(&path).unwrap();
-    source
-        .begin_source_read_blocking(&path, &file)
-        .unwrap()
-        .finish()
-        .unwrap();
-    let old = Arc::new(file.try_clone().unwrap());
-    let (done, completion) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            drop(source.source_activity.write(old).unwrap());
-            done.send(()).unwrap();
-        });
-        completion
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
-    });
-    // The retained FD is still usable; it did not retain a byte-read lease.
-    source
-        .begin_source_read_blocking(&path, &file)
-        .unwrap()
-        .finish()
-        .unwrap();
-}

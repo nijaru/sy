@@ -232,6 +232,7 @@ pub struct FinalizeJournalReader {
 }
 
 impl FinalizeJournalReader {
+    #[cfg(test)]
     pub(crate) async fn validate_records<F, Fut, E>(
         &mut self,
         mut validate: F,

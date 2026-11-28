@@ -25,9 +25,9 @@ enum ReadBinding {
 }
 
 pub(crate) struct SourceRead<'a> {
-    // Release native exclusion before the last owning file can be closed.
+    // Strict metadata version captured from the actual opened read handle.
     #[cfg(unix)]
-    lease: source_activity::ReadLease,
+    opening: source_observations::NativeObservation,
     file: ReadFile<'a>,
     rooted: RootedFs,
     binding: ReadBinding,
@@ -43,11 +43,12 @@ impl<'a> SourceRead<'a> {
     ) -> Result<Self> {
         #[cfg(unix)]
         {
-            // Registration and the strict baseline are atomic with respect to
-            // native bookkeeping. Never wait with the catalogue locked.
-            let lease = rooted.source_activity.read(file.file())?;
+            // Keep this baseline through all byte and preservation reads.
+            let opening = source_observations::NativeObservation::from_stat(&stat_fd(
+                file.file().as_raw_fd(),
+            )?)?;
             let read = Self {
-                lease,
+                opening,
                 file,
                 rooted,
                 binding,
@@ -70,9 +71,11 @@ impl<'a> SourceRead<'a> {
     ) -> Result<Self> {
         #[cfg(unix)]
         {
-            let lease = rooted.source_activity.read(file.file())?;
+            let opening = source_observations::NativeObservation::from_stat(&stat_fd(
+                file.file().as_raw_fd(),
+            )?)?;
             Ok(Self {
-                lease,
+                opening,
                 file,
                 rooted,
                 binding: ReadBinding::Input,
@@ -95,7 +98,11 @@ impl<'a> SourceRead<'a> {
     pub(crate) fn verify(&self) -> Result<()> {
         #[cfg(unix)]
         {
-            if !self.lease.verify(self.file())? {
+            if self.opening
+                != source_observations::NativeObservation::from_stat(&stat_fd(
+                    self.file().as_raw_fd(),
+                )?)?
+            {
                 return Err(self.rooted.changed_source_read(&self.path));
             }
             match self.binding {
@@ -106,7 +113,11 @@ impl<'a> SourceRead<'a> {
                     .rooted
                     .validate_source_input_file_blocking(&self.path, self.file())?,
             }
-            if !self.lease.verify(self.file())? {
+            if self.opening
+                != source_observations::NativeObservation::from_stat(&stat_fd(
+                    self.file().as_raw_fd(),
+                )?)?
+            {
                 return Err(self.rooted.changed_source_read(&self.path));
             }
             Ok(())
@@ -125,8 +136,7 @@ impl<'a> SourceRead<'a> {
         self.verify()
     }
 
-    // Use this already-admitted context for combined reads. Acquiring another
-    // reader while a writer waits would deadlock against the outer read lease.
+    // Combined preservation reads share this handle and its version window.
     pub(crate) fn xattrs(&self) -> Result<Vec<(OsString, Vec<u8>)>> {
         read_xattrs_from_file(self.file())
     }
@@ -185,9 +195,9 @@ impl RootedFs {
         )
     }
 
-    /// Begin a read lease for a direct-tree source descriptor that was just
+    /// Begin a read window for a direct-tree source descriptor that was just
     /// opened and verified by `open_source_input_blocking`. Completion still
-    /// runs the full `finish()` binding and lease check after byte reads.
+    /// runs the full `finish()` binding and version check after byte reads.
     pub(crate) fn begin_direct_source_input_read_blocking<'a>(
         &self,
         path: &RelativePath,

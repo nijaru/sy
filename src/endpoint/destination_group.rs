@@ -324,7 +324,6 @@ impl NativeGroup {
         path: RelativePath,
         expected: ExpectedDestination,
     ) -> Result<MemberPublication> {
-        let effect = self.rooted.admit_visible_effect().await?;
         let mut owner = self
             .owner
             .take()
@@ -333,7 +332,6 @@ impl NativeGroup {
         let admission = Arc::clone(&self.admission);
         let retained = self.retained.clone();
         let (owner, publication) = joined(move || {
-            let _effect = effect;
             let before = owner.published_members();
             let result = rooted.verify_root_path_blocking().and_then(|()| {
                 owner.publish_member_blocking(&path, expected, &admission, || {

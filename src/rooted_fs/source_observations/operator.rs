@@ -1,9 +1,6 @@
 //! Native operator-address provenance. This is binding-only evidence, not
 //! SOURCE membership or permission to inspect siblings/ancestor file data.
 use super::*;
-use crate::rooted_fs::local_source_effects::{
-    namespace_binding::NamespaceEffect, native_object::effect_key,
-};
 use crate::rooted_fs::operand::{BoundSource, SourceShape};
 use std::collections::VecDeque;
 
@@ -34,18 +31,11 @@ enum LeafData {
 }
 
 #[derive(Clone, Copy)]
-enum ReplayPurpose<'a> {
+enum ReplayPurpose {
     Address(LeafData),
     /// Original names, link literals and physical objects, not FILE data history.
     Bindings,
     Root,
-    DirectoryPolicy {
-        object: NativeObjectKey,
-        #[cfg(target_os = "linux")]
-        device: libc::dev_t,
-    },
-    SymlinkEffect(NativeObjectKey),
-    NamespaceEffect(NamespaceEffect<'a>),
 }
 
 enum ReplayedAddress {
@@ -397,15 +387,11 @@ impl Catalogue {
     fn walk_operator(
         &mut self,
         rooted: &RootedFs,
-        purpose: ReplayPurpose<'_>,
+        purpose: ReplayPurpose,
     ) -> Result<ReplayedAddress> {
         let data = match purpose {
             ReplayPurpose::Address(data) => data,
-            ReplayPurpose::Bindings
-            | ReplayPurpose::Root
-            | ReplayPurpose::DirectoryPolicy { .. }
-            | ReplayPurpose::SymlinkEffect(_)
-            | ReplayPurpose::NamespaceEffect(_) => LeafData::CurrentRun,
+            ReplayPurpose::Bindings | ReplayPurpose::Root => LeafData::CurrentRun,
         };
         let address = self
             .operator
@@ -449,7 +435,6 @@ impl Catalogue {
         }
         let mut cursor = None;
         let mut terminal_data = None;
-        let mut namespace_excluded = true;
         let mut offset = start;
         let mut previous = [0; 32];
         for ordinal in 0..count {
@@ -553,10 +538,7 @@ impl Catalogue {
                         current,
                         record.followed
                             || (target == Some(ordinal)
-                                && !matches!(
-                                    purpose,
-                                    ReplayPurpose::Bindings | ReplayPurpose::NamespaceEffect(_)
-                                )),
+                                && !matches!(purpose, ReplayPurpose::Bindings)),
                     )
                 };
                 if !matches {
@@ -578,24 +560,7 @@ impl Catalogue {
                         rooted.root_path.as_ref().clone(),
                     ));
                 }
-                if let ReplayPurpose::NamespaceEffect(binding) = purpose {
-                    if record.named.kind != libc::S_IFDIR as u64 {
-                        // Compare this authenticated prefix binding to DEST;
-                        // never use this projection to capture a SOURCE input.
-                        if namespace_excluded {
-                            namespace_excluded = match effect_key(directory.as_raw_fd(), None)? {
-                                Some(parent) => binding.excludes_name(
-                                    directory.as_raw_fd(),
-                                    parent,
-                                    &record.name,
-                                )?,
-                                None => false,
-                            };
-                        }
-                        // A denied destination name is not a reason to skip
-                        // validation of later source bindings in this replay.
-                    }
-                }
+
                 if let Some(target) = &record.target {
                     if !record.followed
                         || record.named.kind != libc::S_IFLNK as u64
@@ -611,19 +576,6 @@ impl Catalogue {
                         return Err(RootedFsError::RootChanged(
                             rooted.root_path.as_ref().clone(),
                         ));
-                    }
-                    if let ReplayPurpose::SymlinkEffect(candidate) = purpose {
-                        let object = effect_key(directory.as_raw_fd(), Some(&record.name))?
-                            .ok_or_else(|| {
-                                RootedFsError::SourceEffectUnqualified(
-                                    rooted.root_path.as_ref().clone(),
-                                )
-                            })?;
-                        if object.may_alias(candidate) {
-                            return Err(RootedFsError::SourceEffectUnqualified(
-                                rooted.root_path.as_ref().clone(),
-                            ));
-                        }
                     }
                 } else if target == Some(ordinal) {
                     let original = original_leaf.as_ref().ok_or_else(invalid)?;
@@ -668,12 +620,7 @@ impl Catalogue {
                     // validation needs named metadata, not fresh search/read
                     // permission on that root (e.g. a later mode-000 census).
                     if ordinal == count - 1
-                        && matches!(
-                            purpose,
-                            ReplayPurpose::Address(_)
-                                | ReplayPurpose::Bindings
-                                | ReplayPurpose::NamespaceEffect(_)
-                        )
+                        && matches!(purpose, ReplayPurpose::Address(_) | ReplayPurpose::Bindings)
                     {
                         let after = stat_at_no_follow(directory.as_raw_fd(), &record.name)?;
                         if !record.named.same_binding_as_stat(&after)
@@ -688,11 +635,7 @@ impl Catalogue {
                         if offset != end {
                             return Err(invalid().into());
                         }
-                        if !namespace_excluded {
-                            return Err(RootedFsError::SourceEffectUnqualified(
-                                rooted.root_path.as_ref().clone(),
-                            ));
-                        }
+
                         return Ok(ReplayedAddress::Address(None));
                     }
                     let next = directory_at(directory.as_raw_fd(), &record.name)?;
@@ -709,38 +652,8 @@ impl Catalogue {
                     cursor = Some(next);
                 }
             }
-            if let ReplayPurpose::DirectoryPolicy {
-                object: candidate,
-                #[cfg(target_os = "linux")]
-                device,
-            } = purpose
-            {
-                let fd = cursor.as_ref().ok_or_else(invalid)?.as_raw_fd();
-                // Protect logical ancestors before a symlink as well as
-                // physical ones. On Linux an unqualified directory in a
-                // different device view (e.g. a container's overlay root)
-                // need not expose a native handle. Bind views of the same
-                // directory retain st_dev and still require the native check.
-                let overlaps = match effect_key(fd, None)? {
-                    Some(object) => object.may_alias(candidate),
-                    #[cfg(target_os = "linux")]
-                    None => stat_fd(fd)?.st_dev == device,
-                    #[cfg(not(target_os = "linux"))]
-                    None => true,
-                };
-                if overlaps {
-                    return Err(RootedFsError::SourceEffectUnqualified(
-                        rooted.root_path.as_ref().clone(),
-                    ));
-                }
-            }
             if ordinal == root
-                && !matches!(
-                    purpose,
-                    ReplayPurpose::Address(_)
-                        | ReplayPurpose::Bindings
-                        | ReplayPurpose::NamespaceEffect(_)
-                )
+                && !matches!(purpose, ReplayPurpose::Address(_) | ReplayPurpose::Bindings)
             {
                 if ordinal == count - 1 && offset != end {
                     return Err(invalid().into());
@@ -760,11 +673,7 @@ impl Catalogue {
                 rooted.root_path.as_ref().clone(),
             ));
         }
-        if !namespace_excluded {
-            return Err(RootedFsError::SourceEffectUnqualified(
-                rooted.root_path.as_ref().clone(),
-            ));
-        }
+
         Ok(ReplayedAddress::Address(terminal_data.map(Box::new)))
     }
 }
@@ -913,64 +822,6 @@ impl Catalogue {
             named: original.effective,
             object_key: expected_key,
         })
-    }
-
-    pub(super) fn excludes_operator_ancestors(
-        &mut self,
-        rooted: &RootedFs,
-        candidate: NativeObjectKey,
-        #[cfg(target_os = "linux")] device: libc::dev_t,
-    ) -> Result<bool> {
-        if self.operator.is_none() {
-            return Ok(false);
-        }
-        let result = self.walk_operator(
-            rooted,
-            ReplayPurpose::DirectoryPolicy {
-                object: candidate,
-                #[cfg(target_os = "linux")]
-                device,
-            },
-        );
-        match self.operator_result(rooted, result) {
-            Ok(_) => Ok(true),
-            // An overlapping/unqualified effect is not damaged SOURCE evidence.
-            Err(RootedFsError::SourceEffectUnqualified(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub(super) fn excludes_operator_namespace(
-        &mut self,
-        rooted: &RootedFs,
-        binding: NamespaceEffect<'_>,
-    ) -> Result<bool> {
-        if self.operator.is_none() {
-            return Ok(true);
-        }
-        let result = self.walk_operator(rooted, ReplayPurpose::NamespaceEffect(binding));
-        match self.operator_result(rooted, result) {
-            Ok(_) => Ok(true),
-            Err(RootedFsError::SourceEffectUnqualified(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub(super) fn excludes_operator_links(
-        &mut self,
-        rooted: &RootedFs,
-        candidate: NativeObjectKey,
-    ) -> Result<bool> {
-        if self.operator.is_none() {
-            // Held-only roots have no original operator-prefix LINK bindings.
-            return Ok(true);
-        }
-        let result = self.walk_operator(rooted, ReplayPurpose::SymlinkEffect(candidate));
-        match self.operator_result(rooted, result) {
-            Ok(_) => Ok(true),
-            Err(RootedFsError::SourceEffectUnqualified(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
     }
 
     fn operator_result<T>(&mut self, rooted: &RootedFs, result: Result<T>) -> Result<T> {
@@ -1241,10 +1092,9 @@ impl RootedFs {
                 },
             ));
         };
-        // Track native activity during this actual read without treating the
-        // discovery version as an immutable directory snapshot. Registration
-        // must happen after the qualified opening releases its binding lock.
-        let lease = self.source_activity.read(&file)?;
+        // Bracket this actual preservation read with the held handle's version;
+        // discovery does not establish an immutable directory snapshot.
+        let opening = stat_fd(file.as_raw_fd())?;
         let xattrs = request
             .xattrs
             .then(|| super::super::read_xattrs_from_file(&file))
@@ -1254,7 +1104,7 @@ impl RootedFs {
             .then(|| self.read_acl_from_file(&file))
             .transpose()?
             .map(|acl| acl.unwrap_or_default());
-        if !lease.verify(&file)? {
+        if !staging::same_observation(&opening, &stat_fd(file.as_raw_fd())?) {
             return Err(changed());
         }
         self.with_source_follow_binding(path, true, |_, _, stat| {
@@ -1265,7 +1115,7 @@ impl RootedFs {
             }
             Ok(())
         })?;
-        drop(lease);
+
         drop(file);
         Ok((
             metadata,

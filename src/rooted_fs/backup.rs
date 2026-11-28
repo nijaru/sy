@@ -30,6 +30,27 @@ impl BackupRoot {
         }
     }
 
+    /// Check the exact external root captured for this backup policy. Never
+    /// reacquire a pathname between overlap refusal and backup preflight.
+    #[cfg(unix)]
+    pub async fn reject_local_source_overlap(
+        &self,
+        source: &crate::endpoint::source_root::SourceRoot,
+        selected: Option<RelativePath>,
+        follow: bool,
+    ) -> Result<()> {
+        match self.original() {
+            Ok(root) => {
+                root.reject_local_backup_overlap(source, selected, follow)
+                    .await
+            }
+            // No comparable root was captured. Keep that original error for
+            // backup preflight if the plan actually needs backup work.
+            Err(RootedFsError::BackupRootCapture(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(in crate::rooted_fs) fn original(&self) -> Result<DestinationRoot> {
         let state = self
             .state

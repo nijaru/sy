@@ -245,16 +245,11 @@ async fn captured_file_adopts_original_group_anchor_without_reopening_source_or_
                 let mut candidate = entry(source_root.entries(Default::default())).await;
                 let mut endpoint = LocalEndpoint::new(destination_dir.path().into());
                 if !connected_source {
-                    let effects = crate::rooted_fs::local_source_effects::LocalSourceEffects::seal(
-                        &source_root,
-                    )
-                    .await
-                    .unwrap();
                     let (qualified, namespace) =
                         endpoint.with_namespace_qualification().await.unwrap();
                     namespace.qualify(NamespaceParent::Root).await.unwrap();
                     namespace.seal().await.unwrap();
-                    endpoint = qualified.with_local_source_effects(effects).await.unwrap();
+                    endpoint = qualified;
                 }
                 let connected = if connected_source {
                     let config = RouterConfig {

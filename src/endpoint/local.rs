@@ -27,11 +27,6 @@ pub struct LocalEndpoint {
     binding: std::sync::Arc<tokio::sync::OnceCell<sy::rooted_fs::operand::DestinationRoot>>,
 }
 
-enum ObservedAccess {
-    Read,
-    Effect,
-}
-
 impl LocalEndpoint {
     pub fn new(root: PathBuf) -> Self {
         let root = if root.as_os_str().is_empty() {
@@ -256,20 +251,6 @@ impl LocalEndpoint {
         ))
     }
 
-    #[cfg(unix)]
-    pub(crate) async fn with_local_source_effects(
-        self,
-        effects: sy::rooted_fs::local_source_effects::LocalSourceEffects,
-    ) -> Result<Self> {
-        let bound = self
-            .destination_authority()
-            .await
-            .map_err(map_rooted_fs_error)?
-            .clone()
-            .with_local_source_effects(effects);
-        Ok(self.with_destination_authority(bound))
-    }
-
     pub(crate) async fn rooted_fs(
         &self,
         create_root: bool,
@@ -310,7 +291,6 @@ impl LocalEndpoint {
     async fn with_observed_entry<T: Send + 'static>(
         &self,
         path: &Path,
-        access: ObservedAccess,
         operation: impl FnOnce(
                 &sy::rooted_fs::RootedFs,
                 &sy::engine::domain::RelativePath,
@@ -322,27 +302,7 @@ impl LocalEndpoint {
     ) -> Result<T> {
         let relative = self.relative_path(path)?;
         let rooted = self.rooted_fs(false).await.map_err(map_rooted_fs_error)?;
-        let capture = if matches!(access, ObservedAccess::Read) {
-            Some(
-                rooted
-                    .coordinate_source_observation()
-                    .await
-                    .map_err(map_rooted_fs_error)?,
-            )
-        } else {
-            None
-        };
-        let effect = if matches!(access, ObservedAccess::Effect) {
-            rooted
-                .admit_visible_effect()
-                .await
-                .map_err(map_rooted_fs_error)?
-        } else {
-            None
-        };
         tokio::task::spawn_blocking(move || {
-            let _capture = capture;
-            let _effect = effect;
             rooted
                 .verify_root_path_blocking()
                 .map_err(|error| map_rooted_read_error(&rooted, error))?;
@@ -1351,19 +1311,6 @@ impl LocalStagedWriter {
                 };
             }
             drop(file);
-        }
-        let effect = match self.rooted.admit_visible_effect().await {
-            Ok(effect) => effect,
-            Err(operation) => {
-                let operation = map_rooted_fs_error(operation);
-                return match self.abort_staged().await {
-                    Ok(()) => Err(operation),
-                    Err(abort) => Err(SyncError::StagingAbortFailed {
-                        operation: operation.to_string(),
-                        abort: abort.to_string(),
-                    }),
-                };
-            }
         };
         let staged = self
             .staged
@@ -1375,7 +1322,6 @@ impl LocalStagedWriter {
         let cancellation_guard =
             PublicationCancellationGuard::new(std::sync::Arc::clone(&self.admission));
         let worker = tokio::task::spawn_blocking(move || -> Result<T> {
-            let _effect = effect;
             if let Err(operation) = rooted.verify_root_path_blocking() {
                 let operation = map_rooted_fs_error(operation);
                 return match staged.abort() {
@@ -1484,11 +1430,7 @@ impl Endpoint for LocalEndpoint {
         #[cfg(unix)]
         {
             return self
-                .with_observed_entry(
-                    path,
-                    ObservedAccess::Read,
-                    sy::rooted_fs::RootedFs::read_observed_xattrs_blocking,
-                )
+                .with_observed_entry(path, sy::rooted_fs::RootedFs::read_observed_xattrs_blocking)
                 .await;
         }
 
@@ -1506,28 +1448,24 @@ impl Endpoint for LocalEndpoint {
         {
             let xattrs = xattrs.to_vec();
             return self
-                .with_observed_entry(
-                    path,
-                    ObservedAccess::Effect,
-                    move |rooted, path, kind, identity| {
-                        if kind == sy::engine::domain::EntryKind::Directory {
-                            return Err(sy::rooted_fs::RootedFsError::UnobservedDirectoryMutation);
-                        }
-                        rooted
-                            .apply_observed_preservation_blocking(
-                                path,
-                                kind,
-                                identity,
-                                None,
-                                None,
-                                &sy::rooted_fs::MetadataPreservation {
-                                    xattrs: Some(&xattrs),
-                                    ..Default::default()
-                                },
-                            )
-                            .map(|_| ())
-                    },
-                )
+                .with_observed_entry(path, move |rooted, path, kind, identity| {
+                    if kind == sy::engine::domain::EntryKind::Directory {
+                        return Err(sy::rooted_fs::RootedFsError::UnobservedDirectoryMutation);
+                    }
+                    rooted
+                        .apply_observed_preservation_blocking(
+                            path,
+                            kind,
+                            identity,
+                            None,
+                            None,
+                            &sy::rooted_fs::MetadataPreservation {
+                                xattrs: Some(&xattrs),
+                                ..Default::default()
+                            },
+                        )
+                        .map(|_| ())
+                })
                 .await;
         }
 
@@ -1544,11 +1482,7 @@ impl Endpoint for LocalEndpoint {
         #[cfg(all(unix, feature = "acl"))]
         {
             return self
-                .with_observed_entry(
-                    path,
-                    ObservedAccess::Read,
-                    sy::rooted_fs::RootedFs::read_observed_acl_blocking,
-                )
+                .with_observed_entry(path, sy::rooted_fs::RootedFs::read_observed_acl_blocking)
                 .await;
         }
 
@@ -1566,28 +1500,24 @@ impl Endpoint for LocalEndpoint {
         {
             let acl = acl.to_string();
             return self
-                .with_observed_entry(
-                    path,
-                    ObservedAccess::Effect,
-                    move |rooted, path, kind, identity| {
-                        if kind == sy::engine::domain::EntryKind::Directory {
-                            return Err(sy::rooted_fs::RootedFsError::UnobservedDirectoryMutation);
-                        }
-                        rooted
-                            .apply_observed_preservation_blocking(
-                                path,
-                                kind,
-                                identity,
-                                None,
-                                None,
-                                &sy::rooted_fs::MetadataPreservation {
-                                    acl: Some(&acl),
-                                    ..Default::default()
-                                },
-                            )
-                            .map(|_| ())
-                    },
-                )
+                .with_observed_entry(path, move |rooted, path, kind, identity| {
+                    if kind == sy::engine::domain::EntryKind::Directory {
+                        return Err(sy::rooted_fs::RootedFsError::UnobservedDirectoryMutation);
+                    }
+                    rooted
+                        .apply_observed_preservation_blocking(
+                            path,
+                            kind,
+                            identity,
+                            None,
+                            None,
+                            &sy::rooted_fs::MetadataPreservation {
+                                acl: Some(&acl),
+                                ..Default::default()
+                            },
+                        )
+                        .map(|_| ())
+                })
                 .await;
         }
 
@@ -1606,7 +1536,6 @@ impl Endpoint for LocalEndpoint {
             return self
                 .with_observed_entry(
                     path,
-                    ObservedAccess::Read,
                     sy::rooted_fs::RootedFs::read_observed_bsd_flags_blocking,
                 )
                 .await
@@ -1626,28 +1555,24 @@ impl Endpoint for LocalEndpoint {
         #[cfg(target_os = "macos")]
         {
             return self
-                .with_observed_entry(
-                    path,
-                    ObservedAccess::Effect,
-                    move |rooted, path, kind, identity| {
-                        if kind == sy::engine::domain::EntryKind::Directory {
-                            return Err(sy::rooted_fs::RootedFsError::UnobservedDirectoryMutation);
-                        }
-                        rooted
-                            .apply_observed_preservation_blocking(
-                                path,
-                                kind,
-                                identity,
-                                None,
-                                None,
-                                &sy::rooted_fs::MetadataPreservation {
-                                    bsd_flags: Some(flags),
-                                    ..Default::default()
-                                },
-                            )
-                            .map(|_| ())
-                    },
-                )
+                .with_observed_entry(path, move |rooted, path, kind, identity| {
+                    if kind == sy::engine::domain::EntryKind::Directory {
+                        return Err(sy::rooted_fs::RootedFsError::UnobservedDirectoryMutation);
+                    }
+                    rooted
+                        .apply_observed_preservation_blocking(
+                            path,
+                            kind,
+                            identity,
+                            None,
+                            None,
+                            &sy::rooted_fs::MetadataPreservation {
+                                bsd_flags: Some(flags),
+                                ..Default::default()
+                            },
+                        )
+                        .map(|_| ())
+                })
                 .await;
         }
 
@@ -1668,10 +1593,6 @@ impl Endpoint for LocalEndpoint {
             // Unlike destination preparation, opening a source must not create
             // a missing root as a side effect.
             let rooted = self.rooted_fs(false).await.map_err(map_rooted_fs_error)?;
-            let capture = rooted
-                .admit_source_capture()
-                .await
-                .map_err(map_rooted_fs_error)?;
             return tokio::task::spawn_blocking(move || {
                 rooted
                     .verify_root_path_blocking()
@@ -1680,8 +1601,7 @@ impl Endpoint for LocalEndpoint {
                     .open_regular_blocking(&relative)
                     .map_err(|error| map_rooted_read_error(&rooted, error))?;
                 let input =
-                    super::io::NativeSource::new(file, Some(rooted.as_ref().clone()), relative)?
-                        .hold_capture(capture);
+                    super::io::NativeSource::new(file, Some(rooted.as_ref().clone()), relative)?;
                 rooted
                     .verify_root_path_blocking()
                     .map_err(|error| map_rooted_read_error(&rooted, error))?;
@@ -1719,16 +1639,12 @@ impl Endpoint for LocalEndpoint {
             let relative = sy::engine::domain::RelativePath::new(path.to_path_buf())
                 .map_err(|error| SyncError::Config(error.to_string()))?;
             let rooted = self.rooted_fs(false).await.map_err(map_rooted_fs_error)?;
-            let capture = rooted
-                .admit_source_capture()
-                .await
-                .map_err(map_rooted_fs_error)?;
             return tokio::task::spawn_blocking(move || {
                 let file = rooted
                     .open_source_following_blocking(&relative)
                     .map_err(|error| map_rooted_read_error(&rooted, error))?;
                 super::io::NativeSource::new(file, Some(rooted.as_ref().clone()), relative)
-                    .map(|input| Some(input.hold_capture(capture)))
+                    .map(Some)
             })
             .await
             .map_err(|error| SyncError::Io(std::io::Error::other(error.to_string())))?;
@@ -1812,37 +1728,28 @@ impl Endpoint for LocalEndpoint {
                 "recursive removal requires exact controller deletion authority".to_string(),
             ));
         }
-        self.with_observed_entry(
-            path,
-            ObservedAccess::Effect,
-            |rooted, path, kind, identity| {
-                let outcome = rooted.remove_destination_blocking(
-                    path,
-                    kind == sy::engine::domain::EntryKind::Directory,
-                    Some(identity),
-                )?;
-                outcome.verify_local_root(rooted, path)?;
-                if matches!(
-                    outcome,
-                    sy::engine::domain::RemovalOutcome::RetainedNonempty
-                ) {
-                    return Err(std::io::Error::from(std::io::ErrorKind::DirectoryNotEmpty).into());
-                }
-                Ok(())
-            },
-        )
+        self.with_observed_entry(path, |rooted, path, kind, identity| {
+            let outcome = rooted.remove_destination_blocking(
+                path,
+                kind == sy::engine::domain::EntryKind::Directory,
+                Some(identity),
+            )?;
+            outcome.verify_local_root(rooted, path)?;
+            if matches!(
+                outcome,
+                sy::engine::domain::RemovalOutcome::RetainedNonempty
+            ) {
+                return Err(std::io::Error::from(std::io::ErrorKind::DirectoryNotEmpty).into());
+            }
+            Ok(())
+        })
         .await
     }
 
     async fn create_dir_all(&self, path: &Path) -> Result<()> {
         let relative = self.relative_path(path)?;
         let rooted = self.rooted_fs(true).await.map_err(map_rooted_fs_error)?;
-        let effect = rooted
-            .admit_visible_effect()
-            .await
-            .map_err(map_rooted_fs_error)?;
         tokio::task::spawn_blocking(move || {
-            let _effect = effect;
             rooted.verify_root_path_blocking()?;
             rooted.create_directories_blocking(&relative)?;
             rooted.verify_root_path_blocking()
@@ -1866,12 +1773,7 @@ impl Endpoint for LocalEndpoint {
 
             let rooted = self.rooted_fs(true).await.map_err(map_rooted_fs_error)?;
             let target = target.to_path_buf();
-            let effect = rooted
-                .admit_visible_effect()
-                .await
-                .map_err(map_rooted_fs_error)?;
             tokio::task::spawn_blocking(move || {
-                let _effect = effect;
                 if let Some(parent) = rel.parent() {
                     rooted
                         .create_directories_blocking(&parent)
@@ -1902,12 +1804,7 @@ impl Endpoint for LocalEndpoint {
         let source = self.relative_path(source)?;
         let dest = self.relative_path(dest)?;
         let rooted = self.rooted_fs(true).await.map_err(map_rooted_fs_error)?;
-        let effect = rooted
-            .admit_visible_effect()
-            .await
-            .map_err(map_rooted_fs_error)?;
         tokio::task::spawn_blocking(move || {
-            let _effect = effect;
             rooted.verify_root_path_blocking()?;
             rooted.create_hardlink_blocking(&source, &dest)?;
             verify_committed_root(&rooted, dest.as_path()).map_err(|error| {
@@ -1927,59 +1824,6 @@ impl Endpoint for LocalEndpoint {
 mod tests {
     use super::*;
     use tempfile::TempDir;
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn staging_source_exclusion_keeps_original_root_error_role() {
-        use futures::TryStreamExt;
-        use sy::endpoint::source_root::SourceRoot;
-        use sy::rooted_fs::{local_source_effects::LocalSourceEffects, RootedFsError};
-        let fixture = TempDir::new().unwrap();
-        let ancestor = fixture.path().join("ancestor");
-        let parent = ancestor.join("parent");
-        let source_path = parent.join("source");
-        std::fs::create_dir_all(&source_path).unwrap();
-        std::fs::write(source_path.join("file"), b"original").unwrap();
-        let source = SourceRoot::open(source_path.clone()).await.unwrap();
-        source
-            .entries(Default::default())
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        let effects = LocalSourceEffects::seal(&source).await.unwrap();
-        let dest = TempDir::new().unwrap();
-        let (endpoint, namespace) = LocalEndpoint::new(dest.path().to_path_buf())
-            .with_namespace_qualification()
-            .await
-            .unwrap();
-        namespace.seal().await.unwrap();
-        let endpoint = endpoint.with_local_source_effects(effects).await.unwrap();
-        let mut writer = endpoint
-            .begin_write(Path::new("file"), ExpectedDestination::Absent)
-            .await
-            .unwrap();
-        writer.write(b"private").await.unwrap();
-        let held = fixture.path().join("held");
-        std::fs::rename(&ancestor, &held).unwrap();
-        std::fs::create_dir(&ancestor).unwrap();
-        std::fs::rename(held.join("parent"), &parent).unwrap();
-        writer.prepare_publication().await.unwrap();
-        let error = match writer.commit().await {
-            Err(error) => error,
-            Ok(_) => panic!("SOURCE ancestor replacement permitted publication"),
-        };
-        assert!(
-            matches!(error, SyncError::Io(ref error)
-            if matches!(error.get_ref().and_then(|cause| cause.downcast_ref::<RootedFsError>()),
-                Some(RootedFsError::RootChanged(path)) if path == &source_path)),
-            "{error:?}"
-        );
-        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
-        assert_eq!(
-            std::fs::read(source_path.join("file")).unwrap(),
-            b"original"
-        );
-    }
 
     #[test]
     fn source_error_mapping_preserves_native_io_kind_and_destination_role() {

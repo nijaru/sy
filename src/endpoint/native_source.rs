@@ -105,8 +105,6 @@ pub struct NativeSource {
     version: FileVersion,
     path: RelativePath,
     preservation: Option<[u8; 32]>,
-    // Declared after the input so its FD closes before capture admission ends.
-    capture: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 impl std::fmt::Debug for NativeSource {
@@ -135,15 +133,9 @@ impl NativeSource {
             version,
             path,
             preservation: None,
-            capture: None,
         };
         input.verify_version()?;
         Ok(input)
-    }
-
-    pub(crate) fn hold_capture(mut self, permit: tokio::sync::OwnedRwLockReadGuard<()>) -> Self {
-        self.capture = Some(permit);
-        self
     }
 
     pub(super) fn with_preservation(mut self, digest: [u8; 32]) -> Self {

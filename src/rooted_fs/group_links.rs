@@ -20,7 +20,6 @@ struct AnchorBinding {
     name: OsString,
     contents: OsString,
     path: PathBuf,
-    creation: local_source_effects::PrivateCreationAdmission,
 }
 
 pub(super) struct GroupLinks {
@@ -45,7 +44,6 @@ impl GroupLinks {
                 name: anchor.staging_dir_name.clone(),
                 contents: anchor.temp_name.clone(),
                 path: anchor.destination_path.clone(),
-                creation: anchor.private_creation,
             }),
             provenance: LinkProvenance::Certified,
             tape: tempfile::tempfile()?,
@@ -168,9 +166,6 @@ impl GroupLinks {
         if let Some(anchor) = &self.anchor {
             self.rooted
                 .verify_parent_binding_blocking(&anchor.path, &anchor.parent)?;
-            anchor
-                .creation
-                .verify_parent_blocking(anchor.parent.as_raw_fd(), &anchor.path)?;
             let held = stat_fd(anchor.directory.as_raw_fd())?;
             let named = stat_at_optional(anchor.parent.as_raw_fd(), &anchor.name)?;
             if !named

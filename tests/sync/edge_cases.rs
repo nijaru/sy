@@ -370,7 +370,7 @@ fn test_same_source_and_dest() {
 
     fs::write(source.path().join("file.txt"), "content").unwrap();
 
-    // Sync to same directory (should be idempotent)
+    // Self-sync is refused before any namespace or metadata change.
     let output = Command::new(sy_bin())
         .args([
             &format!("{}/", source.path().display()),
@@ -380,8 +380,12 @@ fn test_same_source_and_dest() {
         .output()
         .unwrap();
 
-    assert!(output.status.success());
-    assert!(source.path().join("file.txt").exists());
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("overlapping local"));
+    assert_eq!(
+        fs::read(source.path().join("file.txt")).unwrap(),
+        b"content"
+    );
 }
 
 #[test]

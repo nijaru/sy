@@ -27,10 +27,11 @@ const MAX_RECORD: usize = 32
     + MAX_TARGET
     + 4
     + 64;
-use super::local_source_effects::native_object::{object_key, NativeObjectKey};
+use super::source_observations::native_object::{object_key, NativeObjectKey};
 
 mod following;
 mod index_record;
+pub(in crate::rooted_fs) mod native_object;
 mod object_versions;
 #[cfg(test)]
 mod object_versions_tests;
@@ -50,7 +51,7 @@ fn native_stat_binding(stat: &libc::stat) -> (u64, u64, u64) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct NativeObservation {
+pub(super) struct NativeObservation {
     device: u64,
     inode: u64,
     kind: u64,
@@ -58,7 +59,7 @@ struct NativeObservation {
 }
 impl NativeObservation {
     #[allow(clippy::unnecessary_cast)] // native libc widths differ.
-    fn from_stat(stat: &libc::stat) -> Result<Self> {
+    pub(super) fn from_stat(stat: &libc::stat) -> Result<Self> {
         // Strict native version evidence, distinct from binding equality.
         // Original SOURCE records retain their first version; an actual directory
         // metadata read separately compares its full opening/closing observations.

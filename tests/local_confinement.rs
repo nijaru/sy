@@ -349,7 +349,8 @@ fn refused(output: Output) {
         String::from_utf8_lossy(&output.stdout)
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("original SOURCE"),
+        String::from_utf8_lossy(&output.stderr)
+            .contains("overlapping local source and destination"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -931,6 +932,9 @@ fn forward_file_follow_copies_and_backs_up_without_adopting_physical_aliases() {
             let output = command
                 .arg(&destination)
                 .args(["--copy-links", "--ignore-times", "--backup"])
+                // Retiring OLD aliases changes the source inode ctime/nlink.
+                // Keep this custody test outside concurrent source read windows.
+                .args(target_alias.then_some("-j1"))
                 .output()
                 .unwrap();
             let case = || {
@@ -1034,6 +1038,7 @@ fn sibling_file_follow_copies_and_backs_up_with_physical_source_protection() {
             .arg(format!("{}/", source.display()))
             .arg(&destination)
             .args(["--copy-links", "--ignore-times", "--backup", "-X"])
+            .args(target_alias.then_some("-j1"))
             .output()
             .unwrap();
         assert!(
@@ -1185,6 +1190,13 @@ fn followed_selected_target_alias_retirement_preserves_source_and_backup_bytes()
             .args(["--copy-links", "--backup", "--ignore-times"])
             .output()
             .unwrap();
+        if !backup_slot {
+            refused(output);
+            assert_eq!((identity(&selected), preservation(&target)), before);
+            assert_eq!(identity(&output_path), identity(&target));
+            assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
+            continue;
+        }
         assert!(
             output.status.success(),
             "{}",
@@ -1274,29 +1286,24 @@ fn selected_backup_cannot_replace_source_or_waive_old_reads() {
 }
 
 #[test]
-fn selected_source_alias_is_replaced_without_source_data_writes() {
+fn selected_source_alias_is_refused_before_source_or_destination_changes() {
     let fixture = tempfile::tempdir().unwrap();
     let source = fixture.path().join("foo");
     let target = fixture.path().join("bar");
     std::fs::write(&source, b"SOURCE").unwrap();
     std::fs::hard_link(&source, &target).unwrap();
-    let before = preservation(&source);
-    let output = Command::new(env!("CARGO_BIN_EXE_sy"))
-        .arg(&source)
-        .arg(&target)
-        .args(["--ignore-times"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let before = identity(&source);
+    refused(
+        Command::new(env!("CARGO_BIN_EXE_sy"))
+            .arg(&source)
+            .arg(&target)
+            .args(["--ignore-times"])
+            .output()
+            .unwrap(),
     );
-    assert_eq!(preservation(&source), before);
-    assert_eq!(std::fs::metadata(&source).unwrap().nlink(), 1);
-    assert_ne!(identity(&source).1, identity(&target).1);
+    assert_eq!(identity(&source), before);
+    assert_eq!(identity(&target), before);
     assert_eq!(std::fs::read(&source).unwrap(), b"SOURCE");
-    assert_eq!(std::fs::read(&target).unwrap(), b"SOURCE");
 }
 
 #[cfg(target_os = "macos")]
@@ -1603,5 +1610,214 @@ fn hardlink_groups_and_backups_retire_distinct_source_aliases_without_inode_writ
             std::fs::read_dir(&destination).unwrap().count(),
             if backup_slot { 4 } else { 2 }
         );
+    }
+}
+
+#[test]
+fn every_local_mode_refuses_tree_overlap_before_mutation_including_preview() {
+    let modes: &[&[&str]] = &[
+        &[],
+        &["-a"],
+        &["--delete", "--force-delete"],
+        &["--backup"],
+        &["-H"],
+        &["-L"],
+        &["--remove-source-files"],
+        &[
+            "-H",
+            "-L",
+            "--backup",
+            "--delete",
+            "--force-delete",
+            "--remove-source-files",
+        ],
+    ];
+    for flags in modes {
+        for preview in [false, true] {
+            for relationship in ["same", "inside-source", "enclosing-source"] {
+                let fixture = tempfile::tempdir().unwrap();
+                let source = fixture.path().join("source");
+                std::fs::create_dir(&source).unwrap();
+                std::fs::write(source.join("file"), b"SOURCE").unwrap();
+                std::fs::hard_link(source.join("file"), source.join("alias")).unwrap();
+                let destination = match relationship {
+                    "same" => source.clone(),
+                    "inside-source" => source.join("missing/destination"),
+                    _ => fixture.path().to_path_buf(),
+                };
+                let before = identity(&source.join("file"));
+                let mut command = Command::new(env!("CARGO_BIN_EXE_sy"));
+                command
+                    .arg(format!("{}/", source.display()))
+                    .arg(&destination)
+                    .args(*flags);
+                if preview {
+                    command.arg("--dry-run");
+                }
+                refused(command.output().unwrap());
+                assert_eq!(
+                    identity(&source.join("file")),
+                    before,
+                    "{flags:?} {relationship}"
+                );
+                assert_eq!(std::fs::read(source.join("file")).unwrap(), b"SOURCE");
+                assert_eq!(std::fs::read_dir(&source).unwrap().count(), 2);
+                assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn backup_directory_overlap_is_refused_before_parent_creation_or_preview() {
+    for preview in [false, true] {
+        for location in ["source", "source/missing/backup", ".", "alias/missing"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let (source, destination) = directories(fixture.path());
+            std::fs::write(source.join("file"), b"SOURCE").unwrap();
+            std::fs::write(destination.join("file"), b"OLD").unwrap();
+            std::os::unix::fs::symlink(&source, fixture.path().join("alias")).unwrap();
+            let before = identity(&source.join("file"));
+            let mut command = Command::new(env!("CARGO_BIN_EXE_sy"));
+            command
+                .arg(format!("{}/", source.display()))
+                .arg(&destination)
+                .args(["--backup", "--backup-dir"])
+                .arg(fixture.path().join(location));
+            if preview {
+                command.arg("--dry-run");
+            }
+            refused(command.output().unwrap());
+            assert_eq!(identity(&source.join("file")), before);
+            assert_eq!(std::fs::read(destination.join("file")).unwrap(), b"OLD");
+            assert_eq!(std::fs::read_dir(&source).unwrap().count(), 1);
+            assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
+fn selected_self_sync_is_refused_in_every_mode_but_siblings_are_allowed() {
+    let modes: &[&[&str]] = &[
+        &[],
+        &["--delete", "--force-delete"],
+        &["--backup"],
+        &["-H"],
+        &["-L"],
+        &["--remove-source-files"],
+        &["--dry-run"],
+    ];
+    for flags in modes {
+        for alias in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let source = fixture.path().join("source");
+            let destination = fixture.path().join("alias");
+            std::fs::write(&source, b"SOURCE").unwrap();
+            std::fs::hard_link(&source, &destination).unwrap();
+            let before = identity(&source);
+            refused(
+                Command::new(env!("CARGO_BIN_EXE_sy"))
+                    .arg(&source)
+                    .arg(if alias { &destination } else { &source })
+                    .args(*flags)
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(identity(&source), before);
+            assert_eq!(identity(&destination), before);
+        }
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("copy");
+    std::fs::write(&source, b"SOURCE").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sy"))
+        .arg(&source)
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(destination).unwrap(), b"SOURCE");
+}
+
+#[test]
+fn trailing_slash_source_link_is_refused_in_every_local_mode() {
+    for flags in [
+        vec![],
+        vec!["-H"],
+        vec!["-L"],
+        vec!["--backup"],
+        vec!["--delete", "--force-delete"],
+        vec!["--remove-source-files"],
+        vec!["--dry-run"],
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let (source, destination) = directories(fixture.path());
+        std::fs::write(source.join("file"), b"SOURCE").unwrap();
+        let alias = fixture.path().join("alias");
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        refused(sync(&alias, &destination, &flags));
+        assert_eq!(std::fs::read(source.join("file")).unwrap(), b"SOURCE");
+        assert_eq!(std::fs::read_dir(destination).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn selected_siblings_under_an_ancestor_alias_remain_disjoint() {
+    let fixture = tempfile::tempdir().unwrap();
+    let physical = fixture.path().join("physical");
+    let alias = fixture.path().join("alias");
+    std::fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, &alias).unwrap();
+    std::fs::write(physical.join("source"), b"SOURCE").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sy"))
+        .arg(alias.join("source"))
+        .arg(physical.join("copy"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(physical.join("copy")).unwrap(), b"SOURCE");
+    assert_eq!(std::fs::read(physical.join("source")).unwrap(), b"SOURCE");
+    assert_eq!(std::fs::read_link(alias).unwrap(), physical);
+}
+
+#[test]
+fn selected_followed_backup_directory_protects_both_link_and_data_scope() {
+    for backup_in_source in [false, true] {
+        for preview in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let (source, destination) = directories(fixture.path());
+            let outside = fixture.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            let data = outside.join("data");
+            std::fs::write(&data, b"SOURCE").unwrap();
+            let selected = source.join("selected");
+            std::os::unix::fs::symlink(&data, &selected).unwrap();
+            let output = destination.join("output");
+            std::fs::write(&output, b"OLD").unwrap();
+            let before = (identity(&selected), identity(&data));
+            let mut command = Command::new(env!("CARGO_BIN_EXE_sy"));
+            command
+                .arg(&selected)
+                .arg(&output)
+                .args(["-L", "--backup", "--backup-dir"])
+                .arg(if backup_in_source { &source } else { &outside });
+            if preview {
+                command.arg("--dry-run");
+            }
+            refused(command.output().unwrap());
+            assert_eq!((identity(&selected), identity(&data)), before);
+            assert_eq!(std::fs::read(output).unwrap(), b"OLD");
+            assert_eq!(std::fs::read_dir(&source).unwrap().count(), 1);
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        }
     }
 }

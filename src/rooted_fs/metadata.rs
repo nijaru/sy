@@ -434,23 +434,12 @@ impl RootedFs {
                         ));
                     }
                     self.verify_parent_binding_blocking(relative.as_path(), &parent)?;
-                    let _permit = self.admit_mutation_blocking(SourceEffect {
-                        kind: SourceEffectKind::SymlinkMetadata,
-                        parent: parent.as_raw_fd(),
-                        name: &leaf,
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
-                        object: Some(file.as_raw_fd()),
-                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                        object: None,
-                        path: relative.as_path(),
-                    })?;
+                    let _permit = self.admit_mutation_blocking()?;
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     {
                         // Census/admission can outlive the observed name or
                         // its parent. Neither is a lease on SOURCE independence.
-                        if self.local_source_effects.is_some() {
-                            self.verify_root_path_blocking()?;
-                        }
+
                         self.verify_parent_binding_blocking(relative.as_path(), &parent)?;
                         if identity_from_stat(&stat_fd(file.as_raw_fd())?) != Some(expected)
                             || stat_at_optional(parent.as_raw_fd(), &leaf)?
@@ -465,7 +454,7 @@ impl RootedFs {
                         if self.verify_destination_address
                             && stat_fd(file.as_raw_fd())?.st_nlink != 1
                         {
-                            return Err(RootedFsError::SourceEffectUnqualified(
+                            return Err(RootedFsError::SharedSymlinkMetadata(
                                 relative.as_path().to_path_buf(),
                             ));
                         }
@@ -532,14 +521,7 @@ impl RootedFs {
             }
             self.verify_metadata_binding_blocking(relative.as_path(), &file, kind)?;
             // Keep the session closure guard even for effect-free completion.
-            let (parent, leaf) = self.open_parent_blocking(relative.as_path())?;
-            let _permit = self.admit_mutation_blocking(SourceEffect {
-                kind: SourceEffectKind::InodeMetadata,
-                parent: parent.as_raw_fd(),
-                name: &leaf,
-                object: Some(file.as_raw_fd()),
-                path: relative.as_path(),
-            })?;
+            let _permit = self.admit_mutation_blocking()?;
             if effect_free {
                 if identity_from_stat(&stat_fd(file.as_raw_fd())?) != Some(expected)
                     || !preservation.matches(&file, unix_mode, modified)?
@@ -549,17 +531,6 @@ impl RootedFs {
                     ));
                 }
             } else {
-                if self.local_source_effects.is_some() {
-                    // SOURCE census can block after the earlier observations.
-                    // It cannot advance OLD identity or preserve exclusivity.
-                    if identity_from_stat(&stat_fd(file.as_raw_fd())?) != Some(expected) {
-                        return Err(RootedFsError::DestinationChanged(
-                            relative.as_path().to_path_buf(),
-                        ));
-                    }
-                    self.verify_metadata_binding_blocking(relative.as_path(), &file, kind)?;
-                    require_exclusive_file_metadata(&file, relative.as_path())?;
-                }
                 preservation.apply(&file, unix_mode, modified)?;
             }
             let current = identity_from_stat(&stat_fd(file.as_raw_fd())?).ok_or_else(|| {

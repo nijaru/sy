@@ -7,7 +7,7 @@
 //! or cross-subvolume topology proof. A single FD does not qualify the storage
 //! frontier beneath a directory. Unequal object scopes are NOT a disjointness
 //! certificate.
-use super::local_source_effects::native_object::{object_key, NativeObjectKey};
+use super::source_observations::native_object::{object_key, NativeObjectKey};
 use super::Result;
 use std::os::fd::{AsRawFd, BorrowedFd};
 

@@ -26,16 +26,9 @@ impl CapturedMetadata {
         candidate: Entry,
         request: CaptureRequest,
     ) -> Result<Self> {
-        let capture = rooted
-            .admit_source_capture()
+        tokio::task::spawn_blocking(move || Self::capture_blocking(rooted, candidate, request))
             .await
-            .map_err(super::local::map_source_rooted_fs_error)?;
-        tokio::task::spawn_blocking(move || {
-            let _capture = capture;
-            Self::capture_blocking(rooted, candidate, request)
-        })
-        .await
-        .map_err(|error| SyncError::Config(format!("SOURCE metadata worker failed: {error}")))?
+            .map_err(|error| SyncError::Config(format!("SOURCE metadata worker failed: {error}")))?
     }
 
     #[cfg(unix)]

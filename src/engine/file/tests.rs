@@ -55,9 +55,6 @@ async fn followed_prepared_input_survives_later_data_or_link_count_changes() {
             false,
         ))
         .await;
-        let effects = crate::rooted_fs::local_source_effects::LocalSourceEffects::seal(&source)
-            .await
-            .unwrap();
         let (endpoint, namespace) = LocalEndpoint::new(output_dir.clone())
             .with_namespace_qualification()
             .await
@@ -67,7 +64,6 @@ async fn followed_prepared_input_survives_later_data_or_link_count_changes() {
             .await
             .unwrap();
         namespace.seal().await.unwrap();
-        let endpoint = endpoint.with_local_source_effects(effects).await.unwrap();
         let destination_path = RelativePath::new("output").unwrap();
         let prepared = prepare_file(
             Source::Native(&source),

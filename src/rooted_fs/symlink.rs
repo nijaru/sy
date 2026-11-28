@@ -91,15 +91,7 @@ impl RootedFs {
                 self.pause_mutation(PublicationPausePoint::AfterSymlinkCreation);
                 let held =
                     open_symlink_at(namespace.staging_dir_fd.as_raw_fd(), &namespace.temp_name)?;
-                // symlinkat does not return a creator FD. Exclude original
-                // SOURCE before adopting the opened entry as cleanup ownership.
-                self.require_source_effect_blocking(SourceEffect {
-                    kind: SourceEffectKind::PrivateLeafMetadata,
-                    parent: namespace.staging_dir_fd.as_raw_fd(),
-                    name: &namespace.temp_name,
-                    object: Some(held.as_raw_fd()),
-                    path: relative.as_path(),
-                })?;
+                // Bind cleanup ownership to the no-follow private entry.
                 let created = stat_fd(held.as_raw_fd())?;
                 let mut actual_target = vec![0; target.as_bytes().len() + 1];
                 // SAFETY: the held private parent, live component and writable
@@ -133,13 +125,6 @@ impl RootedFs {
                 }
                 namespace.register_observed_staging(&held, created)?;
                 if let Some(modified) = modified {
-                    self.require_source_effect_blocking(SourceEffect {
-                        kind: SourceEffectKind::PrivateLeafMetadata,
-                        parent: namespace.staging_dir_fd.as_raw_fd(),
-                        name: &namespace.temp_name,
-                        object: Some(held.as_raw_fd()),
-                        path: relative.as_path(),
-                    })?;
                     #[cfg(test)]
                     self.pause_mutation(PublicationPausePoint::BeforeSymlinkMetadata);
                     namespace.verify_private_cleanup_directory_blocking()?;

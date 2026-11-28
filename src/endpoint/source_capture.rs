@@ -37,7 +37,6 @@ impl SourceCapture {
             .identity
             .ok_or(crate::remote::transfer::RemoteTransferError::MissingSourceIdentity)?;
         let rooted = root.rooted();
-        let capture = rooted.admit_source_capture().await?;
         tokio::task::spawn_blocking(move || {
             let mut input = crate::remote::source_file::SourceFile::capture_input_blocking(
                 rooted,
@@ -46,7 +45,6 @@ impl SourceCapture {
                 source.size,
                 request,
             )?;
-            input.input = input.input.hold_capture(capture);
             input.candidate_identity = Some(identity);
             Ok(input)
         })

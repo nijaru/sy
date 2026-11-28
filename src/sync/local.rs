@@ -102,32 +102,27 @@ async fn run_with_authorities(
         None => destination_endpoint,
     };
     #[cfg(unix)]
-    let (destination_endpoint, source_authority, direct_tree) = if scope == SyncScope::Tree
-        && config.backup.is_none()
-        && !config.delete.is_enabled()
-        && !config.remove_source_files
-        && !config.preserve.hardlinks
-        && config.preserve.symlink_mode != SymlinkMode::Follow
-    {
+    let (destination_endpoint, source_authority) = {
         let authority = destination_endpoint
             .destination_authority()
             .await
             .map_err(map_io)?;
-        match authority
-            .qualify_local_tree_copy(&source_authority)
+        let (qualified, source) = authority
+            .qualify_local_copy(
+                &source_authority,
+                &scope,
+                config.preserve.symlink_mode == SymlinkMode::Follow,
+                config.preserve.hardlinks || config.remove_source_files || config.backup.is_some(),
+            )
             .await
-            .map_err(map_io)?
-        {
-            Some((qualified, source)) => (
-                destination_endpoint.with_destination_authority(qualified),
-                source,
-                true,
-            ),
-            None => (destination_endpoint, source_authority, false),
-        }
-    } else {
-        (destination_endpoint, source_authority, false)
+            .map_err(map_io)?;
+        (
+            destination_endpoint.with_destination_authority(qualified),
+            source,
+        )
     };
+    let metadata_streaming =
+        scope == SyncScope::Tree && config.preserve.symlink_mode != SymlinkMode::Follow;
     let selected_destination = match &scope {
         SyncScope::SelectedLeaf { destination, .. } => Some(destination.clone()),
         SyncScope::Tree => None,
@@ -147,6 +142,36 @@ async fn run_with_authorities(
         destination_endpoint.with_namespace_qualification().await?;
     let destination_authority = destination_endpoint.acquired_rooted_fs();
     let backup_directory = backup_dir(config, destination_root);
+    #[cfg(unix)]
+    if config.backup.is_some() && backup_directory.is_none() {
+        if let SyncScope::SelectedLeaf {
+            source,
+            destination,
+        } = &scope
+        {
+            let mut name = destination.as_path().as_os_str().to_os_string();
+            name.push(&config.suffix);
+            let backup =
+                sy::engine::domain::RelativePath::new(PathBuf::from(name)).map_err(map_io)?;
+            let authority = destination_endpoint
+                .destination_authority()
+                .await
+                .map_err(map_io)?;
+            authority
+                .qualify_local_copy(
+                    &source_authority,
+                    &SyncScope::SelectedLeaf {
+                        source: source.clone(),
+                        destination: backup,
+                    },
+                    false,
+                    true,
+                )
+                .await
+                .map_err(map_io)?;
+        }
+    }
+
     let backup_namespace = if config.backup.is_some() {
         Some(
             sy::engine::backup::BackupPolicy::capture_local(
@@ -160,6 +185,31 @@ async fn run_with_authorities(
     } else {
         None
     };
+    #[cfg(unix)]
+    if let (Some(directory), Some((_, external))) = (&backup_directory, &backup_namespace) {
+        let selected = match &scope {
+            SyncScope::SelectedLeaf { source, .. } => Some(source.clone()),
+            SyncScope::Tree => None,
+        };
+        let follow = config.preserve.symlink_mode == SymlinkMode::Follow;
+        if let Some(root) = external {
+            root.reject_local_source_overlap(&source_authority, selected, follow)
+                .await
+                .map_err(map_io)?;
+        } else {
+            let backup = sy::rooted_fs::operand::BoundDestination::open(
+                directory.clone(),
+                sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+            )
+            .await
+            .map_err(map_io)?;
+            backup
+                .root
+                .reject_local_backup_overlap(&source_authority, selected, follow)
+                .await
+                .map_err(map_io)?;
+        }
+    }
     let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref());
     if let Some((policy, root)) = &backup_namespace {
         preflight = preflight.with_backup(sy::engine::namespace::BackupNamespace {
@@ -220,19 +270,19 @@ async fn run_with_authorities(
         ),
     ));
 
-    #[cfg(not(unix))]
-    let direct_tree = false;
     let mut plan = {
         let source_authority = source_authority.clone();
         let destination_endpoint = destination_endpoint.clone();
         preflight_with_options(
             OrderedReconciler::with_scope(source, destination, scope.clone())
-                .with_local_metadata_streaming(direct_tree)
+                .with_local_metadata_streaming(metadata_streaming)
                 .with_progress(reporter.planning_observer()),
             PlanOptions {
                 comparison: comparison_policy(config),
                 delete: delete_policy(&config.delete),
-                retain_unchanged_leaves: !direct_tree
+                retain_unchanged_leaves: !metadata_streaming
+                    || config.remove_source_files
+                    || config.preserve.hardlinks
                     || config.dry_run
                     || config.preserve.xattrs
                     || config.preserve.acls
@@ -332,38 +382,6 @@ async fn run_with_authorities(
             sy::sync::ratelimit::RateLimiter::new(limit),
         ))
     });
-    #[cfg(unix)]
-    let source_effects = if direct_tree {
-        None
-    } else {
-        Some(
-            sy::rooted_fs::local_source_effects::LocalSourceEffects::seal(&source_authority)
-                .await
-                .map_err(map_io)?,
-        )
-    };
-    #[cfg(unix)]
-    let destination_endpoint = match &source_effects {
-        Some(effects) => {
-            destination_endpoint
-                .with_local_source_effects(effects.clone())
-                .await?
-        }
-        None => destination_endpoint,
-    };
-
-    #[cfg(unix)]
-    let effect_destination = if source_effects.is_some() {
-        Some(
-            destination_endpoint
-                .destination_authority()
-                .await
-                .map_err(map_io)?
-                .clone(),
-        )
-    } else {
-        None
-    };
     let executor = SyncExecutor::new(
         sy::endpoint::execution::EndpointPair::Local {
             source: source_authority,
@@ -400,25 +418,6 @@ async fn run_with_authorities(
     .with_acls(config.preserve.acls)
     .with_bsd_flags(config.preserve.flags)
     .with_reporter(Some(reporter.clone()));
-
-    #[cfg(unix)]
-    if let (Some(source_effects), Some(effect_destination)) = (source_effects, effect_destination) {
-        use sy::engine::controller::SyncPlanExecutor;
-        plan.validate_local_source_effects(
-            &source_effects,
-            &effect_destination,
-            backup_namespace.as_ref(),
-            config.preserve.xattrs || config.preserve.acls || config.preserve.flags,
-            |operation, policy| {
-                executor
-                    .lower(operation, policy)
-                    .map(|work| work.is_some())
-                    .map_err(|error| ControllerError::backend("LOCAL effect lowering", error))
-            },
-        )
-        .await
-        .map_err(map_controller_error)?;
-    }
 
     let scan_elapsed = scan_started.elapsed();
     let transfer_started = Instant::now();

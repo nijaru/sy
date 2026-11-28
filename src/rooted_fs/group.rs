@@ -46,7 +46,7 @@ impl RootedStagedFile {
                     ));
                 }
                 self.namespace.sealed.get_or_insert(observed);
-                if self.namespace.rooted.local_source_effects.is_some() {
+                if self.namespace.rooted.verify_destination_address {
                     self.namespace.group_links = Some(Arc::new(std::sync::Mutex::new(
                         group_links::GroupLinks::new(&self.namespace)?,
                     )));
@@ -175,16 +175,9 @@ impl RootedStagedGroup {
         alias.cleanup_owned = Some(observed.stat);
         alias.sealed = Some(observed);
         let prepare = (|| {
-            let _permits = alias.rooted.admit_mutation_with_transaction_blocking(
-                Some(admission),
-                SourceEffect {
-                    kind: SourceEffectKind::OwnedLinkCountChange,
-                    parent: self.anchor.namespace.staging_dir_fd.as_raw_fd(),
-                    name: &self.anchor.namespace.temp_name,
-                    object: Some(self.anchor.file.as_raw_fd()),
-                    path: relative.as_path(),
-                },
-            )?;
+            let _permits = alias
+                .rooted
+                .admit_mutation_with_transaction_blocking(Some(admission))?;
             validate_source()?;
             // Admission may perform I/O. Recheck both private-directory
             // bindings, destination ancestry/OLD, and the creator seal; a
@@ -296,16 +289,7 @@ impl RootedStagedGroup {
         {
             let finalize = (|| {
                 let rooted = self.anchor.namespace.rooted.clone();
-                let _permits = rooted.admit_mutation_with_transaction_blocking(
-                    Some(&admission),
-                    SourceEffect {
-                        kind: SourceEffectKind::OwnedLinkCountChange,
-                        parent: self.anchor.namespace.staging_dir_fd.as_raw_fd(),
-                        name: &self.anchor.namespace.temp_name,
-                        object: Some(self.anchor.file.as_raw_fd()),
-                        path: representative.as_path(),
-                    },
-                )?;
+                let _permits = rooted.admit_mutation_with_transaction_blocking(Some(&admission))?;
                 let observed = self.anchor.observe_original_file()?;
                 // Native nlink widths differ across Unix; compare losslessly.
                 if Some(u128::from(observed.stat.st_nlink))

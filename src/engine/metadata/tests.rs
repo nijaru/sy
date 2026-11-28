@@ -101,17 +101,12 @@ async fn common_metadata_capture_is_private_closed_and_destination_only() {
                     let mut native_destination =
                         LocalEndpoint::new(destination_directory.path().into());
                     if matches!(placement, Placement::Native) {
-                        let effects =
-                            crate::rooted_fs::local_source_effects::LocalSourceEffects::seal(&root)
-                                .await
-                                .unwrap();
                         let (qualified, namespace) = native_destination
                             .with_namespace_qualification()
                             .await
                             .unwrap();
                         namespace.seal().await.unwrap();
-                        native_destination =
-                            qualified.with_local_source_effects(effects).await.unwrap();
+                        native_destination = qualified;
                     }
                     let connected = if !matches!(placement, Placement::Native) {
                         let config = RouterConfig {

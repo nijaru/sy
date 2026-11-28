@@ -65,14 +65,10 @@ async fn directory_setup_and_finalization_are_mapped_readless_and_cancellable_in
                     .unwrap();
                 let mut endpoint = LocalEndpoint::new(destination_dir.path().into());
                 if placement == 0 {
-                    let effects =
-                        crate::rooted_fs::local_source_effects::LocalSourceEffects::seal(&root)
-                            .await
-                            .unwrap();
                     let (qualified, namespace) =
                         endpoint.with_namespace_qualification().await.unwrap();
                     qualify(namespace.as_ref(), &target).await;
-                    endpoint = qualified.with_local_source_effects(effects).await.unwrap();
+                    endpoint = qualified;
                 }
                 let connected = if placement != 0 {
                     let config = RouterConfig {
