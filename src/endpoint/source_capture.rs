@@ -19,6 +19,7 @@ pub struct SourceCapture {
     input: NativeSource,
     preservation: Preservation,
     flags: Option<u32>,
+    candidate_identity: Option<crate::engine::domain::EntryIdentity>,
 }
 
 impl SourceCapture {
@@ -46,6 +47,7 @@ impl SourceCapture {
                 request,
             )?;
             input.input = input.input.hold_capture(capture);
+            input.candidate_identity = Some(identity);
             Ok(input)
         })
         .await
@@ -62,7 +64,19 @@ impl SourceCapture {
             input: input.with_preservation(fingerprint),
             preservation,
             flags,
+            candidate_identity: None,
         })
+    }
+
+    pub(super) fn matches_direct_candidate(
+        &self,
+        owner: &crate::rooted_fs::RootedFs,
+        path: &crate::engine::domain::RelativePath,
+        identity: crate::engine::domain::EntryIdentity,
+    ) -> bool {
+        owner.uses_direct_source_address()
+            && self.candidate_identity == Some(identity)
+            && self.input.opened_by_direct_tree(owner, path)
     }
 
     pub(crate) fn metadata(&self) -> &FileMetadata {

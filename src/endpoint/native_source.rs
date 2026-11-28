@@ -25,6 +25,13 @@ enum Input {
 pub(crate) struct FileVersion {
     metadata: super::FileMetadata,
     identity: Option<EntryIdentity>,
+    // The strict I/O token covers ctime, link count and mode, but not these
+    // fields from the scan identity. Keep them across the opening-to-read
+    // interval, even on filesystems with coarse timestamp granularity.
+    #[cfg(unix)]
+    owner: (u32, u32),
+    #[cfg(target_os = "macos")]
+    flags: u32,
 }
 
 impl FileVersion {
@@ -40,6 +47,10 @@ impl FileVersion {
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
             identity,
+            #[cfg(unix)]
+            owner: (metadata.uid(), metadata.gid()),
+            #[cfg(target_os = "macos")]
+            flags: std::os::macos::fs::MetadataExt::st_flags(&metadata),
             metadata: super::FileMetadata {
                 size: metadata.len(),
                 modified: metadata.modified()?,
@@ -60,7 +71,15 @@ impl FileVersion {
         metadata: &std::fs::Metadata,
         path: &RelativePath,
     ) -> Result<()> {
-        if local_identity::metadata_identity(metadata, EntryKind::File) != self.identity {
+        let same = local_identity::metadata_identity(metadata, EntryKind::File) == self.identity;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            same && (metadata.uid(), metadata.gid()) == self.owner
+        };
+        #[cfg(target_os = "macos")]
+        let same = same && std::os::macos::fs::MetadataExt::st_flags(metadata) == self.flags;
+        if !same {
             return Err(SyncError::SourceChanged {
                 path: path.as_path().to_path_buf(),
             });
@@ -129,6 +148,12 @@ impl NativeSource {
 
     pub(crate) fn metadata(&self) -> &super::FileMetadata {
         &self.version.metadata
+    }
+
+    pub(super) fn opened_by_direct_tree(&self, owner: &RootedFs, path: &RelativePath) -> bool {
+        &self.path == path
+            && matches!(&self.input, Input::Unopened { rooted: Some(rooted), .. }
+                if rooted.uses_direct_source_address() && rooted.same_source_run(owner))
     }
 
     fn verify_version(&self) -> Result<()> {
@@ -240,6 +265,17 @@ impl NativeSource {
         let value = read(input.file())?;
         input.verify()?;
         Ok((input, value))
+    }
+
+    /// The direct native strategy relies on the qualified read window, not
+    /// the weaker descriptor-only check of a capture never admitted for bytes.
+    pub(super) fn finish_direct(self) -> Result<super::source_input::ClosedInput> {
+        if !matches!(self.input, Input::Source(_)) {
+            return Err(SyncError::Config(
+                "direct transfer did not consume a rooted input".into(),
+            ));
+        }
+        self.finish()
     }
 
     /// Verify completion and close the actual input before prepared work escapes.

@@ -268,7 +268,7 @@ struct NativeStagedCopyPolicy {
     staged_metadata: super::io::StagedMetadata,
     expected_destination: ExpectedDestination,
     verify: bool,
-    checks: SourceCaptureChecks,
+    checks: CaptureValidation,
     preservation: Preservation,
     final_flags: Option<u32>,
 }
@@ -279,7 +279,7 @@ struct NativeReflinkPatchPolicy {
     staged_metadata: super::io::StagedMetadata,
     expected_destination: ExpectedDestination,
     verify: bool,
-    checks: SourceCaptureChecks,
+    checks: CaptureValidation,
     preservation: Preservation,
     final_flags: Option<u32>,
 }
@@ -361,6 +361,23 @@ enum CheckPoint {
     Open,
     /// After SOURCE bytes finish, before returning prepared work.
     Captured,
+}
+
+#[derive(Clone)]
+enum CaptureValidation {
+    /// Opening already qualified this exact candidate. Native copying must
+    /// finish the same rooted read window before returning its stage.
+    Direct(EntryIdentity),
+    Replay(Box<SourceCaptureChecks>),
+}
+
+impl CaptureValidation {
+    fn expected_source_identity(&self) -> Option<EntryIdentity> {
+        match self {
+            Self::Direct(identity) => Some(*identity),
+            Self::Replay(checks) => checks.expected_source_identity(),
+        }
+    }
 }
 
 /// SOURCE checks that must finish before prepared work escapes.
@@ -560,7 +577,7 @@ pub(crate) async fn transfer_file_with_hook(
 }
 
 pub(crate) async fn prepare_captured_file(
-    source: &dyn Endpoint,
+    source: &super::local::LocalEndpoint,
     source_path: &Path,
     dest: &dyn Endpoint,
     dest_path: &Path,
@@ -574,9 +591,17 @@ pub(crate) async fn prepare_captured_file(
         dest_path,
         options,
         None,
-        Some(capture),
+        Some(QualifiedCapture {
+            capture,
+            owner: source.acquired_rooted_fs(),
+        }),
     )
     .await
+}
+
+struct QualifiedCapture<'a> {
+    capture: super::source_capture::SourceCapture,
+    owner: Option<&'a crate::rooted_fs::RootedFs>,
 }
 
 async fn prepare_file_inner(
@@ -586,7 +611,7 @@ async fn prepare_file_inner(
     dest_path: &Path,
     options: TransferOptions,
     test_hook: Option<RaceHook>,
-    capture: Option<super::source_capture::SourceCapture>,
+    capture: Option<QualifiedCapture<'_>>,
 ) -> Result<PreparedTransfer> {
     let source_caps = source.capabilities();
     let dest_caps = dest.capabilities();
@@ -608,25 +633,8 @@ async fn prepare_file_inner(
     // bytes to flow through this process when pacing is requested.
     let source_native = source.native_path(source_path);
     let dest_native = dest.native_path(dest_path);
-    let source_rooted = source.source_rooted_authority().await?;
     let source_relative = RelativePath::new(source_path.to_path_buf())
         .map_err(|error| SyncError::Config(error.to_string()))?;
-    let source_for_checks = source_relative.clone();
-    let source_native_checks = source_native.clone();
-    let checks = tokio::task::spawn_blocking(move || {
-        let checks = SourceCaptureChecks::resolve(
-            options.identity,
-            source_rooted,
-            source_for_checks,
-            source_native_checks.as_deref(),
-            options.follow_symlinks,
-            test_hook,
-        )?;
-        checks.verify_source(CheckPoint::Open)?;
-        Ok::<_, SyncError>(checks)
-    })
-    .await
-    .map_err(|error| SyncError::Io(std::io::Error::other(error)))??;
     let expected_destination = options.identity.destination;
     let dest_relative = RelativePath::new(dest_path.to_path_buf())
         .map_err(|error| SyncError::Config(error.to_string()))?;
@@ -636,8 +644,44 @@ async fn prepare_file_inner(
         && dest_native.is_some()
         && dest_caps.atomic_rename
         && !options.follow_symlinks;
+    let direct_identity = match (&capture, options.identity.source) {
+        (
+            Some(QualifiedCapture {
+                capture,
+                owner: Some(owner),
+            }),
+            SourceExpectation::Scanned(identity),
+        ) if native_strategy
+            && test_hook.is_none()
+            && capture.matches_direct_candidate(owner, &source_relative, identity) =>
+        {
+            Some(identity)
+        }
+        _ => None,
+    };
+    let checks = if let Some(identity) = direct_identity {
+        CaptureValidation::Direct(identity)
+    } else {
+        let source_rooted = source.source_rooted_authority().await?;
+        let source_for_checks = source_relative.clone();
+        let checks = tokio::task::spawn_blocking(move || {
+            let checks = SourceCaptureChecks::resolve(
+                options.identity,
+                source_rooted,
+                source_for_checks,
+                source_native.as_deref(),
+                options.follow_symlinks,
+                test_hook,
+            )?;
+            checks.verify_source(CheckPoint::Open)?;
+            Ok::<_, SyncError>(checks)
+        })
+        .await
+        .map_err(|error| SyncError::Io(std::io::Error::other(error)))??;
+        CaptureValidation::Replay(Box::new(checks))
+    };
     let capture = match capture {
-        Some(capture) => capture,
+        Some(QualifiedCapture { capture, .. }) => capture,
         None => {
             source
                 .capture_file(
@@ -652,12 +696,14 @@ async fn prepare_file_inner(
         }
     };
     let (mut source_file, captured, final_flags) = capture.into_native_parts();
-    verify_open_source_identity(
-        source_file.file(),
-        checks.expected_source_identity(),
-        &source_relative,
-        checks.source_rooted.as_ref(),
-    )?;
+    if let CaptureValidation::Replay(checks) = &checks {
+        verify_open_source_identity(
+            source_file.file(),
+            checks.expected_source_identity(),
+            &source_relative,
+            checks.source_rooted.as_ref(),
+        )?;
+    }
     let metadata = source_file.metadata().clone();
     let staged_metadata = options.metadata.resolve(&metadata)?.staged()?;
     let mut preservation = options.preservation;
@@ -1176,13 +1222,24 @@ async fn native_sparse_staged_copy(
 
 async fn finish_source_capture(
     prepared: PreparedFile,
-    checks: SourceCaptureChecks,
+    checks: CaptureValidation,
     file: Option<NativeSource>,
     expected: Option<EntryIdentity>,
     size: u64,
     path: PathBuf,
 ) -> Result<(PreparedFile, Option<super::source_input::ClosedInput>)> {
     let captured = tokio::task::spawn_blocking(move || {
+        let checks = match checks {
+            CaptureValidation::Direct(_) => {
+                return file
+                    .ok_or_else(|| {
+                        SyncError::Config("direct transfer lost its rooted input".into())
+                    })?
+                    .finish_direct()
+                    .map(Some)
+            }
+            CaptureValidation::Replay(checks) => checks,
+        };
         checks.verify_source(CheckPoint::Captured)?;
         if let Some(file) = &file {
             verify_open_source_identity(
@@ -2036,6 +2093,90 @@ mod tests {
             exacl::to_string(&exacl::getfacl(fixture.dest_file(), None).unwrap()).unwrap(),
             expected_acl
         );
+    }
+
+    #[tokio::test]
+    async fn direct_candidate_keeps_the_opening_version_until_capture_closes() {
+        use crate::endpoint::{source_capture::SourceCapture, source_root::SourceRoot};
+        use crate::rooted_fs::{PublicationPause, PublicationPausePoint, RootedFs};
+        use futures::TryStreamExt;
+
+        // Change the same inode after its candidate has been checked. The
+        // qualified transfer must not adopt that edit as a fresh baseline.
+        let fixture = Fixture::new();
+        std::fs::write(fixture.source_file(), b"original").unwrap();
+        std::fs::write(fixture.dest_file(), b"keep").unwrap();
+        let source = SourceRoot::open(fixture.source_root.path().into())
+            .await
+            .unwrap()
+            .with_direct_address();
+        let entries: Vec<_> = source
+            .entries(Default::default())
+            .try_collect()
+            .await
+            .unwrap();
+        let entry = entries.into_iter().next().unwrap();
+        let identity = entry.identity.unwrap();
+        let capture =
+            SourceCapture::open_candidate(source.clone(), entry.clone(), Default::default())
+                .await
+                .unwrap();
+        assert!(capture.matches_direct_candidate(&source.rooted(), &entry.path, identity));
+        let source = source.endpoint();
+        let rooted = RootedFs::open(fixture.dest_root.path().into())
+            .await
+            .unwrap();
+        let dest = fixture
+            .dest_endpoint()
+            .with_rooted_authority(rooted.clone());
+        let observed = crate::endpoint::local_identity::identity_for_metadata(
+            &std::fs::metadata(fixture.dest_file()).unwrap(),
+        )
+        .unwrap();
+        let policy = options(
+            TransferIdentity {
+                source: SourceExpectation::Scanned(identity),
+                destination: ExpectedDestination::Unchanged(observed),
+            },
+            true,
+        );
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = std::sync::mpsc::channel();
+        rooted.pause_mutation_at(
+            0,
+            PublicationPause {
+                point: PublicationPausePoint::AfterPrivateFileCreation,
+                reached,
+                resume: resume_rx,
+            },
+        );
+        let worker = tokio::spawn(async move {
+            prepare_captured_file(
+                &source,
+                Path::new(NAME),
+                &dest,
+                Path::new(NAME),
+                policy,
+                capture,
+            )
+            .await
+        });
+        let reached = tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx).await;
+        let modified = filetime::FileTime::from_last_modification_time(
+            &std::fs::metadata(fixture.source_file()).unwrap(),
+        );
+        let edit = std::fs::write(fixture.source_file(), b"modified")
+            .and_then(|()| filetime::set_file_mtime(fixture.source_file(), modified));
+        drop(resume);
+        let result = worker.await.unwrap();
+        reached.unwrap().unwrap();
+        edit.unwrap();
+        assert!(
+            matches!(result, Err(SyncError::SourceChanged { .. })),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(fixture.dest_file()).unwrap(), b"keep");
+        assert_eq!(fixture.dest_entries(), 1);
     }
 
     #[tokio::test]

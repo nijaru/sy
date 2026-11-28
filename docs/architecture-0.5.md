@@ -183,7 +183,10 @@ reconcile or report a source-change failure rather than attaching old metadata
 to newly opened bytes. A per-file check is not snapshot isolation, and default
 size/time comparison does not discover all edits with restored timestamps.
 Edits after verified capture may not appear until another run; publication does
-not reopen SOURCE to prove that a captured version is still the latest.
+not reopen SOURCE to prove that a captured version is still the latest. A
+qualified local native copy carries the opening candidate check into its held
+read window; it does not need separate name-only checks before and after that
+window.
 
 Prepare required xattrs, mode/time, ACLs and compatible flags on private staging
 before publication. Metadata that inherently conflicts with rename has an

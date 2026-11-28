@@ -47,6 +47,26 @@ fn direct_input_rejects_parent_substitution_with_the_same_file_bytes() {
 }
 
 #[test]
+fn direct_completion_rejects_a_rebound_input_after_the_byte_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let name = root.path().join("file");
+    std::fs::write(&name, b"original").unwrap();
+    let mut rooted = RootedFs::open_blocking_for_worker(root.path().into()).unwrap();
+    rooted.use_direct_source_address();
+    crate::rooted_fs::test_source::scan_blocking(&rooted);
+    let relative = RelativePath::new("file").unwrap();
+    let file = rooted.open_source_input_blocking(&relative).unwrap();
+    let input = NativeSource::new(file, Some(rooted), relative).unwrap();
+    let (input, ()) = input.read(|mut file| file.read_exact(&mut [0; 8])).unwrap();
+    std::fs::rename(&name, root.path().join("held")).unwrap();
+    std::fs::write(&name, b"original").unwrap();
+    assert!(matches!(
+        input.finish_direct(),
+        Err(SyncError::SourceChanged { .. })
+    ));
+}
+
+#[test]
 fn input_version_survives_successful_sampling_and_fallback() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("file");
