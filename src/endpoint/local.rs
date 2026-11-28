@@ -762,7 +762,53 @@ pub(crate) fn copy_fresh_native_file_blocking(
     source: &std::fs::File,
     destination: &mut std::fs::File,
     expected_size: u64,
+    clone_disabled: &std::sync::atomic::AtomicBool,
+    clone_probe: &std::sync::Mutex<()>,
 ) -> std::io::Result<u64> {
+    #[cfg(target_os = "linux")]
+    if expected_size >= 4096 && !clone_disabled.load(std::sync::atomic::Ordering::Relaxed) {
+        // Serialize native attempts so an unsupported pair pays exactly one
+        // failed ioctl even with concurrent copy workers. Supported copies all
+        // get a clone attempt, rather than racing the probe into byte fallback.
+        let _probe = clone_probe
+            .lock()
+            .map_err(|_| std::io::Error::other("fresh clone probe lock poisoned"))?;
+        if clone_disabled.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(_probe);
+            let mut source = source;
+            return std::io::copy(&mut source, destination);
+        }
+        use std::os::fd::AsRawFd;
+        const FICLONE: libc::Ioctl = 0x4004_9409_u32 as libc::Ioctl;
+        // SAFETY: the caller holds a read-only SOURCE and a distinct, empty,
+        // writable O_EXCL stage. FICLONE copies data, never source metadata.
+        if unsafe { libc::ioctl(destination.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
+            return destination.metadata().map(|metadata| metadata.len());
+        }
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(
+                libc::EXDEV
+                    | libc::EOPNOTSUPP
+                    | libc::ENOTTY
+                    | libc::EINVAL
+                    | libc::EBADF
+                    | libc::EACCES
+                    | libc::EPERM
+            )
+        ) {
+            // A negative capability hint only: no publication or state is
+            // synchronized through this flag. Root clones share it for the run.
+            clone_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            return Err(error);
+        }
+        // Failed native operations must not leave bytes in a fresh fallback.
+        destination.set_len(0)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (clone_disabled, clone_probe);
     #[cfg(target_os = "macos")]
     {
         use std::io::{Read, Write};

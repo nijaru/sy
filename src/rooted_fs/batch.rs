@@ -168,12 +168,15 @@ impl BatchDirectory {
             }))
     }
 
-    pub(crate) fn stage(
+    pub(crate) fn fresh_stage(
         self: &Arc<Self>,
         rooted: &RootedFs,
         path: &RelativePath,
         expected: ExpectedDestination,
-    ) -> Result<RootedStagedFile> {
+        source_parent: &Self,
+        source_entry: &crate::engine::domain::Entry,
+        source: &File,
+    ) -> Result<super::fresh_copy::FreshLocalFile> {
         rooted.require_writable()?;
         self.verify(rooted)?;
         let leaf = self.leaf(path)?.to_owned();
@@ -185,7 +188,13 @@ impl BatchDirectory {
             leaf,
         )?;
         transaction.batch_parent = Some(Arc::clone(self));
-        RootedFs::create_regular_stage(transaction)
+        super::fresh_copy::FreshLocalFile::new(
+            transaction,
+            source_parent.directory.as_raw_fd(),
+            source_parent.leaf(&source_entry.path)?,
+            source,
+            source_entry.size,
+        )
     }
 }
 

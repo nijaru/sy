@@ -204,21 +204,20 @@ impl SyncExecutor {
         let resolved = metadata
             .resolve(version.metadata())
             .map_err(crate::engine::file::FileError::from)?;
-        let mut staged = destination_parent.stage(destination_root, destination_path, expected)?;
+        let mut staged = destination_parent.fresh_stage(
+            destination_root,
+            destination_path,
+            expected,
+            source_parent,
+            source,
+            &input.file,
+        )?;
         let prepared = (|| -> std::result::Result<u64, crate::engine::file::FileError> {
-            let bytes = crate::endpoint::local::copy_fresh_native_file_blocking(
-                &input.file,
-                staged.file_mut(),
-                source.size,
-            )
-            .map_err(crate::error::SyncError::Io)?;
+            let bytes = staged.copy_bytes(&input.file, source.size)?;
             if bytes != source.size {
                 return Err(source_root.changed_source_read(&source.path).into());
             }
             source_parent.finish_source(source_root, &source.path, input)?;
-            // SOURCE is closed. All setters and publication operate only on stage.
-            staged.apply_metadata_blocking(resolved.unix_mode, resolved.modified)?;
-            staged.prepare_publication_blocking()?;
             Ok(bytes)
         })();
         let bytes = match prepared {
@@ -234,6 +233,21 @@ impl SyncExecutor {
                 .into())
             }
         };
+        // SOURCE is closed before opening a clone or setting metadata.
+        let mut staged = staged.into_staged()?;
+        if let Err(operation) = staged
+            .apply_metadata_blocking(resolved.unix_mode, resolved.modified)
+            .and_then(|()| staged.prepare_publication_blocking())
+        {
+            return Err(match staged.abort() {
+                Ok(()) => operation,
+                Err(abort) => crate::rooted_fs::RootedFsError::StagingOperationAbortFailed {
+                    operation: operation.to_string(),
+                    abort: abort.to_string(),
+                },
+            }
+            .into());
+        }
         staged.commit_finalized_blocking(&self.run_admission)?;
         crate::engine::file::report_transfer(
             self.reporter.as_deref(),

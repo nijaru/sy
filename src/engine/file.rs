@@ -514,14 +514,18 @@ async fn prepare_direct_local_file(
             .map_err(crate::endpoint::local::map_source_rooted_fs_error)?;
 
         let mut staged = dest_rooted
-            .begin_local_staged_file_blocking(
+            .begin_fresh_local_file_blocking(
                 &dest_relative,
                 crate::endpoint::local::rooted_expected_destination(expected),
+                &source_rooted,
+                &source_path,
+                read.file(),
+                source_size,
             )
             .map_err(crate::endpoint::local::map_rooted_fs_error)?;
 
-        let abort_stage = |staged: crate::rooted_fs::RootedStagedFile,
-                           operation: crate::error::SyncError|
+        let abort_fresh_stage = |staged: crate::rooted_fs::fresh_copy::FreshLocalFile,
+                                 operation: crate::error::SyncError|
          -> FileError {
             match staged.abort() {
                 Ok(()) => operation.into(),
@@ -533,20 +537,19 @@ async fn prepare_direct_local_file(
             }
         };
 
-        let bytes_written = match crate::endpoint::local::copy_fresh_native_file_blocking(
-            read.file(),
-            staged.file_mut(),
-            source_size,
-        ) {
+        let bytes_written = match staged.copy_bytes(read.file(), source_size) {
             Ok(bytes) if bytes == source_size => bytes,
             Ok(_) => {
                 let operation = crate::endpoint::local::map_source_rooted_fs_error(
                     source_rooted.changed_source_read(&source_path),
                 );
-                return Err(abort_stage(staged, operation));
+                return Err(abort_fresh_stage(staged, operation));
             }
             Err(error) => {
-                return Err(abort_stage(staged, crate::error::SyncError::Io(error)));
+                return Err(abort_fresh_stage(
+                    staged,
+                    crate::endpoint::local::map_rooted_fs_error(error),
+                ));
             }
         };
 
@@ -567,9 +570,25 @@ async fn prepare_direct_local_file(
                 })
             });
         if let Err(operation) = source_verified {
-            return Err(abort_stage(staged, operation));
+            return Err(abort_fresh_stage(staged, operation));
         }
         drop(file);
+
+        let mut staged = staged
+            .into_staged()
+            .map_err(crate::endpoint::local::map_rooted_fs_error)?;
+        let abort_stage = |staged: crate::rooted_fs::RootedStagedFile,
+                           operation: crate::error::SyncError|
+         -> FileError {
+            match staged.abort() {
+                Ok(()) => operation.into(),
+                Err(abort) => crate::error::SyncError::StagingAbortFailed {
+                    operation: operation.to_string(),
+                    abort: abort.to_string(),
+                }
+                .into(),
+            }
+        };
 
         if let Err(error) = staged
             .apply_metadata_blocking(resolved.unix_mode, resolved.modified)
@@ -866,4 +885,68 @@ pub(crate) async fn prepare_file(
         destination: destination_path.clone(),
         update: old.is_some(),
     })
+}
+
+#[cfg(all(test, unix))]
+mod fresh_tests {
+    use super::*;
+    use crate::rooted_fs::{PublicationPause, PublicationPausePoint};
+    use futures::TryStreamExt;
+
+    #[tokio::test]
+    async fn single_file_direct_copy_checks_source_after_native_copy() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let destination_dir = tempfile::tempdir().unwrap();
+        let content = vec![17; 256 * 1024];
+        std::fs::write(source_dir.path().join("file"), &content).unwrap();
+        let source = crate::endpoint::source_root::SourceRoot::open(source_dir.path().into())
+            .await
+            .unwrap()
+            .with_direct_address();
+        let entries: Vec<_> = source
+            .entries(Default::default())
+            .try_collect()
+            .await
+            .unwrap();
+        let destination = crate::endpoint::local::LocalEndpoint::new(destination_dir.path().into());
+        let rooted = destination.rooted_fs(false).await.unwrap();
+        let (reached, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        rooted.pause_mutation_at(
+            0,
+            PublicationPause {
+                point: PublicationPausePoint::AfterFreshCopy,
+                reached,
+                resume: wait,
+            },
+        );
+        let entry = entries.into_iter().next().unwrap();
+        let task = tokio::spawn(async move {
+            prepare_direct_local_file(
+                &source,
+                &destination,
+                &entry,
+                &entry.path,
+                ExpectedDestination::Absent,
+                MetadataIntent::default(),
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(source_dir.path().join("file"), vec![19; content.len()]).unwrap();
+        resume.send(()).unwrap();
+        let error = match task.await.unwrap() {
+            Err(error) => error,
+            Ok(_) => panic!("changed direct SOURCE was accepted"),
+        };
+        assert!(error.is_source_change(), "{error:?}");
+        assert!(!destination_dir.path().join("file").exists());
+        assert_eq!(
+            std::fs::read_dir(destination_dir.path()).unwrap().count(),
+            0
+        );
+    }
 }

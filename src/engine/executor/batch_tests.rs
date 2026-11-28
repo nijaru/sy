@@ -296,3 +296,34 @@ async fn directory_batch_rejects_a_source_leaf_replaced_before_its_open() {
     assert!(!destination.join("b").exists());
     assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
 }
+
+#[tokio::test]
+async fn fresh_large_copy_rejects_source_change_after_copy_before_publication() {
+    let (_fixture, source, destination) = pair();
+    let content = vec![17; 256 * 1024];
+    for name in ["a", "b"] {
+        std::fs::write(source.join(name), &content).unwrap();
+    }
+    let (controller, plan, _, destination_root) = planned(&source, &destination, 1).await;
+    let (ready, resume) = pause(&destination_root, 0, PublicationPausePoint::AfterFreshCopy);
+    let running = Arc::clone(&controller);
+    let task = tokio::spawn(async move { running.execute(plan).await });
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    // Runs after clonefileat/FICLONE or the byte fallback, inside the SAME
+    // source version bracket. No prepared stage may escape that failure.
+    std::fs::write(source.join("a"), vec![19; content.len()]).unwrap();
+    resume.send(()).unwrap();
+    let error = task.await.unwrap().unwrap_err();
+    assert!(
+        error.to_string().contains("SOURCE")
+            || format!("{error:?}").contains("SourceBindingChanged"),
+        "{error:?}"
+    );
+    assert!(!destination.join("a").exists());
+    assert!(!destination.join("b").exists());
+    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+    controller.close().await.unwrap();
+}

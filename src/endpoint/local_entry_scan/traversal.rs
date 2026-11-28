@@ -453,6 +453,17 @@ fn walk_tree_with_root(
     let mut frame = prepare(&directory, &mut spool, sender)?;
     let mut dir_has_rules = scope.directory_has_rules(&path)?;
     stack.write(0, frame)?;
+    #[cfg(unix)]
+    let mut prefetch = crate::engine::scan_prefetch::Prefetch::new(
+        budget,
+        direct.is_some()
+            && !request.respect_gitignore
+            && request.max_depth.is_none_or(|limit| limit > 1),
+    );
+    // After a descent, resume the parent sequentially. Discarding prefetch
+    // can therefore repeat at most one batch per directory, never one per child.
+    #[cfg(unix)]
+    let mut prefetch_current = true;
     let mut names = spool.open(frame.run)?;
     let result = (|| {
         while !sender.is_closed() {
@@ -467,7 +478,16 @@ fn walk_tree_with_root(
                     rooted,
                 )?);
             }
-            let Some(name) = names.next()? else {
+            #[cfg(unix)]
+            let next = prefetch.next(
+                &mut names,
+                &directory.file,
+                depth > 0 && prefetch_current,
+                || sender.is_closed(),
+            )?;
+            #[cfg(not(unix))]
+            let next = names.next()?.map(|name| (name, ()));
+            let Some((name, _prefetched)) = next else {
                 stack.check_top(depth)?;
                 #[cfg(unix)]
                 if let Some(direct_root) = direct {
@@ -533,6 +553,12 @@ fn walk_tree_with_root(
                 )?;
                 frame = stack.read(depth)?;
                 dir_has_rules = scope.directory_has_rules(&path)?;
+                #[cfg(unix)]
+                prefetch.reset();
+                #[cfg(unix)]
+                {
+                    prefetch_current = false;
+                }
                 names = spool.open(frame.run)?;
                 continue;
             };
@@ -545,7 +571,10 @@ fn walk_tree_with_root(
             // lexical contract; they are not SOURCE confinement authority.
             #[cfg(unix)]
             let direct_stat = direct
-                .map(|rooted| rooted.direct_tree_stat_blocking(&directory.file, &name, &selected))
+                .map(|rooted| match _prefetched {
+                    Some(stat) => stat.map_err(crate::rooted_fs::RootedFsError::from),
+                    None => rooted.direct_tree_stat_blocking(&directory.file, &name, &selected),
+                })
                 .transpose()
                 .map_err(io::Error::other)?;
             #[cfg(unix)]
@@ -645,7 +674,14 @@ fn walk_tree_with_root(
                 return Ok(());
             }
             if let Some(child) = child {
-                frame.run = names.cursor();
+                #[cfg(unix)]
+                {
+                    frame.run = prefetch.cursor(&names);
+                }
+                #[cfg(not(unix))]
+                {
+                    frame.run = names.cursor();
+                }
                 stack.write(depth, frame)?;
                 drop(names);
                 directory = child;
@@ -654,6 +690,12 @@ fn walk_tree_with_root(
                 frame = prepare(&directory, &mut spool, sender)?;
                 dir_has_rules = scope.directory_has_rules(&path)?;
                 stack.write(depth, frame)?;
+                #[cfg(unix)]
+                prefetch.reset();
+                #[cfg(unix)]
+                {
+                    prefetch_current = true;
+                }
                 names = spool.open(frame.run)?;
             }
         }
@@ -661,6 +703,8 @@ fn walk_tree_with_root(
     })();
     // Cleanup is explicit and fallible on successful completion AND errors /
     // cancellation. RAII remains the last resort if the process panics.
+    #[cfg(unix)]
+    drop(prefetch);
     drop(stack);
     let spool_cleanup = spool.close();
     let cleanup = spool_cleanup;

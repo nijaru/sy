@@ -27,6 +27,8 @@ pub mod planner;
 pub mod reconcile;
 pub mod rolling;
 pub mod scan;
+#[cfg(unix)]
+pub(crate) mod scan_prefetch;
 pub(crate) mod scan_sort;
 pub mod scheduler;
 pub(crate) mod source_change;

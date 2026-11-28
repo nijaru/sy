@@ -19,6 +19,8 @@ pub(crate) use group::{RootedFinalizedGroup, RootedStagedGroup};
 pub mod backup;
 #[cfg(unix)]
 pub(crate) mod batch;
+#[cfg(unix)]
+pub(crate) mod fresh_copy;
 #[cfg(all(test, unix))]
 mod group_tests;
 pub mod operand;
@@ -300,6 +302,10 @@ pub struct RootedFs {
     verify_destination_address: bool,
     #[cfg(unix)]
     staging_pool: Option<Arc<staging::Pool>>,
+    #[cfg(unix)]
+    pub(crate) fresh_clone_disabled: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(unix)]
+    fresh_clone_probe: Arc<std::sync::Mutex<()>>,
     // Catalogue key of this held root; acquisition retains the original index.
     #[cfg(unix)]
     namespace_prefix: PathBuf,
@@ -563,6 +569,7 @@ pub(crate) enum PublicationPausePoint {
     AfterSourceValidation,
     AfterPrivateDirectoryCreation,
     AfterPrivateFileCreation,
+    AfterFreshCopy,
     AfterSymlinkCreation,
     BeforeSymlinkMetadata,
     BeforeAdmission,
@@ -2255,6 +2262,23 @@ impl RootedFs {
         relative: &RelativePath,
         expected: ExpectedDestination,
     ) -> Result<RootedStagedFile> {
+        #[cfg(unix)]
+        {
+            Self::create_regular_stage(self.begin_local_namespace_blocking(relative, expected)?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (relative, expected);
+            Err(RootedFsError::UnsupportedPlatform)
+        }
+    }
+
+    #[cfg(unix)]
+    fn begin_local_namespace_blocking(
+        &self,
+        relative: &RelativePath,
+        expected: ExpectedDestination,
+    ) -> Result<RootedNamespaceTransaction> {
         self.verify_root_path_blocking()?;
         if let Some(parent) = relative.parent() {
             #[cfg(unix)]
@@ -2272,14 +2296,14 @@ impl RootedFs {
                         directory,
                         leaf.to_os_string(),
                     )?;
-                    return Self::create_regular_stage(transaction);
+                    return Ok(transaction);
                 }
                 // Only a qualified absence or the legacy unsealed case may
                 // reach creation. A lost observed parent errors above.
             }
             self.create_directories_blocking(&parent)?;
         }
-        self.begin_staged_file_with_expectation_blocking(relative, expected)
+        self.begin_namespace_blocking(relative.as_path(), expected, StagingOrigin::Created)
     }
 
     /// Create all missing parent directories beneath this held root.
@@ -3046,6 +3070,8 @@ impl RootedFs {
             run_admission: None,
             verify_destination_address: false,
             staging_pool: None,
+            fresh_clone_disabled: Arc::default(),
+            fresh_clone_probe: Arc::default(),
             source_path_continuity: false,
             direct_source_address: false,
             source: Arc::default(),

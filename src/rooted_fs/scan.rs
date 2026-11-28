@@ -377,10 +377,27 @@ pub(super) fn walk_tree_with(
     stack
         .write(depth, frame)
         .map_err(RootedScanError::Scratch)?;
+    let mut prefetch = crate::engine::scan_prefetch::Prefetch::new(
+        budget,
+        !request.follow_symlinks
+            && !request.respect_gitignore
+            && request.max_depth.is_none_or(|limit| limit > 1),
+    );
+    // After a descent, resume the parent sequentially. Discarding prefetch
+    // can therefore repeat at most one batch per directory, never one per child.
+    let mut prefetch_current = true;
     let mut names = spool.open(frame.run).map_err(RootedScanError::Scratch)?;
 
     while !cancelled() {
-        let Some(name) = names.next().map_err(RootedScanError::Scratch)? else {
+        let Some((name, prefetched)) = prefetch
+            .next(
+                &mut names,
+                &directory,
+                depth > 0 && prefetch_current,
+                &cancelled,
+            )
+            .map_err(RootedScanError::Scratch)?
+        else {
             stack.check_top(depth).map_err(RootedScanError::Scratch)?;
             drop(reopen_directory(rooted, &path, &mut stack)?);
             drop(names);
@@ -399,6 +416,8 @@ pub(super) fn walk_tree_with(
             drop(directory);
             directory = reopen_directory(rooted, &path, &mut stack)?;
             frame = stack.read(depth).map_err(RootedScanError::Scratch)?;
+            prefetch.reset();
+            prefetch_current = false;
             names = spool.open(frame.run).map_err(RootedScanError::Scratch)?;
             continue;
         };
@@ -406,7 +425,13 @@ pub(super) fn walk_tree_with(
         validate_path_bound(&relative_path)?;
         let relative = RelativePath::new(relative_path.clone())
             .map_err(|_| RootedScanError::InvalidRelativePath(relative_path))?;
-        let stat = lstat_at(directory.as_raw_fd(), &name, relative.as_path())?;
+        let stat = match prefetched {
+            Some(stat) => stat.map_err(|source| RootedScanError::Metadata {
+                path: relative.as_path().to_owned(),
+                source,
+            })?,
+            None => lstat_at(directory.as_raw_fd(), &name, relative.as_path())?,
+        };
         if scope.is_some() {
             rooted
                 .validate_source_path_blocking(&relative)
@@ -459,7 +484,7 @@ pub(super) fn walk_tree_with(
         }
         if request.max_depth.is_none_or(|limit| depth + 1 < limit) {
             if let Some(child) = inspected.directory {
-                frame.run = names.cursor();
+                frame.run = prefetch.cursor(&names);
                 stack
                     .write(depth, frame)
                     .map_err(RootedScanError::Scratch)?;
@@ -477,6 +502,8 @@ pub(super) fn walk_tree_with(
                 stack
                     .write(depth, frame)
                     .map_err(RootedScanError::Scratch)?;
+                prefetch.reset();
+                prefetch_current = true;
                 names = spool.open(frame.run).map_err(RootedScanError::Scratch)?;
             }
         }
@@ -841,6 +868,69 @@ fn component_cstring(name: &OsStr) -> Result<CString, RootedScanError> {
 mod tests {
     use super::*;
     use futures::StreamExt;
+
+    #[test]
+    fn parallel_preorder_matches_sequential_with_pruning_and_depth_limits() {
+        let root = tempfile::tempdir().unwrap();
+        crate::engine::scan_prefetch::tests::tree(root.path());
+        let rooted = RootedFs::open_blocking(root.path().into()).unwrap();
+        for include_git_dir in [false, true] {
+            for max_depth in [None, Some(1), Some(2), Some(3)] {
+                let request = ScanRequest {
+                    include_git_dir,
+                    max_depth,
+                    ..Default::default()
+                };
+                let scan = |budget| {
+                    let mut entries = Vec::new();
+                    walk_tree_with(
+                        &rooted,
+                        request,
+                        budget,
+                        None,
+                        || false,
+                        |entry| {
+                            entries.push(entry);
+                            Ok(true)
+                        },
+                    )
+                    .unwrap();
+                    entries
+                };
+                assert_eq!(
+                    scan(SortBudget::default()),
+                    scan(SortBudget {
+                        bytes: 90,
+                        records: 3,
+                        fan_in: 2
+                    })
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_receiver_drop_drains_workers_and_releases_root() {
+        let root = tempfile::tempdir().unwrap();
+        crate::engine::scan_prefetch::tests::tree(root.path());
+        let rooted = RootedFs::open_blocking(root.path().into()).unwrap();
+        let weak = std::sync::Arc::downgrade(&rooted.root_fd);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let worker = tokio::task::spawn_blocking(move || {
+            scan_worker(rooted, ScanRequest::default(), sender, false)
+        });
+        // Reach a child directory, where the pool has actually admitted work.
+        for _ in 0..8 {
+            assert!(receiver.recv().await.unwrap().is_ok());
+        }
+        drop(receiver);
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(weak.upgrade().is_none());
+    }
 
     async fn collect(rooted: &RootedFs, request: ScanRequest) -> Vec<Entry> {
         rooted
