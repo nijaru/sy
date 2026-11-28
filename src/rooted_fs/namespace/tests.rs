@@ -1,5 +1,6 @@
 use super::*;
 use crate::endpoint::ExpectedDestination;
+use std::io::Write;
 
 fn rel(path: &str) -> RelativePath {
     RelativePath::new(path).unwrap()

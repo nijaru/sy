@@ -2183,18 +2183,9 @@ impl RootedFs {
             #[cfg(unix)]
             if self.verify_destination_address {
                 self.require_writable()?;
-                let gate = self.namespace_creation_gate()?;
-                let directory = {
-                    // A concurrent owned mkdir must advance its prediction
-                    // before a stage may resolve the parent.
-                    let _creation = gate
-                        .as_ref()
-                        .map(|gate| gate.lock())
-                        .transpose()
-                        .map_err(|_| RootedFsError::NamespaceCatalogueTerminal)?;
-                    self.resolve_qualified_namespace_directory(parent.as_path())?
-                };
-                if let namespace::QualifiedDirectory::Open(directory) = directory {
+                if let namespace::QualifiedDirectory::Open(directory) =
+                    self.resolve_local_staging_parent_blocking(parent.as_path())?
+                {
                     let path = relative.as_path();
                     let leaf = path.file_name().ok_or(RootedFsError::InvalidRelativePath)?;
                     let transaction = self.begin_namespace_at_blocking(

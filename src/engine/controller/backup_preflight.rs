@@ -102,53 +102,55 @@ pub(super) async fn complete(
         deletion_enabled: plan.delete.is_some(),
         external: None,
     });
-    plan.validate_operations(|operation| {
-        let declarations = &declarations;
-        async move {
-            let candidate = match operation {
-                SyncOp::Update { destination, .. } | SyncOp::Replace { destination, .. }
-                    if destination.is_file() =>
-                {
-                    Some(destination.path)
-                }
-                SyncOp::Metadata {
-                    source,
-                    destination,
-                }
-                | SyncOp::Unchanged {
-                    source,
-                    destination,
-                    ..
-                } if source.is_file()
-                    && destination.is_file()
-                    && preflight
-                        .backup
-                        .as_ref()
-                        .is_some_and(|backup| backup.potential_hardlinks) =>
-                {
-                    Some(destination.path)
-                }
-                _ => None,
-            };
-            if let Some(path) = candidate {
-                declarations.lock().await.record(path).await?;
-            }
-            Ok(())
-        }
-    })
-    .await?;
-    if let Some(delete) = &mut plan.delete {
-        delete
-            .validate_actions(|action| {
-                let declarations = &declarations;
-                async move {
-                    if action.kind == crate::engine::domain::EntryKind::File {
-                        declarations.lock().await.record(action.path).await?;
+    if preflight.backup.is_some() {
+        plan.validate_operations(|operation| {
+            let declarations = &declarations;
+            async move {
+                let candidate = match operation {
+                    SyncOp::Update { destination, .. } | SyncOp::Replace { destination, .. }
+                        if destination.is_file() =>
+                    {
+                        Some(destination.path)
                     }
-                    Ok::<_, ControllerError>(())
+                    SyncOp::Metadata {
+                        source,
+                        destination,
+                    }
+                    | SyncOp::Unchanged {
+                        source,
+                        destination,
+                        ..
+                    } if source.is_file()
+                        && destination.is_file()
+                        && preflight
+                            .backup
+                            .as_ref()
+                            .is_some_and(|backup| backup.potential_hardlinks) =>
+                    {
+                        Some(destination.path)
+                    }
+                    _ => None,
+                };
+                if let Some(path) = candidate {
+                    declarations.lock().await.record(path).await?;
                 }
-            })
-            .await?;
+                Ok(())
+            }
+        })
+        .await?;
+        if let Some(delete) = &mut plan.delete {
+            delete
+                .validate_actions(|action| {
+                    let declarations = &declarations;
+                    async move {
+                        if action.kind == crate::engine::domain::EntryKind::File {
+                            declarations.lock().await.record(action.path).await?;
+                        }
+                        Ok::<_, ControllerError>(())
+                    }
+                })
+                .await?;
+        }
     }
     let declarations = declarations.into_inner();
     if let Some(delete) = &mut plan.delete {

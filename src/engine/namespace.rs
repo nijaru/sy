@@ -674,6 +674,10 @@ pub struct NamespaceCollisionDetector {
     buffer: Vec<SortRecord>,
     buffered_bytes: usize,
     levels: Vec<Vec<RunFile>>,
+    // Bounded single-entry hints for sequential preorder streams: avoid
+    // repeating ancestor recordings and parent qualifications across siblings.
+    last_parent: Option<(usize, Option<RelativePath>, NamespaceSemantics)>,
+    last_ancestors: Option<(usize, RelativePath)>,
     #[cfg(test)]
     peak_buffered_bytes: usize,
     #[cfg(test)]
@@ -700,6 +704,8 @@ impl NamespaceCollisionDetector {
             buffer: Vec::new(),
             buffered_bytes: 0,
             levels: Vec::new(),
+            last_parent: None,
+            last_ancestors: None,
             #[cfg(test)]
             peak_buffered_bytes: 0,
             #[cfg(test)]
@@ -714,12 +720,35 @@ impl NamespaceCollisionDetector {
         path: &RelativePath,
         qualification: &dyn NamespaceQualification,
     ) -> Result<()> {
-        self.record_single(path, qualification).await?;
-        let mut current = path.parent();
-        while let Some(parent) = current {
-            self.record_single(&parent, qualification).await?;
-            current = parent.parent();
+        let qual_id = std::ptr::from_ref(qualification).cast::<()>() as usize;
+        let parent = path.parent();
+        let semantics = match &self.last_parent {
+            Some((id, cached_parent, semantics)) if *id == qual_id && *cached_parent == parent => {
+                *semantics
+            }
+            _ => {
+                let ns_parent = match parent.clone() {
+                    Some(parent) => NamespaceParent::Directory(parent),
+                    None => NamespaceParent::Root,
+                };
+                let semantics = qualification.qualify(ns_parent).await?;
+                self.last_parent = Some((qual_id, parent.clone(), semantics));
+                semantics
+            }
+        };
+        self.push_record(path, semantics).await?;
+
+        let mut current = parent;
+        while let Some(ancestor) = current {
+            if self.last_ancestors.as_ref().is_some_and(|(id, recorded)| {
+                *id == qual_id && recorded.as_path().starts_with(ancestor.as_path())
+            }) {
+                break;
+            }
+            self.record_single(&ancestor, qualification).await?;
+            current = ancestor.parent();
         }
+        self.last_ancestors = Some((qual_id, path.clone()));
         Ok(())
     }
 
@@ -733,6 +762,14 @@ impl NamespaceCollisionDetector {
             None => NamespaceParent::Root,
         };
         let semantics = qualification.qualify(parent).await?;
+        self.push_record(path, semantics).await
+    }
+
+    async fn push_record(
+        &mut self,
+        path: &RelativePath,
+        semantics: NamespaceSemantics,
+    ) -> Result<()> {
         if semantics.is_byte_exact() {
             return Ok(());
         }

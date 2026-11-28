@@ -9,11 +9,12 @@ use crate::fs_util::namespace::{qualify_directory, DirectoryNamespace};
 use crate::scratch_index::ScratchIndex;
 use futures::future::BoxFuture;
 use std::collections::VecDeque;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
 
 const MAX_PATH: usize = 64 * 1024;
 const MAX_RECORD: usize = MAX_PATH + 128;
+const RESIDENT_TAPE_LIMIT: usize = 1024 * 1024;
 type Key = [u8; 32];
 pub(super) type Shared = Arc<Mutex<Catalogue>>;
 
@@ -190,19 +191,25 @@ pub(super) struct Catalogue {
     anchor: Arc<OwnedFd>,
     index: ScratchIndex<48>,
     tape: File,
+    tape_buffer: Option<Vec<u8>>,
     end: u64,
     count: u64,
     healthy: bool,
     sealed: bool,
 }
 impl Catalogue {
-    fn new(anchor: Arc<OwnedFd>) -> Result<Self> {
+    fn new(anchor: Arc<OwnedFd>, buffer_small: bool) -> Result<Self> {
         let root = Record::observed(anchor.as_raw_fd(), key(Path::new("")), OsString::new())?;
+        let mut index = ScratchIndex::new()?;
+        if buffer_small {
+            index.buffer_small_index()?;
+        }
         let mut c = Self {
             creation: Arc::new(Mutex::new(())),
             anchor,
-            index: ScratchIndex::new()?,
+            index,
             tape: tempfile::tempfile()?,
+            tape_buffer: buffer_small.then(Vec::new),
             end: 0,
             count: 0,
             healthy: true,
@@ -216,7 +223,11 @@ impl Catalogue {
             return Err(invalid());
         }
         self.healthy = false;
-        if self.tape.metadata()?.len() != self.end {
+        let tape_len = match &self.tape_buffer {
+            Some(buf) => buf.len() as u64,
+            None => self.tape.metadata()?.len(),
+        };
+        if tape_len != self.end {
             return Err(invalid());
         }
         let result = f(self);
@@ -232,9 +243,17 @@ impl Catalogue {
         {
             return Err(invalid());
         }
+        if let Some(buf) = &self.tape_buffer {
+            let start = usize::try_from(offset).map_err(|_| invalid())?;
+            let end = start.checked_add(length as usize).ok_or_else(invalid)?;
+            let slice = buf.get(start..end).ok_or_else(invalid)?;
+            if blake3::hash(slice).as_bytes() != &locator[16..] {
+                return Err(invalid());
+            }
+            return Record::decode(slice);
+        }
         let mut b = vec![0; length as usize];
-        self.tape.seek(SeekFrom::Start(offset))?;
-        self.tape.read_exact(&mut b)?;
+        self.tape.read_exact_at(&mut b, offset)?;
         // Check record integrity before decoding, including ancestor refs.
         if blake3::hash(&b).as_bytes() != &locator[16..] {
             return Err(invalid());
@@ -262,13 +281,50 @@ impl Catalogue {
         locator[..8].copy_from_slice(&self.end.to_le_bytes());
         locator[8..16].copy_from_slice(&(b.len() as u64).to_le_bytes());
         locator[16..].copy_from_slice(blake3::hash(&b).as_bytes());
-        self.tape.seek(SeekFrom::Start(self.end))?;
-        self.tape.write_all(&b)?;
+        if let Some(buf) = &mut self.tape_buffer {
+            if buf.len().saturating_add(b.len()) <= RESIDENT_TAPE_LIMIT {
+                buf.extend_from_slice(&b);
+            } else {
+                let spilled = self.tape_buffer.take().expect("checked Some");
+                self.tape.write_all_at(&spilled, 0)?;
+                self.tape.write_all_at(&b, self.end)?;
+            }
+        } else {
+            self.tape.write_all_at(&b, self.end)?;
+        }
         self.index.set_bytes(k, locator)?;
         self.index.set_bytes(ordinal(self.count), locator)?;
         self.end = next;
         self.count = count;
         Ok(())
+    }
+    fn collect_sealed_chain(
+        &mut self,
+        base: &Path,
+        path: &Path,
+    ) -> Result<(Record, Vec<(OsString, Record)>)> {
+        bounded(base)?;
+        bounded(path)?;
+        bounded(&base.join(path))?;
+        let mut prefix = base.to_path_buf();
+        let base_record = self.get(key(&prefix))?.ok_or_else(invalid)?;
+        let mut steps = Vec::new();
+        for part in path.components() {
+            let Component::Normal(name) = part else {
+                return Err(RootedFsError::InvalidRelativePath);
+            };
+            let parent_key = key(&prefix);
+            prefix.push(name);
+            let k = key(&prefix);
+            let next = self
+                .get(k)?
+                .ok_or_else(|| RootedFsError::NamespaceUnqualified(prefix.clone()))?;
+            if next.parent != parent_key || next.name != name {
+                return Err(invalid());
+            }
+            steps.push((name.to_owned(), next));
+        }
+        Ok((base_record, steps))
     }
     fn walk(&mut self, path: &Path, capture: bool) -> Result<(Record, Option<OwnedFd>)> {
         let anchor = Arc::clone(&self.anchor);
@@ -513,6 +569,61 @@ fn verify_literal_name(parent: RawFd, name: &OsStr, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn walk_sealed_chain(
+    base: &Path,
+    held: &OwnedFd,
+    base_record: &Record,
+    steps: &[(OsString, Record)],
+    need_fd: bool,
+) -> Result<(Record, Option<OwnedFd>)> {
+    base_record.verify(held.as_raw_fd(), base)?;
+    let mut current_fd: Option<OwnedFd> = None;
+    let mut present = true;
+    let mut prefix = base.to_path_buf();
+    let mut last = base_record;
+    for (name, original) in steps {
+        prefix.push(name);
+        match (present, original.observed) {
+            (true, Some(_)) => {
+                let parent_raw = current_fd
+                    .as_ref()
+                    .map_or(held.as_raw_fd(), |fd| fd.as_raw_fd());
+                let child = open_dir_at(parent_raw, name)?;
+                original.verify(child.as_raw_fd(), &prefix)?;
+                current_fd = Some(child);
+            }
+            (true, None) => {
+                let parent_raw = current_fd
+                    .as_ref()
+                    .map_or(held.as_raw_fd(), |fd| fd.as_raw_fd());
+                if stat_at_optional(parent_raw, name)?.is_some() {
+                    return Err(RootedFsError::DestinationChanged(prefix));
+                }
+                current_fd = None;
+                present = false;
+            }
+            (false, None) => {}
+            (false, Some(_)) => return Err(invalid()),
+        }
+        last = original;
+    }
+    let fd = if present && need_fd {
+        Some(match current_fd {
+            Some(fd) => fd,
+            None => held.try_clone()?,
+        })
+    } else {
+        None
+    };
+    Ok((last.clone(), fd))
+}
+
+fn poison_catalogue(owner: &Shared) {
+    if let Ok(mut c) = owner.lock() {
+        c.healthy = false;
+    }
+}
+
 pub(super) enum QualifiedDirectory {
     Unsealed,
     PredictedAbsent,
@@ -547,7 +658,7 @@ impl RootedFs {
             // spelling. Pending preflight still predicts from its held ancestor;
             // acquisition retains that owner's records and prefix. Old clones
             // keep their old mapping, while local callers enforce path continuity.
-            let mut c = Catalogue::new(Arc::clone(&self.root_fd))?;
+            let mut c = Catalogue::new(Arc::clone(&self.root_fd), self.verify_destination_address)?;
             c.operation(|c| c.walk(&prefix, true).map(|_| ()))?;
             self.namespace_prefix = PathBuf::new();
             let owner = Arc::new(Mutex::new(c));
@@ -614,21 +725,96 @@ impl RootedFs {
         &self,
         path: &Path,
     ) -> Result<QualifiedDirectory> {
-        if self.verify_destination_address {
+        self.resolve_qualified_namespace_directory_inner(path, true)
+    }
+
+    /// Resolve a parent directory for local staging without holding the
+    /// directory-creation gate when the parent chain is already observed.
+    pub(super) fn resolve_local_staging_parent_blocking(
+        &self,
+        path: &Path,
+    ) -> Result<QualifiedDirectory> {
+        let Some(owner) = &self.destination_namespace else {
+            return Ok(QualifiedDirectory::Unsealed);
+        };
+        let (chain, creation_gate) = {
+            let mut c = owner.lock().map_err(|_| invalid())?;
+            if !c.healthy {
+                return Err(invalid());
+            }
+            if !c.sealed {
+                return Ok(QualifiedDirectory::Unsealed);
+            }
+            let (base_record, steps) =
+                c.operation(|c| c.collect_sealed_chain(&self.namespace_prefix, path))?;
+            let all_observed = base_record.observed.is_some()
+                && steps.iter().all(|(_, record)| record.observed.is_some());
+            if all_observed {
+                (Some((base_record, steps)), None)
+            } else {
+                (None, Some(Arc::clone(&c.creation)))
+            }
+        };
+        if let Some((base_record, steps)) = chain {
+            let (_, directory) = match walk_sealed_chain(
+                &self.namespace_prefix,
+                &self.root_fd,
+                &base_record,
+                &steps,
+                true,
+            ) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    poison_catalogue(owner);
+                    return Err(error);
+                }
+            };
+            return Ok(match directory {
+                Some(directory) => QualifiedDirectory::Open(directory),
+                None => QualifiedDirectory::PredictedAbsent,
+            });
+        }
+        // A concurrent owned mkdir may still be advancing a predicted-absent
+        // ancestor; synchronize on the creation gate before re-reading it.
+        let gate = creation_gate.expect("predicted-absent chain returns creation gate");
+        let _creation = gate.lock().map_err(|_| invalid())?;
+        self.resolve_qualified_namespace_directory_inner(path, false)
+    }
+
+    fn resolve_qualified_namespace_directory_inner(
+        &self,
+        path: &Path,
+        verify_root: bool,
+    ) -> Result<QualifiedDirectory> {
+        if verify_root && self.verify_destination_address {
             self.verify_root_path_blocking()?;
         }
         let Some(owner) = &self.destination_namespace else {
             return Ok(QualifiedDirectory::Unsealed);
         };
-        let mut c = owner.lock().map_err(|_| invalid())?;
-        if !c.healthy {
-            return Err(invalid());
-        }
-        if !c.sealed {
-            return Ok(QualifiedDirectory::Unsealed);
-        }
-        let (_, directory) =
-            c.operation(|c| c.walk_from(&self.namespace_prefix, &self.root_fd, path, false))?;
+        let (base_record, steps) = {
+            let mut c = owner.lock().map_err(|_| invalid())?;
+            if !c.healthy {
+                return Err(invalid());
+            }
+            if !c.sealed {
+                return Ok(QualifiedDirectory::Unsealed);
+            }
+            c.operation(|c| c.collect_sealed_chain(&self.namespace_prefix, path))?
+        };
+        let (_, directory) = match walk_sealed_chain(
+            &self.namespace_prefix,
+            &self.root_fd,
+            &base_record,
+            &steps,
+            true,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                poison_catalogue(owner);
+                return Err(error);
+            }
+        };
         Ok(match directory {
             Some(directory) => QualifiedDirectory::Open(directory),
             None => QualifiedDirectory::PredictedAbsent,
@@ -646,18 +832,33 @@ impl RootedFs {
             self.verify_root_path_blocking()?;
         }
         if let Some(owner) = &self.destination_namespace {
-            let mut c = owner.lock().map_err(|_| invalid())?;
-            if !c.healthy {
-                return Err(invalid());
+            let (base_record, steps) = {
+                let mut c = owner.lock().map_err(|_| invalid())?;
+                if !c.healthy {
+                    return Err(invalid());
+                }
+                if !c.sealed {
+                    return Ok(false); // Read-only scan before qualification.
+                }
+                c.operation(|c| c.collect_sealed_chain(&self.namespace_prefix, path))?
+            };
+            let verified = (|| {
+                let (record, _) = walk_sealed_chain(
+                    &self.namespace_prefix,
+                    &self.root_fd,
+                    &base_record,
+                    &steps,
+                    false,
+                )?;
+                if !(steps.is_empty() && held == self.root_fd.as_raw_fd()) {
+                    record.verify(held, &self.namespace_prefix.join(path))?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = verified {
+                poison_catalogue(owner);
+                return Err(error);
             }
-            if !c.sealed {
-                return Ok(false); // Read-only scan before qualification.
-            }
-            c.operation(|c| {
-                let (record, _) =
-                    c.walk_from(&self.namespace_prefix, &self.root_fd, path, false)?;
-                record.verify(held, &self.namespace_prefix.join(path))
-            })?;
             return Ok(true);
         }
         Ok(false)
