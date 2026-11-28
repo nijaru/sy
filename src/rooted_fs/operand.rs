@@ -196,19 +196,19 @@ impl DestinationRoot {
             // symlinks strictly outside destination (such as macOS /var ->
             // /private/var or /tmp -> /private/tmp) are safe once verified.
             if source_path != abs_source {
-                if std::fs::symlink_metadata(&abs_source)?
-                    .file_type()
-                    .is_symlink()
-                {
-                    return Ok(None);
-                }
                 let mut prefix = PathBuf::new();
                 let components: Vec<_> = abs_source.components().collect();
-                for component in &components[..components.len().saturating_sub(1)] {
+                let last_index = components.len().saturating_sub(1);
+                for (index, component) in components.iter().enumerate() {
                     prefix.push(component.as_os_str());
                     if matches!(component, Component::Normal(_))
                         && std::fs::symlink_metadata(&prefix)?.file_type().is_symlink()
                     {
+                        // Never accept a symlink at the source root leaf itself
+                        // (including when the operator passed a trailing slash).
+                        if index == last_index {
+                            return Ok(None);
+                        }
                         if let Some(dest_id) = destination_id {
                             let link_parent = prefix
                                 .parent()
@@ -646,9 +646,17 @@ mod tests {
             .is_none());
         let alias = base.join("alias");
         std::os::unix::fs::symlink(&source_path, &alias).unwrap();
-        let alias = SourceRoot::open(alias).await.unwrap();
+        let alias_root = SourceRoot::open(alias.clone()).await.unwrap();
         assert!(boundary
-            .qualify_local_tree_copy(&alias)
+            .qualify_local_tree_copy(&alias_root)
+            .await
+            .unwrap()
+            .is_none());
+        let alias_trailing = SourceRoot::open(PathBuf::from(format!("{}/", alias.display())))
+            .await
+            .unwrap();
+        assert!(boundary
+            .qualify_local_tree_copy(&alias_trailing)
             .await
             .unwrap()
             .is_none());
