@@ -6,7 +6,6 @@ use crate::engine::controller::{DirectoryBatchResult, SyncPlanExecutor};
 use crate::engine::work::TransferSummary;
 use crate::rooted_fs::batch::BatchDirectory;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 
 impl SyncExecutor {
     pub(super) fn batch_key<'a>(
@@ -173,16 +172,14 @@ impl SyncExecutor {
             return Ok(None);
         }
         let input = source_parent.open_source(source_root, &source.path)?;
-        let observed = input.file.metadata().map_err(crate::error::SyncError::Io)?;
-        if observed.len() != source.size
-            || crate::endpoint::source_identity::metadata_identity(
-                &observed,
+        if input.metadata.size != source.size
+            || crate::endpoint::source_identity::stat_identity(
+                &input.stat,
                 crate::engine::domain::EntryKind::File,
             ) != source.identity
         {
             return Err(source_root.changed_source_read(&source.path).into());
         }
-        let version = crate::endpoint::FileVersion::capture_from_metadata(&observed)?;
         let source_endpoint = self.native_source("directory batch")?;
         let destination_endpoint = self
             .endpoints
@@ -192,7 +189,10 @@ impl SyncExecutor {
         if source_endpoint.endpoint().capabilities().sparse
             && destination_endpoint.capabilities().sparse
             && source.size > 4096
-            && observed.blocks().saturating_mul(512) < source.size.saturating_sub(4096)
+            && u64::try_from(input.stat.st_blocks)
+                .map_err(|error| crate::error::SyncError::Io(std::io::Error::other(error)))?
+                .saturating_mul(512)
+                < source.size.saturating_sub(4096)
             && crate::endpoint::local::sparse_extent_map_has_holes(
                 input.file.as_raw_fd(),
                 source.size,
@@ -202,7 +202,7 @@ impl SyncExecutor {
             return Ok(None);
         }
         let resolved = metadata
-            .resolve(version.metadata())
+            .resolve(&input.metadata)
             .map_err(crate::engine::file::FileError::from)?;
         let mut staged = destination_parent.fresh_stage(
             destination_root,
@@ -212,10 +212,10 @@ impl SyncExecutor {
             source,
             &input.file,
         )?;
-        let prepared = (|| -> std::result::Result<u64, crate::engine::file::FileError> {
+        let prepared = (|| -> std::result::Result<u64, crate::rooted_fs::RootedFsError> {
             let bytes = staged.copy_bytes(&input.file, source.size)?;
             if bytes != source.size {
-                return Err(source_root.changed_source_read(&source.path).into());
+                return Err(source_root.changed_source_read(&source.path));
             }
             source_parent.finish_source(source_root, &source.path, input)?;
             Ok(bytes)
@@ -225,9 +225,9 @@ impl SyncExecutor {
             Err(operation) => {
                 return Err(match staged.abort() {
                     Ok(()) => operation,
-                    Err(abort) => crate::engine::file::FileError::AbortFailed {
-                        operation: Box::new(operation),
-                        abort: Box::new(abort.into()),
+                    Err(abort) => crate::rooted_fs::RootedFsError::StagingOperationAbortFailed {
+                        operation: operation.to_string(),
+                        abort: abort.to_string(),
                     },
                 }
                 .into())

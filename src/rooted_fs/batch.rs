@@ -69,11 +69,7 @@ impl BatchDirectory {
         // Keep local operator-path continuity as well as held-root confinement.
         // Reuse the captured root identity: no repeated root open/fstat pair.
         if rooted.verify_destination_address || rooted.source_path_continuity {
-            verify_root_path_identity_values(
-                &rooted.root_path,
-                self.root.st_dev,
-                self.root.st_ino,
-            )?;
+            self.verify_root_path(rooted)?;
         }
         for (parent, name, expected) in &self.edges {
             let named = stat_at_optional(parent.as_raw_fd(), name)?;
@@ -82,6 +78,13 @@ impl BatchDirectory {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn verify_root_path(&self, rooted: &RootedFs) -> Result<()> {
+        // The batch retains the original root FD, so its captured inode cannot
+        // be recycled. Private root staging needs this same pathname check,
+        // without another fstat of that unchanged descriptor.
+        verify_root_path_identity_values(&rooted.root_path, self.root.st_dev, self.root.st_ino)
     }
 
     fn leaf<'a>(&self, path: &'a RelativePath) -> Result<&'a OsStr> {
@@ -99,24 +102,28 @@ impl BatchDirectory {
         path: &RelativePath,
     ) -> Result<BatchSource> {
         rooted.check_source_run()?;
-        self.verify(rooted)
-            .map_err(|error| source_error(rooted, path, error))?;
         let leaf = self.leaf(path)?;
         let file = open_file_at(self.directory.as_raw_fd(), leaf)
             .map_err(|error| source_error(rooted, path, error))?;
-        let opening = NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)?;
-        let named = NativeObservation::from_stat(
-            &stat_at_no_follow(self.directory.as_raw_fd(), leaf)
-                .map_err(|error| source_error(rooted, path, error))?,
-        )?;
-        if opening != named || !file.metadata()?.is_file() {
+        let stat = stat_fd(file.as_raw_fd())?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(rooted.changed_source_read(path));
         }
+        let opening = NativeObservation::from_stat(&stat)?;
+        let metadata = RootedFs::metadata_from_stat(&stat)?;
+        // finish_source checks both the FD and its name against this opening
+        // version. An extra opening name stat cannot strengthen that bracket.
+        // The held directory is revalidated there before SOURCE closes.
         #[cfg(test)]
         rooted.pause_mutation(PublicationPausePoint::AfterSourceBinding);
         #[cfg(test)]
         rooted.pause_mutation(PublicationPausePoint::AfterSourceValidation);
-        Ok(BatchSource { file, opening })
+        Ok(BatchSource {
+            file,
+            stat,
+            metadata,
+            opening,
+        })
     }
 
     pub(crate) fn finish_source(
@@ -178,7 +185,8 @@ impl BatchDirectory {
         source: &File,
     ) -> Result<super::fresh_copy::FreshLocalFile> {
         rooted.require_writable()?;
-        self.verify(rooted)?;
+        // Preparation writes private staging only. Publication validates these
+        // directory pins after admission, immediately before touching DST.
         let leaf = self.leaf(path)?.to_owned();
         let mut transaction = rooted.begin_namespace_in_parent_blocking(
             path.as_path(),
@@ -200,6 +208,8 @@ impl BatchDirectory {
 
 pub(crate) struct BatchSource {
     pub(crate) file: File,
+    pub(crate) stat: libc::stat,
+    pub(crate) metadata: crate::endpoint::FileMetadata,
     opening: NativeObservation,
 }
 

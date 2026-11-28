@@ -153,6 +153,104 @@ async fn directory_batches_count_creates_overwrites_and_general_fallbacks() {
 }
 
 #[tokio::test]
+async fn directory_batch_rejects_source_ancestry_swaps_before_and_during_read() {
+    for replace_root in [false, true] {
+        for before_open in [false, true] {
+            let (fixture, source, destination) = pair();
+            for root in [&source, &destination] {
+                std::fs::create_dir(root.join("dir")).unwrap();
+                for name in ["a", "b"] {
+                    std::fs::write(
+                        root.join("dir").join(name),
+                        if root == &source {
+                            b"SOURCE".as_slice()
+                        } else {
+                            b"OLD".as_slice()
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+            let (controller, plan, source_root, destination_root) =
+                planned(&source, &destination, 1).await;
+            let (ready, resume) = if before_open {
+                // Pins survive the first file; replace ancestry before opening
+                // the next sibling, whose open no longer walks those pins.
+                pause(
+                    &destination_root,
+                    0,
+                    PublicationPausePoint::AfterPublication,
+                )
+            } else {
+                pause(&source_root, 1, PublicationPausePoint::AfterSourceBinding)
+            };
+            let running = Arc::clone(&controller);
+            let task = tokio::spawn(async move { running.execute(plan).await });
+            tokio::time::timeout(Duration::from_secs(5), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            let original = if replace_root {
+                source.clone()
+            } else {
+                source.join("dir")
+            };
+            let moved = fixture.path().join("moved");
+            std::fs::rename(&original, &moved).unwrap();
+            std::fs::create_dir(&original).unwrap();
+            resume.send(()).unwrap();
+            assert!(task.await.unwrap().is_err());
+            assert_eq!(std::fs::read(destination.join("dir/a")).unwrap(), b"SOURCE");
+            assert_eq!(std::fs::read(destination.join("dir/b")).unwrap(), b"OLD");
+            let held = if replace_root {
+                moved.join("dir")
+            } else {
+                moved
+            };
+            assert_eq!(std::fs::read(held.join("b")).unwrap(), b"SOURCE");
+            assert!(std::fs::read_dir(original).unwrap().next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn directory_batch_reports_parent_relocation_after_publication() {
+    let (fixture, source, destination) = pair();
+    for root in [&source, &destination] {
+        std::fs::create_dir(root.join("dir")).unwrap();
+    }
+    std::fs::write(source.join("dir/a"), b"SOURCE").unwrap();
+    let (controller, plan, _, destination_root) = planned(&source, &destination, 1).await;
+    let (ready, resume) = pause(
+        &destination_root,
+        0,
+        PublicationPausePoint::AfterPublication,
+    );
+    let running = Arc::clone(&controller);
+    let task = tokio::spawn(async move { running.execute(plan).await });
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::rename(destination.join("dir"), fixture.path().join("moved")).unwrap();
+    std::fs::create_dir(destination.join("dir")).unwrap();
+    resume.send(()).unwrap();
+    let error = task.await.unwrap().unwrap_err();
+    assert!(
+        format!("{error:?}").contains("CommittedParentChanged"),
+        "{error:?}"
+    );
+    assert_eq!(
+        std::fs::read(fixture.path().join("moved/a")).unwrap(),
+        b"SOURCE"
+    );
+    assert!(std::fs::read_dir(destination.join("dir"))
+        .unwrap()
+        .next()
+        .is_none());
+}
+
+#[tokio::test]
 async fn directory_batch_rejects_source_edit_after_open_and_keeps_old() {
     let (_fixture, source, destination) = pair();
     for name in ["a", "b", "c"] {

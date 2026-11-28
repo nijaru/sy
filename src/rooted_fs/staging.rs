@@ -339,7 +339,11 @@ impl RootedFs {
             }
             if let Some(idle) = idle {
                 let valid: Result<bool> = (|| {
-                    let original = stat_fd(idle.parent.as_raw_fd())?;
+                    let original = if Arc::ptr_eq(parent, &idle.parent) {
+                        parent_stat
+                    } else {
+                        stat_fd(idle.parent.as_raw_fd())?
+                    };
                     let directory = stat_fd(idle.directory.as_raw_fd())?;
                     let named = stat_at_optional(parent.as_raw_fd(), &idle.name)?;
                     Ok(same_inode(&parent_stat, &original)
@@ -674,6 +678,9 @@ impl RootedNamespaceTransaction {
     #[cfg(unix)]
     pub(super) fn verify_private_cleanup_parent_blocking(&self) -> Result<()> {
         if self.shared_staging_directory {
+            if let Some(parent) = &self.batch_parent {
+                return parent.verify_root_path(&self.rooted);
+            }
             return self.rooted.verify_root_path_blocking();
         }
         if !self.rooted.verify_destination_address && !self.strict_cleanup {
