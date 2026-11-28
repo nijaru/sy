@@ -331,7 +331,7 @@ impl SyncExecutor {
                 destination,
                 metadata,
             } => {
-                let completed = crate::engine::file::prepare_file(
+                let completed = crate::engine::file::execute_file(
                     self.endpoints.source(),
                     self.endpoints.destination(),
                     FilePlan {
@@ -343,8 +343,6 @@ impl SyncExecutor {
                     self.file_options(),
                     self.backup.clone(),
                 )
-                .await?
-                .publish()
                 .await?;
                 self.finish_file(completed, &source).await
             }

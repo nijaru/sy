@@ -1,0 +1,370 @@
+//! Real agent pipes with propagation latency, bounded independently in each direction.
+#![cfg(unix)]
+
+use std::{
+    num::NonZeroUsize,
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use sy::endpoint::{execution::EndpointPair, source_root::SourceRoot};
+use sy::engine::{
+    controller::{preflight_sync, SyncController},
+    executor::SyncExecutor,
+    namespace::NamespacePreflight,
+    planner::ComparisonPolicy,
+    scan::{EntryMetadataRequest, ScanRequest},
+    scheduler::{ResourceBudget, Scheduler},
+};
+use sy::remote::{router::RouterConfig, runtime::ClientRemoteSession};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+// Two owned tasks model propagation, not bandwidth: read batches get arrival
+// timestamps immediately and may be in flight together. Queue and RAM are fixed.
+fn delayed_pipe<R, W>(mut read: R, mut write: W, delay: Duration) -> tokio::task::JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let reader = tokio::spawn(async move {
+            loop {
+                let mut bytes = vec![0; 64 * 1024];
+                let count = read.read(&mut bytes).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                bytes.truncate(count);
+                if tx
+                    .send((tokio::time::Instant::now() + delay, bytes))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        while let Some((arrives, bytes)) = rx.recv().await {
+            tokio::time::sleep_until(arrives).await;
+            write.write_all(&bytes).await.unwrap();
+            write.flush().await.unwrap();
+        }
+        write.shutdown().await.unwrap();
+        reader.await.unwrap();
+    })
+}
+
+const FILES: u64 = 96;
+const RTT: Duration = Duration::from_millis(20);
+
+async fn copy_tree(source: &Path, destination: &Path, pull: bool) -> Duration {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
+        .arg("__serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (client, proxy) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(client);
+    let (proxy_read, proxy_write) = tokio::io::split(proxy);
+    let outbound = delayed_pipe(proxy_read, child.stdin.take().unwrap(), RTT / 2);
+    let inbound = delayed_pipe(child.stdout.take().unwrap(), proxy_write, RTT / 2);
+    let query = if pull {
+        sy::remote::operand::SessionQuery::Source {
+            path: source,
+            contents: true,
+            intent: Default::default(),
+        }
+    } else {
+        sy::remote::operand::SessionQuery::Destination {
+            path: destination,
+            source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+            preview: false,
+            intent: Default::default(),
+        }
+    };
+    let mut session = ClientRemoteSession::connect(reader, writer, query, RouterConfig::default())
+        .await
+        .unwrap();
+    let remote = session.request_handle();
+    let request = ScanRequest {
+        metadata: EntryMetadataRequest {
+            unix_mode: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let scheduler = Scheduler::new(ResourceBudget::default()).unwrap();
+    let (executor, entries, namespace, old) = if pull {
+        let mut executor = SyncExecutor::new(
+            EndpointPair::Pull {
+                source: remote.clone(),
+                destination: destination.to_path_buf().into(),
+            },
+            scheduler,
+        );
+        let (namespace, old) = executor.destination_entries(request).await.unwrap();
+        (
+            executor,
+            remote.scan(request).await.unwrap(),
+            namespace,
+            old,
+        )
+    } else {
+        let root = SourceRoot::open(source.to_path_buf()).await.unwrap();
+        let entries = root.entries(request);
+        let namespace = remote.begin_namespace_qualification().await.unwrap();
+        let old = remote.scan(request).await.unwrap();
+        (
+            SyncExecutor::new(
+                EndpointPair::Push {
+                    source: root,
+                    destination: remote,
+                },
+                scheduler,
+            ),
+            entries,
+            namespace,
+            old,
+        )
+    };
+    let plan = preflight_sync(
+        entries,
+        old,
+        ComparisonPolicy {
+            preserve_permissions: true,
+            preserve_times: true,
+            ..Default::default()
+        },
+        None,
+        NamespacePreflight::new(namespace.as_ref()),
+        |_| true,
+    )
+    .await
+    .unwrap();
+    let start = Instant::now();
+    let summary = SyncController::new(executor, NonZeroUsize::new(8).unwrap())
+        .execute(plan)
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(summary.files_transferred, FILES);
+    assert_eq!(summary.files_created, FILES);
+    assert_eq!(summary.files_updated, 0);
+    assert_eq!(summary.literal_bytes, FILES * 1024);
+    assert_eq!(summary.reused_bytes, 0);
+    assert_eq!(summary.dirs_created, 6);
+    assert_eq!(summary.finalized_metadata, 6);
+    session.finish().await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    outbound.await.unwrap();
+    inbound.await.unwrap();
+    elapsed
+}
+
+#[tokio::test]
+async fn small_tree_push_and_pull_pipeline_over_delayed_process_pipes() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for pull in [false, true] {
+            let source = tempfile::tempdir().unwrap();
+            let destination = tempfile::tempdir().unwrap();
+            for dir in ["a", "a/child", "b", "b/child", "c", "c/child"] {
+                std::fs::create_dir_all(source.path().join(dir)).unwrap();
+                for file in 0..16 {
+                    std::fs::write(source.path().join(dir).join(format!("f{file}")), vec![file as u8; 1024]).unwrap();
+                }
+            }
+            let elapsed = copy_tree(source.path(), destination.path(), pull).await;
+            let sequential = RTT * (2 * FILES as u32);
+            eprintln!("{}: {FILES} files, 20 ms RTT, execution {elapsed:?}, sequential two-RTT floor {sequential:?}", if pull { "pull" } else { "push" });
+            assert!(elapsed < sequential / 2, "small tree exceeded half the sequential two-RTT floor: {elapsed:?}");
+            for dir in ["a", "a/child", "b", "b/child", "c", "c/child"] {
+                assert_eq!(std::fs::metadata(source.path().join(dir)).unwrap().modified().unwrap(), std::fs::metadata(destination.path().join(dir)).unwrap().modified().unwrap());
+                for file in 0..16 {
+                    assert_eq!(std::fs::read(destination.path().join(dir).join(format!("f{file}"))).unwrap(), vec![file as u8; 1024]);
+                }
+            }
+        }
+    }).await.expect("delayed process-pipe synchronization stalled");
+}
+
+#[tokio::test]
+async fn pipelined_invalid_digest_or_destination_never_publishes_over_process_pipes() {
+    use bytes::Bytes;
+    use futures::TryStreamExt;
+    use sy::protocol::{Frame, FrameFlags, FrameKind, WireFileBasis, WireFileBegin, WireFileEnd};
+    for changed_destination in [false, true] {
+        let destination = tempfile::tempdir().unwrap();
+        let target = destination.path().join("file");
+        std::fs::write(&target, b"OLD").unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
+            .arg("__serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let session = ClientRemoteSession::connect(
+            child.stdout.take().unwrap(),
+            child.stdin.take().unwrap(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
+            RouterConfig::default(),
+        )
+        .await
+        .unwrap();
+        let old = session
+            .scan(ScanRequest::default())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let begin = WireFileBegin::delta(
+            sy::remote::path::encode_relative_path(Path::new("file")).unwrap(),
+            3,
+            WireFileBasis::new(old.size, *old.identity.unwrap().as_bytes()),
+        );
+        if changed_destination {
+            std::fs::write(&target, b"FOREIGN").unwrap();
+        }
+        let sender = session.sender();
+        let mut inbox = sender.open_stream().unwrap();
+        let stream = inbox.stream_id();
+        // Queue publish without waiting for any server response, including on
+        // malformed input. A queued publication cannot bypass verification.
+        for (kind, flags, payload) in [
+            (
+                FrameKind::FileBegin,
+                FrameFlags::empty(),
+                begin.encode().unwrap(),
+            ),
+            (
+                FrameKind::Data,
+                FrameFlags::empty(),
+                Bytes::from_static(b"NEW"),
+            ),
+            (
+                FrameKind::FileEnd,
+                FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
+                WireFileEnd::new(
+                    3,
+                    if changed_destination {
+                        *blake3::hash(b"NEW").as_bytes()
+                    } else {
+                        [0; 32]
+                    },
+                )
+                .encode()
+                .unwrap(),
+            ),
+            (FrameKind::FilePublish, FrameFlags::empty(), Bytes::new()),
+        ] {
+            sender
+                .send(Frame::new(kind, flags, stream, payload).unwrap())
+                .await
+                .unwrap();
+        }
+        let response = tokio::time::timeout(Duration::from_secs(5), inbox.recv())
+            .await
+            .unwrap();
+        assert!(
+            !matches!(response, Ok(Some(ref frame)) if matches!(frame.frame().kind(), FrameKind::FileReady | FrameKind::Ack))
+        );
+        drop(inbox);
+        drop(sender);
+        drop(session);
+        assert!(!tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            if changed_destination {
+                b"FOREIGN".as_slice()
+            } else {
+                b"OLD".as_slice()
+            }
+        );
+        assert_eq!(
+            std::fs::read_dir(destination.path()).unwrap().count(),
+            1,
+            "failed stage leaked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn changed_small_source_is_refused_before_publication_over_process_pipes() {
+    use futures::TryStreamExt;
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("file"), b"NEW").unwrap();
+    std::fs::write(destination.path().join("file"), b"OLD").unwrap();
+    let root = SourceRoot::open(source.path().to_path_buf()).await.unwrap();
+    let entry = root
+        .entries(ScanRequest::default())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
+        .arg("__serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut session = ClientRemoteSession::connect(
+        child.stdout.take().unwrap(),
+        child.stdin.take().unwrap(),
+        sy::remote::operand::SessionQuery::Destination {
+            path: destination.path(),
+            source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+            preview: false,
+            intent: Default::default(),
+        },
+        RouterConfig::default(),
+    )
+    .await
+    .unwrap();
+    let old = session
+        .scan(ScanRequest::default())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    std::fs::write(source.path().join("file"), b"CHANGED").unwrap();
+    let result = session
+        .transfer_file(
+            root,
+            entry,
+            sy::remote::transfer::TransferDestination::whole(
+                old.path,
+                sy::protocol::WireFileBasis::new(old.size, *old.identity.unwrap().as_bytes()),
+            ),
+        )
+        .await;
+    assert!(result.is_err());
+    session.finish().await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    assert_eq!(
+        std::fs::read(destination.path().join("file")).unwrap(),
+        b"OLD"
+    );
+    assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 1);
+}

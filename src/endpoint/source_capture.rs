@@ -30,28 +30,33 @@ impl SourceCapture {
         source: crate::engine::domain::Entry,
         request: CaptureRequest,
     ) -> crate::remote::transfer::Result<Self> {
+        tokio::task::spawn_blocking(move || Self::open_candidate_blocking(root, source, request))
+            .await
+            .map_err(|error| {
+                crate::remote::transfer::RemoteTransferError::ProducerJoin(error.to_string())
+            })?
+    }
+
+    pub(crate) fn open_candidate_blocking(
+        root: super::source_root::SourceRoot,
+        source: crate::engine::domain::Entry,
+        request: CaptureRequest,
+    ) -> crate::remote::transfer::Result<Self> {
         if !source.is_file() {
             return Err(crate::remote::transfer::RemoteTransferError::InvalidSource);
         }
         let identity = source
             .identity
             .ok_or(crate::remote::transfer::RemoteTransferError::MissingSourceIdentity)?;
-        let rooted = root.rooted();
-        tokio::task::spawn_blocking(move || {
-            let mut input = crate::remote::source_file::SourceFile::capture_input_blocking(
-                rooted,
-                source.path,
-                identity,
-                source.size,
-                request,
-            )?;
-            input.candidate_identity = Some(identity);
-            Ok(input)
-        })
-        .await
-        .map_err(|error| {
-            crate::remote::transfer::RemoteTransferError::ProducerJoin(error.to_string())
-        })?
+        let mut input = crate::remote::source_file::SourceFile::capture_input_blocking(
+            root.rooted(),
+            source.path,
+            identity,
+            source.size,
+            request,
+        )?;
+        input.candidate_identity = Some(identity);
+        Ok(input)
     }
 
     pub(crate) fn capture_blocking(input: NativeSource, request: CaptureRequest) -> Result<Self> {

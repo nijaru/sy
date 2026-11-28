@@ -524,17 +524,26 @@ pub(crate) async fn serve_decoded_file_fetch(
         #[cfg(not(unix))]
         let mode = None;
         let metadata = crate::protocol::WireFileMetadata::new(actual.size, mode, modified, flags)?;
+        let source = if delta.is_none()
+            && request.file_size() <= crate::protocol::MAX_TRANSFER_DATA_SIZE as u64
+        {
+            let compression = fetch_compression(request.compression());
+            let (item, summary, closed) = crate::remote::transfer::capture_small_source(
+                source,
+                request.file_size(),
+                compression,
+            )?;
+            crate::remote::transfer::SourcePayload::Small(item, summary, closed)
+        } else {
+            crate::remote::transfer::SourcePayload::Streaming(Box::new(source))
+        };
         Ok::<_, RemoteTransferError>((source, preservation, metadata, request, delta))
     })
     .await
     .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
     let expected_size = request.file_size();
     // The client selects compression; ZSTD was negotiated at handshake.
-    let compression = match request.compression() {
-        WireFetchCompression::None => None,
-        WireFetchCompression::Auto => Some(CompressionPolicy::Auto),
-        WireFetchCompression::Always => Some(CompressionPolicy::Always),
-    };
+    let compression = fetch_compression(request.compression());
 
     let uploaded = async {
         match &delta {
@@ -562,13 +571,25 @@ pub(crate) async fn serve_decoded_file_fetch(
     }.await;
     // Signature upload is read-only. Revalidate the same original SOURCE after
     // the peer-controlled phase, never recapture it as a fresh observation.
-    let (source, basis) = tokio::task::spawn_blocking(move || {
-        let basis = uploaded?;
-        source.verify()?;
-        Ok::<_, RemoteTransferError>((source, basis))
-    })
-    .await
-    .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
+    let (source, basis) = match source {
+        crate::remote::transfer::SourcePayload::Streaming(source) => {
+            let (source, basis) = tokio::task::spawn_blocking(move || {
+                let basis = uploaded?;
+                source.verify()?;
+                Ok::<_, RemoteTransferError>((source, basis))
+            })
+            .await
+            .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
+            (
+                crate::remote::transfer::SourcePayload::Streaming(source),
+                basis,
+            )
+        }
+        small => {
+            uploaded?;
+            (small, None)
+        }
+    };
 
     let metadata_sent: std::result::Result<(), RemoteTransferError> = async {
         sender
@@ -617,47 +638,52 @@ pub(crate) async fn serve_decoded_file_fetch(
     }
     .await;
 
-    // Even a metadata-send failure releases the original FD/root on a joined
-    // blocking worker, not by unwinding a filesystem owner on a Tokio thread.
-    let source = tokio::task::spawn_blocking(move || {
-        metadata_sent?;
-        Ok::<_, RemoteTransferError>(source)
-    })
-    .await
-    .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
-
-    // The producer applies the negotiated per-chunk compression policy; the
-    // COMPRESSED flag is set only on frames whose payload is actually zstd.
-    let (producer_tx, producer_rx) =
-        mpsc::channel::<crate::remote::transfer::ProducerItem>(PRODUCER_QUEUE_DEPTH);
-    let producer = tokio::task::spawn_blocking(move || {
-        let (summary, _) = crate::remote::transfer::produce_captured_source(
-            source,
-            expected_size,
-            basis,
-            producer_tx,
-            compression,
-        )?;
-        if summary.file_size != expected_size {
-            return Err(RemoteTransferError::SourceChanged {
-                expected_size,
-                actual_size: summary.file_size,
-            });
+    let summary = match source {
+        crate::remote::transfer::SourcePayload::Small(item, summary, _closed) => {
+            metadata_sent?;
+            if let Some(item) = item {
+                tokio::select! {
+                    biased;
+                    early = inbox.recv() => {
+                        let early = early?.ok_or(RemoteTransferError::UnexpectedStreamEnd { stream_id: stream_id.get() })?;
+                        return Err(RemoteTransferError::PrematureFetchFrame(early.frame().kind()));
+                    }
+                    sent = crate::remote::transfer::send_producer_item(sender, stream_id, item) => sent?,
+                }
+            }
+            summary
         }
-        Ok(summary)
-    });
-
-    let produced = crate::remote::transfer::send_produced_file_controlled(
-        sender,
-        stream_id,
-        producer_rx,
-        producer,
-        Some(&mut inbox),
-    )
-    .await;
+        crate::remote::transfer::SourcePayload::Streaming(source) => {
+            // Release native owners on joined work even after a send failure.
+            let source = tokio::task::spawn_blocking(move || {
+                metadata_sent?;
+                Ok::<_, RemoteTransferError>(source)
+            })
+            .await
+            .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
+            let (producer_tx, producer_rx) = mpsc::channel(PRODUCER_QUEUE_DEPTH);
+            let producer = tokio::task::spawn_blocking(move || {
+                crate::remote::transfer::produce_captured_source(
+                    *source,
+                    expected_size,
+                    basis,
+                    producer_tx,
+                    compression,
+                )
+                .map(|(summary, _)| summary)
+            });
+            crate::remote::transfer::send_produced_file_controlled(
+                sender,
+                stream_id,
+                producer_rx,
+                producer,
+                Some(&mut inbox),
+            )
+            .await?
+        }
+    };
     // The joined producer closed its sole SOURCE reader before FileEnd. A
     // destination receipt must not revalidate or reopen that captured input.
-    let summary = produced?;
     async {
         let end = Frame::new(
             FrameKind::FileEnd,
@@ -677,6 +703,14 @@ pub(crate) async fn serve_decoded_file_fetch(
     }
     .await?;
     Ok(summary)
+}
+
+fn fetch_compression(compression: WireFetchCompression) -> Option<CompressionPolicy> {
+    match compression {
+        WireFetchCompression::None => None,
+        WireFetchCompression::Auto => Some(CompressionPolicy::Auto),
+        WireFetchCompression::Always => Some(CompressionPolicy::Always),
+    }
 }
 
 async fn receive_fetch_ack(

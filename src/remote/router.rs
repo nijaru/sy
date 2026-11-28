@@ -10,6 +10,8 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 const BYTE_QUANTUM: u64 = 64 * 1024;
+const COALESCE_BYTES: usize = 256 * 1024;
+const COALESCE_FRAMES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouterRole {
@@ -312,6 +314,11 @@ impl RouterSender {
             }
         }
         Ok(())
+    }
+
+    /// Small SOURCE capture bypasses streaming only when no pacing is requested.
+    pub(crate) fn payload_is_limited(&self) -> bool {
+        self.inner.config.outbound_payload_limit.is_some()
     }
 
     /// A point-in-time cancellation check, not a commit lock or rollback guarantee.
@@ -746,7 +753,7 @@ async fn handle_control(sender: &RouterSender, frame: Frame) -> Result<(), Share
 }
 
 async fn writer_loop<W>(
-    mut writer: W,
+    writer: W,
     mut receiver: mpsc::UnboundedReceiver<OutboundFrame>,
     inner: &Arc<RouterInner>,
     mut terminal: watch::Receiver<Option<Terminal>>,
@@ -757,6 +764,9 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut limiter = payload_limit.map(crate::sync::ratelimit::RateLimiter::new);
+    let mut writer = tokio::io::BufWriter::with_capacity(COALESCE_BYTES, writer);
+    let mut pending = None;
+    let mut batch = Vec::with_capacity(COALESCE_FRAMES);
     loop {
         let eof = matches!(terminal.borrow().as_ref(), Some(Terminal::Eof));
         let draining = *closing.borrow_and_update() || eof;
@@ -770,9 +780,14 @@ where
                 Terminal::Eof => continue,
             },
             _ = closing.changed(), if !draining => continue,
-            queued = receiver.recv() => queued,
+            queued = async {
+                match pending.take() {
+                    Some(queued) => Some(queued),
+                    None => receiver.recv().await,
+                }
+            } => queued,
         };
-        let Some(mut queued) = queued else {
+        let Some(queued) = queued else {
             return tokio::select! {
                 biased;
                 _ = failed(&mut terminal) => Ok(()),
@@ -781,20 +796,39 @@ where
                     .map_err(RouterError::from).map_err(Arc::new),
             };
         };
+        // Retain every permit and completion until the entire batch flushes.
+        // Paced output keeps the original per-frame flush boundary: buffering
+        // must never defer already-paced bytes until a later token deadline.
+        let mut bytes = queued.frame.payload().len() + 12;
+        batch.push(queued);
+        if limiter.is_none() {
+            while batch.len() < COALESCE_FRAMES && bytes < COALESCE_BYTES {
+                let Ok(next) = receiver.try_recv() else { break };
+                let size = next.frame.payload().len() + 12;
+                if size > COALESCE_BYTES - bytes {
+                    pending = Some(next);
+                    break;
+                }
+                bytes += size;
+                batch.push(next);
+            }
+        }
         let result = tokio::select! {
             biased;
             _ = failed(&mut terminal) => return Ok(()),
             result = async {
-                if let (Some(limiter), FrameKind::Data) = (limiter.as_mut(), queued.frame.kind()) {
-                    let sleep = limiter.consume(queued.frame.payload().len() as u64);
-                    if !sleep.is_zero() {
-                        tokio::time::sleep(sleep).await;
+                for queued in &batch {
+                    if let (Some(limiter), FrameKind::Data) = (limiter.as_mut(), queued.frame.kind()) {
+                        let sleep = limiter.consume(queued.frame.payload().len() as u64);
+                        if !sleep.is_zero() {
+                            tokio::time::sleep(sleep).await;
+                        }
                     }
+                    write_frame(&mut writer, &queued.frame).await
+                        .map_err(RouterError::from).map_err(Arc::new)?;
                 }
-                write_frame(&mut writer, &queued.frame).await
-                    .map_err(RouterError::from).map_err(Arc::new)?;
-                // Process stdout is line buffered; every complete frame must
-                // be flushed, not only Ack.
+                // Never wait for another frame to fill the buffer. Real process
+                // stdout requires an explicit flush even for non-Ack traffic.
                 writer.flush().await
                     .map_err(crate::protocol::ProtocolError::from)
                     .map_err(RouterError::from).map_err(Arc::new)
@@ -806,8 +840,10 @@ where
             publish_terminal(inner, Terminal::Failed(Arc::clone(&error)));
             return Err(error);
         }
-        if let Some(written) = queued.written.take() {
-            let _ = written.send(());
+        for mut queued in batch.drain(..) {
+            if let Some(written) = queued.written.take() {
+                let _ = written.send(());
+            }
         }
         // Cancellation may interrupt a partial frame or flush. We always drop
         // the transport on that path; it must never resume writing another frame.
@@ -2064,3 +2100,6 @@ mod tests {
         assert_eq!(control.kind(), FrameKind::Ack);
     }
 }
+
+#[cfg(test)]
+mod coalescing_tests;

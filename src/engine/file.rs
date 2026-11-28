@@ -624,6 +624,121 @@ async fn prepare_direct_local_file(
     .map_err(|error| crate::error::SyncError::Io(std::io::Error::other(error.to_string())))?
 }
 
+fn validate_file_plan(
+    source_endpoint: &Source<'_>,
+    destination_endpoint: &Destination<'_>,
+    plan: &FilePlan<'_>,
+    options: &FileOptions,
+) -> Result<()> {
+    let FilePlan {
+        source,
+        destination_path,
+        old,
+        ..
+    } = *plan;
+    if options.hardlinks && source.hardlink_group.is_some() {
+        return Err(crate::error::SyncError::Config(
+            "selected hardlink members require whole-group execution".into(),
+        )
+        .into());
+    }
+    if old.is_some_and(|old| old.path != *destination_path) {
+        return Err(crate::error::SyncError::Config(
+            "observed destination address differs from transfer target".into(),
+        )
+        .into());
+    }
+    if !source.is_file() {
+        return Err(RemoteTransferError::InvalidSource.into());
+    }
+    validate_endpoints(source_endpoint, destination_endpoint, options)?;
+    Ok(())
+}
+
+/// Immediate ordinary-file execution can pipeline publication after closed
+/// SOURCE capture. Explicit preparation (including hardlink adoption) retains
+/// its verified FileReady boundary.
+pub(crate) async fn execute_file(
+    source_endpoint: Source<'_>,
+    destination_endpoint: Destination<'_>,
+    plan: FilePlan<'_>,
+    options: FileOptions,
+    backup: Option<FileBackup>,
+) -> Result<CompletedFile> {
+    if backup.is_none() && !(options.hardlinks && plan.source.hardlink_group.is_some()) {
+        if let (Source::Native(root), Destination::Connected(destination)) =
+            (&source_endpoint, &destination_endpoint)
+        {
+            validate_file_plan(&source_endpoint, &destination_endpoint, &plan, &options)?;
+            let _work = options
+                .run_admission
+                .admit()
+                .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
+            let target = destination
+                .prepare_basis(
+                    plan.destination_path.clone(),
+                    plan.old,
+                    options.delta_min_size,
+                    options.delta_limits,
+                )
+                .await?;
+            let sent = crate::remote::transfer::send_file_transfer(
+                &destination.remote.sender(),
+                (*root).clone(),
+                plan.source.clone(),
+                target,
+                TransferMetadata {
+                    intent: plan.metadata,
+                    xattrs: None,
+                    acls: None,
+                },
+                destination.remote.peer_platform(),
+                TransferStreamPolicy {
+                    preservation: TransferPreservationRequest {
+                        xattrs: options.capture.preservation.xattrs,
+                        acls: options.capture.preservation.acl,
+                    },
+                    compression: options.compression,
+                    preserve_flags: options.capture.flags,
+                },
+            )
+            .await?;
+            let _publication = match options.run_admission.admit() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    let operation =
+                        FileError::Rooted(crate::rooted_fs::RootedFsError::CommitCancelled);
+                    return match sent.abort().await {
+                        Ok(()) => Err(operation),
+                        Err(abort) => Err(FileError::AbortFailed {
+                            operation: Box::new(operation),
+                            abort: Box::new(abort.into()),
+                        }),
+                    };
+                }
+            };
+            let (summary, proof, input) = sent.publish().await?;
+            return Ok(CompletedFile {
+                summary,
+                receipt: PublishedDestinationReceipt::for_file(
+                    plan.source.path.clone(),
+                    plan.destination_path.clone(),
+                    plan.source.identity,
+                    &VerificationStatus::Verified,
+                    proof,
+                    Some(input),
+                ),
+                update: plan.old.is_some(),
+                path: plan.destination_path.clone(),
+            });
+        }
+    }
+    prepare_file(source_endpoint, destination_endpoint, plan, options, backup)
+        .await?
+        .publish()
+        .await
+}
+
 /// Prepare one planned ordinary file. Pair selection below is byte strategy,
 /// not directional synchronization policy; no branch may publish.
 pub(crate) async fn prepare_file(
@@ -643,22 +758,17 @@ pub(crate) async fn prepare_file(
     let _work = admission
         .admit()
         .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
-    if options.hardlinks && source.hardlink_group.is_some() {
-        return Err(crate::error::SyncError::Config(
-            "selected hardlink members require whole-group execution".into(),
-        )
-        .into());
-    }
-    if old.is_some_and(|old| old.path != *destination_path) {
-        return Err(crate::error::SyncError::Config(
-            "observed destination address differs from transfer target".into(),
-        )
-        .into());
-    }
-    if !source.is_file() {
-        return Err(RemoteTransferError::InvalidSource.into());
-    }
-    validate_endpoints(&source_endpoint, &destination_endpoint, &options)?;
+    validate_file_plan(
+        &source_endpoint,
+        &destination_endpoint,
+        &FilePlan {
+            source,
+            destination_path,
+            old,
+            metadata,
+        },
+        &options,
+    )?;
     let stream_policy = TransferStreamPolicy {
         preservation: TransferPreservationRequest {
             xattrs: options.capture.preservation.xattrs,

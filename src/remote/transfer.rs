@@ -24,9 +24,9 @@ use tokio::sync::mpsc;
 
 pub(crate) const PRODUCER_QUEUE_DEPTH: usize = 8;
 pub(crate) mod population;
-use population::{prepare_reconstruction, ReconstructionReceiver};
+use population::ReconstructionReceiver;
 #[cfg(test)]
-use population::{reconstruct_file, ReconstructionOp};
+use population::{prepare_reconstruction, reconstruct_file, ReconstructionOp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TransferPreservationRequest {
@@ -373,7 +373,7 @@ pub async fn request_file_transfer_with_stream_policy(
     peer: PlatformOs,
     stream_policy: TransferStreamPolicy,
 ) -> Result<(TransferSummary, crate::rooted_fs::PublishedFileProof)> {
-    prepare_file_transfer(
+    send_file_transfer(
         sender,
         source_root,
         source,
@@ -427,7 +427,7 @@ impl PreparedRemoteFile {
     }
 
     pub(crate) async fn publish(
-        mut self,
+        self,
     ) -> Result<(
         TransferSummary,
         crate::rooted_fs::PublishedFileProof,
@@ -442,6 +442,17 @@ impl PreparedRemoteFile {
                 Bytes::new(),
             )?)
             .await?;
+        self.receive_publication().await
+    }
+
+    async fn receive_publication(
+        mut self,
+    ) -> Result<(
+        TransferSummary,
+        crate::rooted_fs::PublishedFileProof,
+        crate::endpoint::source_input::CopiedInput,
+    )> {
+        let stream_id = self.inbox.stream_id();
         let ack = receive_ack(&mut self.inbox, stream_id).await?;
         Ok((
             self.summary,
@@ -468,7 +479,54 @@ impl PreparedRemoteFile {
     }
 }
 
-pub(crate) async fn prepare_file_transfer(
+/// Sent bytes own no SOURCE reader. The peer must still verify FileEnd before
+/// either explicit readiness or immediate same-stream publication can succeed.
+pub(crate) struct SentRemoteFile(PreparedRemoteFile);
+
+impl SentRemoteFile {
+    pub(crate) async fn abort(self) -> Result<()> {
+        self.ready().await?.abort().await
+    }
+
+    async fn ready(mut self) -> Result<PreparedRemoteFile> {
+        let stream = self.0.inbox.stream_id();
+        receive_file_control(&mut self.0.inbox, stream, FrameKind::FileReady, &[]).await?;
+        Ok(self.0)
+    }
+
+    pub(crate) async fn publish(
+        self,
+    ) -> Result<(
+        TransferSummary,
+        crate::rooted_fs::PublishedFileProof,
+        crate::endpoint::source_input::CopiedInput,
+    )> {
+        let stream = self.0.inbox.stream_id();
+        self.0
+            .sender
+            .send(Frame::new(
+                FrameKind::FilePublish,
+                FrameFlags::empty(),
+                stream,
+                Bytes::new(),
+            )?)
+            .await?;
+        // FIFO preserves verification before publication on the server. Still
+        // validate both responses, including an Error at either boundary.
+        self.ready().await?.receive_publication().await
+    }
+}
+
+pub(super) enum SourcePayload {
+    Streaming(Box<crate::endpoint::io::NativeSource>),
+    Small(
+        Option<ProducerItem>,
+        TransferSummary,
+        crate::endpoint::source_input::ClosedInput,
+    ),
+}
+
+pub(crate) async fn send_file_transfer(
     sender: &RouterSender,
     source_root: crate::endpoint::source_root::SourceRoot,
     source: Entry,
@@ -476,21 +534,28 @@ pub(crate) async fn prepare_file_transfer(
     metadata: TransferMetadata,
     peer: PlatformOs,
     stream_policy: TransferStreamPolicy,
-) -> Result<PreparedRemoteFile> {
-    let capture = crate::endpoint::source_capture::SourceCapture::open_candidate(
-        source_root,
-        source,
-        crate::endpoint::source_capture::CaptureRequest {
-            preservation: crate::endpoint::io::PreservationRequest {
-                xattrs: stream_policy.preservation.xattrs,
-                acl: stream_policy.preservation.acls,
-            },
-            flags: stream_policy.preserve_flags,
+) -> Result<SentRemoteFile> {
+    send_captured_file_transfer(
+        sender,
+        move || {
+            crate::endpoint::source_capture::SourceCapture::open_candidate_blocking(
+                source_root,
+                source,
+                crate::endpoint::source_capture::CaptureRequest {
+                    preservation: crate::endpoint::io::PreservationRequest {
+                        xattrs: stream_policy.preservation.xattrs,
+                        acl: stream_policy.preservation.acls,
+                    },
+                    flags: stream_policy.preserve_flags,
+                },
+            )
         },
+        destination,
+        metadata,
+        peer,
+        stream_policy,
     )
-    .await?;
-    prepare_captured_file_transfer(sender, capture, destination, metadata, peer, stream_policy)
-        .await
+    .await
 }
 
 pub(crate) async fn prepare_captured_file_transfer(
@@ -501,12 +566,35 @@ pub(crate) async fn prepare_captured_file_transfer(
     peer: PlatformOs,
     stream_policy: TransferStreamPolicy,
 ) -> Result<PreparedRemoteFile> {
-    let expected_size = capture.metadata().size;
+    send_captured_file_transfer(
+        sender,
+        move || Ok(capture),
+        destination,
+        metadata,
+        peer,
+        stream_policy,
+    )
+    .await?
+    .ready()
+    .await
+}
+
+async fn send_captured_file_transfer(
+    sender: &RouterSender,
+    capture: impl FnOnce() -> Result<crate::endpoint::source_capture::SourceCapture> + Send + 'static,
+    destination: TransferDestination,
+    metadata: TransferMetadata,
+    peer: PlatformOs,
+    stream_policy: TransferStreamPolicy,
+) -> Result<SentRemoteFile> {
     let preservation_request = stream_policy.preservation;
     let compression = stream_policy.compression;
     let intent = metadata.intent;
-    let (source, preservation, payload, published_path, basis_index) =
+    let small_allowed = !sender.payload_is_limited();
+    let (source, preservation, payload, published_path, basis_index, expected_size) =
         tokio::task::spawn_blocking(move || {
+            let capture = capture()?;
+            let expected_size = capture.metadata().size;
             ensure_compatible_path_encoding(peer)?;
             let encoded_path = encode_relative_path(destination.path.as_path())?;
             let begin = match destination.expectation {
@@ -524,12 +612,23 @@ pub(crate) async fn prepare_captured_file_transfer(
                 )?
                 .with_bsd_flags(flags);
             let payload = begin.encode()?;
+            let source = if small_allowed
+                && destination.delta_index.is_none()
+                && expected_size <= MAX_TRANSFER_DATA_SIZE as u64
+            {
+                let (item, summary, closed) =
+                    capture_small_source(source, expected_size, compression)?;
+                SourcePayload::Small(item, summary, closed)
+            } else {
+                SourcePayload::Streaming(Box::new(source))
+            };
             Ok::<_, RemoteTransferError>((
                 source,
                 preservation,
                 payload,
                 destination.path,
                 destination.delta_index,
+                expected_size,
             ))
         })
         .await
@@ -555,61 +654,71 @@ pub(crate) async fn prepare_captured_file_transfer(
         Ok(inbox)
     }
     .await;
-    // Admission, framing and send failures all release the native owner on
-    // joined blocking work; encoding failures remain on the opening worker.
-    let (source, mut inbox) = tokio::task::spawn_blocking(move || {
-        let inbox = begun?;
-        Ok::<_, RemoteTransferError>((source, inbox))
-    })
-    .await
-    .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
+    let (inbox, summary, closed) = match source {
+        SourcePayload::Small(item, summary, closed) => {
+            let inbox = begun?;
+            if let Some(item) = item {
+                send_producer_item(sender, inbox.stream_id(), item).await?;
+            }
+            (inbox, summary, closed)
+        }
+        SourcePayload::Streaming(source) => {
+            // Failed admission still releases the native owner on joined work.
+            let (source, inbox) = tokio::task::spawn_blocking(move || {
+                let inbox = begun?;
+                Ok::<_, RemoteTransferError>((source, inbox))
+            })
+            .await
+            .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
+            let (producer_tx, producer_rx) = mpsc::channel(PRODUCER_QUEUE_DEPTH);
+            let producer = tokio::task::spawn_blocking(move || {
+                produce_captured_source(
+                    *source,
+                    expected_size,
+                    basis_index,
+                    producer_tx,
+                    compression,
+                )
+            });
+            let (summary, closed) =
+                send_produced_file(sender, inbox.stream_id(), producer_rx, producer).await?;
+            (inbox, summary, closed)
+        }
+    };
     let stream_id = inbox.stream_id();
-    let (producer_tx, producer_rx) = mpsc::channel(PRODUCER_QUEUE_DEPTH);
-    let producer = tokio::task::spawn_blocking(move || {
-        produce_captured_source(source, expected_size, basis_index, producer_tx, compression)
-    });
-
-    let streamed = async {
-        let (summary, closed) =
-            send_produced_file(sender, stream_id, producer_rx, producer).await?;
-        // Requested preservation shares the DATA owner and private transfer stream.
-        if let Some(xattrs) = &metadata.xattrs {
-            let entries = xattrs
-                .iter()
-                .map(|(name, value)| {
-                    crate::protocol::WireXattr::new(
-                        crate::remote::xattr::name_bytes(name),
-                        value.clone(),
-                    )
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let payload = crate::protocol::WireXattrResult::new(entries)?;
-            sender
-                .send(Frame::new(
-                    FrameKind::FileXattrs,
-                    FrameFlags::empty(),
-                    stream_id,
-                    payload.encode()?,
-                )?)
-                .await?;
-        }
-        if let Some(acls) = &metadata.acls {
-            let payload = crate::protocol::WireAcl::new(acls.clone())?;
-            sender
-                .send(Frame::new(
-                    FrameKind::FileAcls,
-                    FrameFlags::empty(),
-                    stream_id,
-                    payload.encode()?,
-                )?)
-                .await?;
-        }
-        Ok::<_, RemoteTransferError>((summary, closed))
+    // Requested preservation shares the DATA owner and private transfer stream.
+    if let Some(xattrs) = &metadata.xattrs {
+        let entries = xattrs
+            .iter()
+            .map(|(name, value)| {
+                crate::protocol::WireXattr::new(
+                    crate::remote::xattr::name_bytes(name),
+                    value.clone(),
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let payload = crate::protocol::WireXattrResult::new(entries)?;
+        sender
+            .send(Frame::new(
+                FrameKind::FileXattrs,
+                FrameFlags::empty(),
+                stream_id,
+                payload.encode()?,
+            )?)
+            .await?;
     }
-    .await;
-    // send_produced_file joined the sole SOURCE owner. Capture completion and
-    // publication now depend only on captured bytes and destination state.
-    let (summary, closed) = streamed?;
+    if let Some(acls) = &metadata.acls {
+        let payload = crate::protocol::WireAcl::new(acls.clone())?;
+        sender
+            .send(Frame::new(
+                FrameKind::FileAcls,
+                FrameFlags::empty(),
+                stream_id,
+                payload.encode()?,
+            )?)
+            .await?;
+    }
+    // Every SOURCE owner is closed before emitting FileEnd.
     sender
         .send(Frame::new(
             FrameKind::FileEnd,
@@ -618,8 +727,7 @@ pub(crate) async fn prepare_captured_file_transfer(
             WireFileEnd::new(summary.file_size, summary.digest).encode()?,
         )?)
         .await?;
-    receive_file_control(&mut inbox, stream_id, FrameKind::FileReady, &[]).await?;
-    Ok(PreparedRemoteFile {
+    Ok(SentRemoteFile(PreparedRemoteFile {
         sender: sender.clone(),
         inbox,
         path: published_path,
@@ -628,7 +736,7 @@ pub(crate) async fn prepare_captured_file_transfer(
             input: closed,
             digest: summary.digest,
         },
-    })
+    }))
 }
 
 /// Own the bounded producer queue and join its blocking worker on every send
@@ -666,29 +774,7 @@ pub(super) async fn send_produced_file_controlled<T>(
         } => result,
         result = async {
             while let Some(item) = producer_rx.recv().await {
-                let frame = match item {
-                    ProducerItem::Data(bytes) => Frame::new(
-                        FrameKind::Data,
-                        FrameFlags::empty(),
-                        stream_id,
-                        WireData::new(bytes)?.into_bytes(),
-                    )?,
-                    // The COMPRESSED flag appears only on frames whose payload is
-                    // actually zstd-compressed, per the protocol contract.
-                    ProducerItem::CompressedData(bytes) => Frame::new(
-                        FrameKind::Data,
-                        FrameFlags::COMPRESSED,
-                        stream_id,
-                        WireData::new(bytes)?.into_bytes(),
-                    )?,
-                    ProducerItem::Copy(copy) => Frame::new(
-                        FrameKind::DeltaCopy,
-                        FrameFlags::empty(),
-                        stream_id,
-                        copy.encode()?,
-                    )?,
-                };
-                sender.send(frame).await?;
+                send_producer_item(sender, stream_id, item).await?;
             }
             Ok(())
         } => result,
@@ -706,6 +792,74 @@ pub(super) async fn send_produced_file_controlled<T>(
             producer: Box::new(producer),
         }),
     }
+}
+
+pub(super) async fn send_producer_item(
+    sender: &RouterSender,
+    stream_id: StreamId,
+    item: ProducerItem,
+) -> Result<()> {
+    let frame = match item {
+        ProducerItem::Data(bytes) => Frame::new(
+            FrameKind::Data,
+            FrameFlags::empty(),
+            stream_id,
+            WireData::new(bytes)?.into_bytes(),
+        )?,
+        // The COMPRESSED flag appears only on frames whose payload is
+        // actually zstd-compressed, per the protocol contract.
+        ProducerItem::CompressedData(bytes) => Frame::new(
+            FrameKind::Data,
+            FrameFlags::COMPRESSED,
+            stream_id,
+            WireData::new(bytes)?.into_bytes(),
+        )?,
+        ProducerItem::Copy(copy) => Frame::new(
+            FrameKind::DeltaCopy,
+            FrameFlags::empty(),
+            stream_id,
+            copy.encode()?,
+        )?,
+    };
+    sender.send(frame).await?;
+    Ok(())
+}
+
+/// One bounded read window, including EOF/size validation and SOURCE closure.
+/// Taking at most size + 1 bytes detects growth without unbounded allocation.
+pub(super) fn capture_small_source(
+    source: crate::endpoint::io::NativeSource,
+    expected_size: u64,
+    compression: Option<crate::engine::compression::CompressionPolicy>,
+) -> Result<(
+    Option<ProducerItem>,
+    TransferSummary,
+    crate::endpoint::source_input::ClosedInput,
+)> {
+    let (source, bytes) = source.read(|file| {
+        let mut bytes = Vec::with_capacity(expected_size as usize);
+        file.take(expected_size + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })?;
+    if bytes.len() as u64 != expected_size {
+        return Err(RemoteTransferError::SourceChanged {
+            expected_size,
+            actual_size: bytes.len() as u64,
+        });
+    }
+    let summary = TransferSummary {
+        file_size: expected_size,
+        digest: *blake3::hash(&bytes).as_bytes(),
+        literal_bytes: expected_size,
+        reused_bytes: 0,
+    };
+    let item = if bytes.is_empty() {
+        None
+    } else {
+        Some(LiteralEncoder::new(compression.as_ref(), expected_size)?.encode(Bytes::from(bytes))?)
+    };
+    let closed = source.finish()?;
+    Ok((item, summary, closed))
 }
 
 /// Decode the existing FileBegin before preparing native staging. Group owners
@@ -748,13 +902,8 @@ pub async fn serve_incoming_file_rooted(
     let (begin, relative) = decode_reconstruction_begin(first.frame(), stream_id, peer)?;
     drop(first);
 
-    let basis = begin.basis();
-    let prepared =
-        tokio::task::spawn_blocking(move || prepare_reconstruction(rooted, &relative, basis))
-            .await
-            .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))??;
-
-    let mut receiver = ReconstructionReceiver::start(prepared, begin, acls_supported);
+    let mut receiver =
+        ReconstructionReceiver::start_rooted(rooted, relative, begin, acls_supported);
     let ready = receiver.receive(&mut inbox, require_file_end_flags).await?;
     let (summary, publication) =
         publish_ready_reconstruction(ready, &mut inbox, sender, peer, group_scope).await?;
@@ -2494,3 +2643,6 @@ mod tests {
         assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"new");
     }
 }
+
+#[cfg(all(test, unix))]
+mod pipeline_tests;

@@ -1492,19 +1492,8 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         .await;
         combine_owned_result(deletion_result, self.drain_staging().await)?;
 
-        while let Some(metadata) = finalize.next().await? {
-            self.check_active()?;
-            let path = metadata.path.clone();
-            self.executor
-                .execute_finalize(metadata)
-                .await
-                .map_err(|error| ControllerError::CommittedDirectoryFinalization {
-                    path,
-                    source: Box::new(error),
-                })?;
-            summary.finalized_metadata =
-                checked_add(summary.finalized_metadata, 1, "finalized metadata")?;
-        }
+        self.finalize_directories(&mut finalize, &mut summary)
+            .await?;
 
         self.check_active()?;
         self.executor
@@ -1514,6 +1503,57 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         self.check_active()?;
 
         Ok(summary)
+    }
+
+    async fn finalize_directories(
+        &self,
+        finalize: &mut FinalizeJournalReader,
+        summary: &mut SyncSummary,
+    ) -> Result<()> {
+        let mut workers = tokio::task::JoinSet::new();
+        let mut paths = Vec::<RelativePath>::new();
+        let result = async {
+            while let Some(metadata) = finalize.next().await? {
+                self.check_active()?;
+                // The journal is postorder. Siblings may overlap in time; a
+                // parent's setters must wait for every admitted descendant.
+                if paths
+                    .iter()
+                    .any(|path| path.as_path().starts_with(metadata.path.as_path()))
+                {
+                    while !workers.is_empty() {
+                        collect_finalization(&mut workers, &mut paths, summary).await?;
+                    }
+                }
+                while workers.len() >= self.max_in_flight.get() {
+                    collect_finalization(&mut workers, &mut paths, summary).await?;
+                }
+                self.check_active()?;
+                paths.push(metadata.path.clone());
+                let executor = Arc::clone(&self.executor);
+                workers.spawn(async move {
+                    let path = metadata.path.clone();
+                    (path, executor.execute_finalize(metadata).await)
+                });
+            }
+            while !workers.is_empty() {
+                collect_finalization(&mut workers, &mut paths, summary).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            self.executor.cancel_mutations();
+        }
+        // Never abort a worker: it may own non-abortable native metadata work.
+        let mut result = result;
+        while !workers.is_empty() {
+            result = combine_owned_result(
+                result,
+                collect_finalization(&mut workers, &mut paths, summary).await,
+            );
+        }
+        result
     }
 
     async fn drain_staging(&self) -> Result<()> {
@@ -1665,6 +1705,25 @@ fn directory_finalize_metadata(
         modified,
     }))
 }
+async fn collect_finalization<E: std::error::Error + Send + Sync + 'static>(
+    workers: &mut tokio::task::JoinSet<(RelativePath, std::result::Result<(), E>)>,
+    paths: &mut Vec<RelativePath>,
+    summary: &mut SyncSummary,
+) -> Result<()> {
+    let (path, result) = workers
+        .join_next()
+        .await
+        .ok_or_else(|| ControllerError::Worker("missing directory finalization worker".into()))?
+        .map_err(|error| ControllerError::Worker(error.to_string()))?;
+    paths.retain(|active| *active != path);
+    result.map_err(|error| ControllerError::CommittedDirectoryFinalization {
+        path,
+        source: Box::new(error),
+    })?;
+    summary.finalized_metadata = checked_add(summary.finalized_metadata, 1, "finalized metadata")?;
+    Ok(())
+}
+
 async fn join_failed_workers<E: std::error::Error + Send + Sync + 'static>(
     workers: &mut JoinSet<std::result::Result<WorkResult, E>>,
     mut error: ControllerError,
@@ -3336,3 +3395,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod finalize_tests;

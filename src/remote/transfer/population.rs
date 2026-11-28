@@ -297,11 +297,40 @@ impl ReconstructionReceiver {
         begin: WireFileBegin,
         acls_supported: bool,
     ) -> Self {
-        let (sender, receiver) = mpsc::channel(RECONSTRUCTION_QUEUE_DEPTH);
         let metadata_captured = prepared.preservation.is_some();
+        Self::start_preparing(
+            move || Ok(prepared),
+            begin,
+            acls_supported,
+            metadata_captured,
+        )
+    }
+
+    pub(in crate::remote) fn start_rooted(
+        rooted: RootedFs,
+        relative: RelativePath,
+        begin: WireFileBegin,
+        acls_supported: bool,
+    ) -> Self {
+        let basis = begin.basis();
+        Self::start_preparing(
+            move || prepare_reconstruction(rooted, &relative, basis),
+            begin,
+            acls_supported,
+            false,
+        )
+    }
+
+    fn start_preparing(
+        prepare: impl FnOnce() -> Result<PreparedReconstruction> + Send + 'static,
+        begin: WireFileBegin,
+        acls_supported: bool,
+        metadata_captured: bool,
+    ) -> Self {
+        let (sender, receiver) = mpsc::channel(RECONSTRUCTION_QUEUE_DEPTH);
         let worker_begin = begin.clone();
         let worker = tokio::task::spawn_blocking(move || {
-            populate_reconstruction(prepared, worker_begin, receiver)
+            populate_reconstruction(prepare()?, worker_begin, receiver)
         });
         Self {
             begin,
