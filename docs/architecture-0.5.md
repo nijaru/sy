@@ -377,62 +377,39 @@ tests, notes and dependencies as their replacements become usable.
    prepared regular files, and v4 adapter are in the tree. Run the CLI and real
    agent contract suite in both feature modes on Linux and macOS. Fix failures
    without weakening the assertions for binding, capture, or cleanup.
-2. **Qualify local overlap refusal and simplify source observations.** All
-   local modes now refuse obvious overlapping operands at setup, including
-   selected leaves, backups, mirror deletion, link following, hardlink groups
-   and source removal. Destination writes use operation-local binding checks;
-   the legacy local-source-effects replay, mount-frontier checks and capture
-   exclusion locks are removed. Phase 1B-ii removes the remaining historical
-   source catalogue, disk inventory, operator transcripts and storage-identity
-   proofs. All local modes use direct held-root operations and per-file stat
-   windows, including backups, hardlinks, link following and verified removal.
-   Verify on Linux and macOS, including ordinary local copies inside a Linux
-   container. Compare changed and unchanged small-file runs before tuning byte
-   algorithms. Ordinary copies can reuse bounded private staging directories;
-   hardlink groups keep private staging for creator custody. The controller
-   joins workers and removes pooled directories after deletion backups and
-   before restoring directory timestamps.
-   Hardlink publication checks creator custody, the exact link count, and
-   the current destination name without reopening earlier members. Keep
-   bounded replay at finalization and source removal. If any binding is
-   uncertain, refuse inode-wide setters or source removal; do not try to
-   repair the group by retargeting another name. Qualify this on both
-   platforms with one large group as well as many small groups.
-3. **Close run and transport gaps.** CLI tests send parallel bulk data through
-   real agent pipes in both directions, and interrupt after a partial stage
-   write. They require OLD, SOURCE and mirror candidates to survive the failure
-   while preserving the earlier publication event. A one-frame client queue
-   test on real pipes exercises two active PULL streams and a hash request.
-   Four delta pulls also complete over real pipes with one outbound and two
-   inbound client queue slots, while competing for two server delta permits.
-   These are regression cases, not a general fairness guarantee. Main-work
-   errors now distinguish additional confirmed transfers that finish during
-   drain from the failure itself. `--json` and human `--perf` sample discovery
-   during capture and comparison during replay; they do not guess totals.
-   The live OpenSSH suite passes both on Linux AArch64 loopback and from macOS
-   to native Fedora x86-64. The process-pipe tests separately cover injected
-   peer loss and late exit failures.
-4. **Freeze and measure the supported surface.** Keep unsupported destructive
-   transitions and pull options as explicit preflight refusals; do not expand
-   them just to match rsync. Confirm help and README against the contract suite,
-   then close the remaining release gates and run comparable desktop
-   benchmarks. AArch64 and x86-64 musl artifacts passed static-link inspection
-   and unprivileged Btrfs copy checks in containers (x86-64 under emulation,
-   built with Rust's bundled linker). Native Fedora and macOS qualification
-   covered the all-feature suites; after a Fedora reboot the unfinished tail
-   was rerun with a reduced property-test case count. Revisit sampled
-   compression and delta thresholds only with measured results.
+2. **Local fast paths and simplified rooted filesystem.** All local modes now
+   refuse obvious overlapping operands at setup, including selected leaves,
+   backups, mirror deletion, link following, hardlink groups and source removal.
+   The legacy `local_source_effects` replay, mount-frontier checks, capture
+   exclusion locks, historical `source_observations` catalogue, operator
+   transcripts and `storage_identity` proofs are removed. All local modes use
+   direct held-root operations and per-file stat windows, while ordinary
+   sibling-file copies run on a bounded directory-batched OS worker pool with
+   guarded APFS `clonefileat` (≥64 KiB) and Linux `FICLONE` (≥4 KiB) fresh
+   clones. Multi-entry directory scans use bounded parallel stat prefetch, and
+   `NamespaceCollisionDetector` uses a low-allocation ASCII fast path.
+   Hardlink publication keeps creator custody, exact link-count checks and
+   bounded replay at finalization and source removal.
+3. **Transport pipelining and run gaps.** Remote sessions coalesce queued
+   outbound frames in the router without adding timers, pipeline 1-RTT small
+   file pushes with single-hop capture, fuse small-file server staging/fetch,
+   and finalize independent non-ancestor directories concurrently. CLI and
+   process-pipe tests cover parallel bulk data, interrupted partial writes,
+   1-slot client queues, four concurrent delta pulls, injected peer loss, late
+   exit failures, and delayed 20 ms RTT process-pipe pipelining.
+4. **Final qualification and release cut.** Linux, macOS, static musl
+   (`x86_64` and `aarch64`), Windows compile surface, Clippy, format, manpage,
+   `cargo-deny` and security audit checks pass in CI. Before bumping to 0.5.0,
+   repeat the comparable native Linux/Btrfs desktop benchmarks (including fresh
+   `FICLONE` clones, sparse files, changed blocks and constrained links) and
+   the live macOS ↔ Linux OpenSSH contract suite (`tests/sync/ssh.rs`).
 
-The first desktop comparison (Btrfs, five local archive samples per case,
-verified output) found a release blocker: 1,000 × 1 KiB files took about 10.2 s
-for `sy` vs 70 ms for rsync 3.5.2 on initial copy. The unchanged pass took
-462 ms vs 49 ms. A single 102.4 MB file took 13 ms vs 78 ms on initial copy;
-that does not offset the small-tree cost. That baseline predates removal of
-local-source-effects admission and its mount-frontier walk. Repeat the desktop
-comparison before attributing a speedup to the source catalogue and operator
-replay removal or tuning the remaining destination scratch index. The current
-implementation still needs Linux and macOS qualification and comparable
-changed/unchanged runs.
+An earlier desktop baseline on Linux/Btrfs predated the removal of
+`local_source_effects`, the `source_observations` catalogue, directory-batched
+OS workers, fresh COW cloning and parallel stat prefetch. On macOS APFS (Apple
+M3 Max, 5 iterations), the current build beats rsync 3.5.2 across `small_files`,
+`source_code`, `mixed` and `large_file`. Repeat the native Linux/Btrfs and live
+OpenSSH measurements on desktop before cutting 0.5.0.
 
 ## 0.5 release gates
 

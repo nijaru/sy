@@ -47,8 +47,8 @@ sy user@host:/remote /local
 
 - **Parallel** — bounded concurrent transfers, `-j N` to tune
 - **Delta sync** — can reuse matching destination blocks on large SSH transfers
-- **COW updates** — descriptor-bound reflink patching on Linux Btrfs/XFS;
-  macOS currently uses native whole-file copying
+- **COW cloning & patching** — guarded APFS `clonefileat` (≥64 KiB) on macOS and
+  `FICLONE` fresh cloning + descriptor-bound reflink patching on Linux Btrfs/XFS
 - **rsync-compatible flags** — `--delete`, `--exclude`, `--compress`, `-i`, etc.
 - **SSH sync** — private v4.0 protocol over SSH stdin/stdout (`sy __serve`)
 - **Integrity** — BLAKE3-verified transfers; race-checked, staged atomic commits
@@ -130,7 +130,6 @@ source removal. An explicit local backup directory must also be disjoint from
 SOURCE. These checks compare ordinary paths and native identities; they do not
 claim to detect every bind-mount or remote alias.
 
-
 ```bash
 # Backup before overwrite
 sy /source /dest --backup
@@ -186,11 +185,9 @@ only; synchronization is not supported there yet because native race-safe file
 identity and root-confined filesystem operations are not implemented.
 
 The table describes the 0.5 development implementation, not a release or
-cross-platform qualification claim. Local sync refuses writes when it cannot
-establish that they are independent of the source. On Linux, this can affect
-operations such as `--delete`, `-H`, and `--remove-source-files` on a container's
-overlayfs writable layer. Run those jobs on a native filesystem instead (for
-example, Btrfs on the host). See the [release gates](docs/architecture-0.5.md#05-release-gates).
+cross-platform qualification claim. Local sync refuses obvious self-sync and
+overlapping operands up front before discovery, including local `--backup-dir`
+overlaps. See the [release gates](docs/architecture-0.5.md#05-release-gates).
 
 | Feature | Status | Notes |
 |---------|--------|-------|
@@ -282,14 +279,15 @@ mutation are not an atomic compare-and-swap.
 
 ## Benchmarks
 
-The CLI harness compares archive-style copies of caller-owned files. A first
-0.5 development run on Linux/Btrfs was faster than rsync 3.5.2 for one large
-file, but much slower for a tree of 1,000 small files. Small-file overhead is
-still a release blocker; do not assume these results generalize to other
-filesystems or SSH. It checks
-exact destination trees outside timing and reports unchanged samples only when
-public transfer evidence proves zero file payload. Rates count logical file
-bytes, not wire traffic.
+The CLI harness compares archive-style copies of caller-owned files. On macOS
+APFS (Apple M3 Max, 5 iterations), the current 0.5 development build is faster
+than rsync 3.5.2 across local initial, delta, and unchanged runs (`small_files`,
+`source_code`, `mixed`, and `large_file`). Native Linux/Btrfs and live OpenSSH
+comparisons still need to be repeated after the local batching, COW, and remote
+pipelining work; do not assume macOS APFS timings generalize to other
+filesystems or SSH. The harness checks exact destination trees outside timing
+and reports unchanged samples only when public transfer evidence proves zero
+file payload. Rates count logical file bytes, not wire traffic.
 
 ```bash
 cargo build --release
@@ -328,7 +326,7 @@ exclude = [".git", "node_modules", "*.pyc"]
 | Feature | sy | rsync |
 |---------|-----|-------|
 | Delta sync | Yes (rolling + BLAKE3) | Yes |
-| COW reflink updates | Linux Btrfs/XFS | No |
+| COW reflinks | Linux Btrfs/XFS (`FICLONE`), macOS APFS (`clonefileat`) | No |
 | SSH sync | Yes | Yes |
 | Wire protocol | Custom | rsync protocol |
 | Incremental | Yes | Yes |
