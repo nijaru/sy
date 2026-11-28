@@ -208,7 +208,6 @@ impl SyncPath {
     }
 
     /// Check if this is a remote SSH path
-    #[allow(dead_code)] // Used in tests
     pub fn is_remote(&self) -> bool {
         matches!(self, SyncPath::Remote { .. })
     }
@@ -219,13 +218,11 @@ impl SyncPath {
     }
 
     /// Check if this is an S3 path
-    #[allow(dead_code)] // Public API for S3 path detection
     pub fn is_s3(&self) -> bool {
         matches!(self, SyncPath::S3 { .. })
     }
 
     /// Check if this is a GCS path
-    #[allow(dead_code)] // Public API for GCS path detection
     pub fn is_gcs(&self) -> bool {
         matches!(self, SyncPath::Gcs { .. })
     }

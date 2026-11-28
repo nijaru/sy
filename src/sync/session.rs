@@ -74,6 +74,7 @@ pub enum SyncStrategy {
 
 /// PUSH retains classification and operator provenance separately from each
 /// run's child observations. Failed acquisition never retries a new pathname.
+#[cfg(any(feature = "ssh", all(test, unix)))]
 enum PushSource {
     Unacquired,
     Captured(sy::rooted_fs::operand::BoundSource),
@@ -96,6 +97,7 @@ pub struct SyncSession {
     scope: SyncScope,
     source_contents: bool,
     local_source: tokio::sync::Mutex<LocalSource>,
+    #[cfg(any(feature = "ssh", all(test, unix)))]
     push_source: tokio::sync::Mutex<PushSource>,
 }
 
@@ -109,6 +111,7 @@ impl SyncSession {
             scope: SyncScope::Tree,
             source_contents: true,
             local_source: tokio::sync::Mutex::new(LocalSource::Unacquired),
+            #[cfg(any(feature = "ssh", all(test, unix)))]
             push_source: tokio::sync::Mutex::new(PushSource::Unacquired),
         }
     }
@@ -359,6 +362,7 @@ impl SyncSession {
         Ok(result)
     }
 
+    #[cfg(any(feature = "ssh", all(test, unix)))]
     async fn push_source(&self) -> Result<sy::rooted_fs::operand::BoundSource> {
         use sy::endpoint::source_root::SourceRoot;
         use sy::rooted_fs::operand::BoundSource;
@@ -559,6 +563,7 @@ mod tests {
         assert!(!missing.exists());
     }
 
+    #[cfg(all(unix, feature = "ssh"))]
     fn assert_source_root_changed(error: SyncError, path: &Path) {
         let SyncError::Io(error) = error else {
             panic!("expected typed original SOURCE error, got {error:?}")

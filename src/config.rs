@@ -6,7 +6,6 @@ use std::path::PathBuf;
 #[derive(Debug, Default, Deserialize)]
 pub struct Config {
     #[serde(default)]
-    #[allow(dead_code)] // Config infrastructure for future use
     pub defaults: Defaults,
     #[serde(default)]
     pub profiles: HashMap<String, Profile>,
@@ -14,9 +13,7 @@ pub struct Config {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct Defaults {
-    #[allow(dead_code)] // Global default for future use
     pub parallel: Option<usize>,
-    #[allow(dead_code)] // Global default for future use
     pub exclude: Option<Vec<String>>,
 }
 

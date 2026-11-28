@@ -2,8 +2,10 @@ use crate::endpoint::local_identity::metadata_identity;
 #[path = "local_entry_scan/traversal.rs"]
 mod traversal;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use sy::engine::domain::InvalidTimestamp;
 use sy::engine::domain::{
-    Entry, EntryIdentity, EntryKind, InvalidRelativePath, InvalidTimestamp, RelativePath, Timestamp,
+    Entry, EntryIdentity, EntryKind, InvalidRelativePath, RelativePath, Timestamp,
 };
 use sy::engine::reconcile::{BoxError, EntryStream};
 use sy::engine::scan::ScanRequest;
@@ -55,6 +57,7 @@ enum LocalScanError {
         source: InvalidRelativePath,
     },
 
+    #[cfg(unix)]
     #[error("invalid modification timestamp for {path}: {source}")]
     Timestamp {
         path: PathBuf,
@@ -66,9 +69,11 @@ enum LocalScanError {
     #[error("modification timestamp for {path} is outside the supported i64-second range")]
     TimestampRange { path: PathBuf },
 
+    #[cfg(unix)]
     #[error("invalid modification timestamp nanoseconds for {path}: {nanoseconds}")]
     TimestampNanoseconds { path: PathBuf, nanoseconds: i64 },
 
+    #[cfg(unix)]
     #[error("unsupported special filesystem entry: {path}")]
     UnsupportedFileType { path: PathBuf },
 }

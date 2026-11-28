@@ -38,6 +38,7 @@ pub struct Preservation {
 }
 
 impl Preservation {
+    #[cfg(all(test, target_os = "macos", feature = "acl"))]
     pub(crate) const fn request(&self) -> PreservationRequest {
         PreservationRequest {
             xattrs: self.xattrs.is_some(),
@@ -61,37 +62,6 @@ pub enum ExpectedDestination {
     SnapshotAtOpen,
     /// No scan observation exists; destination race checks are skipped.
     Unverified,
-}
-
-/// Verify the staged file's effective mode after preservation application.
-///
-/// ACL application can rewrite the mode bits it shares (the POSIX mask), so
-/// the transfer layer proves the interaction held instead of assuming the
-/// order was harmless.
-#[cfg(unix)]
-pub(crate) fn verify_staged_mode(path: &Path, expected_mode: Option<u32>) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let Some(expected_mode) = expected_mode else {
-        return Ok(());
-    };
-    // `FileMetadata.mode` may carry the full st_mode; permission bits are the
-    // contract here.
-    let expected = expected_mode & 0o7777;
-    let observed = std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777;
-    if observed != expected {
-        return Err(SyncError::PreservationConflict {
-            path: path.to_path_buf(),
-            expected,
-            actual: observed,
-        });
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn verify_staged_mode(_path: &Path, _expected_mode: Option<u32>) -> Result<()> {
-    Ok(())
 }
 
 /// Requested effects on private staging, separate from source observations.

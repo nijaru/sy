@@ -102,6 +102,7 @@ impl SourceRoot {
         self.rooted.clone()
     }
 
+    #[cfg(unix)]
     pub(crate) fn rooted_ref(&self) -> &RootedFs {
         &self.rooted
     }

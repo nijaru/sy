@@ -281,6 +281,7 @@ use std::future::Future;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
+#[cfg(feature = "ssh")]
 pub(super) async fn remote_session(
     operation: sy::protocol::Operation,
     root: &std::path::Path,
@@ -319,6 +320,7 @@ pub(super) async fn remote_session(
     (client, server)
 }
 
+#[cfg(feature = "ssh")]
 pub(super) async fn finish_session(
     client: sy::remote::runtime::ClientRemoteSession,
     server: tokio::task::JoinHandle<sy::remote::serve::Result<()>>,

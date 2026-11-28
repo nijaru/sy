@@ -9,7 +9,6 @@ pub struct SyncConfig {
     pub dry_run: bool,
     pub diff_mode: bool,
     pub delete: DeleteMode,
-    #[allow(dead_code)]
     pub quiet: bool,
     pub max_concurrent: usize,
     pub min_size: Option<u64>,
@@ -38,7 +37,6 @@ pub struct SyncConfig {
 }
 
 impl SyncConfig {
-    #[allow(dead_code)]
     pub fn test_default() -> Self {
         Self {
             dry_run: false,

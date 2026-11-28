@@ -76,54 +76,6 @@ pub enum ExistingDestinationError {
 
 pub type Result<T> = std::result::Result<T, ExistingDestinationError>;
 
-pub(crate) async fn observed_flags(
-    root: super::source_root::SourceRoot,
-    source: Entry,
-) -> Result<u32> {
-    let expected = source
-        .identity
-        .ok_or_else(|| ExistingDestinationError::MissingObservation(source.path.clone()))?;
-    tokio::task::spawn_blocking(move || {
-        root.validate_blocking()?;
-        let value =
-            root.rooted()
-                .read_observed_bsd_flags_blocking(&source.path, source.kind, expected)?;
-        root.validate_blocking()?;
-        Ok::<_, RootedFsError>(value)
-    })
-    .await
-    .map_err(|error| ExistingDestinationError::Worker(error.to_string()))?
-    .map_err(ExistingDestinationError::from)
-}
-
-pub(crate) async fn observed_xattrs(
-    root: super::source_root::SourceRoot,
-    source: Entry,
-) -> Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
-    tokio::task::spawn_blocking(move || {
-        root.validate_blocking()?;
-        let value = observed_xattrs_blocking(&root.rooted(), &source)?;
-        root.validate_blocking()?;
-        Ok(value)
-    })
-    .await
-    .map_err(|error| ExistingDestinationError::Worker(error.to_string()))?
-}
-
-pub(crate) async fn observed_acl(
-    root: super::source_root::SourceRoot,
-    source: Entry,
-) -> Result<Option<String>> {
-    tokio::task::spawn_blocking(move || {
-        root.validate_blocking()?;
-        let value = observed_acl_blocking(&root.rooted(), &source)?;
-        root.validate_blocking()?;
-        Ok(value)
-    })
-    .await
-    .map_err(|error| ExistingDestinationError::Worker(error.to_string()))?
-}
-
 pub(crate) async fn fingerprint(
     rooted: RootedFs,
     entry: Entry,
@@ -167,25 +119,6 @@ pub(crate) fn validate_path(rooted: &RootedFs, entry: &Entry) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn observed_xattrs_blocking(
-    rooted: &RootedFs,
-    entry: &Entry,
-) -> Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
-    let file = rooted.open_observed_regular_blocking(&entry.path)?;
-    validate_file(rooted, &file, entry)?;
-    let attrs = rooted.read_open_file_xattrs_blocking(&file, &entry.path)?;
-    validate_file(rooted, &file, entry)?;
-    Ok(attrs)
-}
-
-fn observed_acl_blocking(rooted: &RootedFs, entry: &Entry) -> Result<Option<String>> {
-    let file = rooted.open_observed_regular_blocking(&entry.path)?;
-    validate_file(rooted, &file, entry)?;
-    let acl = rooted.read_open_file_acl_blocking(&file, &entry.path)?;
-    validate_file(rooted, &file, entry)?;
-    Ok(acl)
 }
 
 /// Hash exactly the observed byte count and reject either truncation or growth.

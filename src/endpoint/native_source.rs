@@ -35,6 +35,7 @@ pub(crate) struct FileVersion {
 }
 
 impl FileVersion {
+    #[cfg(any(unix, test))]
     pub(crate) fn capture(file: &File) -> Result<Self> {
         let metadata = file.metadata()?;
         Self::capture_from_metadata(&metadata)
@@ -66,10 +67,12 @@ impl FileVersion {
         })
     }
 
+    #[cfg(unix)]
     pub(crate) fn metadata(&self) -> &super::FileMetadata {
         &self.metadata
     }
 
+    #[cfg(unix)]
     pub(crate) fn identity_bytes(&self) -> Option<[u8; 32]> {
         self.identity.map(|identity| *identity.as_bytes())
     }
@@ -118,6 +121,7 @@ impl std::fmt::Debug for NativeSource {
 }
 
 impl NativeSource {
+    #[cfg(any(unix, test))]
     pub(crate) fn new(file: File, rooted: Option<RootedFs>, path: RelativePath) -> Result<Self> {
         let version = FileVersion::capture(&file)?;
         Self::from_opening(file, rooted, path, version)

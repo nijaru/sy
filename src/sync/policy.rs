@@ -6,6 +6,7 @@
 //! controller results and errors back into `SyncStats` and `SyncError`.
 
 use crate::cli::SymlinkMode;
+#[cfg(feature = "ssh")]
 use crate::engine::compression::CompressionDetection;
 use crate::error::{Result, SyncError};
 use crate::filter::FilterEngine;
@@ -13,6 +14,7 @@ use crate::sync::config::{DeleteMode, SyncConfig};
 use crate::sync::scanner::ScanOptions;
 use crate::sync::stats::SyncStats;
 use futures::future;
+#[cfg(feature = "ssh")]
 use sy::engine::compression::CompressionPolicy;
 use sy::engine::controller::{ControllerError, PreviewOp, SyncPreview, SyncSummary};
 use sy::engine::delete_plan::{DeletePlanError, DeletePolicy};
@@ -296,6 +298,7 @@ pub(crate) fn entry_in_size_scope(
 }
 
 /// Map CLI compression flags onto the per-transfer policy.
+#[cfg(feature = "ssh")]
 pub(crate) fn compression_policy(config: &SyncConfig) -> Option<CompressionPolicy> {
     match config.compression_detection {
         CompressionDetection::Never => None,

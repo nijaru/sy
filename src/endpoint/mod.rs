@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 pub(crate) mod connected;
 pub mod destination;
 pub(crate) mod destination_group;
@@ -38,11 +37,8 @@ pub enum EndpointType {
     Local,
     // These become live as their v0.5 endpoint implementations replace the
     // current special-case transport paths.
-    #[allow(dead_code)]
     Ssh,
-    #[allow(dead_code)]
     S3,
-    #[allow(dead_code)]
     Gcs,
 }
 

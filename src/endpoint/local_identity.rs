@@ -129,11 +129,6 @@ pub(crate) fn identity_for_metadata(metadata: &std::fs::Metadata) -> Option<Entr
     metadata_identity(metadata, kind)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn stat_identity(_stat: &(), _kind: EntryKind) -> Option<EntryIdentity> {
-    None
-}
-
 #[cfg(unix)]
 const fn entry_kind_tag(kind: EntryKind) -> u8 {
     match kind {

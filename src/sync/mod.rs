@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 pub mod config;
 #[cfg(all(test, unix))]
 mod hardlink_tests;
