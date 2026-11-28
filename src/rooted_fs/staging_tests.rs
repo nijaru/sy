@@ -737,6 +737,31 @@ fn exchanged_old_cleanup_requires_ownership_for_directories_and_single_link_file
 }
 
 #[test]
+fn exchange_cleanup_retains_an_edited_old_inode() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    std::fs::write(&target, b"old").unwrap();
+    let rooted = RootedFs::open_blocking(root.path().to_path_buf()).unwrap();
+    let mut namespace = private_directory(&rooted);
+    let old = root
+        .path()
+        .join(&namespace.staging_dir_name)
+        .join("contents");
+    namespace.seal_staging().unwrap();
+    let mut lineage = rooted.retirement.lock().unwrap();
+    let _permits = namespace
+        .publish_blocking(None, None, None, Some(&mut lineage), || Ok(()))
+        .unwrap();
+    std::fs::write(&old, b"edited old").unwrap();
+    assert!(matches!(
+        namespace.finish_commit_blocking(Some(&mut lineage)),
+        Err(RootedFsError::CommittedCleanupPending { .. })
+    ));
+    assert!(target.is_dir());
+    assert_eq!(std::fs::read(old).unwrap(), b"edited old");
+}
+
+#[test]
 fn displaced_exchange_retirement_cannot_report_complete_cleanup() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("target")).unwrap();

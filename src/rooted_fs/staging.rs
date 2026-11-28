@@ -376,8 +376,8 @@ impl RootedNamespaceTransaction {
             origin: StagingObjectOrigin::Allocated { source },
         });
         self.cleanup_owned = Some(created);
-        self.observe_staging()?;
-        if created.st_nlink != 1 {
+        let named = stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?;
+        if created.st_nlink != 1 || !named.is_some_and(|named| same_observation(&created, &named)) {
             return Err(self.staging_changed());
         }
         Ok(self
@@ -482,6 +482,17 @@ impl RootedNamespaceTransaction {
 
     #[cfg(unix)]
     pub(super) fn remove_owned_contents(&mut self) -> Result<bool> {
+        if self.disposition == NamespaceDisposition::Published && self.cleanup_owned.is_none() {
+            // A replacement rename consumed our private file. Do not walk
+            // the parent to acquire unlink authority we cannot use; release
+            // of the private directory still validates its binding.
+            return if stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?.is_none()
+            {
+                Ok(false)
+            } else {
+                Err(self.staging_changed())
+            };
+        }
         self.verify_private_cleanup_directory_blocking()?;
         let Some(named) = stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?
         else {
@@ -494,17 +505,27 @@ impl RootedNamespaceTransaction {
         {
             return Err(self.staging_changed());
         }
+        // Exchange parks OLD here. Verify its exact retirement version
+        // against the name just observed under the checked directory.
+        if self.disposition == NamespaceDisposition::Published {
+            if let Some(observation) = self.retired_destination.as_ref() {
+                observation.verify(&named, &self.destination_path)?;
+            }
+        }
         let owned = self.staged.as_ref().ok_or_else(|| self.staging_changed())?;
         if same_inode(&owned.created, &named) {
-            if self.strict_cleanup || self.disposition != NamespaceDisposition::Owned {
-                // Groups and completed publications may share a visible inode.
-                // Their full seal includes each proven own link transition.
-                self.sealed.ok_or_else(|| self.staging_changed())?;
-                self.observe_staging()?;
-            }
             let held = stat_fd(owned.file.as_raw_fd())?;
+            let require_seal =
+                self.strict_cleanup || self.disposition != NamespaceDisposition::Owned;
+            // Groups and completed publications may share a visible inode.
+            // Their full seal includes each proven own link transition. Compare
+            // it with the same stat used to check the current private name.
             if !same_inode(&owned.created, &held)
                 || !same_observation(&held, &named)
+                || (require_seal
+                    && !self
+                        .sealed
+                        .is_some_and(|seal| same_observation(&seal.stat, &held)))
                 || (!self.strict_cleanup
                     && self.disposition == NamespaceDisposition::Owned
                     && held.st_nlink
@@ -519,8 +540,8 @@ impl RootedNamespaceTransaction {
                 return Err(self.staging_changed());
             }
         } else {
-            // Exchange may park OLD here. Creation admission does not authorize
-            // its retirement, even when the private container is genuinely ours.
+            // Creation does not authorize retirement, even when the private
+            // container is genuinely ours.
             self.rooted.require_source_effect_blocking(SourceEffect {
                 kind: SourceEffectKind::NamespaceRetirement,
                 parent: self.staging_dir_fd.as_raw_fd(),

@@ -831,11 +831,13 @@ impl RootedStagedFile {
         validate_source: impl Fn() -> Result<()>,
     ) -> Result<VerifiedObservation> {
         #[cfg(unix)]
-        if let Err(operation) = self.observe_original_file() {
+        if let Err(operation) = self.prepare_publication_blocking() {
             return Err(self.namespace.abort_after(operation));
         }
+        // Preparation just checked both descriptors and the private binding.
+        // The namespace owner checks the same seal again after admission.
         self.namespace
-            .commit_prepared_in_place(admission, validate_source)
+            .commit_sealed_in_place(admission, validate_source)
     }
 
     /// Publish and return the completion proof when no post-publication setters
@@ -917,6 +919,14 @@ impl RootedNamespaceTransaction {
         if let Err(operation) = self.seal_staging() {
             return Err(self.abort_after(operation));
         }
+        self.commit_sealed_in_place(admission, validate_source)
+    }
+
+    fn commit_sealed_in_place(
+        &mut self,
+        admission: Option<&PublicationAdmission>,
+        validate_source: impl Fn() -> Result<()>,
+    ) -> Result<VerifiedObservation> {
         match self.commit_blocking(admission, validate_source) {
             Err(operation) if self.disposition == NamespaceDisposition::Owned => {
                 Err(self.abort_after(operation))
@@ -1316,37 +1326,28 @@ impl RootedNamespaceTransaction {
     ) -> Result<()> {
         let mut staged_link_removed = false;
         let mut cleanup = || -> Result<()> {
-            let named = stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?;
-            // A missing OLD binding is not proof of completed retirement:
-            // a foreign rename may have retained the original inode elsewhere.
-            if named.is_none() && self.retired_destination.is_some() {
+            if self.remove_owned_contents()? {
+                staged_link_removed = matches!(
+                    self.expected_destination,
+                    HeldDestinationExpectation::Absent
+                );
+                if let Some(observation) = self.retired_destination.as_mut() {
+                    observation.record(
+                        lineage.as_deref_mut().ok_or_else(|| {
+                            std::io::Error::other("missing original retirement authority")
+                        })?,
+                        RetirementStep::Unlink,
+                        &self.destination_path,
+                    )?;
+                }
+            } else if self.retired_destination.is_some() {
+                // A missing OLD binding is not proof of completed retirement:
+                // a foreign rename may have retained the original inode elsewhere.
                 return Err(RootedFsError::DestinationChanged(
                     self.destination_path.clone(),
                 ));
             }
-            if let Some(stat) = named {
-                // Only the old entry is authorized; never recurse into late arrivals.
-                if let Some(observation) = self.retired_destination.as_ref() {
-                    observation.verify(&stat, &self.destination_path)?;
-                }
-                let removed = self.remove_owned_contents()?;
-                if removed {
-                    staged_link_removed = matches!(
-                        self.expected_destination,
-                        HeldDestinationExpectation::Absent
-                    );
-                    if let Some(observation) = self.retired_destination.as_mut() {
-                        observation.record(
-                            lineage.as_deref_mut().ok_or_else(|| {
-                                std::io::Error::other("missing original retirement authority")
-                            })?,
-                            RetirementStep::Unlink,
-                            &self.destination_path,
-                        )?;
-                    }
-                }
-                self.retired_destination = None;
-            }
+            self.retired_destination = None;
             self.release_private_directory_blocking()
         };
         let cleanup_result = cleanup();
