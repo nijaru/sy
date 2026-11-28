@@ -801,10 +801,32 @@ pub(crate) fn write_xattrs_blocking(
 pub(crate) fn copy_fresh_native_file_blocking(
     source: &std::fs::File,
     destination: &mut std::fs::File,
+    expected_size: u64,
 ) -> std::io::Result<u64> {
     #[cfg(target_os = "macos")]
     {
+        use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
+
+        // Avoid fcopyfile's per-call fcntl/fstatfs/ftruncate setup overhead on
+        // small files; a single stack buffer copies them in one read + write.
+        const SMALL_COPY_THRESHOLD: u64 = 256 * 1024;
+        if expected_size <= SMALL_COPY_THRESHOLD {
+            let mut src = source;
+            let mut buf = [0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                match src.read(&mut buf) {
+                    Ok(0) => return Ok(total),
+                    Ok(n) => {
+                        destination.write_all(&buf[..n])?;
+                        total += n as u64;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
 
         // SAFETY: both descriptors refer to open regular files held for this
         // call. `state` must be null for fcopyfile; COPYFILE_DATA copies bytes
@@ -825,6 +847,7 @@ pub(crate) fn copy_fresh_native_file_blocking(
 
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = expected_size;
         let mut source = source;
         std::io::copy(&mut source, destination)
     }

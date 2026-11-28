@@ -1214,6 +1214,7 @@ impl RootedNamespaceTransaction {
             self.observe_staging()?;
             (permits, is_type_transition)
         };
+        let mut published_via_link = false;
         if is_type_transition {
             rename_exchange_at(
                 self.staging_dir_fd.as_raw_fd(),
@@ -1226,20 +1227,39 @@ impl RootedNamespaceTransaction {
             self.expected_destination,
             HeldDestinationExpectation::Absent
         ) {
-            // linkat does not replace a name that appeared after validation, and
-            // does not follow the staged symlink. Staging is on this filesystem.
-            link_at(
-                self.staging_dir_fd.as_raw_fd(),
-                &self.temp_name,
-                self.parent_fd.as_raw_fd(),
-                &self.destination_name,
-            )
-            .map_err(|error| match error {
-                RootedFsError::Io(ref io) if io.raw_os_error() == Some(libc::EEXIST) => {
-                    RootedFsError::DestinationChanged(self.destination_path.clone())
-                }
-                other => other,
-            })?;
+            let renamed = if self.group_links.is_none() && !self.strict_cleanup {
+                rename_noreplace_at(
+                    self.staging_dir_fd.as_raw_fd(),
+                    &self.temp_name,
+                    self.parent_fd.as_raw_fd(),
+                    &self.destination_name,
+                )
+                .map_err(|error| match error {
+                    RootedFsError::Io(ref io) if io.raw_os_error() == Some(libc::EEXIST) => {
+                        RootedFsError::DestinationChanged(self.destination_path.clone())
+                    }
+                    other => other,
+                })?
+            } else {
+                false
+            };
+            if !renamed {
+                // linkat does not replace a name that appeared after validation, and
+                // does not follow the staged symlink. Staging is on this filesystem.
+                link_at(
+                    self.staging_dir_fd.as_raw_fd(),
+                    &self.temp_name,
+                    self.parent_fd.as_raw_fd(),
+                    &self.destination_name,
+                )
+                .map_err(|error| match error {
+                    RootedFsError::Io(ref io) if io.raw_os_error() == Some(libc::EEXIST) => {
+                        RootedFsError::DestinationChanged(self.destination_path.clone())
+                    }
+                    other => other,
+                })?;
+                published_via_link = true;
+            }
             self.disposition = NamespaceDisposition::Published;
         } else {
             rename_between_at(
@@ -1274,30 +1294,16 @@ impl RootedNamespaceTransaction {
             self.retired_destination
                 .as_ref()
                 .and_then(|old| old.cleanup_identity())
-        } else if matches!(
-            self.expected_destination,
-            HeldDestinationExpectation::Absent
-        ) {
+        } else if published_via_link {
             self.cleanup_owned
         } else {
             None
         };
-        self.advance_staging(
-            if !is_type_transition
-                && matches!(
-                    self.expected_destination,
-                    HeldDestinationExpectation::Absent
-                )
-            {
-                1
-            } else {
-                0
-            },
-        )
-        .map_err(|error| RootedFsError::CommittedFinalizationFailed {
-            path: self.destination_path.clone(),
-            reason: error.to_string(),
-        })?;
+        self.advance_staging(if published_via_link { 1 } else { 0 })
+            .map_err(|error| RootedFsError::CommittedFinalizationFailed {
+                path: self.destination_path.clone(),
+                reason: error.to_string(),
+            })?;
         if let Some(observation) = self.retired_destination.as_mut() {
             observation
                 .record(
@@ -1364,7 +1370,7 @@ impl RootedNamespaceTransaction {
                 ));
             }
             self.retired_destination = None;
-            if self.shared_staging_directory && removed {
+            if self.shared_staging_directory {
                 Ok(())
             } else {
                 self.release_private_directory_blocking()
@@ -4679,6 +4685,96 @@ fn rename_between_at(
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace_at(
+    source_parent: RawFd,
+    source: &OsStr,
+    destination_parent: RawFd,
+    destination: &OsStr,
+) -> Result<bool> {
+    let source = component_cstring(source)?;
+    let destination = component_cstring(destination)?;
+    const RENAME_NOREPLACE: libc::c_uint = 1;
+    let result = unsafe {
+        // SAFETY: both directory descriptors remain open and both names are
+        // live NUL-terminated single components. RENAME_NOREPLACE atomically
+        // moves the leaf without following symlinks or replacing an existing name.
+        libc::syscall(
+            libc::SYS_renameat2,
+            source_parent,
+            source.as_ptr(),
+            destination_parent,
+            destination.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOTSUP)
+    ) {
+        return Ok(false);
+    }
+    Err(error.into())
+}
+
+#[cfg(target_os = "macos")]
+fn rename_noreplace_at(
+    source_parent: RawFd,
+    source: &OsStr,
+    destination_parent: RawFd,
+    destination: &OsStr,
+) -> Result<bool> {
+    let source = component_cstring(source)?;
+    let destination = component_cstring(destination)?;
+    const RENAME_EXCL: libc::c_uint = 4;
+    extern "C" {
+        fn renameatx_np(
+            fromfd: libc::c_int,
+            from: *const libc::c_char,
+            tofd: libc::c_int,
+            to: *const libc::c_char,
+            flags: libc::c_uint,
+        ) -> libc::c_int;
+    }
+    let result = unsafe {
+        // SAFETY: both directory descriptors remain open and both names are
+        // live NUL-terminated single components. RENAME_EXCL atomically moves
+        // the leaf without following symlinks or replacing an existing name.
+        renameatx_np(
+            source_parent,
+            source.as_ptr(),
+            destination_parent,
+            destination.as_ptr(),
+            RENAME_EXCL,
+        )
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOTSUP)
+    ) {
+        return Ok(false);
+    }
+    Err(error.into())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn rename_noreplace_at(
+    _source_parent: RawFd,
+    _source: &OsStr,
+    _destination_parent: RawFd,
+    _destination: &OsStr,
+) -> Result<bool> {
+    Ok(false)
 }
 
 #[cfg(target_os = "linux")]

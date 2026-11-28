@@ -166,11 +166,7 @@ impl DestinationRoot {
             rooted.verify_root_path_blocking()?;
             anchor.verify_root_path_blocking()?;
             let source_path = std::fs::canonicalize(rooted.root_path())?;
-            // A symlink anywhere in the operator address can itself be in
-            // the destination namespace even when the referent is elsewhere.
-            if source_path != std::path::absolute(rooted.root_path())? {
-                return Ok(None);
-            }
+            let abs_source = std::path::absolute(rooted.root_path())?;
             let ancestor = std::fs::canonicalize(anchor.root_path())?;
             let held = stat_fd(rooted.root_fd.as_raw_fd())?;
             #[allow(clippy::unnecessary_cast)] // Unix dev/ino widths differ.
@@ -181,14 +177,70 @@ impl DestinationRoot {
                     return Ok(None);
                 }
             }
-            if existing {
+            let destination_id = if existing {
                 let held = stat_fd(anchor.root_fd.as_raw_fd())?;
                 #[allow(clippy::unnecessary_cast)] // Unix dev/ino widths differ.
-                let destination_id = (held.st_dev as u64, held.st_ino as u64);
+                let id = (held.st_dev as u64, held.st_ino as u64);
                 for directory in source_path.ancestors() {
                     let observed = std::fs::metadata(directory)?;
-                    if (observed.dev(), observed.ino()) == destination_id {
+                    if (observed.dev(), observed.ino()) == id {
                         return Ok(None);
+                    }
+                }
+                Some(id)
+            } else {
+                None
+            };
+            // A symlink at the source root itself or inside the destination
+            // namespace cannot qualify as a direct tree address. Ancestor
+            // symlinks strictly outside destination (such as macOS /var ->
+            // /private/var or /tmp -> /private/tmp) are safe once verified.
+            if source_path != abs_source {
+                if std::fs::symlink_metadata(&abs_source)?
+                    .file_type()
+                    .is_symlink()
+                {
+                    return Ok(None);
+                }
+                let mut prefix = PathBuf::new();
+                let components: Vec<_> = abs_source.components().collect();
+                for component in &components[..components.len().saturating_sub(1)] {
+                    prefix.push(component.as_os_str());
+                    if matches!(component, Component::Normal(_))
+                        && std::fs::symlink_metadata(&prefix)?.file_type().is_symlink()
+                    {
+                        if let Some(dest_id) = destination_id {
+                            let link_parent = prefix
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or(Path::new("/"));
+                            let real_parent = std::fs::canonicalize(link_parent)?;
+                            for directory in real_parent.ancestors() {
+                                let observed = std::fs::metadata(directory)?;
+                                if (observed.dev(), observed.ino()) == dest_id {
+                                    return Ok(None);
+                                }
+                            }
+                            let link_target = std::fs::canonicalize(&prefix)?;
+                            for directory in link_target.ancestors() {
+                                let observed = std::fs::metadata(directory)?;
+                                if (observed.dev(), observed.ino()) == dest_id {
+                                    return Ok(None);
+                                }
+                            }
+                        } else {
+                            // Pending destination: ensure no ancestor symlink
+                            // resolves inside the pending destination's existing
+                            // ancestor at or beneath the first missing component.
+                            let link_parent = prefix
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or(Path::new("/"));
+                            let real_parent = std::fs::canonicalize(link_parent)?;
+                            if real_parent.starts_with(&ancestor) && real_parent != ancestor {
+                                return Ok(None);
+                            }
+                        }
                     }
                 }
             }
@@ -593,10 +645,35 @@ mod tests {
             .unwrap()
             .is_none());
         let alias = base.join("alias");
-        std::os::unix::fs::symlink(source_path, &alias).unwrap();
+        std::os::unix::fs::symlink(&source_path, &alias).unwrap();
         let alias = SourceRoot::open(alias).await.unwrap();
         assert!(boundary
             .qualify_local_tree_copy(&alias)
+            .await
+            .unwrap()
+            .is_none());
+
+        // An ancestor symlink strictly outside destination (like macOS /var -> /private/var)
+        // qualifies once its target and symlink entry are verified disjoint from destination.
+        let parent_alias = base.join("parent-alias");
+        std::os::unix::fs::symlink(&base, &parent_alias).unwrap();
+        let via_parent_alias = SourceRoot::open(parent_alias.join("source")).await.unwrap();
+        assert!(boundary
+            .qualify_local_tree_copy(&via_parent_alias)
+            .await
+            .unwrap()
+            .is_some());
+
+        // A symlink inside destination pointing out to source must still be rejected.
+        let dest_dir = base.join("dest-with-link");
+        std::fs::create_dir(&dest_dir).unwrap();
+        std::os::unix::fs::symlink(&base, dest_dir.join("in-dest")).unwrap();
+        let inside_dest_source = SourceRoot::open(dest_dir.join("in-dest/source"))
+            .await
+            .unwrap();
+        let dest_with_link = destination_root_blocking(dest_dir).unwrap();
+        assert!(dest_with_link
+            .qualify_local_tree_copy(&inside_dest_source)
             .await
             .unwrap()
             .is_none());

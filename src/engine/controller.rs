@@ -501,6 +501,10 @@ where
     let mut first_create = None;
     let mut active_replaced_dir: Option<(RelativePath, u64)> = None;
     let mut unsupported_nonempty = None;
+    // Unchanged directories with no optional preservation (xattrs/ACL/flags)
+    // only need finalization if a descendant is mutated. Track clean ancestors
+    // in O(depth) memory and flush them in preorder upon the first mutation.
+    let mut clean_dirs: Vec<(SyncOp, Option<FinalizeMetadata>)> = Vec::new();
 
     while let Some(item) = reconciler.next().await? {
         let entry = match &item {
@@ -517,6 +521,12 @@ where
             ReconcileItem::Matched { destination, .. } => &destination.path,
             ReconcileItem::DestinationOnly(destination) => &destination.path,
         };
+        while clean_dirs
+            .last()
+            .is_some_and(|(op, _)| !is_descendant_of(item_path, op.path()))
+        {
+            clean_dirs.pop();
+        }
 
         if let Some((replaced_path, _)) = &active_replaced_dir {
             if !is_descendant_of(item_path, replaced_path) {
@@ -570,6 +580,7 @@ where
             }
         }
 
+        let mut pending_dir_finalize: Option<FinalizeMetadata> = None;
         let decision = match item {
             ReconcileItem::SourceOnly {
                 source,
@@ -592,14 +603,8 @@ where
                             ))
                             .await?;
                     }
-                    append_directory_finalize(
-                        &mut finalize,
-                        &source,
-                        None,
-                        &destination_path,
-                        policy,
-                    )
-                    .await?;
+                    pending_dir_finalize =
+                        directory_finalize_metadata(&source, None, &destination_path, policy)?;
                 }
                 plan_entry(source, None, destination_path, policy)
             }
@@ -626,14 +631,12 @@ where
                         ))
                         .await?;
                 }
-                append_directory_finalize(
-                    &mut finalize,
+                pending_dir_finalize = directory_finalize_metadata(
                     &source,
                     Some(&destination),
                     &destination.path,
                     policy,
-                )
-                .await?;
+                )?;
                 let destination_path = destination.path.clone();
                 plan_entry(source, Some(destination), destination_path, policy)
             }
@@ -643,6 +646,15 @@ where
                     delete
                         .observe_destination_only(&destination, in_scope)
                         .await?;
+                    if in_scope && !clean_dirs.is_empty() {
+                        for (dir_op, dir_meta) in clean_dirs.drain(..) {
+                            has_directory_operations = true;
+                            if let Some(meta) = dir_meta {
+                                finalize.append(&meta).await?;
+                            }
+                            journal.append(&dir_op).await?;
+                        }
+                    }
                 }
                 collision_detector
                     .record(&destination.path, qualification)
@@ -693,18 +705,34 @@ where
                 active_replaced_dir = Some((destination.path.clone(), 0));
             }
         }
-        has_directory_operations |= operation.source().is_directory();
         if first_create.is_none() && matches!(operation, SyncOp::Create { .. }) {
             first_create = Some(operation.path().clone());
         }
         record_semantic_operation(&mut semantic_summary, &operation)?;
         operations = checked_add(operations, 1, "operation")?;
+        let is_unchanged = matches!(operation, SyncOp::Unchanged { .. });
+        let is_skip = matches!(operation, SyncOp::Skip { .. });
+        if !retain_unchanged_leaves && operation.source().is_directory() && is_unchanged {
+            // Defer unchanged existing directory until a descendant mutates it.
+            clean_dirs.push((operation, pending_dir_finalize));
+            continue;
+        }
+        if !is_unchanged && !is_skip && !clean_dirs.is_empty() {
+            for (dir_op, dir_meta) in clean_dirs.drain(..) {
+                has_directory_operations = true;
+                if let Some(meta) = dir_meta {
+                    finalize.append(&meta).await?;
+                }
+                journal.append(&dir_op).await?;
+            }
+        }
+        if let Some(meta) = pending_dir_finalize {
+            finalize.append(&meta).await?;
+        }
+        has_directory_operations |= operation.source().is_directory();
         // Both names already participated in collision checking. Execution
         // needs neither the unchanged leaf nor a placeholder journal record.
-        if retain_unchanged_leaves
-            || operation.source().is_directory()
-            || !matches!(operation, SyncOp::Unchanged { .. })
-        {
+        if retain_unchanged_leaves || operation.source().is_directory() || !is_unchanged {
             journal.append(&operation).await?;
         }
     }
@@ -1460,21 +1488,6 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         }
         Ok(runtime_finalize.seal().await?)
     }
-}
-
-async fn append_directory_finalize(
-    journal: &mut FinalizeJournal,
-    source: &Entry,
-    destination: Option<&Entry>,
-    destination_path: &RelativePath,
-    policy: ComparisonPolicy,
-) -> Result<()> {
-    if let Some(metadata) =
-        directory_finalize_metadata(source, destination, destination_path, policy)?
-    {
-        journal.append(&metadata).await?;
-    }
-    Ok(())
 }
 
 fn directory_finalize_metadata(

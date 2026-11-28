@@ -11,6 +11,33 @@ pub(crate) struct DirectoryNamespace {
     pub inherits: bool,
 }
 
+impl DirectoryNamespace {
+    /// True when this filesystem's directory name rules are volume-wide and
+    /// cannot be toggled per-directory while `(st_dev, st_ino)` is unchanged.
+    pub(crate) const fn has_static_directory_profile(self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            // macOS qualify_directory inspects volume-level statfs and
+            // ATTR_VOL_CAPABILITIES only; there is no per-directory flag.
+            true
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Btrfs, tmpfs/ext4/F2FS: ext4 (0xEF53), F2FS (0xF2F5_2010), and
+            // tmpfs (0x0102_1994) support per-directory FS_IOC_SETFLAGS casefold.
+            // Btrfs and these fixed-rule filesystems do not.
+            matches!(
+                self.filesystem[0],
+                0x9123_683E | 0x8584_58f6 | 0xE0F5_E1E2 | 0x3434 | 0x7371_7368
+            )
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            false
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn directory_semantics(fd: BorrowedFd<'_>) -> std::io::Result<NamespaceSemantics> {
     Ok(qualify_directory(fd)?.semantics)

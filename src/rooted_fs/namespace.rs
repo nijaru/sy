@@ -177,8 +177,22 @@ impl Record {
         }
     }
     fn verify(&self, fd: RawFd, path: &Path) -> Result<()> {
-        let current = Self::observed(fd, self.parent, self.name.clone())?;
-        if self.observed != current.observed || self.profile != current.profile {
+        let stat = stat_fd(fd)?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(invalid());
+        }
+        let observed = Some((stat.st_dev as u64, stat.st_ino as u64));
+        if self.observed != observed {
+            return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
+        }
+        // On filesystems with volume-wide (non-per-directory) folding semantics,
+        // matching (st_dev, st_ino) already pins the same filesystem and inode.
+        if self.profile.has_static_directory_profile() {
+            return Ok(());
+        }
+        // SAFETY: caller retains the live directory for this synchronous query.
+        let profile = qualify_directory(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) })?;
+        if self.profile != profile {
             return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
         }
         Ok(())

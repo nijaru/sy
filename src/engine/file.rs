@@ -540,6 +540,7 @@ async fn prepare_direct_local_file(
         let bytes_written = match crate::endpoint::local::copy_fresh_native_file_blocking(
             read.file(),
             staged.file_mut(),
+            source_size,
         ) {
             Ok(bytes) if bytes == source_size => bytes,
             Ok(_) => {
