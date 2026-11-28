@@ -36,6 +36,7 @@ pub struct BoundDestination {
 pub struct PendingRoot {
     ancestor: RootedFs,
     path: PathBuf,
+    #[cfg(unix)]
     missing: Vec<OsString>,
 }
 
@@ -166,12 +167,17 @@ impl DestinationRoot {
 
     /// Hardlink creator custody uses an exclusive staging directory throughout
     /// group publication and bounded final replay.
-    pub fn with_private_staging(mut self) -> Self {
+    pub fn with_private_staging(self) -> Self {
         #[cfg(unix)]
-        match &mut self {
-            Self::Present(rooted) => rooted.staging_pool = None,
-            Self::Pending(pending) => pending.ancestor.staging_pool = None,
+        {
+            let mut root = self;
+            match &mut root {
+                Self::Present(rooted) => rooted.staging_pool = None,
+                Self::Pending(pending) => pending.ancestor.staging_pool = None,
+            }
+            root
         }
+        #[cfg(not(unix))]
         self
     }
 
@@ -409,12 +415,14 @@ impl BoundDestination {
     }
 }
 
+#[cfg(unix)]
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
 
+#[cfg(unix)]
 fn name(path: &Path) -> Result<RelativePath> {
     RelativePath::new(PathBuf::from(
         path.file_name().ok_or(RootedFsError::InvalidRelativePath)?,

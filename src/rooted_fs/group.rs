@@ -11,8 +11,13 @@ pub(crate) struct RootedStagedGroup {
 
 #[derive(Debug)]
 enum GroupProgress {
-    Active { members: u64 },
-    Failed { members: u64 },
+    #[cfg(unix)]
+    Active {
+        members: u64,
+    },
+    Failed {
+        members: u64,
+    },
 }
 
 /// A member became visible, but later links/anchor retirement still change its
@@ -32,30 +37,31 @@ pub(crate) struct RootedFinalizedGroup {
 }
 
 impl RootedStagedFile {
-    pub(crate) fn into_group_blocking(mut self) -> Result<RootedStagedGroup> {
+    pub(crate) fn into_group_blocking(self) -> Result<RootedStagedGroup> {
         #[cfg(unix)]
         {
-            self.namespace.strict_cleanup = true;
+            let mut staged = self;
+            staged.namespace.strict_cleanup = true;
             let prepared = (|| {
-                let observed = self.observe_original_file()?;
+                let observed = staged.observe_original_file()?;
                 if observed.stat.st_mode & libc::S_IFMT != libc::S_IFREG
                     || observed.stat.st_nlink != 1
                 {
                     return Err(RootedFsError::StagingEntryChanged(
-                        self.namespace.destination_path.clone(),
+                        staged.namespace.destination_path.clone(),
                     ));
                 }
-                self.namespace.sealed.get_or_insert(observed);
-                if self.namespace.rooted.verify_destination_address {
-                    self.namespace.group_links = Some(Arc::new(std::sync::Mutex::new(
-                        group_links::GroupLinks::new(&self.namespace)?,
+                staged.namespace.sealed.get_or_insert(observed);
+                if staged.namespace.rooted.verify_destination_address {
+                    staged.namespace.group_links = Some(Arc::new(std::sync::Mutex::new(
+                        group_links::GroupLinks::new(&staged.namespace)?,
                     )));
-                    self.namespace.group_private_link = Some(group_links::PrivateLink::Anchor);
+                    staged.namespace.group_private_link = Some(group_links::PrivateLink::Anchor);
                 }
                 Ok(())
             })();
             if let Err(operation) = prepared {
-                return match self.abort() {
+                return match staged.abort() {
                     Ok(()) => Err(operation),
                     Err(abort) => Err(RootedFsError::StagingOperationAbortFailed {
                         operation: operation.to_string(),
@@ -64,7 +70,7 @@ impl RootedStagedFile {
                 };
             }
             Ok(RootedStagedGroup {
-                anchor: self,
+                anchor: staged,
                 progress: GroupProgress::Active { members: 0 },
             })
         }
@@ -78,7 +84,9 @@ impl RootedStagedFile {
 impl RootedStagedGroup {
     pub(crate) fn published_members(&self) -> u64 {
         match self.progress {
-            GroupProgress::Active { members } | GroupProgress::Failed { members } => members,
+            #[cfg(unix)]
+            GroupProgress::Active { members } => members,
+            GroupProgress::Failed { members } => members,
         }
     }
 
@@ -276,41 +284,42 @@ impl RootedStagedGroup {
     }
 
     pub(crate) fn finish_blocking(
-        mut self,
+        self,
         representative: RelativePath,
         flags: Option<u32>,
         admission: Arc<PublicationAdmission>,
     ) -> Result<RootedFinalizedGroup> {
-        let members = match self.progress {
-            GroupProgress::Active { members } if members > 0 => members,
-            _ => return Err(RootedFsError::IncompleteStagedGroup),
-        };
         #[cfg(unix)]
         {
+            let mut group = self;
+            let members = match group.progress {
+                GroupProgress::Active { members } if members > 0 => members,
+                _ => return Err(RootedFsError::IncompleteStagedGroup),
+            };
             let finalize = (|| {
-                let rooted = self.anchor.namespace.rooted.clone();
+                let rooted = group.anchor.namespace.rooted.clone();
                 let _permits = rooted.admit_mutation_with_transaction_blocking(Some(&admission))?;
-                let observed = self.anchor.observe_original_file()?;
+                let observed = group.anchor.observe_original_file()?;
                 // Native nlink widths differ across Unix; compare losslessly.
                 if Some(u128::from(observed.stat.st_nlink))
                     != members.checked_add(1).map(u128::from)
                 {
                     return Err(RootedFsError::StagingEntryChanged(
-                        self.anchor.namespace.destination_path.clone(),
+                        group.anchor.namespace.destination_path.clone(),
                     ));
                 }
                 publication::verify_file_binding(
-                    &self.anchor.file,
+                    &group.anchor.file,
                     &rooted,
                     &representative,
                     &observed.stat,
                 )?;
                 // Retirement must precede immutable/append flags. abort uses
                 // strict original-FD/name validation and records its own -1.
-                self.anchor.namespace.abort_blocking()?;
-                self.anchor.namespace.sealed.ok_or_else(|| {
+                group.anchor.namespace.abort_blocking()?;
+                group.anchor.namespace.sealed.ok_or_else(|| {
                     RootedFsError::StagingEntryChanged(
-                        self.anchor.namespace.destination_path.clone(),
+                        group.anchor.namespace.destination_path.clone(),
                     )
                 })
             })()
@@ -318,7 +327,7 @@ impl RootedStagedGroup {
                 path: representative.as_path().to_path_buf(),
                 reason: error.to_string(),
             })?;
-            let RootedStagedFile { file, namespace } = self.anchor;
+            let RootedStagedFile { file, namespace } = group.anchor;
             let mut published = RootedPublishedFile::from_committed(
                 file,
                 namespace.rooted.clone(),

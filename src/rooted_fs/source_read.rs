@@ -54,6 +54,7 @@ impl<'a> SourceRead<'a> {
         }
     }
 
+    #[cfg(unix)]
     fn begin_opened_direct(
         rooted: RootedFs,
         path: RelativePath,
@@ -158,6 +159,7 @@ impl RootedFs {
     /// Begin a read window for a direct-tree source descriptor that was just
     /// opened and verified by `open_source_input_blocking`. Completion still
     /// runs the full `finish()` binding and version check after byte reads.
+    #[cfg(unix)]
     pub(crate) fn begin_direct_source_input_read_blocking<'a>(
         &self,
         path: &RelativePath,

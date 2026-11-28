@@ -322,6 +322,7 @@ pub struct RootedFs {
 
 #[derive(Clone)]
 enum RootedMutationAdmission {
+    #[cfg(unix)]
     Unrestricted,
     Session(Arc<PublicationAdmission>),
     ReadOnly,
@@ -596,8 +597,10 @@ struct FileObservationPause {
 enum NamespaceDisposition {
     Owned,
     /// The native name publication succeeded, regardless of later checks.
+    #[cfg(unix)]
     Published,
     /// Cleanup ownership was explicitly released; an error may retain artifacts.
+    #[cfg(unix)]
     Released,
 }
 
@@ -605,6 +608,7 @@ struct RootedNamespaceTransaction {
     #[cfg(all(test, unix))]
     publication_pause: Option<PublicationPause>,
     rooted: RootedFs,
+    #[cfg(unix)]
     expected_destination: HeldDestinationExpectation,
     // Only explicit original absence plus a genuinely created staging inode
     // is independent of OLD retirement. Visible-inode aliases never qualify.
@@ -640,6 +644,7 @@ struct RootedNamespaceTransaction {
     sealed: Option<VerifiedObservation>,
     // Group aliases/anchor may already share a visible inode. Refuse cleanup
     // after foreign metadata edits and account only our verified own unlink.
+    #[cfg(unix)]
     strict_cleanup: bool,
     #[cfg(unix)]
     group_links: Option<Arc<std::sync::Mutex<group_links::GroupLinks>>>,
@@ -647,6 +652,7 @@ struct RootedNamespaceTransaction {
     group_private_link: Option<group_links::PrivateLink>,
     // Backup-only spelling proof supplements SnapshotAtOpen, including late
     // same-inode case/normalization renames that identity cannot detect.
+    #[cfg(unix)]
     backup_address: bool,
     disposition: NamespaceDisposition,
 }
@@ -880,6 +886,7 @@ impl RootedNamespaceTransaction {
         }
     }
 
+    #[cfg(unix)]
     fn commit(self) -> Result<VerifiedObservation> {
         self.commit_prepared(None, || Ok(()))
     }
@@ -892,6 +899,7 @@ impl RootedNamespaceTransaction {
         self.commit_prepared(None, validate_source)
     }
 
+    #[cfg(unix)]
     fn commit_prepared(
         mut self,
         admission: Option<&PublicationAdmission>,
@@ -902,6 +910,7 @@ impl RootedNamespaceTransaction {
 
     // Group publication keeps this owner until it has propagated verified own
     // namespace observations, including an abort's link-count decrement.
+    #[cfg(unix)]
     fn commit_prepared_in_place(
         &mut self,
         admission: Option<&PublicationAdmission>,
@@ -1569,6 +1578,7 @@ fn admit_publication<'a>(
     Ok([admit(session)?, admit(run)?, admit(transaction)?])
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy)]
 enum HeldDestinationExpectation {
     Unverified,
@@ -1648,6 +1658,7 @@ impl RootedFs {
         match &self.mutation_admission {
             RootedMutationAdmission::Session(admission) => admission.is_closed(),
             RootedMutationAdmission::ReadOnly => true,
+            #[cfg(unix)]
             RootedMutationAdmission::Unrestricted => false,
         }
     }
@@ -1658,6 +1669,7 @@ impl RootedFs {
         self.namespace_qualification_required = true;
     }
 
+    #[cfg(unix)]
     fn require_writable(&self) -> Result<()> {
         if matches!(self.mutation_admission, RootedMutationAdmission::ReadOnly) {
             return Err(RootedFsError::ReadOnlyRoot);
@@ -1963,23 +1975,6 @@ impl RootedFs {
         request: crate::engine::scan::ScanRequest,
     ) -> crate::engine::reconcile::EntryStream {
         self.entry_stream(request)
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn source_entry_stream(
-        &self,
-        request: crate::engine::scan::ScanRequest,
-    ) -> crate::engine::reconcile::EntryStream {
-        self.entry_stream(request)
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn selected_source_entry_stream(
-        &self,
-        path: RelativePath,
-        request: crate::engine::scan::ScanRequest,
-    ) -> crate::engine::reconcile::EntryStream {
-        self.selected_entry_stream(path, request)
     }
 
     /// Derive external ignore ancestry from the held directory, not a newly

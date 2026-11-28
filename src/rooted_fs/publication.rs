@@ -82,6 +82,7 @@ impl RootedPublishedFile {
 
     /// Groups retain the creator FD after flags for their bounded catalogue
     /// binding pass. No visible member is reopened to acquire authority.
+    #[cfg(unix)]
     pub(super) fn finalize_owned_blocking(mut self, flags: Option<u32>) -> Result<Self> {
         self.finalize_in_place(flags)
             .map_err(|error| Self::finalization_error(&self.path, error))?;

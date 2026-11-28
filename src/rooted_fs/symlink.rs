@@ -57,6 +57,7 @@ impl RootedFs {
         }
     }
 
+    #[cfg(unix)]
     pub(super) fn begin_staged_symlink_blocking(
         &self,
         relative: &RelativePath,

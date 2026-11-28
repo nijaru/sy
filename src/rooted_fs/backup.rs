@@ -63,6 +63,7 @@ impl BackupRoot {
             .map_err(|error| RootedFsError::BackupRootCapture(Arc::clone(error)))
     }
 
+    #[cfg(unix)]
     pub(super) fn original_path(&self) -> Result<PathBuf> {
         Ok(self.original()?.path().to_path_buf())
     }

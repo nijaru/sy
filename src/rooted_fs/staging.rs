@@ -82,11 +82,14 @@ impl RootedStagedFile {
 
 // At most a small fixed number of idle directories survive between files.
 // A checked-out directory belongs exclusively to one namespace transaction.
+#[cfg(unix)]
 const MAX_IDLE_DIRECTORIES: usize = 16;
 
+#[cfg(unix)]
 #[derive(Default)]
 pub(super) struct Pool(std::sync::Mutex<PoolState>);
 
+#[cfg(unix)]
 #[derive(Default)]
 struct PoolState {
     idle: Vec<IdleDirectory>,
@@ -95,6 +98,7 @@ struct PoolState {
     disable_shared_root: bool,
 }
 
+#[cfg(unix)]
 struct SharedRootStaging {
     name: OsString,
     directory: Arc<OwnedFd>,
@@ -102,6 +106,7 @@ struct SharedRootStaging {
     gid: libc::gid_t,
 }
 
+#[cfg(unix)]
 pub(super) struct CheckedOutStage {
     pub(super) staging_parent_fd: Arc<OwnedFd>,
     pub(super) staging_dir_name: OsString,
@@ -112,6 +117,7 @@ pub(super) struct CheckedOutStage {
     pub(super) parent_is_setgid: bool,
 }
 
+#[cfg(unix)]
 struct IdleDirectory {
     parent: Arc<OwnedFd>,
     // Any child path of the original parent can verify that parent's binding.
@@ -120,6 +126,7 @@ struct IdleDirectory {
     directory: Arc<OwnedFd>,
 }
 
+#[cfg(unix)]
 impl IdleDirectory {
     fn remove(&self, rooted: &RootedFs) -> Result<()> {
         rooted.verify_parent_binding_blocking(&self.destination, &self.parent)?;
@@ -141,6 +148,7 @@ impl IdleDirectory {
     }
 }
 
+#[cfg(unix)]
 impl SharedRootStaging {
     fn remove(&self, rooted: &RootedFs) -> Result<()> {
         if rooted.verify_destination_address {
@@ -161,6 +169,7 @@ impl SharedRootStaging {
     }
 }
 
+#[cfg(unix)]
 impl Pool {
     fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
         // The lock protects only PoolState moves, not filesystem operations.
@@ -170,11 +179,13 @@ impl Pool {
     }
 }
 
+#[cfg(unix)]
 fn next_shared_file_name() -> OsString {
     let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
     OsString::from(format!("f-{id}"))
 }
 
+#[cfg(unix)]
 impl RootedFs {
     pub(super) fn checkout_staging_directory(
         &self,
@@ -410,7 +421,7 @@ impl RootedFs {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[tokio::test]
 async fn a_full_pool_rotates_parents_and_does_not_remove_foreign_staging_names() {
     let fixture = tempfile::tempdir().unwrap();
@@ -460,7 +471,7 @@ async fn a_full_pool_rotates_parents_and_does_not_remove_foreign_staging_names()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[tokio::test]
 async fn shared_root_staging_shares_one_dir_across_parents_and_refuses_tampering() {
     use std::io::Write;
@@ -529,6 +540,7 @@ async fn shared_root_staging_shares_one_dir_across_parents_and_refuses_tampering
     assert_eq!(std::fs::read(shared_path.join("foreign")).unwrap(), b"keep");
 }
 
+#[cfg(unix)]
 impl RootedNamespaceTransaction {
     pub(super) fn release_private_directory_blocking(&mut self) -> Result<()> {
         if self.shared_staging_directory {
@@ -784,5 +796,12 @@ impl RootedNamespaceTransaction {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(not(unix))]
+impl RootedFs {
+    pub(crate) async fn drain_staging(&self) -> Result<()> {
+        Err(RootedFsError::UnsupportedPlatform)
     }
 }

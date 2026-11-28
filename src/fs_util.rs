@@ -5,6 +5,7 @@ pub(crate) mod directory_stream;
 ///
 /// This module provides platform-specific filesystem detection to enable intelligent
 /// strategy selection in delta sync operations.
+#[cfg(unix)]
 pub(crate) mod namespace;
 
 /// Check if a filesystem supports copy-on-write (COW) reflinks

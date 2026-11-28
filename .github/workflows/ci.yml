@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
   checks: write
@@ -22,6 +26,7 @@ jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -48,11 +53,15 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+        with:
+          key: clippy
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   static-musl:
     name: Static musl build (${{ matrix.target }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: true
       matrix:
@@ -66,7 +75,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Build static release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Verify the artifact is fully static
         run: |
           BIN=target/${{ matrix.target }}/release/sy
@@ -95,6 +104,7 @@ jobs:
   windows-check:
     name: Windows compile surface
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -104,11 +114,13 @@ jobs:
       # Windows is a compile-tested surface only: the engine refuses sync
       # there until rooted handle/reparse confinement exists. This gate keeps
       # the refusal honest instead of letting the platform silently rot.
-      - run: cargo check --all-features
+      - run: cargo check --locked
+      - run: cargo check --locked --all-features
 
   security:
     name: Security Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: rustsec/audit-check@v2
@@ -118,6 +130,7 @@ jobs:
   deny:
     name: Cargo Deny
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
@@ -125,13 +138,22 @@ jobs:
   man:
     name: Man Page
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: man
+      - uses: actions/cache@v4
+        id: usage-cache
+        with:
+          path: ~/.cargo/bin/usage
+          key: usage-cli-6.12.0-${{ runner.os }}
       - name: Install matching usage manpage generator
+        if: steps.usage-cache.outputs.cache-hit != 'true'
         run: cargo install usage-cli --version 6.12.0 --locked
-      - run: cargo run --bin man-gen
+      - run: cargo run --locked --bin man-gen
       - name: Check man page is up to date
         run: git diff --exit-code man/sy.1 || (echo "Man page out of date. Run 'cargo run --bin man-gen' and commit." && exit 1)
 
@@ -140,12 +162,22 @@ jobs:
   # ==========================================================================
 
   test-linux:
-    name: Test (Linux)
+    name: Test (Linux, ${{ matrix.features }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [fmt, clippy]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: default
+            args: ''
+          - features: all-features
+            args: --all-features
     steps:
       - uses: actions/checkout@v4
       - name: Install system dependencies
+        if: matrix.features == 'all-features'
         # The runner image ships a third-party Chrome apt source whose mirror
         # intermittently fails hash verification; it is irrelevant to this
         # build, so it is removed before update to keep apt deterministic.
@@ -157,15 +189,16 @@ jobs:
           sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="20" && sudo apt-get install -y --no-install-recommends acl libacl1-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.features }}
       - name: Run tests
-        run: |
-          cargo test --locked
-          cargo test --locked --all-features
+        run: cargo test --locked ${{ matrix.args }}
         timeout-minutes: 15
 
   test-macos:
     name: Test (macOS, ${{ matrix.features }})
     runs-on: macos-latest
+    timeout-minutes: 20
     needs: [fmt, clippy]
     strategy:
       fail-fast: false

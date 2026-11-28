@@ -23,6 +23,10 @@ jobs:
   verify:
     name: Verify Release
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      checks: write
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -77,27 +81,36 @@ jobs:
           fi
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libacl1-dev
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/google-chrome*
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="20"
+          sudo apt-get install -y --no-install-recommends acl libacl1-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-verify
 
       - name: Check formatting
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Test default and optional preservation
         run: |
           cargo test --locked
-          cargo test --locked --lib --all-features
+          cargo test --locked --all-features
 
       - name: Audit dependencies
-        run: cargo install cargo-audit --locked && cargo audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: EmbarkStudios/cargo-deny-action@v2
 
@@ -110,14 +123,17 @@ jobs:
   verify-macos:
     name: Verify macOS semantics
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-verify-macos
       - name: Test default and optional preservation
         run: |
           cargo test --locked
-          cargo test --locked --lib --all-features
+          cargo test --locked --all-features
 
   # ============================================================================
   # STAGE 2: Build binaries (parallel)
@@ -127,6 +143,7 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: [verify, verify-macos]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: true
       matrix:
@@ -142,13 +159,18 @@ jobs:
 
       - name: Install system dependencies (Ubuntu)
         if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y libacl1-dev
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/google-chrome*
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="20"
+          sudo apt-get install -y --no-install-recommends libacl1-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-build-${{ matrix.target }}
 
       - name: Build release binary
         run: |
@@ -171,6 +193,7 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: [verify, verify-macos]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: true
       matrix:
@@ -238,6 +261,7 @@ jobs:
       contents: write
     if: startsWith(github.ref, 'refs/tags/') && !inputs.dry-run
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -268,6 +292,7 @@ jobs:
     needs: [verify, verify-macos, build-binaries, build-musl]
     if: startsWith(github.ref, 'refs/tags/') && !inputs.dry-run
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -288,7 +313,10 @@ jobs:
 
       - name: Install system dependencies
         if: steps.check.outputs.skip != 'true'
-        run: sudo apt-get update && sudo apt-get install -y libacl1-dev
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/google-chrome*
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="20"
+          sudo apt-get install -y --no-install-recommends libacl1-dev
 
       - uses: dtolnay/rust-toolchain@stable
         if: steps.check.outputs.skip != 'true'

@@ -56,6 +56,7 @@ impl MetadataPreservation<'_> {
         Ok(())
     }
 
+    #[cfg(unix)]
     pub(crate) const fn basic_only(&self) -> bool {
         self.xattrs.is_none() && self.acl.is_none() && self.bsd_flags.is_none()
     }
@@ -288,6 +289,7 @@ impl RootedFs {
 
     /// Compare without setters before deciding whether a shared group needs
     /// isolation. The original expected identity remains authoritative.
+    #[cfg(unix)]
     pub(crate) fn observed_destination_preservation_matches_blocking(
         &self,
         relative: &RelativePath,

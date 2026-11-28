@@ -176,6 +176,7 @@ impl<const N: usize> ScratchIndex<N> {
         })
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn buffer_small_index(&mut self) -> io::Result<()> {
         const LIMIT: usize = 1024 * 1024;
         if self.resident_limit != 0 || self.end > LIMIT as u64 {

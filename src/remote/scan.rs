@@ -9,6 +9,7 @@ use crate::protocol::{
 };
 use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, StreamInbox};
 use crate::rooted_fs::RootedFs;
+#[cfg(any(unix, test))]
 use futures::StreamExt;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
@@ -436,6 +437,7 @@ fn wire_to_scan_request(request: &WireScanRequest) -> Result<ScanRequest> {
     })
 }
 
+#[cfg(any(unix, test))]
 fn entry_to_wire(entry: &Entry) -> Result<WireEntry> {
     Ok(WireEntry {
         path: encode_relative_path(entry.path.as_path())?,
@@ -559,7 +561,7 @@ fn encode_relative_path(path: &Path) -> Result<RelativeWirePath> {
     .map_err(RemoteScanError::from)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn encode_relative_path(path: &Path) -> Result<RelativeWirePath> {
     use std::os::windows::ffi::OsStrExt;
 
@@ -577,7 +579,7 @@ fn encode_relative_path(path: &Path) -> Result<RelativeWirePath> {
     RelativeWirePath::from_components(encoded).map_err(RemoteScanError::from)
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(all(not(any(unix, windows)), test))]
 fn encode_relative_path(_path: &Path) -> Result<RelativeWirePath> {
     Err(RemoteScanError::UnsupportedPathEncoding {
         local: Platform::current().os,

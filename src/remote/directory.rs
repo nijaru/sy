@@ -2,9 +2,11 @@
 use super::metadata::{RemoteMetadataError, Result};
 use crate::engine::domain::{EntryIdentity, RelativePath, Timestamp};
 use crate::protocol::{
-    Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, WireAcl, WireDirectoryMetadata,
-    WireDirectoryPreservation, WireXattr, WireXattrResult,
+    Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, WireDirectoryMetadata,
+    WireDirectoryPreservation,
 };
+#[cfg(unix)]
+use crate::protocol::{WireAcl, WireXattr, WireXattrResult};
 use crate::remote::path::{
     decode_relative_path, encode_relative_path, ensure_compatible_path_encoding,
 };
