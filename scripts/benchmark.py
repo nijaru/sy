@@ -13,6 +13,7 @@ Usage:
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import shlex
@@ -66,6 +67,12 @@ class TransferEvidence:
     rsync_log_bytes: int | None = None  # %b may include protocol, NOT payload bytes
 
 
+@dataclass(frozen=True)
+class PhaseTiming:
+    scan_ms: float
+    transfer_ms: float
+
+
 @dataclass
 class BenchmarkResult:
     """Result from a single benchmark run."""
@@ -84,6 +91,7 @@ class BenchmarkResult:
     transfer_evidence: list[TransferEvidence] = field(default_factory=list)
     file_changes: list[dict] = field(default_factory=list)
     samples_ms: list[float] = field(default_factory=list)
+    phases: list[PhaseTiming] = field(default_factory=list)
 
     def __post_init__(self):
         if self.duration_ms > 0 and not self.error and self.bytes_total is not None:
@@ -96,6 +104,7 @@ class BenchmarkResult:
 @dataclass
 class ToolSamples:
     durations: list[float] = field(default_factory=list)
+    phases: list[PhaseTiming] = field(default_factory=list)
     evidence: list[TransferEvidence] = field(default_factory=list)
     file_changes: list[dict] = field(default_factory=list)
     error: str | None = None
@@ -362,7 +371,34 @@ def run_command(args: list[str]) -> tuple[float, bool, str, str]:
 RSYNC_FORMAT = "SYBENCH|%i|%b|%n"
 
 
-def transfer_evidence(tool: str, stdout: str, expected: dict) -> TransferEvidence:
+def phase_timing(stdout: str) -> PhaseTiming:
+    events = [json.loads(line) for line in stdout.splitlines()]
+    if (
+        len(events) < 2
+        or any(not isinstance(event, dict) for event in events)
+        or events[-2].get("type") != "summary"
+        or events[-1].get("type") != "performance"
+        or sum(event.get("type") == "performance" for event in events) != 1
+        or sum(event.get("type") == "summary" for event in events) != 1
+        or any(event.get("type") == "error" for event in events)
+    ):
+        raise ValueError("expected one performance event after the terminal summary")
+    scan, transfer = (
+        events[-1].get(f"{phase}_duration_secs") for phase in ("scan", "transfer")
+    )
+    if any(
+        type(value) not in (int, float) or not 0 <= value <= sys.float_info.max / 1000
+        for value in (scan, transfer)
+    ):
+        raise ValueError("invalid scan or transfer duration")
+    if not all(math.isfinite(value) for value in (scan * 1000.0, transfer * 1000.0)):
+        raise ValueError("scan or transfer duration exceeds millisecond range")
+    return PhaseTiming(scan * 1000.0, transfer * 1000.0)
+
+
+def transfer_evidence(
+    tool: str, stdout: str, expected: dict, *, phases: bool = False
+) -> TransferEvidence:
     interface = "rsync -ii %i/%b/%n" if tool == "rsync" else "sy --json summary"
 
     def unavailable(reason):
@@ -375,6 +411,13 @@ def transfer_evidence(tool: str, stdout: str, expected: dict) -> TransferEvidenc
             events = [json.loads(line) for line in stdout.splitlines()]
         except json.JSONDecodeError:
             return unavailable("invalid NDJSON")
+        if (
+            phases
+            and events
+            and isinstance(events[-1], dict)
+            and events[-1].get("type") == "performance"
+        ):
+            events.pop()  # The harness has already validated this sample's phase timing.
         if (
             not events
             or any(not isinstance(event, dict) for event in events)
@@ -538,6 +581,7 @@ def benchmark_scenario(
     ssh_target: str | None = None,
     iterations: int = 3,
     baseline_binary: Path | None = None,
+    phases: bool = False,
 ) -> list[BenchmarkResult]:
     """Run initial, unchanged, and changed-file samples with untimed checks."""
     if iterations < 1:
@@ -546,6 +590,8 @@ def benchmark_scenario(
         raise ValueError(
             "SSH transport requires a target; only local and ssh are supported"
         )
+    if phases and transport != "local":
+        raise ValueError("phase timings are supported for local benchmarks only")
     if transport == "local":
         ssh_target = None
     results = []
@@ -606,6 +652,7 @@ def benchmark_scenario(
                         # sy -a does not match rsync's owner/group/device policy.
                         args = (
                             [str(sy_binaries[tool]), "-a", "--json"]
+                            + (["--perf"] if phases else [])
                             if tool in sy_binaries
                             else ["rsync", "-a", "-ii", f"--out-format={RSYNC_FORMAT}"]
                         ) + [f"{source_dir}{os.sep}", dest_arg]
@@ -642,6 +689,13 @@ def benchmark_scenario(
                             raise RuntimeError(
                                 f"{tool}/{operation} sample {sample + 1}: content mismatch"
                             )
+                        if phases and tool in sy_binaries:
+                            try:
+                                state.phases.append(phase_timing(stdout))
+                            except ValueError as error:
+                                raise ValueError(
+                                    f"{tool}/{operation} sample {sample + 1}: {error}"
+                                ) from error
                         if before is not None:
                             state.file_changes.append(
                                 {
@@ -653,7 +707,9 @@ def benchmark_scenario(
                                     if before.get(name) != after.get(name)
                                 }
                             )
-                            proof = transfer_evidence(tool, stdout, expected)
+                            proof = transfer_evidence(
+                                tool, stdout, expected, phases=phases
+                            )
                             state.evidence.append(proof)
                             if proof.status != "zero_file_payload":
                                 state.error_kind = proof.status
@@ -689,6 +745,7 @@ def benchmark_scenario(
                             transfer_evidence=state.evidence,
                             file_changes=state.file_changes,
                             samples_ms=durations,
+                            phases=state.phases,
                         )
                     )
                     if operation == "initial" and not state.error:
@@ -722,6 +779,11 @@ def save_run(run: BenchmarkRun):
                 "op": r.operation,
                 "ms": round(r.duration_ms, 1),
                 "samples_ms": r.samples_ms,
+                **(
+                    {"phases": [asdict(phase) for phase in r.phases]}
+                    if r.phases
+                    else {}
+                ),
                 "files": r.files_count,
                 "bytes": r.bytes_total,
                 "mbps": round(r.throughput_mbps, 2),
@@ -946,7 +1008,14 @@ def main():
     parser.add_argument("--notes", type=str, default="", help="Notes for this run")
     parser.add_argument("--scenario", type=str, help="Run specific scenario only")
     parser.add_argument(
-        "--baseline-binary", type=Path, help="Interleave a second sy binary (local only)"
+        "--baseline-binary",
+        type=Path,
+        help="Interleave a second sy binary (local only)",
+    )
+    parser.add_argument(
+        "--phases",
+        action="store_true",
+        help="Record local sy scan and transfer timings per sample",
     )
     args = parser.parse_args()
 
@@ -967,6 +1036,8 @@ def main():
         parser.error("--iterations must be positive")
     if args.baseline_binary and args.ssh:
         parser.error("--baseline-binary is supported for local benchmarks only")
+    if args.phases and args.ssh:
+        parser.error("--phases is supported for local benchmarks only")
     try:
         sy_binary = resolve_sy_binary(args.sy_binary)
         baseline = (
@@ -1000,6 +1071,8 @@ def main():
     print(f"Transport: {transport}")
     print(f"Scenarios: {', '.join(scenarios.keys())}")
     print(f"Iterations: {args.iterations}")
+    if args.phases:
+        print("Recording sy --perf phases in JSONL history (not rsync timings).")
     if args.ssh:
         print(f"SSH Target: {args.ssh}")
     print()
@@ -1016,7 +1089,9 @@ def main():
     )
     print(f"Artifact: {sy_binary} (sha256 {version_info['sy_binary']['sha256']})")
     if baseline is not None:
-        print(f"Baseline: {baseline} (sha256 {version_info['baseline_binary']['sha256']})")
+        print(
+            f"Baseline: {baseline} (sha256 {version_info['baseline_binary']['sha256']})"
+        )
     print("MB/s counts logical file bytes, not measured wire traffic.")
     print()
 
@@ -1034,6 +1109,7 @@ def main():
                 ssh_target=args.ssh,
                 iterations=args.iterations,
                 baseline_binary=baseline,
+                phases=args.phases,
             )
         except (
             OSError,

@@ -23,7 +23,7 @@ import json, os, pathlib, shutil, sys
 if '--version' in sys.argv:
     print('sy harness-test-artifact')
     sys.exit(0)
-args = [arg for arg in sys.argv[1:] if arg not in ('-a', '--json', '-ii')
+args = [arg for arg in sys.argv[1:] if arg not in ('-a', '--json', '--perf', '-ii')
         and not arg.startswith('--out-format=')]
 source, dest = map(pathlib.Path, (args[0], args[1].split(':')[-1]))
 log = pathlib.Path(os.environ['HARNESS_LOG'])
@@ -65,6 +65,9 @@ if not os.environ.get('HARNESS_NO_PROOF'):
     if '--json' in sys.argv:
         print(json.dumps({'type': 'summary', 'bytes_transferred': bytes_transferred,
                           'files_updated': metadata_updates}))
+        if '--perf' in sys.argv and not os.environ.get('HARNESS_NO_PHASES'):
+            print(json.dumps({'type': 'performance', 'scan_duration_secs': 0.001,
+                              'transfer_duration_secs': 0.002}))
     else:
         for item, count, name in records:
             print(f'SYBENCH|{item}|{count}|{name}')
@@ -98,6 +101,23 @@ class RealBenchmarkHarnessTests(unittest.TestCase):
         output = contextlib.redirect_stdout(io.StringIO())
         output.__enter__()
         self.addCleanup(output.__exit__, None, None, None)
+
+    def test_real_cli_reports_phases_without_losing_unchanged_evidence(self):
+        results = benchmark.benchmark_scenario(
+            "phase_probe",
+            {"files": 2, "size_kb": 1, "dirs": 1},
+            self.binary,
+            iterations=1,
+            phases=True,
+        )
+        self.assertTrue(all(result.error is None for result in results))
+        sy_results = [result for result in results if result.tool == "sy"]
+        self.assertEqual(len(sy_results), 3)
+        self.assertTrue(all(len(result.phases) == 1 for result in sy_results))
+        unchanged = next(
+            result for result in sy_results if result.operation == "incremental"
+        )
+        self.assertEqual(unchanged.transfer_evidence[0].status, "zero_file_payload")
 
     def test_archive_contents_exact_fixture_and_each_delta_basis(self):
         # More directories than files exercises empty-directory verification.
@@ -332,7 +352,7 @@ class BenchmarkHarnessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "binaries are identical"):
             benchmark.get_version_info(self.binary, self.rsync)
 
-        results = self.scenario(baseline_binary=baseline)
+        results = self.scenario(baseline_binary=baseline, phases=True)
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
         order = [self.binary.name, baseline.name, self.rsync.name]
         for phase in range(3):
@@ -348,6 +368,41 @@ class BenchmarkHarnessTests(unittest.TestCase):
         self.assertEqual(len(results), 9)
         self.assertTrue(all(result.error is None for result in results))
         self.assertTrue(all(len(result.samples_ms) == 3 for result in results))
+        for result in results:
+            self.assertEqual(
+                result.phases,
+                [] if result.tool == "rsync" else [benchmark.PhaseTiming(1.0, 2.0)] * 3,
+            )
+        history = self.root / "history.jsonl"
+        with patch.object(benchmark, "HISTORY_FILE", history):
+            benchmark.save_run(
+                benchmark.BenchmarkRun("timestamp", {}, {}, {}, "local", results)
+            )
+        for result in json.loads(history.read_text())["results"]:
+            if result["tool"] == "rsync":
+                self.assertNotIn("phases", result)
+            else:
+                self.assertEqual(
+                    result["phases"], [{"scan_ms": 1.0, "transfer_ms": 2.0}] * 3
+                )
+
+    def test_missing_or_invalid_phase_evidence_fails(self):
+        with (
+            patch.dict(os.environ, {"HARNESS_NO_PHASES": "1"}),
+            self.assertRaisesRegex(
+                ValueError, "sy/initial sample 1: expected one performance"
+            ),
+        ):
+            self.scenario(phases=True)
+        summary = '{"type":"summary"}\n'
+        for duration in ("NaN", "Infinity", "-1", "true", '"3"', "1e308"):
+            with self.subTest(duration=duration), self.assertRaises(ValueError):
+                benchmark.phase_timing(
+                    summary
+                    + '{"type":"performance","scan_duration_secs":'
+                    + duration
+                    + ',"transfer_duration_secs":0}'
+                )
 
     def test_each_ssh_delta_sample_resets_basis_without_network(self):
         scratch = []
@@ -527,7 +582,8 @@ class BenchmarkHarnessTests(unittest.TestCase):
         rsync_artifact = run["ver"]["rsync_binary"]
         self.assertEqual(rsync_artifact["path"], str(self.rsync.resolve()))
         self.assertEqual(
-            rsync_artifact["sha256"], hashlib.sha256(self.rsync.read_bytes()).hexdigest()
+            rsync_artifact["sha256"],
+            hashlib.sha256(self.rsync.read_bytes()).hexdigest(),
         )
         self.assertEqual(rsync_artifact["version"], "sy harness-test-artifact")
         self.assertTrue(all(result["err"] is None for result in run["results"]))

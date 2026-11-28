@@ -298,7 +298,10 @@ python3 scripts/benchmark.py --scenario small_files --iterations 6 \
 
 The harness rotates both builds and rsync (if installed), verifies the results,
 and saves individual timings and executable hashes. It rejects identical `sy`
-binaries.
+binaries. Add `--phases` in a separate local run to record each `sy` sample’s
+scan/planning and transfer/finalization times in `benchmarks/history.jsonl`.
+These internal timings do not include process startup and are not rsync phase
+timings.
 
 ## Configuration
 
