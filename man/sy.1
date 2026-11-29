@@ -1,10 +1,10 @@
 .TH SY 1
 .SH NAME
-sy \- Modern file synchronization tool
+sy \- Fast file synchronization in Rust
 .SH SYNOPSIS
 \fBsy\fR [OPTIONS] [<SOURCE>] [<DESTINATION>]
 .SH DESCRIPTION
-Modern file synchronization tool
+Fast file synchronization in Rust
 .PP
 .SH OPTIONS
 .TP
@@ -105,17 +105,17 @@ Modes:
 .RE
 .TP
 \fB\-\-exclude\fR \fI<EXCLUDE>\fR
-Exclude files matching pattern (can be repeated) Examples: "*.log", "node_modules", "target/"
+Exclude files matching pattern (repeatable; e.g., "*.log", "node_modules", "target/")
 .TP
 \fB\-\-include\fR \fI<INCLUDE>\fR
-Include files matching pattern (can be repeated, processed in order with \-\-exclude) Examples: "*.rs", "important.log"
+Include files matching pattern (repeatable; evaluated before \-\-exclude; use \-\-filter for mixed order)
 .TP
 \fB\-\-filter\fR \fI<FILTER>\fR
 Filter rules in rsync syntax (repeatable; first match wins)
 Examples:
-  "+ *.rs"     Include Rust files
-  "\- *.log"    Exclude log files
-  "\- target/*" Exclude target contents
+\- "+ *.rs": include Rust files
+\- "\- *.log": exclude log files
+\- "\- target/*": exclude target contents
 .TP
 \fB\-\-exclude\-from\fR \fI<EXCLUDE_FROM>\fR
 Read exclude patterns from file (one pattern per line)
@@ -124,17 +124,13 @@ Read exclude patterns from file (one pattern per line)
 Read include patterns from file (one pattern per line)
 .TP
 \fB\-\-exclude\-template\fR \fI<EXCLUDE_TEMPLATE>\fR
-Apply exclude template from ~/.config/sy/templates/ (can be repeated) Examples: "rust", "node", "python"
+Apply exclude template from config templates dir (repeatable; e.g., "rust", "node", "python")
 .TP
 \fB\-\-gitignore\fR
-Filter files based on .gitignore rules (opt\-in)
-
-By default, sy copies all files like rsync/cp. Use this flag to respect .gitignore rules for developer\-friendly syncs.
+Filter files using .gitignore rules (opt\-in; copies all files by default)
 .TP
 \fB\-\-exclude\-vcs\fR
-Exclude .git directories from the sync (opt\-in)
-
-By default, sy copies .git directories like rsync/cp. Use this flag to skip version control directories for faster syncs.
+Exclude version control directories (.git, .svn, .hg, .bzr)
 .TP
 \fB\-\-min\-size\fR \fI<MIN_SIZE>\fR
 Minimum file size to sync (e.g., "1MB", "500KB")
@@ -192,7 +188,7 @@ Show file transfer statistics after sync completes
 Show detailed performance summary at the end
 .TP
 \fB\-\-human\-readable\fR
-Show file sizes in human\-readable format (e.g., 1K, 234M, 2G)
+Show file sizes in human\-readable units (default; accepted for rsync compatibility)
 .TP
 \fB\-\-json\fR
 Output JSON (newline\-delimited JSON for scripting)
@@ -217,10 +213,10 @@ Print version
 .SH ARGUMENTS
 .TP
 \fB<SOURCE>\fR
-Source path (local: /path or remote: user@host:/path) Optional when using \-\-profile
+Source path (local: /path or remote: user@host:/path); optional with \-\-profile
 .TP
 \fB<DESTINATION>\fR
-Destination path (local: /path or remote: user@host:/path) Optional when using \-\-profile
+Destination path (local: /path or remote: user@host:/path); optional with \-\-profile
 .SH EXAMPLES
 \fBBasic sync\fR
 .PP

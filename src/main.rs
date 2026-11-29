@@ -147,8 +147,8 @@ async fn run(cli: &mut Cli) -> Result<()> {
         _ => return Err(anyhow::anyhow!("Source and destination paths are required")),
     };
 
-    // Print header (skip if JSON mode)
-    if !cli.quiet && !cli.json {
+    // Print header (skip if JSON mode or verify-only, which prints its own header)
+    if !cli.quiet && !cli.json && cli.verify != VerifyMode::Only {
         println!("sy v{}", env!("CARGO_PKG_VERSION"));
         println!("Syncing {} → {}", source, destination);
 
@@ -486,7 +486,7 @@ Or install from local source with: cargo install --path . --features acl"#
 
             if result.counts.errors > 0 {
                 println!(
-                    "\n⚠️  {} errors occurred during verification:\n",
+                    "\n{} errors occurred during verification:\n",
                     result.counts.errors
                 );
                 for (i, error) in result.errors.iter().enumerate() {
@@ -496,14 +496,17 @@ Or install from local source with: cargo install --path . --features acl"#
                 print_omitted(result.counts.errors, result.errors.len());
             }
 
-            println!("\n  Duration:             {:?}", result.duration);
+            println!(
+                "\n  Duration:             {}",
+                format_duration(result.duration)
+            );
         }
 
         std::process::exit(exit_code);
     }
 
     if !cli.quiet && !cli.json && !cli.dry_run {
-        println!("Mode: {:?}\n", session.select_strategy());
+        println!("Mode: {}\n", session.select_strategy());
     }
     let stats = session.sync().await?;
 
@@ -664,7 +667,7 @@ Or install from local source with: cargo install --path . --features acl"#
                 );
             } else if stats.files_verified > 0 {
                 println!(
-                    "  {}    {} files (xxHash3)",
+                    "  {}    {} files (BLAKE3)",
                     "Verification:".green(),
                     stats.files_verified.to_string().green(),
                 );

@@ -228,21 +228,19 @@ pub struct Cli {
     pub verify: VerifyMode,
 
     // Filtering
-    /// Exclude files matching pattern (can be repeated)
-    /// Examples: "*.log", "node_modules", "target/"
+    /// Exclude files matching pattern (repeatable; e.g., "*.log", "node_modules", "target/")
     #[usage(display_order = 240, long)]
     pub exclude: Vec<String>,
 
-    /// Include files matching pattern (can be repeated, processed in order with --exclude)
-    /// Examples: "*.rs", "important.log"
+    /// Include files matching pattern (repeatable; evaluated before --exclude; use --filter for mixed order)
     #[usage(display_order = 250, long)]
     pub include: Vec<String>,
 
     /// Filter rules in rsync syntax (repeatable; first match wins)
     /// Examples:
-    ///   "+ *.rs"     Include Rust files
-    ///   "- *.log"    Exclude log files
-    ///   "- target/*" Exclude target contents
+    /// - "+ *.rs": include Rust files
+    /// - "- *.log": exclude log files
+    /// - "- target/*": exclude target contents
     #[usage(verbatim_doc_comment, display_order = 260, long, allow_hyphen_values)]
     pub filter: Vec<String>,
 
@@ -254,22 +252,15 @@ pub struct Cli {
     #[usage(display_order = 280, long, value_hint = usage::ValueHint::FilePath)]
     pub include_from: Option<std::path::PathBuf>,
 
-    /// Apply exclude template from ~/.config/sy/templates/ (can be repeated)
-    /// Examples: "rust", "node", "python"
+    /// Apply exclude template from config templates dir (repeatable; e.g., "rust", "node", "python")
     #[usage(display_order = 290, long)]
     pub exclude_template: Vec<String>,
 
-    /// Filter files based on .gitignore rules (opt-in)
-    ///
-    /// By default, sy copies all files like rsync/cp.
-    /// Use this flag to respect .gitignore rules for developer-friendly syncs.
+    /// Filter files using .gitignore rules (opt-in; copies all files by default)
     #[usage(display_order = 300, long)]
     pub gitignore: bool,
 
-    /// Exclude .git directories from the sync (opt-in)
-    ///
-    /// By default, sy copies .git directories like rsync/cp.
-    /// Use this flag to skip version control directories for faster syncs.
+    /// Exclude version control directories (.git, .svn, .hg, .bzr)
     #[usage(display_order = 310, long)]
     pub exclude_vcs: bool,
 
@@ -348,7 +339,7 @@ pub struct Cli {
     #[usage(display_order = 450, long)]
     pub perf: bool,
 
-    /// Show file sizes in human-readable format (e.g., 1K, 234M, 2G)
+    /// Show file sizes in human-readable units (default; accepted for rsync compatibility)
     #[usage(display_order = 460, long)]
     pub human_readable: bool,
 

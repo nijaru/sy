@@ -1480,7 +1480,7 @@ fn test_verify_counts_verified_files() {
         .and_then(|line| line.split_whitespace().last())
         .and_then(|v| v.parse::<usize>().ok())
         .expect("created count");
-    // "Verification:    N files (xxHash3)" - N is the token before "files".
+    // "Verification:    N files (BLAKE3)" - N is the token before "files".
     let verified = stdout
         .lines()
         .find(|line| line.contains("Verification:"))

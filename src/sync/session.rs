@@ -72,6 +72,17 @@ pub enum SyncStrategy {
     ObjectStore,
 }
 
+impl std::fmt::Display for SyncStrategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DirectLocal => f.write_str("local"),
+            Self::StreamingPush => f.write_str("SSH push"),
+            Self::StreamingPull => f.write_str("SSH pull"),
+            Self::ObjectStore => f.write_str("object store"),
+        }
+    }
+}
+
 /// PUSH retains classification and operator provenance separately from each
 /// run's child observations. Failed acquisition never retries a new pathname.
 #[cfg(any(feature = "ssh", all(test, unix)))]

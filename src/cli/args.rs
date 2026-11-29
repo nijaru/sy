@@ -9,7 +9,7 @@ use std::str::FromStr;
 #[usage(
     bin = "sy",
     version,
-    about = "Modern file synchronization tool",
+    about = "Fast file synchronization in Rust",
     completion,
     unknown_flags = "error",
     args_override_self = false
@@ -37,13 +37,11 @@ use std::str::FromStr;
     header = "Verify staged integrity before commit"
 ))]
 pub(super) struct ParsedArguments {
-    /// Source path (local: /path or remote: user@host:/path)
-    /// Optional when using --profile
+    /// Source path (local: /path or remote: user@host:/path); optional with --profile
     #[usage(value_hint = usage::ValueHint::FilePath)]
     source: Option<PathBuf>,
 
-    /// Destination path (local: /path or remote: user@host:/path)
-    /// Optional when using --profile
+    /// Destination path (local: /path or remote: user@host:/path); optional with --profile
     #[usage(value_hint = usage::ValueHint::FilePath)]
     destination: Option<PathBuf>,
 
