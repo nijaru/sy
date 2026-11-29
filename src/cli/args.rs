@@ -1,5 +1,6 @@
-use super::{parse_size, Cli, CompressionDetection};
+use super::{parse_bandwidth_limit, parse_size, Cli, CompressionDetection};
 use crate::path::{requires_directory, SyncPath};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -55,7 +56,7 @@ pub(super) struct ParsedArguments {
 
     /// Bandwidth limit in bytes per second (e.g., "1MB", "500KB")
     #[usage(long, display_order = 380)]
-    bwlimit: Option<ByteSize>,
+    bwlimit: Option<BandwidthLimit>,
 
     #[usage(flatten)]
     options: Cli,
@@ -82,6 +83,17 @@ impl FromStr for ByteSize {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         parse_size(value).map(Self)
+    }
+}
+
+#[derive(Debug)]
+struct BandwidthLimit(NonZeroU64);
+
+impl FromStr for BandwidthLimit {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        parse_bandwidth_limit(value).map(Self)
     }
 }
 

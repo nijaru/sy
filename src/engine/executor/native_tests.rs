@@ -334,8 +334,8 @@ async fn copied_source_retirement_requires_strong_preparation_without_verify() {
             .with_remove_source_files(remove)
             .unwrap()
             .with_rate_limiter(paced.then(|| {
-                Arc::new(std::sync::Mutex::new(
-                    crate::sync::ratelimit::RateLimiter::new(1_u64 << 40),
+                Arc::new(crate::sync::ratelimit::RateLimiter::new(
+                    std::num::NonZeroU64::new(1_u64 << 40).unwrap(),
                 ))
             }));
             let destination = crate::engine::domain::RelativePath::new("output").unwrap();
@@ -433,8 +433,8 @@ async fn copied_source_retirement_uses_actual_input_version_after_scan() {
         .with_follow_symlinks(followed)
         .unwrap()
         .with_rate_limiter(paced.then(|| {
-            Arc::new(std::sync::Mutex::new(
-                crate::sync::ratelimit::RateLimiter::new(1_u64 << 40),
+            Arc::new(crate::sync::ratelimit::RateLimiter::new(
+                std::num::NonZeroU64::new(1_u64 << 40).unwrap(),
             ))
         }));
         let destination = crate::engine::domain::RelativePath::new("output").unwrap();

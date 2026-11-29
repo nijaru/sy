@@ -206,11 +206,10 @@ async fn execute_bound(
         SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
     })?;
     let scheduler = Scheduler::new(ResourceBudget::remote(active_files)).map_err(map_io)?;
-    let rate_limiter = config.bwlimit.map(|limit| {
-        std::sync::Arc::new(std::sync::Mutex::new(
-            sy::sync::ratelimit::RateLimiter::new(limit),
-        ))
-    });
+    let rate_limiter = config
+        .bwlimit
+        .map(sy::sync::ratelimit::RateLimiter::new)
+        .map(std::sync::Arc::new);
     let backup_directory = pull_backup_dir(config, destination_root);
     let backup_namespace = if config.backup.is_some() {
         Some(

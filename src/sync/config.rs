@@ -14,7 +14,7 @@ pub struct SyncConfig {
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
     pub filter_engine: FilterEngine,
-    pub bwlimit: Option<u64>,
+    pub bwlimit: Option<std::num::NonZeroU64>,
     pub json: bool,
     pub verify_on_write: bool,
     pub preserve: PreserveConfig,

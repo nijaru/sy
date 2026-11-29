@@ -89,14 +89,14 @@ pub(crate) struct FilePlan<'a> {
 /// Minimum existing destination size for unpaced connected delta transfers.
 pub const DEFAULT_DELTA_MIN_SIZE: u64 = 10 * 1024 * 1024;
 
-pub(super) const fn connected_delta_min_size(bandwidth_limit: Option<u64>) -> u64 {
+pub(super) const fn connected_delta_min_size(bandwidth_limit: Option<std::num::NonZeroU64>) -> u64 {
     const LOW_BANDWIDTH_BYTES_PER_SEC: u64 = 4 * 1024 * 1024;
     const PACED_DELTA_MIN_SIZE: u64 = 4 * 1024 * 1024;
     // At this cap even a 4 MiB whole transfer uses a full second of the byte
     // budget. On fast links signature exchange and matching can cost more than
     // sending the file, so keep the default when the link speed is unknown.
     match bandwidth_limit {
-        Some(rate) if rate > 0 && rate <= LOW_BANDWIDTH_BYTES_PER_SEC => PACED_DELTA_MIN_SIZE,
+        Some(rate) if rate.get() <= LOW_BANDWIDTH_BYTES_PER_SEC => PACED_DELTA_MIN_SIZE,
         _ => DEFAULT_DELTA_MIN_SIZE,
     }
 }
@@ -111,7 +111,7 @@ pub(crate) struct FileOptions {
     pub delta_min_size: u64,
     pub delta_limits: crate::transfer::delta::BasisIndexLimits,
     pub compression: Option<crate::engine::compression::CompressionPolicy>,
-    pub rate_limiter: Option<Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+    pub rate_limiter: Option<Arc<crate::sync::ratelimit::RateLimiter>>,
 }
 
 /// Every variant owns only destination preparation. A PULL receipt contains no

@@ -45,8 +45,7 @@ pub(super) async fn run_acquired(
     let target = sy::ssh::SshTarget::new(host, user.clone());
     let router_config = RouterConfig {
         // --bwlimit paces outbound file-content bytes in the router writer; all
-        // other frame kinds bypass the limiter so control traffic never waits
-        // behind bulk data.
+        // other frame kinds incur no additional delay but keep queue order.
         outbound_payload_limit: config.bwlimit,
         // --timeout aborts the session when no inbound frame arrives within
         // the configured window (rsync I/O timeout semantics).

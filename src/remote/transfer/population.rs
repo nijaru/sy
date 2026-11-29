@@ -288,7 +288,7 @@ pub(in crate::remote) struct ReconstructionReceiver {
     worker: Option<JoinHandle<Result<ReadyReconstruction>>>,
     cleanup: Option<JoinHandle<Result<()>>>,
     preservation: ReceivePreservation,
-    rate_limiter: Option<Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+    rate_limiter: Option<Arc<crate::sync::ratelimit::RateLimiter>>,
 }
 
 impl ReconstructionReceiver {
@@ -349,7 +349,7 @@ impl ReconstructionReceiver {
     pub(in crate::remote) fn with_pull_policy(
         mut self,
         preservation: crate::remote::fetch::FetchPreservationRequest,
-        rate_limiter: Option<Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+        rate_limiter: Option<Arc<crate::sync::ratelimit::RateLimiter>>,
     ) -> Self {
         self.preservation.pull = Some(preservation);
         self.rate_limiter = rate_limiter;
@@ -439,7 +439,7 @@ async fn receive_reconstruction(
     begin: &WireFileBegin,
     reconstruction_tx: &mpsc::Sender<ReconstructionOp>,
     preservation: ReceivePreservation,
-    rate_limiter: Option<&std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>,
+    rate_limiter: Option<&crate::sync::ratelimit::RateLimiter>,
     validate_end: impl Fn(&Frame) -> Result<()>,
 ) -> Result<()> {
     let stream_id = inbox.stream_id();
@@ -541,18 +541,10 @@ async fn receive_reconstruction(
                 })
             }
         };
-        if let Some(limiter) = rate_limiter {
-            let bytes = match &op {
-                ReconstructionOp::Data(DataChunk::Plain(bytes)) => bytes.len() as u64,
-                _ => 0,
-            };
-            let sleep = limiter
-                .lock()
-                .map_err(|_| std::io::Error::other("rate limiter poisoned"))?
-                .consume(bytes);
-            if !sleep.is_zero() {
-                tokio::time::sleep(sleep).await;
-            }
+        if let (Some(limiter), ReconstructionOp::Data(DataChunk::Plain(bytes))) =
+            (rate_limiter, &op)
+        {
+            crate::remote::fetch::pace_inbound_data(inbox, limiter, bytes.len() as u64).await?;
         }
         let is_end = matches!(op, ReconstructionOp::End(_));
         reconstruction_tx

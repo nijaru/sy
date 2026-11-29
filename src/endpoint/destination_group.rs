@@ -232,7 +232,7 @@ impl NativeMetadataGroup {
         old: crate::engine::domain::Entry,
         update: super::destination::MetadataUpdate,
         verify: bool,
-        limiter: Option<Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+        limiter: Option<Arc<crate::sync::ratelimit::RateLimiter>>,
     ) -> Result<RetainedGroupPreparation> {
         let unchanged = Self {
             rooted: Arc::clone(&rooted),

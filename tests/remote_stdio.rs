@@ -177,8 +177,8 @@ async fn constrained_stdio_queues_allow_concurrent_fetches_and_hash() {
                     .await
                     .unwrap();
                 let sender = session.sender();
-                let limiter = std::sync::Arc::new(std::sync::Mutex::new(
-                    sy::sync::ratelimit::RateLimiter::new(2 * 1024 * 1024),
+                let limiter = std::sync::Arc::new(sy::sync::ratelimit::RateLimiter::new(
+                    std::num::NonZeroU64::new(2 * 1024 * 1024).unwrap(),
                 ));
                 let (capture, mut writer) = fetch_file(
                     &sender,

@@ -236,7 +236,7 @@ impl RootedFs {
         modified: Option<Timestamp>,
         preservation: &MetadataPreservation<'_>,
         verify_bytes: bool,
-        limiter: Option<&Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+        limiter: Option<&Arc<crate::sync::ratelimit::RateLimiter>>,
     ) -> Result<IsolatedMetadata> {
         #[cfg(unix)]
         {
@@ -345,7 +345,7 @@ fn copy_old_bytes(
     original: &File,
     staged: &mut File,
     size: u64,
-    limiter: Option<&Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+    limiter: Option<&Arc<crate::sync::ratelimit::RateLimiter>>,
 ) -> Result<()> {
     use std::io::{Seek, SeekFrom};
     let mut input = original;
@@ -382,7 +382,7 @@ fn copy_paced_old_extent(
     mut input: impl std::io::Read,
     output: &mut impl std::io::Write,
     size: u64,
-    limiter: &Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>,
+    limiter: &Arc<crate::sync::ratelimit::RateLimiter>,
 ) -> Result<()> {
     let mut buffer = [0; 64 * 1024];
     let mut remaining = size;
@@ -398,11 +398,7 @@ fn copy_paced_old_extent(
             .into());
         }
         remaining -= u64::try_from(count).map_err(std::io::Error::other)?;
-        let delay = limiter
-            .lock()
-            .map_err(|_| std::io::Error::other("rate limiter poisoned"))?
-            .consume(u64::try_from(count).map_err(std::io::Error::other)?);
-        std::thread::sleep(delay);
+        limiter.pace_blocking(count as u64)?;
         output.write_all(&buffer[..count])?;
     }
     if input.read(&mut [0])? != 0 {
@@ -430,8 +426,8 @@ mod tests {
                 Ok(out.len())
             }
         }
-        let limiter = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::sync::ratelimit::RateLimiter::new(u64::MAX),
+        let limiter = std::sync::Arc::new(crate::sync::ratelimit::RateLimiter::new(
+            std::num::NonZeroU64::MAX,
         ));
         let mut input = Growing { read: 0 };
         let mut output = Vec::new();

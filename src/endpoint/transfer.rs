@@ -39,7 +39,7 @@ pub struct TransferOptions {
     /// When set, native kernel fast paths (fs::copy, reflink) are bypassed:
     /// pacing requires bytes to flow through this process where the token
     /// bucket can meter them.
-    pub rate_limiter: Option<std::sync::Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+    pub rate_limiter: Option<std::sync::Arc<crate::sync::ratelimit::RateLimiter>>,
     /// Identity expectations checked while capturing SOURCE and at publication of DESTINATION.
     pub identity: TransferIdentity,
     /// Preservation payload read from the validated source; applied to staging
@@ -842,7 +842,7 @@ async fn prepare_file_inner(
                 staged_metadata: &staged_metadata,
                 verify: options.verify,
                 expected_destination,
-                rate_limiter: options.rate_limiter.as_ref(),
+                rate_limiter: options.rate_limiter.as_deref(),
                 preservation: &preservation,
                 flags: final_flags,
             },

@@ -96,7 +96,7 @@ pub struct SyncExecutor {
     scheduler: Scheduler,
     backup: Option<FileBackup>,
     follow_symlinks: bool,
-    rate_limiter: Option<Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+    rate_limiter: Option<Arc<crate::sync::ratelimit::RateLimiter>>,
     remove_source_files: bool,
     hardlinks: bool,
     source_removals: crate::engine::source_removals::SourceRemovalJournal,
@@ -154,7 +154,7 @@ impl SyncExecutor {
     }
     pub fn with_rate_limiter(
         mut self,
-        limiter: Option<Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+        limiter: Option<Arc<crate::sync::ratelimit::RateLimiter>>,
     ) -> Self {
         self.rate_limiter = limiter;
         self
@@ -191,7 +191,10 @@ impl SyncExecutor {
         self
     }
     /// Tune delta eligibility for a known cap; configure pacing separately.
-    pub const fn with_delta_bandwidth_hint(self, bytes_per_second: Option<u64>) -> Self {
+    pub const fn with_delta_bandwidth_hint(
+        self,
+        bytes_per_second: Option<std::num::NonZeroU64>,
+    ) -> Self {
         self.with_delta_min_size(super::file::connected_delta_min_size(bytes_per_second))
     }
     pub const fn with_delta_limits(
@@ -733,6 +736,9 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
     fn cancel_mutations(&self) {
         self.run_admission.close();
         self.endpoints.destination_admission().close();
+        if let Some(limiter) = &self.rate_limiter {
+            limiter.close();
+        }
         if let Some(remote) = self.endpoints.remote() {
             remote
                 .sender()

@@ -374,11 +374,10 @@ async fn run_with_authorities(
         ..ResourceBudget::default()
     })
     .map_err(map_io)?;
-    let rate_limiter = config.bwlimit.map(|limit| {
-        std::sync::Arc::new(std::sync::Mutex::new(
-            sy::sync::ratelimit::RateLimiter::new(limit),
-        ))
-    });
+    let rate_limiter = config
+        .bwlimit
+        .map(sy::sync::ratelimit::RateLimiter::new)
+        .map(std::sync::Arc::new);
     let executor = SyncExecutor::new(
         sy::endpoint::execution::EndpointPair::Local {
             source: source_authority,

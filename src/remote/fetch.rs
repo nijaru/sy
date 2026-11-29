@@ -54,7 +54,7 @@ pub struct FetchedFile {
 /// request that the peer cannot satisfy before staging begins.
 pub struct FetchPolicy<'a> {
     pub compression: Option<CompressionPolicy>,
-    pub rate_limiter: Option<&'a Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+    pub rate_limiter: Option<&'a Arc<crate::sync::ratelimit::RateLimiter>>,
     pub preservation: FetchPreservationRequest,
     pub capabilities: &'a Capabilities,
 }
@@ -150,6 +150,20 @@ pub async fn fetch_file(
     }
 }
 
+/// The peer must stay connected until it receives the capture acknowledgement.
+/// Abort pacing on transport close, without dropping the staged file's owner.
+pub(super) async fn pace_inbound_data(
+    inbox: &StreamInbox,
+    limiter: &crate::sync::ratelimit::RateLimiter,
+    bytes: u64,
+) -> Result<(), RemoteTransferError> {
+    tokio::select! {
+        biased;
+        error = inbox.wait_closed() => Err(error.into()),
+        result = limiter.pace(bytes) => result.map_err(Into::into),
+    }
+}
+
 /// Receive one required snapshot before accepting preservation or file bytes.
 pub(crate) async fn receive_metadata(
     inbox: &mut StreamInbox,
@@ -218,7 +232,7 @@ pub(crate) async fn receive_payload(
     expected_size: u64,
     staged: &mut dyn crate::endpoint::io::StagedWriter,
     preservation: FetchPreservationRequest,
-    rate_limiter: Option<&std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>,
+    rate_limiter: Option<&crate::sync::ratelimit::RateLimiter>,
     expected_flags: FrameFlags,
 ) -> std::result::Result<FetchResult, RemoteTransferError> {
     let stream_id = inbox.stream_id();
@@ -306,15 +320,7 @@ pub(crate) async fn receive_payload(
                 // transport window — the server cannot run ahead of the
                 // client's configured rate.
                 if let Some(limiter) = rate_limiter {
-                    let sleep = limiter
-                        .lock()
-                        .map_err(|_| {
-                            RemoteTransferError::Io(std::io::Error::other("rate limiter poisoned"))
-                        })?
-                        .consume(bytes.len() as u64);
-                    if !sleep.is_zero() {
-                        tokio::time::sleep(sleep).await;
-                    }
+                    pace_inbound_data(inbox, limiter, bytes.len() as u64).await?;
                 }
                 staged.write(&bytes).await.map_err(|error| {
                     let message = error.to_string();

@@ -380,8 +380,7 @@ pub struct StreamCopyPolicy<'a> {
     /// Destination state required at staging and again at commit.
     pub expected_destination: ExpectedDestination,
     /// Shared `--bwlimit` pacing applied at the userspace byte stream.
-    pub rate_limiter:
-        Option<&'a std::sync::Arc<std::sync::Mutex<crate::sync::ratelimit::RateLimiter>>>,
+    pub rate_limiter: Option<&'a crate::sync::ratelimit::RateLimiter>,
     /// Preservation payload applied to private staging.
     pub preservation: &'a Preservation,
 }
@@ -442,19 +441,10 @@ pub(crate) async fn copy_file_streaming_from_reader(
             hasher.update(&buffer[..read]);
         }
         if let Some(limiter) = policy.rate_limiter {
-            // Discard the poisoned mutex error (which owns the guard) before
-            // awaiting staging cleanup; no blocking guard may cross an await.
-            let sleep = limiter
-                .lock()
-                .map(|mut limiter| limiter.consume(read as u64))
-                .ok();
-            let Some(sleep) = sleep else {
-                let operation = SyncError::Config("rate limiter poisoned".to_string());
+            if let Err(error) = limiter.pace(read as u64).await {
+                let operation = SyncError::Io(error);
                 abort_staged_writer(writer, &operation).await?;
                 return Err(operation);
-            };
-            if !sleep.is_zero() {
-                tokio::time::sleep(sleep).await;
             }
         }
         if let Err(operation) = writer.write(&buffer[..read]).await {

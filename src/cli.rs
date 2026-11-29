@@ -24,6 +24,11 @@ pub enum VerifyMode {
     Only,
 }
 
+pub fn parse_bandwidth_limit(s: &str) -> Result<std::num::NonZeroU64, String> {
+    std::num::NonZeroU64::new(parse_size(s)?)
+        .ok_or_else(|| "--bwlimit must be greater than zero".to_owned())
+}
+
 pub fn parse_size(s: &str) -> Result<u64, String> {
     let s = s.trim().to_uppercase();
 
@@ -308,7 +313,7 @@ pub struct Cli {
 
     /// Bandwidth limit in bytes per second (e.g., "1MB", "500KB")
     #[usage(skip)]
-    pub bwlimit: Option<u64>,
+    pub bwlimit: Option<std::num::NonZeroU64>,
 
     /// I/O timeout in seconds (for SSH connections)
     #[usage(display_order = 390, long)]

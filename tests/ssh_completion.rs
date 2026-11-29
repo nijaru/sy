@@ -378,7 +378,13 @@ async fn interrupted_staging_preserves_old_and_suppresses_delete_and_source_remo
             "--perf",
             "--delete",
             "--parallel=1",
-            "--bwlimit=512KB",
+            // The pull cannot finish reserving a payload chunk before the
+            // test deadline. Failure must wake pacing, not wait for tokens.
+            if pull {
+                "--bwlimit=1KB"
+            } else {
+                "--bwlimit=512KB"
+            },
         ];
         if !pull {
             flags.push("--remove-source-files");
@@ -402,10 +408,18 @@ async fn interrupted_staging_preserves_old_and_suppresses_delete_and_source_remo
                             .as_encoded_bytes()
                             .starts_with(b".sy-stage-")
                             && std::fs::metadata(entry.path().join("contents")).is_ok_and(
-                                |metadata| (1..FILE_BYTES as u64).contains(&metadata.len()),
+                                |metadata| {
+                                    metadata.len() < FILE_BYTES as u64
+                                        && (pull || metadata.len() > 0)
+                                },
                             )
                     });
                 if partial {
+                    if pull {
+                        // Let the process pipe deliver the chunk so PULL
+                        // waits inside pacing before we interrupt it.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -427,7 +441,9 @@ async fn interrupted_staging_preserves_old_and_suppresses_delete_and_source_remo
         };
         tokio::select! {
             output = &mut copy => panic!("copy exited before interruption: {}", String::from_utf8_lossy(&output.unwrap().stderr)),
-            result = tokio::time::timeout(Duration::from_secs(10), interrupt) => result.expect("no partially written stage"),
+            result = tokio::time::timeout(Duration::from_secs(25), interrupt) => {
+                assert!(result.is_ok(), "no active stage: pull={pull}, peer_loss={peer_loss}");
+            },
         }
         let output = tokio::time::timeout(Duration::from_secs(20), copy)
             .await

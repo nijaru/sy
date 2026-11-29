@@ -17,6 +17,41 @@ fn binary(words: &[&str]) -> Output {
         .unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn zero_bandwidth_in_profile_is_rejected_before_copying() {
+    let home = tempfile::tempdir().unwrap();
+    let config_dir = if cfg!(target_os = "macos") {
+        home.path().join("Library/Application Support/sy")
+    } else {
+        home.path().join("sy")
+    };
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[profiles.limited]\nbwlimit = '0KB'\n",
+    )
+    .unwrap();
+    let source = home.path().join("source");
+    let destination = home.path().join("destination");
+    std::fs::write(&source, b"source").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sy"))
+        .args(["--profile", "limited"])
+        .arg(source)
+        .arg(&destination)
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--bwlimit must be greater than zero"),
+        "{stderr}"
+    );
+    assert!(!destination.exists());
+}
+
 #[test]
 fn defaults_and_profile_only_invocations() {
     let cli = parse(&[]);
@@ -139,7 +174,7 @@ fn values_cardinality_and_exclusion_order() {
     ]);
     assert_eq!(cli.min_size, Some(1536));
     assert_eq!(cli.max_size, Some(2 * 1024 * 1024));
-    assert_eq!(cli.bwlimit, Some(500 * 1024));
+    assert_eq!(cli.bwlimit.map(std::num::NonZeroU64::get), Some(500 * 1024));
     assert_eq!(cli.exclude, ["*.log", "target/"]);
     assert_eq!(cli.include, ["*.rs", "important.log"]);
     assert_eq!(cli.filter, ["- *.tmp", "+ keep.tmp"]);
@@ -236,6 +271,8 @@ fn parse_errors_are_nonzero_and_do_not_start_sync() {
         vec!["--min-size=NaN"],
         vec!["--max-size=100PB"],
         vec!["--bwlimit=18446744073709551616"],
+        vec!["--bwlimit=0"],
+        vec!["--bwlimit=0.5B"],
         vec!["--exclude"],
         vec!["--quiet", "--quiet"],
         vec!["-j1", "--parallel=2"],

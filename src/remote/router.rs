@@ -3,6 +3,7 @@ use crate::protocol::{
 };
 use std::collections::HashMap;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -51,7 +52,7 @@ pub struct RouterConfig {
     /// multiplexed streams (`--bwlimit`). Token-bucket with a one-second
     /// burst, matching the legacy limiter. Only Data incurs pacing; other
     /// frames have no additional delay but retain serialized queue order.
-    pub outbound_payload_limit: Option<u64>,
+    pub outbound_payload_limit: Option<NonZeroU64>,
     /// Optional inbound progress deadline (`--timeout`), covering both frame
     /// reads and admission/control-response backpressure. `None` disables it.
     pub idle_timeout: Option<std::time::Duration>,
@@ -358,6 +359,10 @@ pub struct StreamInbox {
 impl StreamInbox {
     pub const fn stream_id(&self) -> StreamId {
         self.stream_id
+    }
+
+    pub(crate) async fn wait_closed(&self) -> SharedRouterError {
+        terminated(&mut self.terminal.clone()).await.error()
     }
 
     pub async fn recv(&mut self) -> Result<Option<RoutedFrame>, SharedRouterError> {
@@ -758,12 +763,12 @@ async fn writer_loop<W>(
     inner: &Arc<RouterInner>,
     mut terminal: watch::Receiver<Option<Terminal>>,
     mut closing: watch::Receiver<bool>,
-    payload_limit: Option<u64>,
+    payload_limit: Option<NonZeroU64>,
 ) -> Result<(), SharedRouterError>
 where
     W: AsyncWrite + Unpin,
 {
-    let mut limiter = payload_limit.map(crate::sync::ratelimit::RateLimiter::new);
+    let limiter = payload_limit.map(crate::sync::ratelimit::RateLimiter::new);
     let mut writer = tokio::io::BufWriter::with_capacity(COALESCE_BYTES, writer);
     let mut pending = None;
     let mut batch = Vec::with_capacity(COALESCE_FRAMES);
@@ -818,11 +823,10 @@ where
             _ = failed(&mut terminal) => return Ok(()),
             result = async {
                 for queued in &batch {
-                    if let (Some(limiter), FrameKind::Data) = (limiter.as_mut(), queued.frame.kind()) {
-                        let sleep = limiter.consume(queued.frame.payload().len() as u64);
-                        if !sleep.is_zero() {
-                            tokio::time::sleep(sleep).await;
-                        }
+                    if let (Some(limiter), FrameKind::Data) = (&limiter, queued.frame.kind()) {
+                        limiter.pace(queued.frame.payload().len() as u64).await
+                            .map_err(crate::protocol::ProtocolError::from)
+                            .map_err(RouterError::from).map_err(Arc::new)?;
                     }
                     write_frame(&mut writer, &queued.frame).await
                         .map_err(RouterError::from).map_err(Arc::new)?;
@@ -1515,7 +1519,7 @@ mod tests {
             RouterRole::Client,
             RouterConfig {
                 max_outbound_frames: 1,
-                outbound_payload_limit: Some(1024),
+                outbound_payload_limit: NonZeroU64::new(1024),
                 ..RouterConfig::default()
             },
         )
@@ -2048,7 +2052,7 @@ mod tests {
         let config = RouterConfig {
             // 1 KiB/s with a 1 KiB burst: the first frame is free, the second
             // identical frame must wait a full second.
-            outbound_payload_limit: Some(1024),
+            outbound_payload_limit: NonZeroU64::new(1024),
             ..RouterConfig::default()
         };
         let (router_io, peer_io) = tokio::io::duplex(64 * 1024);

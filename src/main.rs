@@ -134,7 +134,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
         }
         if let Some(ref bwlimit_str) = profile.bwlimit {
             if cli.bwlimit.is_none() {
-                cli.bwlimit = Some(cli::parse_size(bwlimit_str).map_err(|e| {
+                cli.bwlimit = Some(cli::parse_bandwidth_limit(bwlimit_str).map_err(|e| {
                     anyhow::anyhow!("Invalid bwlimit in profile '{}': {}", profile_name, e)
                 })?);
             }

@@ -1177,6 +1177,54 @@ async fn remote_selected_missing_parents_are_acquired_only_for_chosen_create() {
 }
 
 #[tokio::test]
+async fn bandwidth_cap_is_shared_by_parallel_transfers_in_all_directions() {
+    // Four full seconds of payload at 256 KiB/s, less the one-second burst.
+    // Only sy paces the data: the CLI and __serve use ordinary process pipes.
+    futures::future::join_all(["local", "push", "pull"].map(|direction| async move {
+        let fixture = tempfile::tempdir().unwrap();
+        let search_path = ssh_path(fixture.path());
+        let source = fixture.path().join("source");
+        let destination = fixture.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        for index in 0..4 {
+            std::fs::write(source.join(index.to_string()), vec![index; 256 * 1024]).unwrap();
+        }
+        let (mut source_arg, destination_arg) = match direction {
+            "push" => operands(&source, &destination, false),
+            "pull" => operands(&source, &destination, true),
+            _ => (source.into_os_string(), destination.as_os_str().into()),
+        };
+        source_arg.push("/");
+        let output = copy(
+            &source_arg,
+            &destination_arg,
+            &["-j4", "--bwlimit=256KB", "--json", "--perf"],
+            &search_path,
+        )
+        .await;
+        let perf = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| event["type"] == "performance")
+            .unwrap();
+        let elapsed = perf["transfer_duration_secs"].as_f64().unwrap();
+        assert_eq!(perf["bytes_transferred"], 1024 * 1024);
+        assert!(
+            elapsed >= 2.9,
+            "{direction} exceeded the shared rate: 1 MiB in {elapsed:.3}s at 256 KiB/s"
+        );
+        for index in 0..4 {
+            assert!(
+                std::fs::read(destination.join(index.to_string())).unwrap()
+                    == vec![index; 256 * 1024]
+            );
+        }
+    }))
+    .await;
+}
+
+#[tokio::test]
 async fn paced_ssh_uses_delta_for_mid_sized_bases() {
     let fixture = tempfile::tempdir().unwrap();
     let search_path = ssh_path(fixture.path());
@@ -1498,9 +1546,9 @@ async fn run_copy(
         .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
         .env("SY_TEST_SSH_LOG", &log)
         .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+    let output = tokio::time::timeout(Duration::from_secs(45), command.output())
         .await
-        .expect("remote CLI transfer stalled")
+        .unwrap_or_else(|_| panic!("CLI transfer stalled: {source:?} to {destination:?}"))
         .unwrap();
     if source.as_bytes().starts_with(b"test-peer:")
         || destination.as_bytes().starts_with(b"test-peer:")

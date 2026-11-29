@@ -356,8 +356,8 @@ fn options(identity: TransferIdentity, update: bool) -> TransferOptions {
 
 fn streaming_options(identity: TransferIdentity, update: bool) -> TransferOptions {
     TransferOptions {
-        rate_limiter: Some(Arc::new(std::sync::Mutex::new(
-            crate::sync::ratelimit::RateLimiter::new(1_u64 << 40),
+        rate_limiter: Some(Arc::new(crate::sync::ratelimit::RateLimiter::new(
+            std::num::NonZeroU64::new(1_u64 << 40).unwrap(),
         ))),
         ..options(identity, update)
     }
