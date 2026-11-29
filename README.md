@@ -121,7 +121,9 @@ from an existing delta basis are not included, so this is not a wire-rate cap.
 
 `--contimeout` sets OpenSSH's connection timeout. `--timeout` bounds the
 application handshake and stalls during transport I/O. Intentional
-`--bwlimit` waits do not count as I/O stalls.
+`--bwlimit` waits do not count as I/O stalls. Ctrl-C cancels an SSH run
+through the connector's final exit. A cooperating peer gets time to clean
+up staging; files already committed are not rolled back.
 
 SSH pulls support `--delete` (with source-ignore protection and `--max-delete`).
 `--remove-source-files` and `--copy-links` (`--links=follow`) are refused on

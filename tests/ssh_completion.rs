@@ -57,6 +57,7 @@ impl FakeSsh {
             .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
             .env("SY_TEST_PID", self.root.path().join("pid"))
             .env("SY_TEST_COMPLETED", self.root.path().join("completed"))
+            .env("SY_TEST_RELEASE", self.root.path().join("release"))
             .kill_on_drop(true);
         command
     }
@@ -478,9 +479,9 @@ async fn interrupted_staging_preserves_old_and_suppresses_delete_and_source_remo
             b"keep on failure"
         );
         assert_eq!(std::fs::read(source.join("file")).unwrap(), new);
-        if pull {
-            // Local cleanup is joined. An agent killed in PUSH cannot clean
-            // its own private artifacts; no automatic crash cleanup promised.
+        if pull || !peer_loss {
+            // Local and cooperating remote cleanup is joined. An agent killed
+            // outright cannot clean its stage.
             assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 3);
         }
         fake.assert_reaped().await;
@@ -567,6 +568,99 @@ async fn io_timeout_bounds_a_silent_application_handshake() {
     assert!(started.elapsed() < Duration::from_secs(18));
     assert!(!destination.exists());
     fake.assert_reaped().await;
+    assert_terminal_reports(&output, false);
+}
+
+#[tokio::test]
+async fn interrupt_during_silent_application_handshake_reaps_connector() {
+    // No --timeout. Keep the silent connector alive longer than the wait
+    // below, but bound its lifetime even if the test fails.
+    let fake = FakeSsh::new("exec /bin/sleep 8");
+    let source = fake.root.path().join("source");
+    let destination = fake.root.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("file"), b"not sent").unwrap();
+    let child = fake
+        .copy_command(&source, &destination, false, &["--json", "--perf"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let cli_pid = child.id().unwrap().to_string();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !fake.root.path().join("pid").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connector never started");
+    assert!(Command::new("/bin/kill")
+        .args(["-INT", &cli_pid])
+        .status()
+        .await
+        .unwrap()
+        .success());
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("silent handshake cancellation was not bounded")
+        .unwrap();
+    fake.assert_reaped().await;
+    assert!(!destination.exists());
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("sync cancelled"),
+        "{output:?}"
+    );
+    assert_terminal_reports(&output, false);
+}
+
+#[tokio::test]
+async fn interrupt_during_successful_connector_exit_is_not_reported_as_success() {
+    let fake = FakeSsh::new(
+        "\"$SY_TEST_AGENT\" __serve || exit 91\nexec 1>&-\nprintf completed > \"$SY_TEST_COMPLETED\"\ni=0\nwhile [ ! -f \"$SY_TEST_RELEASE\" ]; do\n    [ \"$i\" -lt 120 ] || exit 92\n    i=$((i + 1))\n    /bin/sleep 0.05\ndone",
+    );
+    let source = fake.root.path().join("source");
+    let destination = fake.root.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("file"), b"published").unwrap();
+    let child = fake
+        .copy_command(&source, &destination, false, &["--json", "--perf"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let cli_pid = child.id().unwrap().to_string();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !fake.root.path().join("completed").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the peer must finish before SIGINT");
+    assert!(Command::new("/bin/kill")
+        .args(["-INT", &cli_pid])
+        .status()
+        .await
+        .unwrap()
+        .success());
+    // Give the CLI time to observe the signal while its SSH child is still
+    // alive, then let the child exit successfully.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(fake.root.path().join("release"), b"exit").unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("connector cancellation was not bounded")
+        .unwrap();
+    fake.assert_reaped().await;
+    assert_eq!(
+        std::fs::read(destination.join("file")).unwrap(),
+        b"published"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("sync cancelled"),
+        "{output:?}"
+    );
     assert_terminal_reports(&output, false);
 }
 

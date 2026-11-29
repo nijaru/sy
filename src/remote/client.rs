@@ -103,6 +103,14 @@ impl ClientRemoteSession {
 }
 
 impl ClientRemoteHandle {
+    /// Close remote admission and unblock outstanding requests. The session
+    /// owner must still drain local work and join the transport.
+    pub fn cancel_requests(&self) {
+        self.sender.fail(std::sync::Arc::new(
+            crate::remote::router::RouterError::ShuttingDown,
+        ));
+    }
+
     /// Begin before scans: sealing and all native effects use the same
     /// server-owned per-run original parent catalogue.
     pub async fn begin_namespace_qualification(

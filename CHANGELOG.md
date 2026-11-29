@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Make verification respect source depth and ignore scope without using the destination's ignore rules.
 - Bound the SSH application handshake with `--timeout`. During transfers,
   distinguish transport stalls from deliberate `--bwlimit` waits.
+- SSH cancellation covers handshake through connector exit, with time for a
+  cooperating peer to discard uncommitted stages before forced termination.
 - `--bwlimit` shares one sustained byte budget across concurrent copies in local sync, SSH push, and SSH pull. Zero is rejected before sync starts.
 - Runtime `--verify=after` summary reports `(BLAKE3)` instead of `(xxHash3)`, `--verify=only` no longer prints a duplicate header, and `Mode:` / verification `Duration:` print human-readable values
 - `--backup=none` no longer enables backups, invalid `--backup` modes are rejected, and `--backup-dir` implies simple backups

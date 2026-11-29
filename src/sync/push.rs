@@ -1,3 +1,4 @@
+use super::interrupt::SshRun;
 use super::policy::*;
 use crate::cli::SymlinkMode;
 use crate::error::{Result, SyncError};
@@ -69,7 +70,8 @@ pub(super) async fn run_acquired(
         // --contimeout bounds the OpenSSH connection establishment.
         connect_timeout: config.contimeout,
     };
-    let session = SshRemoteSession::connect(
+    let mut ssh_run = SshRun::start(config)?;
+    let session = SshRemoteSession::connect_until(
         &target,
         sy::remote::operand::SessionQuery::Destination {
             path: destination_root,
@@ -79,11 +81,11 @@ pub(super) async fn run_acquired(
         },
         router_config,
         launch,
+        ssh_run.interrupt.wait(),
     )
     .await
     .map_err(map_io)?;
     let remote = session.remote().request_handle();
-    let reporter = sync_reporter(config);
     let result = async {
         let scope = match (&bound.shape, &remote.binding().resolved) {
             (
@@ -111,14 +113,17 @@ pub(super) async fn run_acquired(
             config,
             scan_options,
             scope,
-            reporter.clone(),
+            &mut ssh_run,
         )
         .await
     }
     .await;
     let (mut stats, timings) = match result {
         Ok(completed) => {
-            session.finish().await.map_err(map_io)?;
+            session
+                .finish_until(ssh_run.interrupt.wait())
+                .await
+                .map_err(map_io)?;
             completed
         }
         Err(error) => {
@@ -132,7 +137,7 @@ pub(super) async fn run_acquired(
         }
     };
     stats.duration = started.elapsed();
-    finish_report(&reporter, &stats, timings.scan, timings.transfer);
+    finish_report(&ssh_run.reporter, &stats, timings.scan, timings.transfer);
     Ok(stats)
 }
 
@@ -154,7 +159,7 @@ pub(super) async fn execute_with_handle(
         config,
         scan_options,
         sy::engine::domain::SyncScope::Tree,
-        sync_reporter(config),
+        &mut SshRun::for_test(config),
     )
     .await
     .map(|(stats, _)| stats)
@@ -167,9 +172,10 @@ async fn execute_bound(
     config: &SyncConfig,
     scan_options: ScanOptions,
     scope: sy::engine::domain::SyncScope,
-    reporter: std::sync::Arc<sy::sync::output::SyncReporter>,
+    ssh_run: &mut SshRun,
 ) -> Result<(SyncStats, sy::sync::output::SyncTimings)> {
     use sy::endpoint::Endpoint;
+    let reporter = &ssh_run.reporter;
     validate_source_removal(config, scope == sy::engine::domain::SyncScope::Tree)?;
     source_authority.validate().await.map_err(map_io)?;
     session_intent(config)
@@ -202,120 +208,127 @@ async fn execute_bound(
     let backup_policy = backup_plan
         .as_ref()
         .map(sy::engine::backup::FileBackup::policy);
-    let namespace = remote
-        .begin_namespace_qualification()
-        .await
-        .map_err(map_io)?;
-    let backup_namespace = remote.backup_namespace_qualification().map_err(map_io)?;
-    let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref());
-    if let Some(policy) = &backup_policy {
-        preflight = preflight.with_backup(sy::engine::namespace::BackupNamespace {
-            policy,
-            qualification: backup_namespace.as_ref(),
-            external: None,
-            potential_hardlinks: config.preserve.hardlinks,
-        });
-    }
-    reporter.start(source_root, destination_root);
-    let selected = match &scope {
-        sy::engine::domain::SyncScope::Tree => None,
-        sy::engine::domain::SyncScope::SelectedLeaf { destination, .. } => {
-            Some(destination.clone())
-        }
-    };
-    let mut progress = reporter.planning_observer();
-    let destination = remote
-        .scan_observed(destination_scan_request(config), selected, |entry| {
-            progress(
-                sy::engine::reconcile::PlanningPhase::DestinationDiscovery,
-                entry.path.as_path(),
+    let plan = ssh_run
+        .interrupt
+        .during_preflight(&remote, async {
+            let namespace = remote
+                .begin_namespace_qualification()
+                .await
+                .map_err(map_io)?;
+            let backup_namespace = remote.backup_namespace_qualification().map_err(map_io)?;
+            let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref());
+            if let Some(policy) = &backup_policy {
+                preflight = preflight.with_backup(sy::engine::namespace::BackupNamespace {
+                    policy,
+                    qualification: backup_namespace.as_ref(),
+                    external: None,
+                    potential_hardlinks: config.preserve.hardlinks,
+                });
+            }
+            reporter.start(source_root, destination_root);
+            let selected = match &scope {
+                sy::engine::domain::SyncScope::Tree => None,
+                sy::engine::domain::SyncScope::SelectedLeaf { destination, .. } => {
+                    Some(destination.clone())
+                }
+            };
+            let mut progress = reporter.planning_observer();
+            let destination = remote
+                .scan_observed(destination_scan_request(config), selected, |entry| {
+                    progress(
+                        sy::engine::reconcile::PlanningPhase::DestinationDiscovery,
+                        entry.path.as_path(),
+                    );
+                })
+                .await
+                .map_err(map_io)?;
+            let source = filtered_source_stream(
+                match &scope {
+                    sy::engine::domain::SyncScope::Tree => source_authority.entries(source_request),
+                    sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => {
+                        source_authority.selected_entries(source.clone(), source_request, false)
+                    }
+                },
+                config.filter_engine.clone(),
             );
-        })
-        .await
-        .map_err(map_io)?;
-    let source = filtered_source_stream(
-        match &scope {
-            sy::engine::domain::SyncScope::Tree => source_authority.entries(source_request),
-            sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => {
-                source_authority.selected_entries(source.clone(), source_request, false)
-            }
-        },
-        config.filter_engine.clone(),
-    );
-    let min_size = config.min_size;
-    let max_size = config.max_size;
-    let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
-    let delete_filter = config.filter_engine.clone();
-    let max_depth = selection_max_depth(config, scan_options);
-    let include_git_dir = scan_options.include_git_dir;
-    // Source-derived ignore scope: destination-only paths the source rules
-    // would ignore are protected from deletion instead of being filtered
-    // out of the destination scan (see `engine::ignore_scope`).
-    let ignore_scope = std::sync::Arc::new(std::sync::Mutex::new(
-        sy::engine::ignore_scope::SourceIgnoreScope::with_rooted_authority(
-            source_authority.rooted(),
-            scan_options.respect_gitignore,
-        ),
-    ));
-    let hash_remote = remote.clone();
-    let mut plan = preflight_sync_scoped_with_content(
-        sy::engine::reconcile::OrderedReconciler::with_scope(source, destination, scope)
-            .with_progress(reporter.planning_observer()),
-        comparison_policy(config),
-        delete_policy(&config.delete),
-        preflight,
-        move |entry| {
-            entry_in_size_scope(entry, min_size, max_size)
-                && entry_selected_by_symlink_mode(entry, skip_symlinks)
-        },
-        move |entry| {
-            futures::future::ready(Ok(delete_filter
-                .should_include(entry.path.as_path(), entry.is_directory())
-                && entry_in_depth_scope(entry, max_depth)
-                && entry_in_vcs_scope(entry, include_git_dir)
-                && entry_not_source_ignored(&ignore_scope, entry)))
-        },
-        move |source, destination| {
-            let source_rooted = source_rooted.clone();
-            let hash_remote = hash_remote.clone();
-            async move {
-                let source_identity = source
-                    .identity
-                    .ok_or(RemoteHashError::MissingBasisIdentity)?;
-                // Finish admitted native hashing before starting the peer
-                // request; sibling failure must not drop an owned job.
-                let source_hash = hash_rooted_file(
-                    source_rooted,
-                    source.path.clone(),
-                    source.size,
-                    source_identity,
-                )
-                .await?;
-                let destination_hash = hash_remote.content_hash(&destination).await?;
-                Ok(source_hash == destination_hash)
-            }
-        },
-    )
-    .await
-    .map_err(map_controller_error)?;
+            let min_size = config.min_size;
+            let max_size = config.max_size;
+            let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
+            let delete_filter = config.filter_engine.clone();
+            let max_depth = selection_max_depth(config, scan_options);
+            let include_git_dir = scan_options.include_git_dir;
+            // Source-derived ignore scope: destination-only paths the source rules
+            // would ignore are protected from deletion instead of being filtered
+            // out of the destination scan (see `engine::ignore_scope`).
+            let ignore_scope = std::sync::Arc::new(std::sync::Mutex::new(
+                sy::engine::ignore_scope::SourceIgnoreScope::with_rooted_authority(
+                    source_authority.rooted(),
+                    scan_options.respect_gitignore,
+                ),
+            ));
+            let hash_remote = remote.clone();
+            let mut plan = preflight_sync_scoped_with_content(
+                sy::engine::reconcile::OrderedReconciler::with_scope(source, destination, scope)
+                    .with_progress(reporter.planning_observer()),
+                comparison_policy(config),
+                delete_policy(&config.delete),
+                preflight,
+                move |entry| {
+                    entry_in_size_scope(entry, min_size, max_size)
+                        && entry_selected_by_symlink_mode(entry, skip_symlinks)
+                },
+                move |entry| {
+                    futures::future::ready(Ok(delete_filter
+                        .should_include(entry.path.as_path(), entry.is_directory())
+                        && entry_in_depth_scope(entry, max_depth)
+                        && entry_in_vcs_scope(entry, include_git_dir)
+                        && entry_not_source_ignored(&ignore_scope, entry)))
+                },
+                move |source, destination| {
+                    let source_rooted = source_rooted.clone();
+                    let hash_remote = hash_remote.clone();
+                    async move {
+                        let source_identity = source
+                            .identity
+                            .ok_or(RemoteHashError::MissingBasisIdentity)?;
+                        // Finish admitted native hashing before starting the peer
+                        // request; sibling failure must not drop an owned job.
+                        let source_hash = hash_rooted_file(
+                            source_rooted,
+                            source.path.clone(),
+                            source.size,
+                            source_identity,
+                        )
+                        .await?;
+                        let destination_hash = hash_remote.content_hash(&destination).await?;
+                        Ok(source_hash == destination_hash)
+                    }
+                },
+            )
+            .await
+            .map_err(map_controller_error)?;
 
-    source_authority.validate().await.map_err(map_io)?;
-    if config.remove_source_files {
-        plan.validate_source_removal_support(&source_authority)
-            .await
-            .map_err(map_controller_error)?;
-    }
-    if config.preserve.hardlinks {
-        plan.seal_hardlink_membership()
-            .await
-            .map_err(map_controller_error)?;
-    }
+            source_authority.validate().await.map_err(map_io)?;
+            if config.remove_source_files {
+                plan.validate_source_removal_support(&source_authority)
+                    .await
+                    .map_err(map_controller_error)?;
+            }
+            if config.preserve.hardlinks {
+                plan.seal_hardlink_membership()
+                    .await
+                    .map_err(map_controller_error)?;
+            }
+
+            Ok(plan)
+        })
+        .await?;
 
     if config.dry_run {
         let diff_mode = config.diff_mode;
         let quiet_human = config.quiet || config.json;
         let preview = preview_sync(plan, |item| {
-            emit_preview_item(item, &reporter, diff_mode, quiet_human);
+            emit_preview_item(item, reporter, diff_mode, quiet_human);
         })
         .await
         .map_err(map_controller_error)?;
@@ -358,7 +371,7 @@ async fn execute_bound(
     let transfer_started = std::time::Instant::now();
     let controller = SyncController::new(executor, max_in_flight);
     let summary = controller
-        .execute_until(plan, tokio::signal::ctrl_c())
+        .execute_until(plan, ssh_run.interrupt.controller_stop())
         .await
         .map_err(map_controller_error)?;
     let mut stats = summary_stats(summary)?;
@@ -528,7 +541,7 @@ mod tests {
                 source: name,
                 destination: RelativePath::new("output").unwrap(),
             },
-            sync_reporter(&config),
+            &mut SshRun::for_test(&config),
         )
         .await;
         super::super::hardlink_tests::finish_session(client, server).await;

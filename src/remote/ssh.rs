@@ -22,9 +22,12 @@ pub struct SshRemoteSession {
 // not keep an otherwise completed sync waiting indefinitely for EOF or exit.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const PEER_CLEANUP_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshCompletionError {
+    #[error("sync cancelled")]
+    Interrupted,
     #[error("OpenSSH exited unsuccessfully after the protocol operation: {0}")]
     ExitStatus(ExitStatus),
     #[error("OpenSSH session completion exceeded its shutdown deadline")]
@@ -54,18 +57,38 @@ impl SshRemoteSession {
         router_config: RouterConfig,
         launch: SshLaunchOptions,
     ) -> Result<Self> {
+        Self::connect_until(target, query, router_config, launch, std::future::pending()).await
+    }
+
+    pub async fn connect_until(
+        target: &SshTarget,
+        query: SessionQuery<'_>,
+        router_config: RouterConfig,
+        launch: SshLaunchOptions,
+        stop: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<Self> {
         let mut command = Command::new("ssh");
         command.args(ssh_arguments(target, &launch));
         command.stdin(Stdio::piped());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::inherit());
-        Self::connect_command(command, query, router_config).await
+        Self::connect_command_until(command, query, router_config, stop).await
     }
 
+    #[cfg(test)]
     async fn connect_command(
+        command: Command,
+        query: SessionQuery<'_>,
+        router_config: RouterConfig,
+    ) -> Result<Self> {
+        Self::connect_command_until(command, query, router_config, std::future::pending()).await
+    }
+
+    async fn connect_command_until(
         mut command: Command,
         query: SessionQuery<'_>,
         router_config: RouterConfig,
+        stop: impl std::future::Future<Output = ()> + Send,
     ) -> Result<Self> {
         if query.operation() == crate::protocol::Operation::Pull
             && query.intent().follow_source_symlinks
@@ -76,21 +99,22 @@ impl SshRemoteSession {
         let mut child = command
             .spawn()
             .context("failed to spawn OpenSSH for session")?;
-        let connection = async {
-            let writer = child.stdin.take().context("failed to open SSH stdin")?;
-            let reader = child.stdout.take().context("failed to open SSH stdout")?;
-            ClientRemoteSession::connect(reader, writer, query, router_config)
-                .await
-                .context(
-                    "SSH handshake failed (ensure a matching sy binary is installed on the remote PATH)",
-                )
-        }
-        .await;
+        let connection = tokio::select! {
+            biased;
+            () = stop => Err(SshCompletionError::Interrupted.into()),
+            result = async {
+                let writer = child.stdin.take().context("failed to open SSH stdin")?;
+                let reader = child.stdout.take().context("failed to open SSH stdout")?;
+                ClientRemoteSession::connect(reader, writer, query, router_config)
+                    .await
+                    .context("SSH handshake failed (ensure a matching sy binary is installed on the remote PATH)")
+            } => result,
+        };
         match connection {
             Ok(remote) => Ok(Self { child, remote }),
             Err(error) => {
-                // Preserve the handshake/I/O error, not the exit caused by our
-                // own termination. Cancellation still drops the local Child.
+                // Preserve the handshake failure or interrupt, not the exit
+                // caused by our own termination.
                 Err(match terminate_child(&mut child).await {
                     Ok(()) => error,
                     Err(secondary) => SshCompletionError::Multiple {
@@ -110,26 +134,37 @@ impl SshRemoteSession {
     /// After all requests complete, close stdin cleanly, join transport actors,
     /// and reap OpenSSH. A valid protocol Ack does not waive its exit status.
     /// Failure here does not roll back already published destination entries.
-    pub async fn finish(mut self) -> Result<()> {
+    pub async fn finish(self) -> Result<()> {
+        self.finish_until(std::future::pending()).await
+    }
+
+    pub async fn finish_until(
+        mut self,
+        stop: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<()> {
         let mut transport = None;
         let mut reaped = None;
-        // Keep each completed result outside the deadline future. Cancellation
-        // must not erase a failure while its sibling is still pending.
-        let completed = tokio::time::timeout(COMPLETION_TIMEOUT, async {
-            tokio::join!(
-                async {
-                    transport = Some(self.remote.finish().await);
-                },
-                async {
-                    reaped = Some(self.child.wait().await);
-                },
-            );
-        })
-        .await
-        .is_ok();
+        let mut result = {
+            // Keep completed results even if the deadline or interrupt wins
+            // while a sibling is still pending. Both waits are resumable.
+            let completed = tokio::time::timeout(COMPLETION_TIMEOUT, async {
+                tokio::join!(
+                    async {
+                        transport = Some(self.remote.finish().await);
+                    },
+                    async {
+                        reaped = Some(self.child.wait().await);
+                    },
+                );
+            });
+            tokio::select! {
+                biased;
+                () = stop => Err(SshCompletionError::Interrupted.into()),
+                result = completed => result.map_err(|_| SshCompletionError::Timeout.into()),
+            }
+        };
         let transport_joined = transport.is_some();
         let process_reaped = matches!(reaped, Some(Ok(_)));
-        let mut result = Ok(());
         if let Some(transport) = transport {
             result = combine(result, transport.map_err(Into::into));
         }
@@ -142,9 +177,6 @@ impl SshRemoteSession {
                 }
             });
             result = combine(result, process);
-        }
-        if !completed {
-            result = combine(result, Err(SshCompletionError::Timeout.into()));
         }
         if !transport_joined || !process_reaped {
             result = combine(
@@ -162,52 +194,34 @@ impl SshRemoteSession {
     }
 
     async fn shutdown(&mut self, transport_joined: bool, process_reaped: bool) -> Result<()> {
-        // A completed transport result is already retained by finish; joining
-        // it again would report the same failure twice. Never kill a child
-        // already reaped, and never treat our own termination as a peer error.
-        let mut result = if process_reaped {
-            Ok(())
-        } else {
-            self.child
-                .start_kill()
-                .context("failed to terminate OpenSSH")
-        };
-        let mut transport = None;
-        let mut reaped = None;
-        let completed = tokio::time::timeout(CLEANUP_TIMEOUT, async {
-            tokio::join!(
-                async {
-                    if !transport_joined {
-                        transport = Some(self.remote.shutdown().await);
-                    }
-                },
-                async {
-                    if !process_reaped {
-                        reaped = Some(self.child.wait().await);
-                    }
-                },
-            );
-        })
-        .await
-        .is_ok();
-        if let Some(transport) = transport {
-            result = combine(
-                result,
-                transport.context("failed to join SSH transport actors"),
-            );
-        }
-        if let Some(reaped) = reaped {
-            result = combine(
-                result,
-                reaped
-                    .context("failed to reap terminated OpenSSH")
-                    .map(|_| ()),
-            );
-        }
-        if !completed {
-            result = combine(result, Err(SshCompletionError::CleanupTimeout.into()));
-        }
-        result
+        // Close the pipes so a cooperating peer can drain and clean its stages
+        // before we kill an unresponsive connector. Never rejoin a completed
+        // transport or treat an exit during abort as a new peer error.
+        let (transport, process) = tokio::join!(
+            async {
+                if !transport_joined {
+                    tokio::time::timeout(CLEANUP_TIMEOUT, self.remote.shutdown())
+                        .await
+                        .map_err(|_| SshCompletionError::CleanupTimeout)?
+                        .context("failed to join SSH transport actors")?;
+                }
+                Ok(())
+            },
+            async {
+                if process_reaped {
+                    return Ok(());
+                }
+                match tokio::time::timeout(PEER_CLEANUP_GRACE, self.child.wait()).await {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(error)) => combine(
+                        Err(anyhow::Error::new(error).context("failed to reap OpenSSH")),
+                        terminate_child(&mut self.child).await,
+                    ),
+                    Err(_) => terminate_child(&mut self.child).await,
+                }
+            },
+        );
+        combine(transport, process)
     }
 }
 

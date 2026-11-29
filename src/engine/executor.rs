@@ -824,9 +824,7 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
             limiter.close();
         }
         if let Some(remote) = self.endpoints.remote() {
-            remote
-                .sender()
-                .fail(Arc::new(crate::remote::router::RouterError::ShuttingDown));
+            remote.cancel_requests();
         }
     }
 }

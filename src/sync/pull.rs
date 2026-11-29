@@ -6,6 +6,7 @@
 //! The local side owns reconciliation (the shared preflight controller),
 //! transactional staging, metadata, and the delete journal.
 
+use super::interrupt::SshRun;
 use super::policy::*;
 use crate::cli::SymlinkMode;
 use crate::error::{Result, SyncError};
@@ -74,7 +75,8 @@ pub(super) async fn run(
     // The pull session root is the remote SOURCE root. The server refuses to
     // create a missing pull root, which is the data-safe direction: a typo'd
     // source path fails loudly instead of scanning an empty new tree.
-    let session = SshRemoteSession::connect(
+    let mut ssh_run = SshRun::start(config)?;
+    let session = SshRemoteSession::connect_until(
         &target,
         sy::remote::operand::SessionQuery::Source {
             path: source_root,
@@ -83,11 +85,11 @@ pub(super) async fn run(
         },
         router_config,
         launch,
+        ssh_run.interrupt.wait(),
     )
     .await
     .map_err(map_io)?;
     let remote = session.remote().request_handle();
-    let reporter = sync_reporter(config);
     // The display source keeps the host qualifier so output surfaces match
     // what the user typed; the scan itself goes through the session root.
     let mut display_source = std::ffi::OsString::from(format!("{host}:"));
@@ -127,14 +129,17 @@ pub(super) async fn run(
             remote,
             config,
             scan_options,
-            reporter.clone(),
+            &mut ssh_run,
         )
         .await
     }
     .await;
     let (mut stats, timings) = match result {
         Ok(completed) => {
-            session.finish().await.map_err(map_io)?;
+            session
+                .finish_until(ssh_run.interrupt.wait())
+                .await
+                .map_err(map_io)?;
             completed
         }
         Err(error) => {
@@ -148,7 +153,7 @@ pub(super) async fn run(
         }
     };
     stats.duration = started.elapsed();
-    finish_report(&reporter, &stats, timings.scan, timings.transfer);
+    finish_report(&ssh_run.reporter, &stats, timings.scan, timings.transfer);
     Ok(stats)
 }
 
@@ -173,7 +178,7 @@ pub(super) async fn execute_with_handle(
         remote,
         config,
         scan_options,
-        sync_reporter(config),
+        &mut SshRun::for_test(config),
     )
     .await
     .map(|(stats, _)| stats)
@@ -186,9 +191,10 @@ async fn execute_bound(
     remote: ClientRemoteHandle,
     config: &SyncConfig,
     scan_options: ScanOptions,
-    reporter: std::sync::Arc<sy::sync::output::SyncReporter>,
+    ssh_run: &mut SshRun,
 ) -> Result<(SyncStats, sy::sync::output::SyncTimings)> {
     use sy::endpoint::Endpoint;
+    let reporter = &ssh_run.reporter;
     super::policy::validate_copied_root_preservation(config, destination.root.is_copied_root())?;
     let destination_root = destination.root.path().to_path_buf();
     let local = sy::endpoint::local::LocalEndpoint::new(destination_root.clone());
@@ -254,131 +260,140 @@ async fn execute_bound(
     .with_bsd_flags(config.preserve.flags)
     .with_delta_bandwidth_hint(config.bwlimit)
     .with_rate_limiter(rate_limiter);
-    reporter.start(source_root, destination_root);
-    // Pin local destination authority before admitting the remote producer.
-    // Its complete scan never inherits source selection rules.
-    let (namespace, mut destination) = executor
-        .destination_entries(destination_scan_request(config))
-        .await
-        .map_err(map_io)?;
-    let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref());
-    if let Some((policy, root)) = &backup_namespace {
-        preflight = preflight.with_backup(sy::engine::namespace::BackupNamespace {
-            policy,
-            qualification: namespace.as_ref(),
-            external: root.as_ref(),
-            potential_hardlinks: config.preserve.hardlinks,
-        });
-    }
-    let selected = match &scope {
-        sy::engine::domain::SyncScope::Tree => None,
-        sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => Some(source.clone()),
-    };
-    let mut progress = reporter.planning_observer();
-    let source_scan = remote
-        .scan_observed(
-            source_scan_request(config, scan_options),
-            selected,
-            |entry| {
-                progress(
-                    sy::engine::reconcile::PlanningPhase::SourceDiscovery,
-                    entry.path.as_path(),
-                );
-            },
-        )
-        .await;
-    let source = match source_scan {
-        Ok(source) => source,
-        Err(error) => {
-            let operation = ControllerError::backend("source scan preparation", error);
-            let error = match destination.close().await {
-                Ok(()) => operation,
-                Err(source) => ControllerError::PreflightDrain {
-                    operation: Box::new(operation),
-                    drain: sy::engine::reconcile::EngineError::Endpoint {
-                        side: sy::engine::reconcile::Side::Destination,
-                        source,
-                    },
-                },
+    let plan = ssh_run
+        .interrupt
+        .during_preflight(&remote, async {
+            reporter.start(source_root, destination_root);
+            // Pin local destination authority before admitting the remote producer.
+            // Its complete scan never inherits source selection rules.
+            let (namespace, mut destination) = executor
+                .destination_entries(destination_scan_request(config))
+                .await
+                .map_err(map_io)?;
+            let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref());
+            if let Some((policy, root)) = &backup_namespace {
+                preflight = preflight.with_backup(sy::engine::namespace::BackupNamespace {
+                    policy,
+                    qualification: namespace.as_ref(),
+                    external: root.as_ref(),
+                    potential_hardlinks: config.preserve.hardlinks,
+                });
+            }
+            let selected = match &scope {
+                sy::engine::domain::SyncScope::Tree => None,
+                sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => Some(source.clone()),
             };
-            return Err(map_controller_error(error));
-        }
-    };
-    let source = filtered_source_stream(source, config.filter_engine.clone());
-    let min_size = config.min_size;
-    let max_size = config.max_size;
-    let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
-
-    let delete_filter = config.filter_engine.clone();
-    let max_depth = selection_max_depth(config, scan_options);
-    let include_git_dir = scan_options.include_git_dir;
-    let tree_scope = scope == sy::engine::domain::SyncScope::Tree;
-    let scope_remote = remote.clone();
-    // Source ignore rules are evaluated by the same held remote root as its
-    // scan, not by the local filesystem at a similarly spelled pathname.
-    // Every reply belongs to no-mutation preflight; errors prevent all effects.
-    let mut plan = preflight_sync_scoped_with_content(
-        OrderedReconciler::with_scope(source, destination, scope)
-            .with_progress(reporter.planning_observer()),
-        comparison_policy(config),
-        delete_policy(&config.delete),
-        preflight,
-        move |entry| {
-            entry_in_size_scope(entry, min_size, max_size)
-                && entry_selected_by_symlink_mode(entry, skip_symlinks)
-        },
-        move |entry| {
-            let eligible = tree_scope
-                && delete_filter.should_include(entry.path.as_path(), entry.is_directory())
-                && entry_in_depth_scope(entry, max_depth)
-                && entry_in_vcs_scope(entry, include_git_dir);
-            let path = entry.path.clone();
-            let is_directory = entry.is_directory();
-            let remote = scope_remote.clone();
-            async move {
-                if !eligible {
-                    return Ok(false);
+            let mut progress = reporter.planning_observer();
+            let source_scan = remote
+                .scan_observed(
+                    source_scan_request(config, scan_options),
+                    selected,
+                    |entry| {
+                        progress(
+                            sy::engine::reconcile::PlanningPhase::SourceDiscovery,
+                            entry.path.as_path(),
+                        );
+                    },
+                )
+                .await;
+            let source = match source_scan {
+                Ok(source) => source,
+                Err(error) => {
+                    let operation = ControllerError::backend("source scan preparation", error);
+                    let error = match destination.close().await {
+                        Ok(()) => operation,
+                        Err(source) => ControllerError::PreflightDrain {
+                            operation: Box::new(operation),
+                            drain: sy::engine::reconcile::EngineError::Endpoint {
+                                side: sy::engine::reconcile::Side::Destination,
+                                source,
+                            },
+                        },
+                    };
+                    return Err(map_controller_error(error));
                 }
-                let protected = remote
-                    .source_ignored(&path, is_directory, scan_options.respect_gitignore)
-                    .await
-                    .map_err(|error| ControllerError::backend("source ignore protection", error))?;
-                Ok(!protected)
-            }
-        },
-        |source, destination| {
-            let remote = remote.clone();
-            let executor = &executor;
-            async move {
-                // Sequential awaits retain ordinary-error ownership of native
-                // hashing work instead of canceling one side of a try_join.
-                let source_hash = remote.content_hash(&source).await.map_err(|error| {
-                    ControllerError::backend("source content comparison", error)
-                })?;
-                let destination_hash = executor
-                    .destination_content_hash(destination)
-                    .await
-                    .map_err(|error| {
-                        ControllerError::backend("destination content comparison", error)
-                    })?;
-                Ok(source_hash == destination_hash)
-            }
-        },
-    )
-    .await
-    .map_err(map_controller_error)?;
+            };
+            let source = filtered_source_stream(source, config.filter_engine.clone());
+            let min_size = config.min_size;
+            let max_size = config.max_size;
+            let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
 
-    if config.preserve.hardlinks {
-        plan.seal_hardlink_membership()
+            let delete_filter = config.filter_engine.clone();
+            let max_depth = selection_max_depth(config, scan_options);
+            let include_git_dir = scan_options.include_git_dir;
+            let tree_scope = scope == sy::engine::domain::SyncScope::Tree;
+            let scope_remote = remote.clone();
+            // Source ignore rules are evaluated by the same held remote root as its
+            // scan, not by the local filesystem at a similarly spelled pathname.
+            // Every reply belongs to no-mutation preflight; errors prevent all effects.
+            let mut plan = preflight_sync_scoped_with_content(
+                OrderedReconciler::with_scope(source, destination, scope)
+                    .with_progress(reporter.planning_observer()),
+                comparison_policy(config),
+                delete_policy(&config.delete),
+                preflight,
+                move |entry| {
+                    entry_in_size_scope(entry, min_size, max_size)
+                        && entry_selected_by_symlink_mode(entry, skip_symlinks)
+                },
+                move |entry| {
+                    let eligible = tree_scope
+                        && delete_filter.should_include(entry.path.as_path(), entry.is_directory())
+                        && entry_in_depth_scope(entry, max_depth)
+                        && entry_in_vcs_scope(entry, include_git_dir);
+                    let path = entry.path.clone();
+                    let is_directory = entry.is_directory();
+                    let remote = scope_remote.clone();
+                    async move {
+                        if !eligible {
+                            return Ok(false);
+                        }
+                        let protected = remote
+                            .source_ignored(&path, is_directory, scan_options.respect_gitignore)
+                            .await
+                            .map_err(|error| {
+                                ControllerError::backend("source ignore protection", error)
+                            })?;
+                        Ok(!protected)
+                    }
+                },
+                |source, destination| {
+                    let remote = remote.clone();
+                    let executor = &executor;
+                    async move {
+                        // Sequential awaits retain ordinary-error ownership of native
+                        // hashing work instead of canceling one side of a try_join.
+                        let source_hash = remote.content_hash(&source).await.map_err(|error| {
+                            ControllerError::backend("source content comparison", error)
+                        })?;
+                        let destination_hash = executor
+                            .destination_content_hash(destination)
+                            .await
+                            .map_err(|error| {
+                                ControllerError::backend("destination content comparison", error)
+                            })?;
+                        Ok(source_hash == destination_hash)
+                    }
+                },
+            )
             .await
             .map_err(map_controller_error)?;
-    }
+
+            if config.preserve.hardlinks {
+                plan.seal_hardlink_membership()
+                    .await
+                    .map_err(map_controller_error)?;
+            }
+
+            Ok(plan)
+        })
+        .await?;
 
     if config.dry_run {
         let diff_mode = config.diff_mode;
         let quiet_human = config.quiet || config.json;
         let preview = preview_sync(plan, |item| {
-            emit_preview_item(item, &reporter, diff_mode, quiet_human);
+            emit_preview_item(item, reporter, diff_mode, quiet_human);
         })
         .await
         .map_err(map_controller_error)?;
@@ -395,7 +410,7 @@ async fn execute_bound(
     let transfer_started = Instant::now();
     let controller = SyncController::new(executor, max_in_flight);
     let summary: SyncSummary = controller
-        .execute_until(plan, tokio::signal::ctrl_c())
+        .execute_until(plan, ssh_run.interrupt.controller_stop())
         .await
         .map_err(map_controller_error)?;
     let mut stats = summary_stats(summary)?;
