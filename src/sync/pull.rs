@@ -64,8 +64,7 @@ pub(super) async fn run(
         // fetch_file); the router's outbound limiter stays off so control
         // frames never wait behind bulk data in the request direction.
         outbound_payload_limit: None,
-        // --timeout aborts the session when no inbound frame arrives within
-        // the window (rsync I/O timeout semantics), identical to push.
+        // --timeout bounds I/O stalls, not intentional payload pacing.
         idle_timeout: config.timeout.map(std::time::Duration::from_secs),
         ..RouterConfig::default()
     };

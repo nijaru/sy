@@ -75,6 +75,14 @@ impl RateLimiter {
     }
 
     pub(crate) async fn pace(&self, bytes: u64) -> io::Result<()> {
+        self.pace_with_wait(bytes, |_| ()).await
+    }
+
+    pub(crate) async fn pace_with_wait<G>(
+        &self,
+        bytes: u64,
+        on_wait: impl FnOnce(tokio::time::Instant) -> G,
+    ) -> io::Result<()> {
         // Register before reserving so close cannot slip between the closed
         // check and the wait. notify_waiters observes unpolled Notified futures.
         let cancelled_wait = self.cancelled.notified();
@@ -84,10 +92,14 @@ impl RateLimiter {
         if delay.is_zero() {
             return Ok(());
         }
+        let until = tokio::time::Instant::now()
+            .checked_add(delay)
+            .ok_or_else(|| io::Error::other("bandwidth reservation exceeds timer range"))?;
+        let _waiting = on_wait(until);
         tokio::select! {
             biased;
             () = cancelled_wait => Err(cancelled()),
-            () = tokio::time::sleep(delay) => Ok(()),
+            () = tokio::time::sleep_until(until) => Ok(()),
         }
     }
 

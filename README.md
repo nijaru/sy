@@ -119,8 +119,9 @@ burst of one second's worth of bytes. SSH push counts sent payload bytes;
 pull paces decoded file data before staging. Protocol overhead and bytes copied
 from an existing delta basis are not included, so this is not a wire-rate cap.
 
-`--contimeout` sets OpenSSH's connection timeout. `--timeout` also bounds
-the application handshake while waiting for the remote agent to respond.
+`--contimeout` sets OpenSSH's connection timeout. `--timeout` bounds the
+application handshake and stalls during transport I/O. Intentional
+`--bwlimit` waits do not count as I/O stalls.
 
 SSH pulls support `--delete` (with source-ignore protection and `--max-delete`).
 `--remove-source-files` and `--copy-links` (`--links=follow`) are refused on

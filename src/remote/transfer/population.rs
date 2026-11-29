@@ -544,7 +544,8 @@ async fn receive_reconstruction(
         if let (Some(limiter), ReconstructionOp::Data(DataChunk::Plain(bytes))) =
             (rate_limiter, &op)
         {
-            crate::remote::fetch::pace_inbound_data(inbox, limiter, bytes.len() as u64).await?;
+            crate::remote::fetch::pace_inbound_data(inbox, &routed, limiter, bytes.len() as u64)
+                .await?;
         }
         let is_end = matches!(op, ReconstructionOp::End(_));
         reconstruction_tx

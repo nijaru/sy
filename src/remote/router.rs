@@ -1,3 +1,6 @@
+mod idle;
+
+use self::idle::{Direction, Idle, Phase, Transport};
 use crate::protocol::{
     read_frame_or_eof, write_frame, Frame, FrameKind, ReadFrame, StreamId, MAX_FRAME_PAYLOAD,
 };
@@ -53,8 +56,8 @@ pub struct RouterConfig {
     /// burst, matching the legacy limiter. Only Data incurs pacing; other
     /// frames have no additional delay but retain serialized queue order.
     pub outbound_payload_limit: Option<NonZeroU64>,
-    /// Optional inbound progress deadline (`--timeout`), covering both frame
-    /// reads and admission/control-response backpressure. `None` disables it.
+    /// Optional I/O idle deadline (`--timeout`), covering reads, writes and
+    /// admission/control-response backpressure. `None` disables it.
     pub idle_timeout: Option<std::time::Duration>,
 }
 
@@ -77,7 +80,7 @@ pub enum RouterError {
     #[error("active stream budget must be greater than zero")]
     ZeroStreamBudget,
 
-    #[error("no inbound progress within the configured I/O timeout (--timeout); aborting session")]
+    #[error("no progress within the configured I/O timeout (--timeout); aborting session")]
     IdleTimeoutExceeded,
 
     #[error("{direction} frame budget must be greater than zero")]
@@ -197,11 +200,30 @@ pub struct RoutedFrame {
     frame: Frame,
     _frame_permit: OwnedSemaphorePermit,
     _byte_permit: Option<OwnedSemaphorePermit>,
+    // Drop after releasing the permits: admission can now move forward.
+    _released: ReleasedCapacity,
+}
+
+struct ReleasedCapacity(Option<Arc<Idle>>);
+
+impl Drop for ReleasedCapacity {
+    fn drop(&mut self) {
+        if let Some(idle) = &self.0 {
+            idle.progress(Direction::Inbound);
+        }
+    }
 }
 
 impl RoutedFrame {
     pub const fn frame(&self) -> &Frame {
         &self.frame
+    }
+
+    pub(super) fn pacing(&self, until: tokio::time::Instant) -> Option<idle::Pacing> {
+        self._released
+            .0
+            .as_ref()
+            .map(|idle| idle.pace(Direction::Inbound, until))
     }
 }
 
@@ -222,6 +244,7 @@ struct RouterInner {
     inbound_bytes: Arc<Semaphore>,
     outbound_frames: Arc<Semaphore>,
     outbound_bytes: Arc<Semaphore>,
+    idle: Option<Arc<Idle>>,
     config: RouterConfig,
     role: RouterRole,
     next_stream_id: AtomicU32,
@@ -543,6 +566,7 @@ impl FrameRouter {
             inbound_bytes: Arc::new(Semaphore::new(inbound_byte_units as usize)),
             outbound_frames: Arc::new(Semaphore::new(config.max_outbound_frames as usize)),
             outbound_bytes: Arc::new(Semaphore::new(outbound_byte_units as usize)),
+            idle: config.idle_timeout.map(Idle::new),
             config,
             role,
             next_stream_id: AtomicU32::new(role.first_local_stream()),
@@ -673,7 +697,7 @@ async fn failed(terminal: &mut watch::Receiver<Option<Terminal>>) -> SharedRoute
 }
 
 async fn reader_loop<R>(
-    mut reader: R,
+    reader: R,
     sender: &RouterSender,
     mut terminal: watch::Receiver<Option<Terminal>>,
 ) -> Result<(), SharedRouterError>
@@ -681,7 +705,15 @@ where
     R: AsyncRead + Unpin,
 {
     let inner = &sender.inner;
+    let idle = inner.idle.as_deref();
+    let mut reader = Transport {
+        io: reader,
+        idle: inner.idle.clone(),
+    };
     loop {
+        if let Some(idle) = idle {
+            idle.phase(Phase::Boundary);
+        }
         // The decoder validates the hard payload cap before allocation. Memory
         // stays bounded by retained queue permits plus this one in-progress frame.
         // Include budget waits and control responses in the deadline: otherwise
@@ -696,8 +728,14 @@ where
                 ReadFrame::Frame(frame) => frame,
             };
             if frame.stream_id().is_control() {
+                if let Some(idle) = idle {
+                    idle.phase(Phase::Control);
+                }
                 handle_control(sender, frame).await?;
                 return Ok(true);
+            }
+            if let Some(idle) = idle {
+                idle.phase(Phase::Admission);
             }
             let (frame_permit, byte_permit) = acquire_capacity(
                 Arc::clone(&inner.inbound_frames),
@@ -714,6 +752,7 @@ where
                     frame,
                     _frame_permit: frame_permit,
                     _byte_permit: byte_permit,
+                    _released: ReleasedCapacity(inner.idle.clone()),
                 },
             )
             .map_err(Arc::new)?;
@@ -722,13 +761,8 @@ where
         let result = tokio::select! {
             biased;
             _ = terminated(&mut terminal) => return Ok(()),
-            result = async {
-                match inner.config.idle_timeout {
-                    Some(duration) => tokio::time::timeout(duration, receive).await
-                        .map_err(|_| Arc::new(RouterError::IdleTimeoutExceeded))?,
-                    None => receive.await,
-                }
-            } => result?,
+            result = receive => result?,
+            () = Idle::read_expired(idle) => return Err(Arc::new(RouterError::IdleTimeoutExceeded)),
         };
         if !result {
             publish_terminal(inner, Terminal::Eof);
@@ -769,7 +803,14 @@ where
     W: AsyncWrite + Unpin,
 {
     let limiter = payload_limit.map(crate::sync::ratelimit::RateLimiter::new);
-    let mut writer = tokio::io::BufWriter::with_capacity(COALESCE_BYTES, writer);
+    let idle = inner.idle.as_deref();
+    let mut writer = tokio::io::BufWriter::with_capacity(
+        COALESCE_BYTES,
+        Transport {
+            io: writer,
+            idle: inner.idle.clone(),
+        },
+    );
     let mut pending = None;
     let mut batch = Vec::with_capacity(COALESCE_FRAMES);
     loop {
@@ -796,9 +837,10 @@ where
             return tokio::select! {
                 biased;
                 _ = failed(&mut terminal) => Ok(()),
-                result = writer.shutdown() => result
-                    .map_err(crate::protocol::ProtocolError::from)
-                    .map_err(RouterError::from).map_err(Arc::new),
+                result = write_with_deadline(idle, async {
+                    writer.shutdown().await.map_err(crate::protocol::ProtocolError::from)
+                        .map_err(RouterError::from).map_err(Arc::new)
+                }) => result,
             };
         };
         // Retain every permit and completion until the entire batch flushes.
@@ -822,20 +864,23 @@ where
             biased;
             _ = failed(&mut terminal) => return Ok(()),
             result = async {
-                for queued in &batch {
-                    if let (Some(limiter), FrameKind::Data) = (&limiter, queued.frame.kind()) {
-                        limiter.pace(queued.frame.payload().len() as u64).await
-                            .map_err(crate::protocol::ProtocolError::from)
-                            .map_err(RouterError::from).map_err(Arc::new)?;
-                    }
-                    write_frame(&mut writer, &queued.frame).await
+                if let (Some(limiter), FrameKind::Data) = (&limiter, batch[0].frame.kind()) {
+                    // A paced batch contains exactly one frame. Its reservation
+                    // is not transport I/O and cannot use up the write deadline.
+                    limiter.pace_with_wait(batch[0].frame.payload().len() as u64, |until| {
+                        inner.idle.as_ref().map(|idle| idle.pace(Direction::Outbound, until))
+                    }).await.map_err(crate::protocol::ProtocolError::from)
                         .map_err(RouterError::from).map_err(Arc::new)?;
                 }
-                // Never wait for another frame to fill the buffer. Real process
-                // stdout requires an explicit flush even for non-Ack traffic.
-                writer.flush().await
-                    .map_err(crate::protocol::ProtocolError::from)
-                    .map_err(RouterError::from).map_err(Arc::new)
+                write_with_deadline(idle, async {
+                    for queued in &batch {
+                        write_frame(&mut writer, &queued.frame).await
+                            .map_err(RouterError::from).map_err(Arc::new)?;
+                    }
+                    // Flush even non-Ack traffic before waiting for more frames.
+                    writer.flush().await.map_err(crate::protocol::ProtocolError::from)
+                        .map_err(RouterError::from).map_err(Arc::new)
+                }).await
             } => result,
         };
         if let Err(error) = result {
@@ -851,6 +896,20 @@ where
         }
         // Cancellation may interrupt a partial frame or flush. We always drop
         // the transport on that path; it must never resume writing another frame.
+    }
+}
+
+async fn write_with_deadline<T>(
+    idle: Option<&Idle>,
+    write: impl std::future::Future<Output = Result<T, SharedRouterError>>,
+) -> Result<T, SharedRouterError> {
+    if let Some(idle) = idle {
+        idle.arm_write();
+    }
+    tokio::select! {
+        biased;
+        result = write => result,
+        () = Idle::write_expired(idle) => Err(Arc::new(RouterError::IdleTimeoutExceeded)),
     }
 }
 
@@ -1132,7 +1191,7 @@ mod tests {
     /// (or fail) it. This interleaving must not invent an EOF handler failure.
     #[tokio::test]
     async fn ack_flush_completion_survives_peer_eof() {
-        for ending in ["success", "flush failure", "abort"] {
+        for ending in ["success", "flush failure", "abort", "idle timeout"] {
             let (router_io, peer_io) = tokio::io::duplex(4096);
             let (reader, writer) = tokio::io::split(router_io);
             let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_io);
@@ -1145,7 +1204,10 @@ mod tests {
                     fail: ending == "flush failure",
                 },
                 RouterRole::Server,
-                RouterConfig::default(),
+                RouterConfig {
+                    idle_timeout: (ending == "idle timeout").then_some(Duration::from_millis(200)),
+                    ..RouterConfig::default()
+                },
             )
             .unwrap();
             let sender = router.sender();
@@ -1170,7 +1232,7 @@ mod tests {
                 // the outstanding flush to complete, and retain its cause.
                 sender.fail(Arc::new(RouterError::PeerError));
                 sender.fail(Arc::new(RouterError::ShuttingDown));
-            } else {
+            } else if ending != "idle timeout" {
                 let _ = release_tx.send(());
             }
             let result = tokio::time::timeout(Duration::from_secs(1), ack)
@@ -1192,6 +1254,15 @@ mod tests {
             } else if ending == "abort" {
                 assert!(matches!(*result.unwrap_err(), RouterError::PeerError));
                 assert!(matches!(*joined.unwrap_err(), RouterError::PeerError));
+            } else if ending == "idle timeout" {
+                assert!(matches!(
+                    *result.unwrap_err(),
+                    RouterError::IdleTimeoutExceeded
+                ));
+                assert!(matches!(
+                    *joined.unwrap_err(),
+                    RouterError::IdleTimeoutExceeded
+                ));
             } else {
                 result.unwrap();
                 joined.unwrap();
@@ -1451,6 +1522,69 @@ mod tests {
         assert!(
             matches!(result.expect("permit wait escaped timeout"), Err(error) if matches!(*error, RouterError::IdleTimeoutExceeded))
         );
+    }
+
+    #[tokio::test]
+    async fn inbound_pacing_can_own_the_permit_needed_for_admission() {
+        let (router_io, mut peer) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(router_io);
+        let router = FrameRouter::start(
+            reader,
+            writer,
+            RouterRole::Client,
+            RouterConfig {
+                max_inbound_frames: 1,
+                idle_timeout: Some(Duration::from_millis(200)),
+                ..RouterConfig::default()
+            },
+        )
+        .unwrap();
+        let mut inbox = router.sender().open_stream().unwrap();
+        for _ in 0..2 {
+            write_frame(
+                &mut peer,
+                &frame(FrameKind::Data, inbox.stream_id(), b"held"),
+            )
+            .await
+            .unwrap();
+        }
+        let held = inbox.recv().await.unwrap().unwrap();
+        let until = tokio::time::Instant::now() + Duration::from_millis(450);
+        let pacing = held.pacing(until);
+        tokio::time::sleep_until(until).await;
+        drop(pacing);
+        drop(held);
+        assert!(inbox.recv().await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn outbound_pacing_can_exceed_the_idle_window_but_still_send() {
+        let (router_io, mut peer) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(router_io);
+        let router = FrameRouter::start(
+            reader,
+            writer,
+            RouterRole::Client,
+            RouterConfig {
+                outbound_payload_limit: NonZeroU64::new(1024),
+                idle_timeout: Some(Duration::from_millis(200)),
+                ..RouterConfig::default()
+            },
+        )
+        .unwrap();
+        let inbox = router.sender().open_stream().unwrap();
+        let data = frame(FrameKind::Data, inbox.stream_id(), &[0; 1536]);
+        let started = tokio::time::Instant::now();
+        router.sender().send(data).await.unwrap();
+        let received = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::protocol::read_frame(&mut peer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(received.payload().len(), 1536);
+        assert!(started.elapsed() >= Duration::from_millis(450));
     }
 
     #[tokio::test]

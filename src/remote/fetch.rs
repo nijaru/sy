@@ -154,13 +154,14 @@ pub async fn fetch_file(
 /// Abort pacing on transport close, without dropping the staged file's owner.
 pub(super) async fn pace_inbound_data(
     inbox: &StreamInbox,
+    frame: &super::router::RoutedFrame,
     limiter: &crate::sync::ratelimit::RateLimiter,
     bytes: u64,
 ) -> Result<(), RemoteTransferError> {
     tokio::select! {
         biased;
         error = inbox.wait_closed() => Err(error.into()),
-        result = limiter.pace(bytes) => result.map_err(Into::into),
+        result = limiter.pace_with_wait(bytes, |until| frame.pacing(until)) => result.map_err(Into::into),
     }
 }
 
@@ -320,7 +321,7 @@ pub(crate) async fn receive_payload(
                 // transport window — the server cannot run ahead of the
                 // client's configured rate.
                 if let Some(limiter) = rate_limiter {
-                    pace_inbound_data(inbox, limiter, bytes.len() as u64).await?;
+                    pace_inbound_data(inbox, &routed, limiter, bytes.len() as u64).await?;
                 }
                 staged.write(&bytes).await.map_err(|error| {
                     let message = error.to_string();

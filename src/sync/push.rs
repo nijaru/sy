@@ -61,8 +61,7 @@ pub(super) async fn run_acquired(
         // --bwlimit paces outbound file-content bytes in the router writer; all
         // other frame kinds incur no additional delay but keep queue order.
         outbound_payload_limit: config.bwlimit,
-        // --timeout aborts the session when no inbound frame arrives within
-        // the configured window (rsync I/O timeout semantics).
+        // --timeout bounds I/O stalls, not intentional payload pacing.
         idle_timeout: config.timeout.map(std::time::Duration::from_secs),
         ..RouterConfig::default()
     };

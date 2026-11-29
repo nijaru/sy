@@ -68,8 +68,10 @@ impl FakeSsh {
         pull: bool,
         flags: &[&str],
     ) -> std::process::Output {
+        // Include process startup (a new shim can take seconds to start on
+        // macOS) as well as the separately asserted completion deadline.
         tokio::time::timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(35),
             self.copy_command(source, destination, pull, flags).output(),
         )
         .await
@@ -482,6 +484,59 @@ async fn interrupted_staging_preserves_old_and_suppresses_delete_and_source_remo
             assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 3);
         }
         fake.assert_reaped().await;
+    }
+}
+
+#[tokio::test]
+async fn io_timeout_allows_healthy_bandwidth_limited_push_and_pull() {
+    let fake = FakeSsh::new("exec \"$SY_TEST_AGENT\" __serve");
+    let source = fake.root.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let bytes = vec![b'x'; 4 * 1024 * 1024];
+    std::fs::write(source.join("payload"), &bytes).unwrap();
+    // Warm the launcher before applying a short application handshake deadline.
+    let preview = fake
+        .copy(
+            &source,
+            &fake.root.path().join("preview"),
+            false,
+            &["--dry-run"],
+        )
+        .await;
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let copies = [false, true].map(|pull| {
+        let (fake, source) = (&fake, &source);
+        let destination = fake.root.path().join(if pull { "pull" } else { "push" });
+        let started = std::time::Instant::now();
+        async move {
+            let output = fake
+                .copy(
+                    source,
+                    &destination,
+                    pull,
+                    &["--timeout=2", "--bwlimit=512KB", "--parallel=1"],
+                )
+                .await;
+            (pull, destination, output, started.elapsed())
+        }
+    });
+    let [push, pull] = copies;
+    let (push, pull) = tokio::join!(push, pull);
+    for (pull, destination, output, elapsed) in [push, pull] {
+        assert!(
+            output.status.success(),
+            "pull={pull}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            elapsed >= Duration::from_secs(6),
+            "pacing was bypassed: {elapsed:?}"
+        );
+        assert_eq!(std::fs::read(destination.join("payload")).unwrap(), bytes);
     }
 }
 
