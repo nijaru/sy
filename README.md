@@ -132,8 +132,9 @@ sy /source /dest --filter "+ *.rs" --filter "- *.log"
 Filter precedence: `--filter` rules (in CLI order), then `--include` /
 `--include-from`, then `--exclude` / `--exclude-from` / `--exclude-vcs`, then
 `--exclude-template`, then `.syignore` in a local source directory, then
-`.gitignore` when `--gitignore` is passed. See [templates/README.md](templates/README.md)
-for reusable ignore templates.
+`.gitignore` when `--gitignore` is passed. A local `.syignore` that cannot be
+read or parsed stops the run, including previews. See
+[templates/README.md](templates/README.md) for reusable ignore templates.
 
 ### Backups and verification
 

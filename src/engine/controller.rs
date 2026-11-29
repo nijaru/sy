@@ -489,9 +489,11 @@ where
         preserve_permissions: policy.preserve_permissions,
         preserve_times: policy.preserve_times,
     };
+    // A selected leaf scan cannot authorize mirror deletion. In particular,
+    // filtering its SOURCE name may leave a differently named OLD visible.
     let mut delete = match delete_policy {
-        Some(policy) => Some(DeleteTracker::new(policy).await?),
-        None => None,
+        Some(policy) if !reconciler.is_selected_leaf() => Some(DeleteTracker::new(policy).await?),
+        _ => None,
     };
     let mut collision_detector = crate::engine::namespace::NamespaceCollisionDetector::new();
     let mut operations = 0_u64;

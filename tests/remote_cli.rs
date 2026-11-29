@@ -667,6 +667,73 @@ fn operands(
 }
 
 #[tokio::test]
+async fn excluded_selected_file_cannot_delete_its_renamed_target() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let source = fixture.path().join("original");
+    let destination = fixture.path().join("renamed");
+    std::fs::write(&source, b"source").unwrap();
+    for pull in [false, true] {
+        std::fs::write(&destination, b"keep old").unwrap();
+        let (source, target) = operands(&source, &destination, pull);
+        copy(
+            &source,
+            &target,
+            &["--delete", "--max-delete=1", "--exclude=original"],
+            &search_path,
+        )
+        .await;
+        assert_eq!(std::fs::read(&destination).unwrap(), b"keep old");
+    }
+}
+
+#[tokio::test]
+async fn invalid_syignore_refuses_local_and_push_mirror_before_effects() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::write(source.join(".syignore"), b"-\n- protected\n").unwrap();
+    std::fs::write(source.join("new"), b"new").unwrap();
+    for push in [false, true] {
+        for preview in [false, true] {
+            std::fs::write(destination.join("protected"), b"keep old").unwrap();
+            let source = format!("{}/", source.display());
+            let destination_arg = if push {
+                format!("test-peer:{}", destination.display())
+            } else {
+                destination.display().to_string()
+            };
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"));
+            command
+                .args([&source, &destination_arg])
+                .args(["--json", "--delete", "--max-delete=1"])
+                .env("PATH", &search_path)
+                .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
+                .env("SY_TEST_SSH_LOG", fixture.path().join("ssh-launched"))
+                .kill_on_drop(true);
+            if preview {
+                command.arg("--dry-run");
+            }
+            let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!output.status.success(), "push={push}, dry-run={preview}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid rule at line 1"));
+            assert_eq!(
+                std::fs::read(destination.join("protected")).unwrap(),
+                b"keep old"
+            );
+            assert!(!destination.join("new").exists());
+            assert!(!fixture.path().join("ssh-launched").exists());
+        }
+    }
+}
+
+#[tokio::test]
 async fn selected_remote_files_bind_original_source_and_actual_destination() {
     let fixture = tempfile::tempdir().unwrap();
     let search_path = ssh_path(fixture.path());

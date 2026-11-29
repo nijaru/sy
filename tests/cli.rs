@@ -52,6 +52,57 @@ fn zero_bandwidth_in_profile_is_rejected_before_copying() {
     assert!(!destination.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn profile_cannot_override_an_explicit_default_value_or_exclusion() {
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().join("home");
+    let config = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/sy")
+    } else {
+        home.join("sy")
+    };
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[defaults]\nexclude = ['protected']\n[profiles.example]\nexclude = ['other']\nparallel = 0\n",
+    )
+    .unwrap();
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::write(destination.join("protected"), b"keep").unwrap();
+    for (parallel, extra) in [("-j1", ""), ("-j10", "--dry-run")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sy"));
+        command
+            .arg(format!("{}/", source.display()))
+            .arg(&destination)
+            .args([
+                "--profile=example",
+                parallel,
+                "--exclude=protected",
+                "--delete",
+                "--max-delete=1",
+            ])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home);
+        if !extra.is_empty() {
+            command.arg(extra);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{parallel}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read(destination.join("protected")).unwrap(),
+            b"keep"
+        );
+    }
+}
+
 #[test]
 fn defaults_and_profile_only_invocations() {
     let cli = parse(&[]);

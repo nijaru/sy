@@ -34,8 +34,8 @@ async fn main() {
     }
 
     // Parse user-facing CLI arguments only after private-agent dispatch.
-    let mut cli = Cli::parse();
-    if let Err(e) = run(&mut cli).await {
+    let (mut cli, parallel_explicit) = Cli::parse_with_parallel_origin();
+    if let Err(e) = run(&mut cli, parallel_explicit).await {
         let mut message = String::new();
         for cause in e.chain() {
             let part = cause.to_string();
@@ -51,7 +51,7 @@ async fn main() {
     }
 }
 
-async fn run(cli: &mut Cli) -> Result<()> {
+async fn run(cli: &mut Cli, parallel_explicit: bool) -> Result<()> {
     // Load config file
     let config = Config::load()?;
 
@@ -82,17 +82,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
         }
     }
 
-    // Apply [defaults] from config.toml before --profile / CLI overrides
-    if let Some(parallel) = config.defaults.parallel {
-        if cli.parallel == 10 {
-            cli.parallel = parallel;
-        }
-    }
-    if let Some(ref excludes) = config.defaults.exclude {
-        if cli.exclude.is_empty() {
-            cli.exclude = excludes.clone();
-        }
-    }
+    // Choose the lower-priority values before applying either. Equal values
+    // don't imply equal origins: an explicit --exclude can match [defaults].
+    let mut configured_parallel = config.defaults.parallel;
+    let mut configured_excludes = config.defaults.exclude.as_deref();
 
     // Merge profile with CLI args if --profile is set
     if let Some(ref profile_name) = cli.profile {
@@ -127,11 +120,8 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 cli.verbose = verbose;
             }
         }
-        if let Some(parallel) = profile.parallel {
-            if cli.parallel == 10 || config.defaults.parallel == Some(cli.parallel) {
-                cli.parallel = parallel;
-            }
-        }
+        configured_parallel = profile.parallel.or(configured_parallel);
+        configured_excludes = profile.exclude.as_deref().or(configured_excludes);
         if let Some(ref bwlimit_str) = profile.bwlimit {
             if cli.bwlimit.is_none() {
                 cli.bwlimit = Some(cli::parse_bandwidth_limit(bwlimit_str).map_err(|e| {
@@ -153,11 +143,12 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 })?);
             }
         }
-        if let Some(ref excludes) = profile.exclude {
-            if cli.exclude.is_empty() || config.defaults.exclude.as_ref() == Some(&cli.exclude) {
-                cli.exclude = excludes.clone();
-            }
-        }
+    }
+    if !parallel_explicit {
+        cli.parallel = configured_parallel.unwrap_or(cli.parallel);
+    }
+    if cli.exclude.is_empty() {
+        cli.exclude = configured_excludes.unwrap_or_default().to_vec();
     }
 
     // Setup logging (always write logs to stderr so stdout stays clean for piping/--json)
@@ -326,18 +317,11 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 source.path()
             };
 
-        match filter_engine.add_syignore_if_exists(source_dir) {
-            Ok(true) => {
-                if !cli.quiet && !cli.json {
-                    tracing::info!("Loaded .syignore from {}", source_dir.display());
-                }
-            }
-            Ok(false) => {
-                // No .syignore file, that's fine
-            }
-            Err(e) => {
-                tracing::warn!("Failed to load .syignore: {}", e);
-            }
+        let loaded = filter_engine
+            .add_syignore_if_exists(source_dir)
+            .with_context(|| format!("Failed to load .syignore from {}", source_dir.display()))?;
+        if loaded && !cli.quiet && !cli.json {
+            tracing::info!("Loaded .syignore from {}", source_dir.display());
         }
     }
 

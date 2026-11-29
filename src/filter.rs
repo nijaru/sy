@@ -250,6 +250,7 @@ impl FilterEngine {
             .with_context(|| format!("Failed to open filter file: {}", file_path.display()))?;
 
         let reader = BufReader::new(file);
+        let mut parsed = Self::new();
 
         for (line_num, line) in reader.lines().enumerate() {
             let line = line.with_context(|| {
@@ -260,7 +261,7 @@ impl FilterEngine {
                 )
             })?;
 
-            self.add_rule(&line).with_context(|| {
+            parsed.add_rule(&line).with_context(|| {
                 format!(
                     "Invalid rule at line {} in {}",
                     line_num + 1,
@@ -269,6 +270,7 @@ impl FilterEngine {
             })?;
         }
 
+        self.rules.extend(parsed.rules);
         Ok(())
     }
 
@@ -301,8 +303,13 @@ impl FilterEngine {
     pub fn add_syignore_if_exists(&mut self, directory: &Path) -> Result<bool> {
         let syignore_path = directory.join(".syignore");
 
-        if !syignore_path.exists() {
-            return Ok(false);
+        match std::fs::symlink_metadata(&syignore_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot inspect {}", syignore_path.display()));
+            }
         }
 
         self.add_rules_from_file(&syignore_path)?;

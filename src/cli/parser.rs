@@ -6,30 +6,46 @@ use std::ffi::OsStr;
 /// valueless switches; reject them rather than interpreting --delete=false as
 /// deletion authorization. All flag vocabulary still belongs to the usage spec.
 #[derive(Debug)]
-pub struct Arguments(ParsedArguments);
+pub struct Arguments {
+    parsed: ParsedArguments,
+    parallel_explicit: bool,
+}
 
 impl Arguments {
     pub fn parse() -> Self {
         let argv: Vec<_> = std::env::args_os().skip(1).collect();
         let words: Vec<_> = argv.iter().map(|word| word.as_os_str()).collect();
-        if !usage::is_spec_request(ParsedArguments::command(), &words)
-            && usage::complete::CompletionRequest::parse(&argv).is_none()
+        let parallel_explicit = if usage::is_spec_request(ParsedArguments::command(), &words)
+            || usage::complete::CompletionRequest::parse(&argv).is_some()
         {
-            if let Err(error) = reject_switch_values(&words) {
+            false
+        } else {
+            validate_and_record_parallel(&words).unwrap_or_else(|error| {
                 eprint!("{}", usage::render_failure(Self::spec(), &words, &error));
                 std::process::exit(2);
-            }
+            })
+        };
+        Self {
+            parsed: ParsedArguments::parse(),
+            parallel_explicit,
         }
-        Self(ParsedArguments::parse())
     }
 
     pub fn parse_from<'v>(words: &[&'v OsStr]) -> Result<Self, usage::Error<'static, 'v>> {
-        reject_switch_values(words)?;
-        ParsedArguments::parse_from(words).map(Self)
+        let parallel_explicit = validate_and_record_parallel(words)?;
+        let parsed = ParsedArguments::parse_from(words)?;
+        Ok(Self {
+            parsed,
+            parallel_explicit,
+        })
+    }
+
+    pub fn parallel_is_explicit(&self) -> bool {
+        self.parallel_explicit
     }
 
     pub fn into_cli(self) -> Result<Cli, PathError> {
-        self.0.into_cli()
+        self.parsed.into_cli()
     }
 
     pub fn spec() -> &'static usage::spec::Spec<'static> {
@@ -45,7 +61,10 @@ impl Arguments {
     }
 }
 
-fn reject_switch_values<'v>(words: &[&'v OsStr]) -> Result<(), usage::Error<'static, 'v>> {
+fn validate_and_record_parallel<'v>(
+    words: &[&'v OsStr],
+) -> Result<bool, usage::Error<'static, 'v>> {
+    let mut parallel_explicit = false;
     let mut values = Vec::new();
     let mut action = None;
     // Let the real grammar identify values, including --filter's hyphen values
@@ -53,10 +72,15 @@ fn reject_switch_values<'v>(words: &[&'v OsStr]) -> Result<(), usage::Error<'sta
     let mut parser = usage::Parser::new(ParsedArguments::command(), words);
     while let Some(event) = parser.next_event() {
         match event {
-            Ok(usage::Event::Arg { value, .. })
-            | Ok(usage::Event::Flag {
-                value: Some(value), ..
-            }) => values.push(value.as_ptr()),
+            Ok(usage::Event::Arg { value, .. }) => values.push(value.as_ptr()),
+            Ok(usage::Event::Flag {
+                flag,
+                value: Some(value),
+                ..
+            }) => {
+                parallel_explicit |= flag.longs.contains(&"parallel");
+                values.push(value.as_ptr());
+            }
             Ok(usage::Event::Flag { flag, .. })
                 if usage::is_help_flag(flag) || usage::is_version_flag(flag) =>
             {
@@ -91,5 +115,5 @@ fn reject_switch_values<'v>(words: &[&'v OsStr]) -> Result<(), usage::Error<'sta
             }
         }
     }
-    Ok(())
+    Ok(parallel_explicit)
 }

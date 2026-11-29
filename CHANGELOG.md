@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An unreadable or malformed `.syignore` stops the run before any changes. Explicit CLI excludes and parallelism take precedence over configured values.
+- Selected-file sync never schedules mirror deletion, including when an SSH push filters a source copied under a different name.
 - `--bwlimit` shares one sustained byte budget across concurrent copies in local sync, SSH push, and SSH pull. Zero is rejected before sync starts.
 - Runtime `--verify=after` summary reports `(BLAKE3)` instead of `(xxHash3)`, `--verify=only` no longer prints a duplicate header, and `Mode:` / verification `Duration:` print human-readable values
 - `--backup=none` no longer enables backups, invalid `--backup` modes are rejected, and `--backup-dir` implies simple backups

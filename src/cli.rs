@@ -372,8 +372,14 @@ pub struct Cli {
 
 impl Cli {
     pub fn parse() -> Self {
-        match Arguments::parse().into_cli() {
-            Ok(cli) => cli,
+        Self::parse_with_parallel_origin().0
+    }
+
+    pub fn parse_with_parallel_origin() -> (Self, bool) {
+        let arguments = Arguments::parse();
+        let parallel_explicit = arguments.parallel_is_explicit();
+        match arguments.into_cli() {
+            Ok(cli) => (cli, parallel_explicit),
             Err(error) => {
                 eprintln!("error: {error}");
                 std::process::exit(2);
