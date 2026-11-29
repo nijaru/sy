@@ -65,7 +65,26 @@ impl Source<'_> {
         candidate: &Entry,
         request: CaptureRequest,
     ) -> Result<CapturedMetadata, SourceError> {
-        self.validate_metadata(request)?;
+        self.capture(candidate, request.into()).await
+    }
+
+    pub(crate) async fn capture_directory_access(
+        &self,
+        candidate: &Entry,
+    ) -> Result<CapturedMetadata, SourceError> {
+        self.capture(
+            candidate,
+            super::source_metadata::MetadataCaptureRequest::DirectoryAccess,
+        )
+        .await
+    }
+
+    async fn capture(
+        &self,
+        candidate: &Entry,
+        request: super::source_metadata::MetadataCaptureRequest,
+    ) -> Result<CapturedMetadata, SourceError> {
+        self.validate_metadata(request.preservation())?;
         Ok(match self {
             Self::Native(root) => {
                 CapturedMetadata::open_candidate(root.rooted(), candidate.clone(), request).await?

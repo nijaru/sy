@@ -4,7 +4,7 @@ use crate::endpoint::existing::{self, ExistingDestinationError, FingerprintOptio
 use crate::endpoint::receipt::PublishedDestinationReceipt;
 use crate::engine::action::{Action, ActionError, WorkLocation, FILE_WORKING_SET};
 use crate::engine::backup::FileBackup;
-use crate::engine::domain::{Entry, RelativePath};
+use crate::engine::domain::{Entry, EntryIdentity, RelativePath};
 use crate::engine::file::{FileOptions, FilePlan};
 use crate::engine::planner::{CopiedRootPlan, ExecutionPolicy};
 use crate::engine::scheduler::{ResourceRequest, Scheduler};
@@ -342,12 +342,14 @@ impl SyncExecutor {
             Action::CreateDirectory {
                 source,
                 destination_path,
+                private,
             } => {
                 let identity = crate::engine::directory::create(
                     self.endpoints.source(),
                     self.endpoints.destination(),
                     &source,
                     &destination_path,
+                    private,
                     crate::engine::directory::DirectoryOptions {
                         admission: Arc::clone(&self.run_admission),
                         capture: self.capture(),
@@ -700,6 +702,7 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
         policy: ExecutionPolicy,
         allow_create: bool,
         allow_update: bool,
+        has_create_or_delete: bool,
     ) -> Result<Option<CopiedRootPlan>> {
         let present = match &self.endpoints {
             EndpointPair::Local { destination, .. } | EndpointPair::Pull { destination, .. } => {
@@ -720,21 +723,31 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
             return Err(ExecutionError::CopiedRootExtendedMetadata);
         }
         let preserve = !present || allow_update;
-        let mode = if preserve && policy.preserve_permissions {
+        // --ignore-existing leaves the copied slot alone. No working access
+        // check is needed unless a missing or destination-only child changes.
+        if !preserve && !has_create_or_delete {
+            return Ok(None);
+        }
+        let source_mode = if policy.preserve_permissions {
             Some(self.copied_source_metadata().await?.mode)
         } else {
             None
         };
+        let access = source_mode.map(|source_mode| crate::rooted_fs::DirectoryAccess {
+            source_mode,
+            allow_narrow: preserve,
+            source_acl: None,
+        });
         match &self.endpoints {
             EndpointPair::Local { destination, .. } | EndpointPair::Pull { destination, .. } => {
-                destination.prepare_copied_root(mode).await?;
+                destination.prepare_copied_root(access).await?;
             }
             EndpointPair::Push { destination, .. } => {
-                destination.prepare_copied_destination(mode).await?;
+                destination.prepare_copied_destination(access).await?;
             }
         }
         Ok(Some(CopiedRootPlan {
-            mode,
+            mode: source_mode.filter(|_| preserve),
             preserve_time: preserve && policy.preserve_times,
         }))
     }
@@ -763,6 +776,33 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
             }
         }
         Ok(())
+    }
+    async fn prepare_existing_directory(
+        &self,
+        source: &Entry,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        allow_narrow: bool,
+    ) -> Result<EntryIdentity> {
+        let _permit = self
+            .scheduler
+            .acquire(ResourceRequest {
+                metadata_ops: 1,
+                network_writes: self.endpoints.network_writes(),
+                ..Default::default()
+            })
+            .await?;
+        self.endpoints.validate_destination().await?;
+        Ok(crate::engine::directory::prepare_existing(
+            self.endpoints.source(),
+            self.endpoints.destination(),
+            source,
+            path,
+            expected,
+            allow_narrow,
+            &self.run_admission,
+        )
+        .await?)
     }
     async fn execute(&self, item: WorkItem<Action>) -> Result<WorkResult> {
         Self::execute(self, item).await

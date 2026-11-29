@@ -36,8 +36,8 @@ mod staging;
 mod staging_directory;
 #[cfg(unix)]
 use staging_directory::{
-    create_private_staging_dir_at, next_temp_name, remove_owned_staging_dir_at,
-    verify_staging_file_group,
+    create_private_destination_dir_at, create_private_staging_dir_at, next_temp_name,
+    remove_owned_staging_dir_at, verify_staging_file_group,
 };
 #[cfg(unix)]
 mod sys;
@@ -70,6 +70,7 @@ mod scan;
 mod source_metadata_tests;
 #[cfg(all(test, unix))]
 mod staging_tests;
+pub(crate) use directory::DirectoryAccess;
 pub use directory::{DirectoryPreservation, DirectoryPreservationRequest};
 
 #[cfg(all(target_os = "linux", feature = "acl"))]
@@ -1644,7 +1645,15 @@ impl RootedFs {
     ///
     /// This is a blocking syscall API and must run on a blocking worker.
     pub fn create_directory_blocking(&self, relative: &RelativePath) -> Result<EntryIdentity> {
-        self.create_directory_path_blocking(relative.as_path())
+        self.create_directory_with_access_blocking(relative, false)
+    }
+
+    pub(crate) fn create_directory_with_access_blocking(
+        &self,
+        relative: &RelativePath,
+        private: bool,
+    ) -> Result<EntryIdentity> {
+        self.create_directory_path_blocking(relative.as_path(), private)
     }
 
     /// Link one root-relative path to an existing root-relative regular file
@@ -2739,7 +2748,11 @@ impl RootedFs {
     }
 
     #[cfg(unix)]
-    fn create_directory_path_blocking(&self, relative: &Path) -> Result<EntryIdentity> {
+    fn create_directory_path_blocking(
+        &self,
+        relative: &Path,
+        private: bool,
+    ) -> Result<EntryIdentity> {
         let gate = self.namespace_creation_gate()?;
         let _creation = gate
             .as_ref()
@@ -2753,6 +2766,19 @@ impl RootedFs {
         self.verify_parent_binding_blocking(relative, &parent)?;
         let _permit = self.admit_mutation_blocking()?;
         self.verify_parent_binding_blocking(relative, &parent)?;
+        if private {
+            // Clear inherited ACLs while the directory is still empty. No
+            // child operation is admitted before this receipt reaches the engine.
+            let directory = create_private_destination_dir_at(self, parent.as_raw_fd(), &leaf)?;
+            self.verify_parent_binding_blocking(relative, &parent)?;
+            let opened = identity_from_stat(&stat_fd(directory.as_raw_fd())?)
+                .ok_or_else(|| RootedFsError::DestinationChanged(relative.to_path_buf()))?;
+            if identity_from_stat(&stat_at_no_follow(parent.as_raw_fd(), &leaf)?) != Some(opened) {
+                return Err(RootedFsError::DestinationChanged(relative.to_path_buf()));
+            }
+            self.advance_namespace_directory(relative, parent.as_raw_fd(), directory.as_raw_fd())?;
+            return Ok(opened);
+        }
         let result = unsafe {
             // SAFETY: `parent` remains open and `leaf_c` is a live single
             // component. mkdirat creates only beneath the already-resolved
@@ -2776,7 +2802,11 @@ impl RootedFs {
     }
 
     #[cfg(not(unix))]
-    fn create_directory_path_blocking(&self, _relative: &Path) -> Result<EntryIdentity> {
+    fn create_directory_path_blocking(
+        &self,
+        _relative: &Path,
+        _private: bool,
+    ) -> Result<EntryIdentity> {
         Err(RootedFsError::UnsupportedPlatform)
     }
 

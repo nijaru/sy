@@ -52,6 +52,7 @@ fn connected_source_or_destination_requires_network_admission() {
     let action = Action::CreateDirectory {
         source: directory("dir", 0o755),
         destination_path: path("dir"),
+        private: false,
     };
     assert_eq!(WorkLocation::Native.resources(&action).network_writes, 0);
     assert_eq!(WorkLocation::Connected.resources(&action).network_writes, 1);
@@ -84,7 +85,7 @@ fn mapped_directory_actions_retain_distinct_source_and_destination_addresses() {
             .unwrap()
             .into_action();
         assert!(
-            matches!(action, Action::CreateDirectory { source, destination_path } if source.path == path("source") && destination_path == path("target"))
+            matches!(action, Action::CreateDirectory { source, destination_path, .. } if source.path == path("source") && destination_path == path("target"))
         );
     }
 }

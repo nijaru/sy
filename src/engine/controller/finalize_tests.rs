@@ -30,6 +30,15 @@ impl SyncPlanExecutor for Finalizer {
     fn cancel_mutations(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
     }
+    async fn prepare_existing_directory(
+        &self,
+        _: &Entry,
+        _: &RelativePath,
+        _: EntryIdentity,
+        _: bool,
+    ) -> std::io::Result<EntryIdentity> {
+        unreachable!("fixture never prepares an existing directory with permission preservation")
+    }
     async fn execute(&self, item: WorkItem<RelativePath>) -> std::io::Result<WorkResult> {
         let path = item.into_action();
         if let Some(parent) = path.parent() {

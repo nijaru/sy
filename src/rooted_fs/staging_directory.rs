@@ -9,9 +9,30 @@ pub(super) fn next_temp_name() -> OsString {
 
 #[cfg(unix)]
 pub(super) fn create_private_staging_dir_at(
+    rooted: &RootedFs,
+    parent: RawFd,
+    component: &OsStr,
+) -> Result<OwnedFd> {
+    create_private_dir_at(rooted, parent, component, false)
+}
+
+/// Unlike a stage, this directory will later receive its final mode. Remove
+/// inherited access ACLs as well as defaults so chmod cannot revive masked ACEs.
+#[cfg(unix)]
+pub(super) fn create_private_destination_dir_at(
+    rooted: &RootedFs,
+    parent: RawFd,
+    component: &OsStr,
+) -> Result<OwnedFd> {
+    create_private_dir_at(rooted, parent, component, true)
+}
+
+#[cfg(unix)]
+fn create_private_dir_at(
     _rooted: &RootedFs,
     parent: RawFd,
     component: &OsStr,
+    retained: bool,
 ) -> Result<OwnedFd> {
     let name = component_cstring(component)?;
     let result = unsafe {
@@ -67,7 +88,7 @@ pub(super) fn create_private_staging_dir_at(
     if opened.st_dev != created.st_dev || opened.st_ino != created.st_ino {
         return Err(RootedFsError::StagingDirectoryChanged);
     }
-    if let Err(error) = make_staging_directory_private(parent, directory.as_raw_fd()) {
+    if let Err(error) = make_directory_private(parent, directory.as_raw_fd(), retained) {
         return match remove_owned_staging_dir_at(parent, directory.as_raw_fd(), component) {
             Ok(()) => Err(error),
             Err(cleanup) => Err(RootedFsError::StagingPreparationCleanupFailed {
@@ -111,7 +132,7 @@ pub(super) fn verify_staging_file_group(parent: RawFd, file: &File) -> Result<()
 }
 
 #[cfg(unix)]
-fn make_staging_directory_private(parent: RawFd, fd: RawFd) -> Result<()> {
+fn make_directory_private(parent: RawFd, fd: RawFd, _retained: bool) -> Result<()> {
     let initial = stat_fd(fd)?;
     let parent_metadata = stat_fd(parent)?;
     // SAFETY: `geteuid` reads effective process credentials without pointers.
@@ -140,7 +161,12 @@ fn make_staging_directory_private(parent: RawFd, fd: RawFd) -> Result<()> {
     }
 
     #[cfg(target_os = "linux")]
-    clear_linux_default_acl(fd)?;
+    {
+        clear_linux_acl(fd, c"system.posix_acl_default")?;
+        if _retained {
+            clear_linux_acl(fd, c"system.posix_acl_access")?;
+        }
+    }
     #[cfg(target_os = "macos")]
     clear_macos_acl(fd)?;
 
@@ -208,9 +234,7 @@ pub(super) fn remove_owned_staging_dir_at(
 }
 
 #[cfg(target_os = "linux")]
-fn clear_linux_default_acl(fd: RawFd) -> Result<()> {
-    let name =
-        CString::new("system.posix_acl_default").map_err(|_| RootedFsError::PathContainsNul)?;
+fn clear_linux_acl(fd: RawFd, name: &std::ffi::CStr) -> Result<()> {
     let result = unsafe {
         // SAFETY: `fd` is the live staging-directory descriptor and `name` is
         // a NUL-terminated xattr name valid for the duration of this syscall.

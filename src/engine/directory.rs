@@ -39,6 +39,7 @@ pub(crate) struct DirectoryOptions {
 pub(crate) struct PreparedDirectory<'a> {
     destination: Destination<'a>,
     path: RelativePath,
+    private: bool,
     admission: Arc<PublicationAdmission>,
 }
 
@@ -63,6 +64,7 @@ pub(crate) async fn prepare_create<'a>(
     destination: Destination<'a>,
     candidate: &Entry,
     path: &RelativePath,
+    private: bool,
     options: DirectoryOptions,
 ) -> Result<PreparedDirectory<'a>> {
     if !candidate.is_directory() || candidate.identity.is_none() {
@@ -89,6 +91,7 @@ pub(crate) async fn prepare_create<'a>(
     Ok(PreparedDirectory {
         destination,
         path: path.clone(),
+        private,
         admission: options.admission,
     })
 }
@@ -204,6 +207,7 @@ pub(crate) async fn create(
     destination: Destination<'_>,
     candidate: &Entry,
     path: &RelativePath,
+    private: bool,
     options: DirectoryOptions,
 ) -> Result<EntryIdentity> {
     if let (Source::Native(source), Destination::Native(destination)) = (&source, &destination) {
@@ -225,13 +229,13 @@ pub(crate) async fn create(
             let capture = crate::endpoint::source_metadata::CapturedMetadata::capture_blocking(
                 source,
                 candidate,
-                CaptureRequest::default(),
+                CaptureRequest::default().into(),
             )?;
             if !capture.metadata.is_dir {
                 return Err(DirectoryError::InvalidShape);
             }
             destination.verify_root_path_blocking()?;
-            let identity = destination.create_directory_blocking(&path)?;
+            let identity = destination.create_directory_with_access_blocking(&path, private)?;
             crate::endpoint::local::verify_committed_root(
                 &destination,
                 &destination.root_path().join(path.as_path()),
@@ -241,10 +245,48 @@ pub(crate) async fn create(
         .await
         .map_err(|e| crate::rooted_fs::RootedFsError::Worker(e.to_string()))?;
     }
-    prepare_create(source, destination, candidate, path, options)
+    prepare_create(source, destination, candidate, path, private, options)
         .await?
         .publish()
         .await
+}
+
+pub(crate) async fn prepare_existing(
+    source: Source<'_>,
+    destination: Destination<'_>,
+    candidate: &Entry,
+    path: &RelativePath,
+    expected: EntryIdentity,
+    allow_narrow: bool,
+    admission: &PublicationAdmission,
+) -> Result<EntryIdentity> {
+    if !candidate.is_directory() || candidate.identity.is_none() {
+        return Err(DirectoryError::InvalidShape);
+    }
+    placement(&source, &destination)?;
+    let _work = admission
+        .admit()
+        .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
+    let capture = source.capture_directory_access(candidate).await?;
+    if !capture.metadata.is_dir {
+        return Err(DirectoryError::InvalidShape);
+    }
+    #[cfg(unix)]
+    {
+        let access = crate::rooted_fs::DirectoryAccess {
+            source_mode: capture.metadata.mode & 0o7777,
+            allow_narrow,
+            source_acl: capture.directory_acl,
+        };
+        Ok(destination
+            .prepare_existing_directory(path, expected, access)
+            .await?)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, expected, allow_narrow);
+        Err(crate::rooted_fs::RootedFsError::UnsupportedPlatform.into())
+    }
 }
 
 pub(crate) async fn finalize(
@@ -274,7 +316,7 @@ pub(crate) async fn finalize(
                         crate::endpoint::source_metadata::CapturedMetadata::capture_blocking(
                             source,
                             candidate,
-                            CaptureRequest::default(),
+                            CaptureRequest::default().into(),
                         )?;
                     if !captured.metadata.is_dir {
                         return Err(DirectoryError::InvalidShape);
@@ -314,7 +356,10 @@ impl PreparedDirectory<'_> {
             .admission
             .admit()
             .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
-        Ok(self.destination.create_directory(&self.path).await?)
+        Ok(self
+            .destination
+            .create_directory(&self.path, self.private)
+            .await?)
     }
 }
 impl PreparedDirectoryMetadata<'_> {

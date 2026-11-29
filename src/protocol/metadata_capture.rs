@@ -12,10 +12,10 @@ use serde::de::{DeserializeSeed, Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub(crate) const METADATA_CAPTURE: u8 = 7;
-const MAX_REQUEST: usize = 1 + 1 + 10 + 32 + 3 + 3 + MAX_WIRE_PATH_BYTES;
+const MAX_REQUEST: usize = 1 + 1 + 10 + 32 + 4 + 3 + MAX_WIRE_PATH_BYTES;
 // The xattr contribution is conservative, not an attainable maximum.
 const MAX_RESULT: usize =
-    MAX_FILE_METADATA_BYTES + 1 + MAX_XATTR_CONTROL_BYTES + 1 + MAX_ACL_CONTROL_BYTES;
+    MAX_FILE_METADATA_BYTES + 1 + MAX_XATTR_CONTROL_BYTES + 1 + MAX_ACL_CONTROL_BYTES + 33;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum WireMetadataKind {
@@ -32,6 +32,7 @@ pub(crate) struct WireMetadataCapture {
     xattrs: bool,
     acl: bool,
     flags: bool,
+    pub directory_access: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,11 +40,18 @@ pub(crate) struct WireMetadataCaptureResult {
     pub metadata: WireFileMetadata,
     pub xattrs: Option<WireXattrResult>,
     pub acl: Option<WireAcl>,
+    pub directory_acl: Option<[u8; 32]>,
 }
 
 impl Serialize for WireMetadataCapture {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         validate_extent(self.kind, self.size).map_err(serde::ser::Error::custom)?;
+        validate_access(
+            self.directory_access,
+            self.kind,
+            self.xattrs || self.acl || self.flags,
+        )
+        .map_err(serde::ser::Error::custom)?;
         (
             METADATA_CAPTURE,
             self.kind,
@@ -52,6 +60,7 @@ impl Serialize for WireMetadataCapture {
             self.xattrs,
             self.acl,
             self.flags,
+            self.directory_access,
             &self.path,
         )
             .serialize(serializer)
@@ -96,9 +105,14 @@ impl<'de> Deserialize<'de> for WireMetadataCapture {
                 let flags = seq
                     .next_element()?
                     .ok_or_else(|| A::Error::invalid_length(6, &self))?;
-                let path = seq
+                let directory_access: bool = seq
                     .next_element()?
                     .ok_or_else(|| A::Error::invalid_length(7, &self))?;
+                validate_access(directory_access, kind, xattrs || acl || flags)
+                    .map_err(A::Error::custom)?;
+                let path = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(8, &self))?;
                 Ok(WireMetadataCapture {
                     path,
                     identity,
@@ -107,11 +121,21 @@ impl<'de> Deserialize<'de> for WireMetadataCapture {
                     xattrs,
                     acl,
                     flags,
+                    directory_access,
                 })
             }
         }
-        deserializer.deserialize_tuple(8, CaptureVisitor)
+        deserializer.deserialize_tuple(9, CaptureVisitor)
     }
+}
+
+fn validate_access(requested: bool, kind: WireMetadataKind, preservation: bool) -> Result<()> {
+    if requested && (kind != WireMetadataKind::Directory || preservation) {
+        return Err(ProtocolError::InvalidMessage(
+            "directory access capture requires a directory and no other demands",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_extent(kind: WireMetadataKind, size: u64) -> Result<()> {
@@ -142,6 +166,7 @@ impl WireMetadataCapture {
             xattrs,
             acl,
             flags,
+            directory_access: false,
         }
     }
     pub fn xattrs(&self) -> bool {
@@ -179,7 +204,7 @@ impl<'de> DeserializeSeed<'de> for CaptureResultSeed<'_> {
         self,
         deserializer: D,
     ) -> std::result::Result<Self::Value, D::Error> {
-        deserializer.deserialize_tuple(3, self)
+        deserializer.deserialize_tuple(4, self)
     }
 }
 impl<'de> Visitor<'de> for CaptureResultSeed<'_> {
@@ -205,10 +230,17 @@ impl<'de> Visitor<'de> for CaptureResultSeed<'_> {
         let acl = seq
             .next_element_seed(RequestedField::<WireAcl>::new(self.0.acl))?
             .ok_or_else(|| A::Error::invalid_length(2, &self))?;
+        let directory_acl = seq
+            .next_element::<Option<[u8; 32]>>()?
+            .ok_or_else(|| A::Error::invalid_length(3, &self))?;
+        if directory_acl.is_some() && !self.0.directory_access {
+            return Err(A::Error::custom("unrequested directory ACL digest"));
+        }
         Ok(WireMetadataCaptureResult {
             metadata,
             xattrs,
             acl,
+            directory_acl,
         })
     }
 }
@@ -287,6 +319,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             request.path.as_encoded(),
         ))
         .unwrap();
@@ -306,6 +339,7 @@ mod tests {
             ),
             Some(vec![(b"user.a".as_slice(), b"\0\xff".as_slice())]),
             Some("opaque\0ACL"),
+            None::<[u8; 32]>,
         ))
         .unwrap();
         let result = WireMetadataCaptureResult::decode(&fixture, &request).unwrap();
@@ -326,10 +360,11 @@ mod tests {
 
     #[test]
     fn directory_capture_has_no_byte_extent_and_keeps_explicit_preservation_demands() {
-        for fields in 0..8 {
+        for fields in (0..8).chain([8]) {
             let mut request = request(fields);
             request.kind = WireMetadataKind::Directory;
             request.size = 0;
+            request.directory_access = fields & 8 != 0;
             assert_eq!(
                 WireMetadataCapture::decode(&request.encode().unwrap()).unwrap(),
                 request
@@ -346,6 +381,7 @@ mod tests {
                     .xattrs()
                     .then(|| WireXattrResult::new(vec![]).unwrap()),
                 acl: request.acl().then(|| WireAcl::new(String::new()).unwrap()),
+                directory_acl: request.directory_access.then_some([7; 32]),
             };
             assert_eq!(
                 WireMetadataCaptureResult::decode(&result.encode().unwrap(), &request).unwrap(),
@@ -374,6 +410,7 @@ mod tests {
                 fields & 1 != 0,
                 fields & 2 != 0,
                 fields & 4 != 0,
+                request.directory_access,
                 request.path.as_encoded(),
             );
             assert!(WireMetadataCapture::decode(&postcard::to_allocvec(&bad).unwrap()).is_err());
@@ -399,6 +436,7 @@ mod tests {
                     .xattrs()
                     .then(|| WireXattrResult::new(vec![]).unwrap()),
                 acl: request.acl().then(|| WireAcl::new(String::new()).unwrap()),
+                directory_acl: None,
             };
             let bytes = result.encode().unwrap();
             assert_eq!(
@@ -475,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn request_tags_and_all_three_booleans_are_strict() {
+    fn request_tags_and_booleans_are_strict() {
         for tag in 0..=u8::MAX {
             if tag != METADATA_CAPTURE {
                 assert_eq!(
@@ -496,7 +534,7 @@ mod tests {
         let value = request(7);
         let prefix =
             postcard::to_allocvec(&(METADATA_CAPTURE, 0_u32, u64::MAX, [7_u8; 32])).unwrap();
-        for index in 0..3 {
+        for index in 0..4 {
             for tag in 2..=u8::MAX {
                 let mut bytes = value.encode().unwrap().to_vec();
                 bytes[prefix.len() + index] = tag;
@@ -543,6 +581,7 @@ mod tests {
                 .unwrap(),
             ),
             acl: Some(WireAcl::new("a".repeat(MAX_ACL_TEXT_BYTES)).unwrap()),
+            directory_acl: None,
         };
         let bytes = result.encode().unwrap();
         assert!(bytes.len() <= MAX_RESULT);
@@ -563,7 +602,7 @@ mod tests {
             identity in proptest::prelude::any::<[u8; 32]>(),
             directory in proptest::prelude::any::<bool>(),
             size in proptest::prelude::any::<u64>(),
-            fields in 0_u8..8,
+            fields in 0_u8..16,
             mode in proptest::option::of(0_u32..=0o7777),
             seconds in proptest::prelude::any::<i64>(),
             nanos in 0_u32..1_000_000_000,
@@ -571,11 +610,12 @@ mod tests {
         ) {
             let size = if directory { 0 } else { size };
             let path = RelativeWirePath::from_components([component]).unwrap();
-            let request = WireMetadataCapture::new(path.clone(), identity,
+            let mut request = WireMetadataCapture::new(path.clone(), identity,
                 if directory { WireMetadataKind::Directory } else { WireMetadataKind::File }, size,
                 fields & 1 != 0, fields & 2 != 0, fields & 4 != 0);
+            request.directory_access = directory && fields == 8;
             let fixture = postcard::to_allocvec(&(METADATA_CAPTURE, u32::from(directory), size, identity,
-                request.xattrs(), request.acl(), request.flags(), path.as_encoded())).unwrap();
+                request.xattrs(), request.acl(), request.flags(), request.directory_access, path.as_encoded())).unwrap();
             let encoded = request.encode().unwrap();
             proptest::prop_assert_eq!(encoded.as_ref(), fixture.as_slice());
             proptest::prop_assert_eq!(WireMetadataCapture::decode(&fixture).unwrap(), request.clone());
@@ -583,9 +623,11 @@ mod tests {
                 metadata: WireFileMetadata::new(size, mode, Timestamp::new(seconds, nanos).unwrap(), request.flags().then_some(flags)).unwrap(),
                 xattrs: request.xattrs().then(|| WireXattrResult::new(vec![]).unwrap()),
                 acl: request.acl().then(|| WireAcl::new(String::new()).unwrap()),
+                directory_acl: request.directory_access.then_some([8; 32]),
             };
             let fixture = postcard::to_allocvec(&((size, mode, (seconds, nanos), request.flags().then_some(flags)),
-                request.xattrs().then(Vec::<(&[u8], &[u8])>::new), request.acl().then_some(""))).unwrap();
+                request.xattrs().then(Vec::<(&[u8], &[u8])>::new), request.acl().then_some(""),
+                request.directory_access.then_some([8_u8; 32]))).unwrap();
             let encoded = result.encode().unwrap();
             proptest::prop_assert_eq!(encoded.as_ref(), fixture.as_slice());
             proptest::prop_assert_eq!(WireMetadataCaptureResult::decode(&fixture, &request).unwrap(), result.clone());
@@ -610,6 +652,7 @@ mod tests {
             0_u32,
             0_u64,
             [7_u8; 32],
+            false,
             false,
             false,
             false,

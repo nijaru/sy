@@ -229,6 +229,17 @@ impl<E: crate::engine::controller::SyncPlanExecutor> crate::engine::controller::
     fn is_directory_action(&self, action: &Self::Action) -> bool {
         self.inner.is_directory_action(action)
     }
+    async fn prepare_existing_directory(
+        &self,
+        source: &crate::engine::domain::Entry,
+        path: &crate::engine::domain::RelativePath,
+        expected: crate::engine::domain::EntryIdentity,
+        allow_narrow: bool,
+    ) -> std::result::Result<crate::engine::domain::EntryIdentity, Self::Error> {
+        self.inner
+            .prepare_existing_directory(source, path, expected, allow_narrow)
+            .await
+    }
     fn supports_whole_hardlink_groups(&self) -> bool {
         self.inner.supports_whole_hardlink_groups()
     }

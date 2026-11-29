@@ -552,6 +552,15 @@ impl SyncPlanExecutor for FailingExecutor {
         self.failed.notify_one();
     }
 
+    async fn prepare_existing_directory(
+        &self,
+        _: &Entry,
+        _: &RelativePath,
+        _: EntryIdentity,
+        _: bool,
+    ) -> std::io::Result<EntryIdentity> {
+        unreachable!("fixture never prepares an existing directory with permission preservation")
+    }
     async fn execute(&self, item: WorkItem<Entry>) -> std::io::Result<WorkResult> {
         if item.action().path == path("a") {
             self.started.notify_one();
@@ -1009,6 +1018,7 @@ async fn runtime_push_commits_delete_before_restoring_parent_metadata() {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let (client_reader, client_writer) = tokio::io::split(client_io);
     let (server_reader, server_writer) = tokio::io::split(server_io);
+    let held_parent = destination_parent.clone();
     let server = tokio::spawn(async move {
         let mut session =
             ServerRemoteSession::accept(server_reader, server_writer, RouterConfig::default())
@@ -1029,6 +1039,11 @@ async fn runtime_push_commits_delete_before_restoring_parent_metadata() {
                     });
                 }
                 IncomingRequest::File(incoming) => {
+                    assert_eq!(
+                        std::fs::metadata(&held_parent).unwrap().mode() & 0o777,
+                        0o700
+                    );
+                    assert!(held_parent.join("remove").exists());
                     order.push("file");
                     session
                         .file_handler()
@@ -1047,6 +1062,7 @@ async fn runtime_push_commits_delete_before_restoring_parent_metadata() {
                         .unwrap();
                 }
                 IncomingRequest::Metadata(incoming) => {
+                    assert!(!held_parent.join("remove").exists());
                     order.push("metadata");
                     session
                         .metadata_handler()
@@ -1141,7 +1157,10 @@ async fn runtime_push_commits_delete_before_restoring_parent_metadata() {
     drop(session);
     let order = server.await.unwrap();
 
-    assert_eq!(order, vec!["scan", "file", "mutation", "metadata"]);
+    assert_eq!(
+        order,
+        vec!["scan", "mutation", "file", "mutation", "metadata"]
+    );
     assert_eq!(summary.planned_operations, 2);
     assert_eq!(summary.main_operations, 1);
     assert_eq!(summary.delete_candidates, 1);

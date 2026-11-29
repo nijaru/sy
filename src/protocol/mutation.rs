@@ -3,6 +3,7 @@ use super::{
     ProtocolError, RelativeWirePath, Result, WireEntryKind, WirePath, MAX_WIRE_PATH_BYTES,
 };
 use crate::engine::domain::RemovalOutcome;
+use crate::rooted_fs::DirectoryAccess;
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -19,7 +20,9 @@ pub struct WireMutation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum WireMutationAction {
-    CreateDirectory,
+    CreateDirectory {
+        private: bool,
+    },
     ReplaceSymlink {
         expected_identity: Option<[u8; 32]>,
         #[serde(deserialize_with = "deserialize_modified")]
@@ -43,6 +46,10 @@ pub(crate) enum WireMutationAction {
         kind: WireEntryKind,
         identity: [u8; 32],
     },
+    PrepareExistingDirectory {
+        expected: [u8; 32],
+        access: DirectoryAccess,
+    },
 }
 
 impl WireMutationAction {
@@ -50,6 +57,9 @@ impl WireMutationAction {
         match self {
             Self::ReplaceSymlink { modified, .. } => validate_modified(*modified),
             Self::VerifyPublication { kind, .. } => validate_verified_kind(*kind),
+            Self::PrepareExistingDirectory { access, .. } if access.source_mode > 0o7777 => Err(
+                ProtocolError::InvalidMessage("invalid directory access mode"),
+            ),
             _ => Ok(()),
         }
     }
@@ -57,8 +67,26 @@ impl WireMutationAction {
 
 impl WireMutation {
     pub const fn create_directory(path: RelativeWirePath) -> Self {
+        Self::create_directory_with_access(path, false)
+    }
+
+    pub(crate) const fn create_directory_with_access(
+        path: RelativeWirePath,
+        private: bool,
+    ) -> Self {
         Self {
-            action: WireMutationAction::CreateDirectory,
+            action: WireMutationAction::CreateDirectory { private },
+            path,
+        }
+    }
+
+    pub(crate) const fn prepare_existing_directory(
+        path: RelativeWirePath,
+        expected: [u8; 32],
+        access: DirectoryAccess,
+    ) -> Self {
+        Self {
+            action: WireMutationAction::PrepareExistingDirectory { expected, access },
             path,
         }
     }
@@ -143,14 +171,16 @@ impl WireMutation {
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        decode_control(payload, MAX_MUTATION_CONTROL_BYTES)
+        let mutation: Self = decode_control(payload, MAX_MUTATION_CONTROL_BYTES)?;
+        mutation.action.validate()?;
+        Ok(mutation)
     }
 }
 
 /// Actual mutation results, not SOURCE grants or all-work completion receipts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum WireMutationResult {
-    DirectoryCreated([u8; 32]),
+    DirectoryPrepared([u8; 32]),
     Published {
         kind: WireEntryKind,
         identity: [u8; 32],
@@ -211,6 +241,32 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    #[test]
+    fn directory_preparation_is_explicit_and_checks_the_access_mode() {
+        let request = |mode| {
+            WireMutation::prepare_existing_directory(
+                path(),
+                [4; 32],
+                DirectoryAccess {
+                    source_mode: mode,
+                    allow_narrow: false,
+                    source_acl: None,
+                },
+            )
+        };
+        for mutation in [
+            WireMutation::create_directory_with_access(path(), true),
+            request(0o7777),
+        ] {
+            let encoded = mutation.encode().unwrap();
+            assert_eq!(WireMutation::decode(&encoded).unwrap(), mutation);
+        }
+        let invalid = request(0o10000);
+        assert!(invalid.encode().is_err());
+        let encoded = encode_control(&invalid, MAX_MUTATION_CONTROL_BYTES).unwrap();
+        assert!(WireMutation::decode(&encoded).is_err());
+    }
+
     fn path() -> RelativeWirePath {
         RelativeWirePath::from_components([b"dir".as_slice(), b"entry".as_slice()]).unwrap()
     }
@@ -218,7 +274,7 @@ mod tests {
     #[test]
     fn mutation_matches_independent_typed_action_and_path() {
         let path = RelativeWirePath::from_components([b"f\xff".as_slice()]).unwrap();
-        let payload = postcard::to_allocvec(&(0_u32, path.as_encoded())).unwrap();
+        let payload = postcard::to_allocvec(&(0_u32, false, path.as_encoded())).unwrap();
         assert_eq!(
             WireMutation::decode(&payload).unwrap(),
             WireMutation::create_directory(path)
@@ -276,7 +332,7 @@ mod tests {
                 mutation
             );
         }
-        for tag in 6_u32..=255 {
+        for tag in 7_u32..=255 {
             let payload = postcard::to_allocvec(&tag).unwrap();
             assert!(WireMutation::decode(&payload).is_err());
             assert!(postcard::from_bytes::<WireMutation>(&payload).is_err());
@@ -337,7 +393,7 @@ mod tests {
     fn mutation_results_match_independent_typed_variants_and_exact_payloads() {
         for (result, bytes) in [
             (
-                WireMutationResult::DirectoryCreated([7; 32]),
+                WireMutationResult::DirectoryPrepared([7; 32]),
                 postcard::to_allocvec(&(0_u32, [7_u8; 32])).unwrap(),
             ),
             (
@@ -400,7 +456,7 @@ mod tests {
         for (mutation, bytes) in [
             (
                 WireMutation::create_directory(path.clone()),
-                postcard::to_allocvec(&(0_u32, path.as_encoded())).unwrap(),
+                postcard::to_allocvec(&(0_u32, false, path.as_encoded())).unwrap(),
             ),
             (
                 WireMutation::replace_symlink(path.clone(), target.clone(), None, None).unwrap(),
@@ -533,7 +589,7 @@ mod tests {
             oversized,
         ] {
             for bytes in [
-                postcard::to_allocvec(&(0_u32, raw.as_slice())).unwrap(),
+                postcard::to_allocvec(&(0_u32, false, raw.as_slice())).unwrap(),
                 postcard::to_allocvec(&(4_u32, [0_u8; 32], raw.as_slice(), path().as_encoded()))
                     .unwrap(),
                 postcard::to_allocvec(&(4_u32, [0_u8; 32], path().as_encoded(), raw.as_slice()))
@@ -563,7 +619,7 @@ mod tests {
             postcard::Error::SerdeDeCustom
         );
         for mut prefix in [
-            postcard::to_allocvec(&0_u32).unwrap(),
+            postcard::to_allocvec(&(0_u32, false)).unwrap(),
             postcard::to_allocvec(&(1_u32, None::<[u8; 32]>, None::<(i64, u32)>)).unwrap(),
             postcard::to_allocvec(&(4_u32, [0_u8; 32])).unwrap(),
         ] {

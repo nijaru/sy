@@ -31,6 +31,17 @@ impl SyncPlanExecutor for HoldSecondPushWorker {
         self.inner.cancel_mutations();
         self.cutoff.notify_one();
     }
+    async fn prepare_existing_directory(
+        &self,
+        source: &Entry,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        allow_narrow: bool,
+    ) -> std::result::Result<EntryIdentity, Self::Error> {
+        self.inner
+            .prepare_existing_directory(source, path, expected, allow_narrow)
+            .await
+    }
     fn lower(
         &self,
         op: SyncOp,
@@ -740,6 +751,17 @@ impl<E: SyncPlanExecutor> SyncPlanExecutor for SignalCompletedDrain<E> {
         create: &RelativePath,
     ) -> std::result::Result<(), Self::Error> {
         self.inner.prepare_destination_for_create(create).await
+    }
+    async fn prepare_existing_directory(
+        &self,
+        source: &Entry,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        allow_narrow: bool,
+    ) -> std::result::Result<EntryIdentity, Self::Error> {
+        self.inner
+            .prepare_existing_directory(source, path, expected, allow_narrow)
+            .await
     }
     async fn execute(
         &self,

@@ -74,9 +74,9 @@ impl ConnectedSource<'_> {
     pub(crate) async fn capture_metadata(
         &self,
         source: &Entry,
-        request: super::source_capture::CaptureRequest,
+        request: super::source_metadata::MetadataCaptureRequest,
     ) -> Result<super::source_metadata::CapturedMetadata, RemoteSessionError> {
-        self.validate_metadata(request)?;
+        self.validate_metadata(request.preservation())?;
         crate::remote::runtime::metadata_capture::request(
             &self.remote.sender(),
             source,

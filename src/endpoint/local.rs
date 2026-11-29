@@ -276,16 +276,19 @@ impl LocalEndpoint {
         Ok(std::sync::Arc::clone(rooted))
     }
 
-    pub(crate) async fn prepare_copied_root(&self, mode: Option<u32>) -> sy::rooted_fs::Result<()> {
+    pub(crate) async fn prepare_copied_root(
+        &self,
+        access: Option<sy::rooted_fs::DirectoryAccess>,
+    ) -> sy::rooted_fs::Result<()> {
         use sy::rooted_fs::operand::DestinationRoot;
         let binding = self.destination_authority().await?;
         if matches!(binding, DestinationRoot::Present(_)) {
-            binding.clone().prepare_copied_root(true, mode).await?;
+            binding.clone().prepare_copied_root(true, access).await?;
         } else {
             self.rooted
                 .get_or_try_init(|| async {
                     Ok::<_, sy::rooted_fs::RootedFsError>(std::sync::Arc::new(
-                        binding.clone().prepare_copied_root(true, mode).await?,
+                        binding.clone().prepare_copied_root(true, access).await?,
                     ))
                 })
                 .await?;

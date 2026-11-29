@@ -155,7 +155,14 @@ async fn directory_setup_and_finalization_are_mapped_readless_and_cancellable_in
                 };
                 let create = tokio::time::timeout(
                     Duration::from_secs(5),
-                    prepare_create(source(), destination(), &candidate, &target, options()),
+                    prepare_create(
+                        source(),
+                        destination(),
+                        &candidate,
+                        &target,
+                        false,
+                        options(),
+                    ),
                 )
                 .await
                 .unwrap()
@@ -306,6 +313,7 @@ async fn fused_native_directories_verify_source_and_observe_run_cancellation() {
         Destination::Native(&endpoint),
         &candidate,
         &target,
+        false,
         options()
     )
     .await
@@ -324,6 +332,7 @@ async fn fused_native_directories_verify_source_and_observe_run_cancellation() {
         Destination::Native(&endpoint),
         &candidate,
         &target,
+        false,
         options(),
     )
     .await

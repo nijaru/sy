@@ -503,6 +503,7 @@ async fn queued_pull_mutations_obey_client_cutoff_without_blocking_router() {
                             Mutation::Directory => Action::CreateDirectory {
                                 destination_path: directory.path.clone(),
                                 source: directory,
+                                private: false,
                             },
                             Mutation::Symlink => {
                                 let mut destination = source.clone();

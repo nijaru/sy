@@ -2,7 +2,7 @@
 //! its response; the native worker closes before the reply is encoded/sent.
 use crate::endpoint::io::{Preservation, PreservationRequest};
 use crate::endpoint::source_capture::CaptureRequest;
-use crate::endpoint::source_metadata::CapturedMetadata;
+use crate::endpoint::source_metadata::{CapturedMetadata, MetadataCaptureRequest};
 use crate::engine::domain::{Entry, EntryIdentity, Timestamp};
 use crate::protocol::{
     Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, StreamId, WireAcl, WireFileMetadata,
@@ -18,15 +18,16 @@ use crate::rooted_fs::RootedFs;
 pub(crate) async fn request(
     sender: &RouterSender,
     source: &Entry,
-    preservation: CaptureRequest,
+    capture: MetadataCaptureRequest,
     peer: PlatformOs,
 ) -> Result<CapturedMetadata> {
     ensure_compatible_path_encoding(peer)?;
+    let preservation = capture.preservation();
     let identity = source
         .identity
         .filter(|_| source.is_file() || source.is_directory())
         .ok_or_else(|| RemoteMetadataError::MissingObservation(source.path.clone()))?;
-    let request = WireMetadataCapture::new(
+    let mut request = WireMetadataCapture::new(
         encode_relative_path(source.path.as_path())?,
         *identity.as_bytes(),
         if source.is_directory() {
@@ -43,6 +44,7 @@ pub(crate) async fn request(
         preservation.preservation.acl,
         preservation.flags,
     );
+    request.directory_access = capture.directory_access();
     let payload = request.encode()?;
     let mut inbox = sender.open_stream()?;
     let stream = inbox.stream_id();
@@ -103,6 +105,7 @@ pub(crate) async fn request(
             acl: result.acl.map(|acl| acl.text().to_owned()),
         },
         flags: result.metadata.bsd_flags(),
+        directory_acl: result.directory_acl,
     })
 }
 
@@ -122,12 +125,17 @@ pub(crate) async fn serve(
     let capture = CapturedMetadata::open_candidate(
         rooted,
         candidate,
-        CaptureRequest {
-            preservation: PreservationRequest {
-                xattrs: request.xattrs(),
-                acl: request.acl(),
-            },
-            flags: request.flags(),
+        if request.directory_access {
+            MetadataCaptureRequest::DirectoryAccess
+        } else {
+            CaptureRequest {
+                preservation: PreservationRequest {
+                    xattrs: request.xattrs(),
+                    acl: request.acl(),
+                },
+                flags: request.flags(),
+            }
+            .into()
         },
     )
     .await?;
@@ -153,6 +161,7 @@ pub(crate) async fn serve(
         metadata: WireFileMetadata::new(capture.metadata.size, mode, modified, capture.flags)?,
         xattrs,
         acl: capture.preservation.acl.map(WireAcl::new).transpose()?,
+        directory_acl: capture.directory_acl,
     };
     sender
         .send(Frame::new(
@@ -192,6 +201,7 @@ mod tests {
             "nanos",
             "missing-mode",
             "extra-xattrs",
+            "extra-directory-acl",
             "missing-xattrs",
             "flags",
             "extra-flags",
@@ -257,7 +267,9 @@ mod tests {
                 // that the validated production DTO constructors cannot mint.
                 let metadata = (size, mode, (123_i64, nanos), flags);
                 let attrs = (case == "extra-xattrs").then(Vec::<(&[u8], &[u8])>::new);
-                let mut payload = postcard::to_allocvec(&(metadata, attrs, None::<&str>)).unwrap();
+                let directory_acl = (case == "extra-directory-acl").then_some([7_u8; 32]);
+                let mut payload =
+                    postcard::to_allocvec(&(metadata, attrs, None::<&str>, directory_acl)).unwrap();
                 match case {
                     "empty" => payload.clear(),
                     "truncated" => {
@@ -465,7 +477,7 @@ mod tests {
                 candidate.identity = Some(EntryIdentity::from_bytes([7; 32]));
                 let remote = client.request_handle();
                 let result = crate::endpoint::connected::ConnectedSource { remote: &remote }
-                    .capture_metadata(&candidate, Default::default())
+                    .capture_metadata(&candidate, CaptureRequest::default().into())
                     .await;
                 assert!(matches!(
                     result,

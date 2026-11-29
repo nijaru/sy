@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use sy::endpoint::local_entry_scan::local_entry_stream;
 use sy::engine::controller::{preflight_sync, SyncController, SyncPlanExecutor};
 use sy::engine::delete_plan::{DeleteAction, DeleteLimit, DeletePolicy};
-use sy::engine::domain::{Entry, SyncOp};
+use sy::engine::domain::{Entry, EntryIdentity, RelativePath, SyncOp};
 use sy::engine::executor::SyncExecutor;
 use sy::engine::finalize_journal::FinalizeMetadata;
 use sy::engine::planner::{ComparisonPolicy, ExecutionPolicy};
@@ -64,6 +64,17 @@ impl<E: SyncPlanExecutor> SyncPlanExecutor for BeforeFinalize<E> {
     }
     fn is_directory_action(&self, action: &E::Action) -> bool {
         self.inner.is_directory_action(action)
+    }
+    async fn prepare_existing_directory(
+        &self,
+        source: &Entry,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        allow_narrow: bool,
+    ) -> std::result::Result<EntryIdentity, Self::Error> {
+        self.inner
+            .prepare_existing_directory(source, path, expected, allow_narrow)
+            .await
     }
     fn supports_whole_hardlink_groups(&self) -> bool {
         self.inner.supports_whole_hardlink_groups()
@@ -216,12 +227,13 @@ async fn run_case(
     )
     .unwrap();
     xattr::set(source.path().join("dir"), xattr_name(), b"source-directory").unwrap();
+    let skipped = existing && (policy.ignore_existing || policy.update_only);
     if existing {
         std::fs::create_dir(destination.path().join("dir")).unwrap();
         std::fs::write(destination.path().join("dir/obsolete"), b"delete me").unwrap();
         std::fs::set_permissions(
             destination.path().join("dir"),
-            std::fs::Permissions::from_mode(0o755),
+            std::fs::Permissions::from_mode(if skipped { 0o700 } else { 0o755 }),
         )
         .unwrap();
         filetime::set_file_mtime(
@@ -475,12 +487,11 @@ async fn run_case(
     );
     assert!(!published.join("obsolete").exists());
     if matches!(mutation, Mutation::None) {
-        let skipped = existing && (policy.ignore_existing || policy.update_only);
         assert_eq!(
             mode(&published),
             if policy.preserve_permissions {
                 if skipped {
-                    0o755
+                    0o700
                 } else {
                     0o750
                 }

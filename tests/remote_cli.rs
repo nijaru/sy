@@ -12,6 +12,9 @@ use std::time::Duration;
 #[path = "remote_cli/acl_principals.rs"]
 mod acl_principals;
 
+#[path = "remote_cli/directory_access.rs"]
+mod directory_access;
+
 #[tokio::test]
 async fn remote_roots_and_filenames_survive_cli_dispatch_in_both_directions() {
     let fixture = tempfile::TempDir::new().unwrap();

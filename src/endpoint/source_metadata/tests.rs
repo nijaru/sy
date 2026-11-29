@@ -28,7 +28,8 @@ async fn incompatible_metadata_input_cuts_off_basic_and_extended_capture_owners(
                     acl: false,
                 },
                 flags: false,
-            },
+            }
+            .into(),
         )
         .await;
         assert!(matches!(result, Err(SyncError::SourceChanged { .. })));
@@ -89,7 +90,8 @@ async fn directory_metadata_change_during_capture_cannot_pass_with_restored_mtim
                 acl: false,
             },
             flags: false,
-        },
+        }
+        .into(),
     ));
     tokio::time::timeout(std::time::Duration::from_secs(5), wait)
         .await
@@ -145,7 +147,8 @@ async fn directory_capture_resolves_actual_basic_and_extended_metadata_in_one_cl
                     acl: extended && cfg!(feature = "acl"),
                 },
                 flags: false,
-            },
+            }
+            .into(),
         )
         .await
         .unwrap();

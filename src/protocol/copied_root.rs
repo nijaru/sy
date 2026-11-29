@@ -2,6 +2,7 @@ use super::codec::{decode_control, encode_control};
 use super::{ProtocolError, Result};
 use crate::engine::domain::Timestamp;
 use crate::rooted_fs::operand::CopiedRootMetadata;
+use crate::rooted_fs::DirectoryAccess;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +13,7 @@ const MAX_COPIED_ROOT_BYTES: usize = 24;
 pub(crate) enum CopiedRootRequest {
     Inspect,
     Prepare {
-        mode: Option<u32>,
+        access: Option<DirectoryAccess>,
     },
     Finalize {
         mode: Option<u32>,
@@ -31,7 +32,14 @@ impl CopiedRootRequest {
     fn validate(self) -> Result<()> {
         match self {
             Self::Inspect => Ok(()),
-            Self::Prepare { mode } => validate_mode(mode),
+            Self::Prepare { access } => {
+                if access.is_some_and(|value| value.source_acl.is_some()) {
+                    return Err(ProtocolError::InvalidMessage(
+                        "unexpected copied root ACL proof",
+                    ));
+                }
+                validate_mode(access.map(|access| access.source_mode))
+            }
             Self::Finalize { mode, modified } => {
                 validate_mode(mode)?;
                 modified.map(decode_timestamp).transpose()?;
@@ -104,7 +112,11 @@ mod tests {
             assert!(CopiedRootRequest::decode(&encoded[..prefix]).is_err());
         }
         let invalid = CopiedRootRequest::Prepare {
-            mode: Some(0o10000),
+            access: Some(DirectoryAccess {
+                source_mode: 0o10000,
+                allow_narrow: true,
+                source_acl: None,
+            }),
         };
         let encoded = encode_control(&invalid, MAX_COPIED_ROOT_BYTES).unwrap();
         assert!(CopiedRootRequest::decode(&encoded).is_err());

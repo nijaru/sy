@@ -3,10 +3,7 @@
 use super::*;
 
 #[cfg(unix)]
-#[allow(clippy::unnecessary_cast)] // `mode_t` widths differ across Unix.
-fn mode_bits(stat: &libc::stat) -> u32 {
-    (stat.st_mode as u32) & 0o7777
-}
+use crate::rooted_fs::directory::mode_bits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CopiedRootMetadata {
@@ -38,7 +35,7 @@ impl DestinationRoot {
     pub(crate) async fn prepare_copied_root(
         self,
         local: bool,
-        mode: Option<u32>,
+        access: Option<DirectoryAccess>,
     ) -> Result<RootedFs> {
         #[cfg(unix)]
         {
@@ -47,12 +44,20 @@ impl DestinationRoot {
             }
             tokio::task::spawn_blocking(move || match self {
                 Self::Pending(pending) => {
-                    let rooted = pending.acquire_checked(local, None, mode.is_some())?;
+                    let rooted = pending.acquire_checked(local, None, access.is_some())?;
                     rooted.verify_copied_root_slot()?;
                     Ok(rooted)
                 }
                 Self::Present(rooted) => {
-                    rooted.narrow_copied_root_blocking(mode)?;
+                    if let Some(access) = access {
+                        rooted.protect_directory_access(
+                            rooted.root_fd.as_raw_fd(),
+                            access,
+                            || rooted.verify_copied_destination_blocking(),
+                        )?;
+                    } else {
+                        rooted.verify_copied_destination_blocking()?;
+                    }
                     Ok(rooted)
                 }
             })
@@ -61,7 +66,7 @@ impl DestinationRoot {
         }
         #[cfg(not(unix))]
         {
-            let _ = (self, local, mode);
+            let _ = (self, local, access);
             Err(RootedFsError::UnsupportedPlatform)
         }
     }
@@ -104,41 +109,6 @@ impl RootedFs {
             self.verify_copied_root_slot()?;
         }
         self.verify_namespace_directory(Path::new(""), self.root_fd.as_raw_fd())
-    }
-
-    #[cfg(unix)]
-    fn narrow_copied_root_blocking(&self, mode: Option<u32>) -> Result<()> {
-        self.verify_copied_destination_blocking()?;
-        if let Some(mode) = mode {
-            let fd = self.root_fd.as_raw_fd();
-            let current = mode_bits(&stat_fd(fd)?);
-            #[cfg(target_os = "macos")]
-            if mode & 0o077 != 0o077 && staging_directory::macos_acl_present(fd)? {
-                // Mode cannot mask Darwin allow ACEs. Do not silently clear a
-                // pre-existing ACL or write into a directory it may expose.
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "cannot verify copied directory access under its existing ACL",
-                )
-                .into());
-            }
-            let permitted = mode | !0o077;
-            if current & !permitted != 0 {
-                let _permit = self.admit_mutation_blocking()?;
-                self.verify_copied_destination_blocking()?;
-                let restricted = mode_bits(&stat_fd(fd)?) & permitted;
-                apply_fd_metadata(fd, Some(restricted), None)?;
-                self.verify_copied_destination_blocking()?;
-                if mode_bits(&stat_fd(fd)?) & 0o077 & !mode != 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "copied directory did not retain its restricted mode",
-                    )
-                    .into());
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(crate) async fn copied_source_metadata(self) -> Result<CopiedRootMetadata> {
@@ -215,6 +185,14 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn access(source_mode: u32) -> Option<DirectoryAccess> {
+        Some(DirectoryAccess {
+            source_mode,
+            allow_narrow: true,
+            source_acl: None,
+        })
+    }
+
     async fn copied_binding(path: PathBuf) -> DestinationRoot {
         BoundDestination::open(
             path,
@@ -234,7 +212,7 @@ mod tests {
         let cutoff = Arc::new(PublicationAdmission::default());
         binding.bind_run_mutations(cutoff.clone());
         let rooted = binding
-            .prepare_copied_root(false, Some(0o755))
+            .prepare_copied_root(false, access(0o755))
             .await
             .unwrap();
         let mode = || {
@@ -262,7 +240,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o705)).unwrap();
         let rooted = copied_binding(fixture.path().to_owned())
             .await
-            .prepare_copied_root(false, Some(0o750))
+            .prepare_copied_root(false, access(0o750))
             .await
             .unwrap();
         assert_eq!(mode(), 0o700);
@@ -280,7 +258,7 @@ mod tests {
         let moved = fixture.path().join("moved");
         let rooted = copied_binding(fixture.path().to_owned())
             .await
-            .prepare_copied_root(false, Some(0o755))
+            .prepare_copied_root(false, access(0o755))
             .await
             .unwrap();
         std::fs::rename(&copied, &moved).unwrap();

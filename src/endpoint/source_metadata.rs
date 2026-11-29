@@ -12,10 +12,36 @@ use crate::error::{Result, SyncError};
 #[cfg(all(test, unix))]
 mod tests;
 
+#[derive(Clone, Copy)]
+pub(crate) enum MetadataCaptureRequest {
+    Preservation(CaptureRequest),
+    DirectoryAccess,
+}
+
+impl MetadataCaptureRequest {
+    pub(crate) fn preservation(self) -> CaptureRequest {
+        match self {
+            Self::Preservation(request) => request,
+            Self::DirectoryAccess => CaptureRequest::default(),
+        }
+    }
+
+    pub(crate) fn directory_access(self) -> bool {
+        matches!(self, Self::DirectoryAccess)
+    }
+}
+
+impl From<CaptureRequest> for MetadataCaptureRequest {
+    fn from(request: CaptureRequest) -> Self {
+        Self::Preservation(request)
+    }
+}
+
 pub(crate) struct CapturedMetadata {
     pub metadata: super::FileMetadata,
     pub preservation: Preservation,
     pub flags: Option<u32>,
+    pub directory_acl: Option<[u8; 32]>,
 }
 
 impl CapturedMetadata {
@@ -24,7 +50,7 @@ impl CapturedMetadata {
     pub(crate) async fn open_candidate(
         rooted: crate::rooted_fs::RootedFs,
         candidate: Entry,
-        request: CaptureRequest,
+        request: MetadataCaptureRequest,
     ) -> Result<Self> {
         tokio::task::spawn_blocking(move || Self::capture_blocking(rooted, candidate, request))
             .await
@@ -35,8 +61,10 @@ impl CapturedMetadata {
     pub(crate) fn capture_blocking(
         rooted: crate::rooted_fs::RootedFs,
         candidate: Entry,
-        request: CaptureRequest,
+        request: MetadataCaptureRequest,
     ) -> Result<Self> {
+        let directory_access = request.directory_access();
+        let request = request.preservation();
         let changed = || {
             super::local::map_source_rooted_fs_error(rooted.changed_source_read(&candidate.path))
         };
@@ -49,7 +77,7 @@ impl CapturedMetadata {
                 )
             })?;
         if candidate.is_directory() {
-            let (metadata, preservation) = rooted
+            let (metadata, preservation, directory_acl) = rooted
                 .capture_source_directory_metadata_blocking(
                     &candidate.path,
                     expected,
@@ -57,6 +85,7 @@ impl CapturedMetadata {
                         xattrs: request.preservation.xattrs,
                         acl: request.preservation.acl,
                         bsd_flags: request.flags,
+                        acl_access: directory_access,
                     },
                 )
                 .map_err(super::local::map_source_rooted_fs_error)?;
@@ -67,6 +96,7 @@ impl CapturedMetadata {
                     acl: preservation.acl,
                 },
                 flags: preservation.bsd_flags,
+                directory_acl,
             });
         }
         if !request.preservation.xattrs && !request.preservation.acl {
@@ -82,6 +112,7 @@ impl CapturedMetadata {
                 metadata,
                 preservation: Preservation::default(),
                 flags,
+                directory_acl: None,
             });
         }
         let file = rooted
@@ -101,6 +132,7 @@ impl CapturedMetadata {
             metadata,
             preservation,
             flags,
+            directory_acl: None,
         })
     }
 
@@ -108,7 +140,7 @@ impl CapturedMetadata {
     pub(crate) fn capture_blocking(
         _rooted: crate::rooted_fs::RootedFs,
         _candidate: Entry,
-        _request: CaptureRequest,
+        _request: MetadataCaptureRequest,
     ) -> Result<Self> {
         Err(SyncError::Config(
             "native SOURCE metadata capture is unsupported".into(),

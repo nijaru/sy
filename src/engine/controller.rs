@@ -1,6 +1,8 @@
 use crate::engine::delete_plan::DeleteAction;
 use crate::engine::delete_plan::{DeletePlan, DeletePlanError, DeletePolicy, DeleteTracker};
-use crate::engine::domain::{Entry, EntryKind, RelativePath, RemovalOutcome, SyncOp};
+use crate::engine::domain::{
+    Entry, EntryIdentity, EntryKind, RelativePath, RemovalOutcome, SyncOp,
+};
 use crate::engine::finalize_journal::{
     DirectoryTarget, FinalizeJournal, FinalizeJournalError, FinalizeJournalReader, FinalizeMetadata,
 };
@@ -722,12 +724,16 @@ where
         operations = checked_add(operations, 1, "operation")?;
         let is_unchanged = matches!(operation, SyncOp::Unchanged { .. });
         let is_skip = matches!(operation, SyncOp::Skip { .. });
-        if !retain_unchanged_leaves && operation.source().is_directory() && is_unchanged {
-            // Defer unchanged existing directory until a descendant mutates it.
+        if operation.source().is_directory()
+            && ((is_unchanged && !retain_unchanged_leaves)
+                || (is_skip && pending_dir_finalize.is_some()))
+        {
+            // Retained metadata needs neither access preparation nor replay
+            // unless descendant work may actually affect this directory.
             clean_dirs.push((operation, pending_dir_finalize));
             continue;
         }
-        if !is_unchanged && !is_skip && !clean_dirs.is_empty() {
+        if !is_skip && (!is_unchanged || retain_unchanged_leaves) && !clean_dirs.is_empty() {
             for (dir_op, dir_meta) in clean_dirs.drain(..) {
                 has_directory_operations = true;
                 if let Some(meta) = dir_meta {
@@ -956,6 +962,7 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
         _policy: ExecutionPolicy,
         _allow_create: bool,
         _allow_update: bool,
+        _has_create_or_delete: bool,
     ) -> impl Future<Output = std::result::Result<Option<CopiedRootPlan>, Self::Error>> + Send {
         async { Ok(None) }
     }
@@ -966,6 +973,14 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
     ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send {
         async { Ok(()) }
     }
+
+    fn prepare_existing_directory(
+        &self,
+        source: &Entry,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        allow_narrow: bool,
+    ) -> impl Future<Output = std::result::Result<EntryIdentity, Self::Error>> + Send;
 
     fn supports_whole_hardlink_groups(&self) -> bool {
         false
@@ -1242,12 +1257,17 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         } = plan;
         hardlinks.revalidate(&reader).await?;
         self.check_active()?;
+        let delete_candidates = delete.as_ref().map_or(0, DeletePlan::delete_candidates);
         let copied_root = self
             .executor
-            .prepare_copied_root(execution_policy, create_copied_root, update_copied_root)
+            .prepare_copied_root(
+                execution_policy,
+                create_copied_root,
+                update_copied_root,
+                first_create.is_some() || delete_candidates != 0,
+            )
             .await
             .map_err(|error| ControllerError::backend("copied directory preparation", error))?;
-        let delete_candidates = delete.as_ref().map_or(0, DeletePlan::delete_candidates);
         let mut summary = SyncSummary {
             planned_operations: operations,
             delete_candidates,
@@ -1654,33 +1674,19 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                     continue;
                 }
                 let path = operation.path().clone();
+                let source = operation.source().clone();
                 let main = self
                     .executor
                     .lower(operation, policy)
                     .map_err(|error| ControllerError::backend("directory preparation", error))?;
-                let Some(main) = main else {
-                    if let Some(record) = directory {
-                        if record.target == DirectoryTarget::Create {
-                            return Err(ControllerError::InvalidDirectoryReceipt(path));
-                        }
-                        while pending.len() >= self.max_in_flight.get() {
-                            collect_directory(&mut pending, &mut runtime_finalize).await?;
-                        }
-                        pending.push_back(PendingDirectory {
-                            record,
-                            worker: None,
-                        });
+                let Some(record) = directory else {
+                    if main.is_some() {
+                        return Err(ControllerError::InvalidDirectoryReceipt(path));
                     }
                     continue;
                 };
-                if !self.executor.is_directory_action(main.action()) {
-                    return Err(ControllerError::InvalidDirectoryReceipt(path));
-                }
-                let Some(record) = directory.filter(|r| r.target == DirectoryTarget::Create) else {
-                    return Err(ControllerError::InvalidDirectoryReceipt(path));
-                };
-                // A child must not start until every admitted ancestor mkdir
-                // has completed. Independent siblings can occupy the full window.
+                // A child cannot start while an ancestor is being created or
+                // narrowed. Independent siblings can occupy the full window.
                 while pending.len() >= self.max_in_flight.get()
                     || pending.iter().any(|p| {
                         p.worker.is_some() && path.as_path().starts_with(p.record.path.as_path())
@@ -1689,13 +1695,29 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                     collect_directory(&mut pending, &mut runtime_finalize).await?;
                 }
                 self.check_active()?;
-                summary.main_operations =
-                    checked_add(summary.main_operations, 1, "main operation")?;
-                let executor = Arc::clone(&self.executor);
-                pending.push_back(PendingDirectory {
-                    record,
-                    worker: Some(tokio::spawn(async move { executor.execute(main).await })),
-                });
+                let worker = match (main, record.target) {
+                    (Some(main), DirectoryTarget::Create)
+                        if self.executor.is_directory_action(main.action()) =>
+                    {
+                        summary.main_operations =
+                            checked_add(summary.main_operations, 1, "main operation")?;
+                        let executor = Arc::clone(&self.executor);
+                        Some(tokio::spawn(async move { executor.execute(main).await }))
+                    }
+                    (None, DirectoryTarget::Observed(expected)) if record.unix_mode.is_some() => {
+                        let executor = Arc::clone(&self.executor);
+                        let allow_narrow = record.preserve_source;
+                        Some(tokio::spawn(async move {
+                            executor
+                                .prepare_existing_directory(&source, &path, expected, allow_narrow)
+                                .await
+                                .map(WorkResult::DirectoryPrepared)
+                        }))
+                    }
+                    (None, DirectoryTarget::Observed(_)) => None,
+                    _ => return Err(ControllerError::InvalidDirectoryReceipt(path)),
+                };
+                pending.push_back(PendingDirectory { record, worker });
             }
             while !pending.is_empty() {
                 collect_directory(&mut pending, &mut runtime_finalize).await?;

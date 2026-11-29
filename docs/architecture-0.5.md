@@ -110,7 +110,8 @@ A directory copied under its source basename has a separate, pathless
 operation. It binds the derived slot without following a link and does not
 require a selected child to exist. Contents-only copies do not preserve
 metadata on the operator-selected root. `--existing` prevents creation of a
-missing copied root; `--ignore-existing` skips metadata on a present one.
+missing copied root; `--ignore-existing` skips metadata on a present one; permission preservation
+still refuses to populate a root whose working access is too broad.
 Requested xattrs, ACLs and BSD flags on a copied root are rejected before
 writes; they are still supported on entries inside a contents-only copy.
 With permission preservation, create the copied root owner-only and isolate
@@ -229,9 +230,14 @@ same-user interference; do not invent creator proofs that the OS did not supply.
 
 Directory creation and existing-directory metadata are not atomic subtree
 transactions. Create new directories with owner-writable working permissions,
-then finalize their metadata after descendant work and deletion. Do not
-implicitly chmod existing read-only directories to make child work succeed;
-report permission errors instead. SOURCE is never chmodded. On failure, newly
+then finalize their metadata after descendant work and deletion. With
+permission preservation, create new directories owner-only and isolate
+inherited ACLs before admitting children. For existing directories, check the
+held name and advance its identity receipt after narrowing excess group/other
+mode bits in preorder, before publishing any child. Refuse if comparison policy
+requires retaining excess access or the working access cannot be bounded (for
+example, a Darwin extended ACL can override mode bits). Never add working
+access to existing read-only directories; report permission errors instead. SOURCE is never chmodded. On failure, newly
 created directories may remain with working permissions as partial progress;
 existing directories do not need a hidden permission-rollback mechanism.
 For type transitions, never remove the last old copy before a replacement is
@@ -329,7 +335,7 @@ not architectural truths or unverified performance claims.
 
 ## Protocol and future connectors
 
-Use one exact **v4.1** schema. The package and private wire version are
+Use one exact **v4.2** schema. The package and private wire version are
 independent. Reject every earlier version before operand access; do not
 negotiate a legacy schema or launch a legacy agent.
 

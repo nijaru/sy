@@ -1,6 +1,7 @@
 use super::metadata::request_metadata;
 use super::mutation::{
-    request_copy_file, request_create_directory, request_remove, request_replace_symlink,
+    request_copy_file, request_create_directory_with_access, request_prepare_existing_directory,
+    request_remove, request_replace_symlink,
 };
 use super::{ClientRemoteSession, RemoteSessionError, Result};
 use crate::endpoint::source_root::SourceRoot;
@@ -217,14 +218,17 @@ impl ClientRemoteHandle {
         Ok(copied_root::decode_metadata(&payload).map_err(crate::remote::RemoteError::from)?)
     }
 
-    pub(crate) async fn prepare_copied_destination(&self, mode: Option<u32>) -> Result<()> {
+    pub(crate) async fn prepare_copied_destination(
+        &self,
+        access: Option<crate::rooted_fs::DirectoryAccess>,
+    ) -> Result<()> {
         use crate::protocol::copied_root::CopiedRootRequest;
         self.binding
             .acquired
             .get_or_try_init(|| async {
                 let mut attempt = AcquisitionAttempt(Some(self.sender.clone()));
                 let payload = self
-                    .copied_root_control(CopiedRootRequest::Prepare { mode })
+                    .copied_root_control(CopiedRootRequest::Prepare { access })
                     .await?;
                 let ready = self.decode_root_acquisition(&payload)?;
                 attempt.0 = None;
@@ -632,10 +636,29 @@ impl ClientRemoteHandle {
     }
 
     pub async fn create_directory(&self, path: &RelativePath) -> Result<EntryIdentity> {
+        self.create_directory_with_access(path, false).await
+    }
+
+    pub(crate) async fn create_directory_with_access(
+        &self,
+        path: &RelativePath,
+        private: bool,
+    ) -> Result<EntryIdentity> {
         self.require_push(FrameKind::Mutation)?;
-        request_create_directory(&self.sender, path, self.peer)
-            .await
-            .map_err(Into::into)
+        Ok(request_create_directory_with_access(&self.sender, path, self.peer, private).await?)
+    }
+
+    pub(crate) async fn prepare_existing_directory(
+        &self,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        access: crate::rooted_fs::DirectoryAccess,
+    ) -> Result<EntryIdentity> {
+        self.require_push(FrameKind::Mutation)?;
+        Ok(
+            request_prepare_existing_directory(&self.sender, path, self.peer, expected, access)
+                .await?,
+        )
     }
 
     pub async fn replace_symlink(

@@ -77,6 +77,18 @@ pub(super) fn read_fd_native_entries(fd: RawFd) -> io::Result<Vec<NativeEntry>> 
     read_native_entries(acl.0)
 }
 
+pub(super) fn access_digest(fd: RawFd) -> io::Result<[u8; 32]> {
+    let mut digest = blake3::Hasher::new();
+    digest.update(b"sy-darwin-directory-acl-v1\0");
+    for ace in read_fd_native_entries(fd)? {
+        digest.update(&ace.tag.to_le_bytes());
+        digest.update(&ace.guid);
+        digest.update(&ace.perms.bits().to_le_bytes());
+        digest.update(&ace.flags.bits().to_le_bytes());
+    }
+    Ok(*digest.finalize().as_bytes())
+}
+
 pub(super) fn write_fd_entries(fd: RawFd, entries: &[AclEntry]) -> io::Result<()> {
     let acl = build_acl(entries)?;
     // SAFETY: fd is held by caller; acl owns a fully populated native object.

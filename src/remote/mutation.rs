@@ -8,7 +8,7 @@ use crate::remote::path::{
     ensure_compatible_path_encoding, RemotePathError,
 };
 use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, StreamInbox};
-use crate::rooted_fs::{RootedFs, RootedFsError};
+use crate::rooted_fs::{DirectoryAccess, RootedFs, RootedFsError};
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
@@ -60,14 +60,45 @@ pub async fn request_create_directory(
     path: &RelativePath,
     peer: PlatformOs,
 ) -> Result<EntryIdentity> {
+    request_create_directory_with_access(sender, path, peer, false).await
+}
+
+pub(crate) async fn request_create_directory_with_access(
+    sender: &RouterSender,
+    path: &RelativePath,
+    peer: PlatformOs,
+    private: bool,
+) -> Result<EntryIdentity> {
     ensure_compatible_path_encoding(peer)?;
-    let bytes = request_mutation_payload(
+    request_directory(
         sender,
-        WireMutation::create_directory(encode_relative_path(path.as_path())?),
+        WireMutation::create_directory_with_access(encode_relative_path(path.as_path())?, private),
     )
-    .await?;
-    match bytes {
-        WireMutationResult::DirectoryCreated(identity) => Ok(EntryIdentity::from_bytes(identity)),
+    .await
+}
+
+pub(crate) async fn request_prepare_existing_directory(
+    sender: &RouterSender,
+    path: &RelativePath,
+    peer: PlatformOs,
+    expected: EntryIdentity,
+    access: DirectoryAccess,
+) -> Result<EntryIdentity> {
+    ensure_compatible_path_encoding(peer)?;
+    request_directory(
+        sender,
+        WireMutation::prepare_existing_directory(
+            encode_relative_path(path.as_path())?,
+            *expected.as_bytes(),
+            access,
+        ),
+    )
+    .await
+}
+
+async fn request_directory(sender: &RouterSender, request: WireMutation) -> Result<EntryIdentity> {
+    match request_mutation_payload(sender, request).await? {
+        WireMutationResult::DirectoryPrepared(identity) => Ok(EntryIdentity::from_bytes(identity)),
         _ => Err(RemoteMutationError::InvalidAck),
     }
 }
@@ -251,9 +282,17 @@ fn apply_mutation(
     peer: PlatformOs,
 ) -> Result<WireMutationResult> {
     match action {
-        WireMutationAction::CreateDirectory => {
-            let identity = rooted.create_directory_blocking(&path)?;
-            Ok(WireMutationResult::DirectoryCreated(*identity.as_bytes()))
+        WireMutationAction::CreateDirectory { private } => {
+            let identity = rooted.create_directory_with_access_blocking(&path, private)?;
+            Ok(WireMutationResult::DirectoryPrepared(*identity.as_bytes()))
+        }
+        WireMutationAction::PrepareExistingDirectory { expected, access } => {
+            let identity = rooted.prepare_existing_directory_blocking(
+                &path,
+                EntryIdentity::from_bytes(expected),
+                access,
+            )?;
+            Ok(WireMutationResult::DirectoryPrepared(*identity.as_bytes()))
         }
         WireMutationAction::ReplaceSymlink {
             target,

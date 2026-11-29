@@ -45,6 +45,7 @@ pub enum Action {
     CreateDirectory {
         source: Entry,
         destination_path: RelativePath,
+        private: bool,
     },
     TransferFile {
         source: Entry,
@@ -190,6 +191,7 @@ impl WorkLocation {
             EntryKind::Directory => Action::CreateDirectory {
                 source,
                 destination_path,
+                private: policy.preserve_permissions,
             },
             EntryKind::File => {
                 let mode = match destination.as_ref() {

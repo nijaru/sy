@@ -128,7 +128,11 @@ impl Destination<'_> {
         }
     }
 
-    pub(crate) async fn create_directory(&self, path: &RelativePath) -> Result<EntryIdentity> {
+    pub(crate) async fn create_directory(
+        &self,
+        path: &RelativePath,
+        private: bool,
+    ) -> Result<EntryIdentity> {
         self.validate_mutation()?;
         match self {
             Self::Native(endpoint) => {
@@ -136,7 +140,7 @@ impl Destination<'_> {
                 let path = path.clone();
                 tokio::task::spawn_blocking(move || {
                     rooted.verify_root_path_blocking()?;
-                    let identity = rooted.create_directory_blocking(&path)?;
+                    let identity = rooted.create_directory_with_access_blocking(&path, private)?;
                     super::local::verify_committed_root(
                         &rooted,
                         &rooted.root_path().join(path.as_path()),
@@ -146,7 +150,41 @@ impl Destination<'_> {
                 .await
                 .map_err(|error| crate::rooted_fs::RootedFsError::Worker(error.to_string()))?
             }
-            Self::Connected(endpoint) => Ok(endpoint.remote.create_directory(path).await?),
+            Self::Connected(endpoint) => Ok(endpoint
+                .remote
+                .create_directory_with_access(path, private)
+                .await?),
+        }
+    }
+
+    pub(crate) async fn prepare_existing_directory(
+        &self,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        access: crate::rooted_fs::DirectoryAccess,
+    ) -> Result<EntryIdentity> {
+        self.validate_mutation()?;
+        match self {
+            Self::Native(endpoint) => {
+                let rooted = endpoint.rooted_fs(false).await?.as_ref().clone();
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || {
+                    rooted.verify_root_path_blocking()?;
+                    let identity =
+                        rooted.prepare_existing_directory_blocking(&path, expected, access)?;
+                    super::local::verify_committed_root(
+                        &rooted,
+                        &rooted.root_path().join(path.as_path()),
+                    )?;
+                    Ok::<_, DestinationError>(identity)
+                })
+                .await
+                .map_err(|error| crate::rooted_fs::RootedFsError::Worker(error.to_string()))?
+            }
+            Self::Connected(endpoint) => Ok(endpoint
+                .remote
+                .prepare_existing_directory(path, expected, access)
+                .await?),
         }
     }
 

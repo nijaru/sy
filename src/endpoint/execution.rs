@@ -74,9 +74,9 @@ impl NativeDestination {
 
     pub(crate) async fn prepare_copied_root(
         &self,
-        mode: Option<u32>,
+        access: Option<crate::rooted_fs::DirectoryAccess>,
     ) -> crate::rooted_fs::Result<()> {
-        self.endpoint.prepare_copied_root(mode).await
+        self.endpoint.prepare_copied_root(access).await
     }
 
     pub(crate) async fn entries(

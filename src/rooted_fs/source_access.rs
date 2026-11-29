@@ -504,7 +504,11 @@ impl RootedFs {
         path: &RelativePath,
         expected: EntryIdentity,
         request: super::DirectoryPreservationRequest,
-    ) -> Result<(crate::endpoint::FileMetadata, super::DirectoryPreservation)> {
+    ) -> Result<(
+        crate::endpoint::FileMetadata,
+        super::DirectoryPreservation,
+        Option<[u8; 32]>,
+    )> {
         let changed = || RootedFsError::SourceBindingChanged(path.as_path().to_path_buf());
         let (metadata, version, file, flags) =
             self.with_source_follow_binding(path, true, |parent, name, stat| {
@@ -526,7 +530,9 @@ impl RootedFs {
                     None
                 };
                 let version = NativeObservation::from_stat(stat)?;
-                let file = if request.xattrs || request.acl {
+                let inspect_acl =
+                    cfg!(all(target_os = "macos", feature = "acl")) && request.acl_access;
+                let file = if request.xattrs || request.acl || inspect_acl {
                     let file = File::from(
                         super::scan::open_dir_at(parent, name, path.as_path()).map_err(
                             |error| match error {
@@ -556,6 +562,7 @@ impl RootedFs {
                     bsd_flags: flags,
                     ..Default::default()
                 },
+                None,
             ));
         };
         // Bracket this actual preservation read with the held handle's version;
@@ -570,6 +577,15 @@ impl RootedFs {
             .then(|| self.read_acl_from_file(&file))
             .transpose()?
             .map(|acl| acl.unwrap_or_default());
+        // Failure to observe the ACL is not equality; the destination will
+        // refuse an extended ACL that it cannot prove matches SOURCE.
+        #[cfg(all(target_os = "macos", feature = "acl"))]
+        let acl_access = request
+            .acl_access
+            .then(|| super::acl_macos::access_digest(file.as_raw_fd()).ok())
+            .flatten();
+        #[cfg(not(all(target_os = "macos", feature = "acl")))]
+        let acl_access = None;
         if !staging::same_observation(&opening, &stat_fd(file.as_raw_fd())?) {
             return Err(changed());
         }
@@ -590,6 +606,7 @@ impl RootedFs {
                 acl,
                 bsd_flags: flags,
             },
+            acl_access,
         ))
     }
 

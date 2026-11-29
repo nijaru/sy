@@ -919,7 +919,7 @@ impl ServerRemoteSession {
                     false,
                 )
             }
-            (Operation::Push, Initial, CopiedRootRequest::Prepare { mode }) => {
+            (Operation::Push, Initial, CopiedRootRequest::Prepare { access }) => {
                 let requested = self.opened.intent.preservation;
                 if requested.xattrs || requested.acls || requested.flags {
                     return Err(crate::remote::RemoteError::PreservationUnavailable {
@@ -932,12 +932,16 @@ impl ServerRemoteSession {
                     SessionRoot::Pending(pending) => DestinationRoot::Pending(pending.clone()),
                 };
                 let rooted = binding
-                    .prepare_copied_root(false, mode)
+                    .prepare_copied_root(false, access)
                     .await
                     .map_err(crate::remote::RemoteError::from)?;
                 self.opened.rooted = SessionRoot::Present(rooted);
                 self.opened.ready.pending = false;
-                self.copied_destination_phase = Prepared { mode };
+                self.copied_destination_phase = Prepared {
+                    mode: access
+                        .filter(|access| access.allow_narrow)
+                        .map(|access| access.source_mode),
+                };
                 (
                     self.ready()
                         .encode()

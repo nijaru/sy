@@ -48,7 +48,7 @@ impl PendingRoot {
             let child = if copied_leaf && private_copy {
                 // No file or child directory is admitted until POSIX mode and
                 // inherited ACLs have both been checked on this held inode.
-                create_private_staging_dir_at(&self.ancestor, fd.as_raw_fd(), name)?
+                create_private_destination_dir_at(&self.ancestor, fd.as_raw_fd(), name)?
             } else {
                 let name_c = component_cstring(name)?;
                 // SAFETY: fd is held, name_c is one live NUL-terminated component.
