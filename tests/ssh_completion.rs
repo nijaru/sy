@@ -486,6 +486,36 @@ async fn interrupted_staging_preserves_old_and_suppresses_delete_and_source_remo
 }
 
 #[tokio::test]
+async fn io_timeout_bounds_a_silent_application_handshake() {
+    let fake = FakeSsh::new("exec /bin/sleep 60");
+    let source = fake.root.path().join("source");
+    let destination = fake.root.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("file"), b"keep").unwrap();
+    let started = tokio::time::Instant::now();
+    let output = fake
+        .copy(
+            &source,
+            &destination,
+            false,
+            // Allow macOS to validate the freshly written launcher before
+            // enforcing the application deadline on its silent transport.
+            &["--timeout=6", "--contimeout=1", "--json"],
+        )
+        .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("application handshake timed out"),
+        "{stderr}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(18));
+    assert!(!destination.exists());
+    fake.assert_reaped().await;
+    assert_terminal_reports(&output, false);
+}
+
+#[tokio::test]
 async fn completed_responses_do_not_allow_forever_hanging_ssh() {
     let fake = FakeSsh::new("\"$SY_TEST_AGENT\" __serve || exit 91\nprintf completed > \"$SY_TEST_COMPLETED\"\nexec /bin/sleep 60");
     let source = fake.root.path().join("source");

@@ -217,6 +217,17 @@ pub(crate) async fn observed_hash(
     .map_err(|error| SyncError::Io(std::io::Error::other(error)))?
 }
 
+pub(super) fn validate_source_removal(config: &SyncConfig, tree: bool) -> Result<()> {
+    if tree && config.remove_source_files && config.preserve.symlink_mode == SymlinkMode::Follow {
+        // A tree may select both a referent and a link to it for retirement.
+        // Neither replay order nor revalidation can assume those inputs independent.
+        return Err(SyncError::Config(
+            "--remove-source-files cannot be combined with --copy-links or --links=follow for directories".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn source_scan_request(config: &SyncConfig, scan_options: ScanOptions) -> ScanRequest {
     ScanRequest {
         respect_gitignore: scan_options.respect_gitignore,

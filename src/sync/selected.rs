@@ -7,12 +7,35 @@ use sy::endpoint::source_root::SourceRoot;
 use sy::engine::domain::{RelativePath, SyncScope};
 use sy::rooted_fs::operand::{BoundSource, SourceShape};
 
+/// Retain the operator's container separately from the derived child.
+#[derive(Clone)]
+pub(super) struct CopiedDirectory {
+    pub container: PathBuf,
+    pub basename: RelativePath,
+}
+
+/// Bind either the explicit operator root or a basename under its container.
+pub(super) async fn bind_destination(
+    path: &Path,
+    copied: Option<&CopiedDirectory>,
+) -> sy::rooted_fs::Result<sy::rooted_fs::operand::DestinationRoot> {
+    use sy::rooted_fs::operand::BoundDestination;
+
+    let (container, basename) = match copied {
+        Some(copied) => (copied.container.clone(), Some(copied.basename.clone())),
+        None => (path.to_path_buf(), None),
+    };
+    BoundDestination::open(container, SourceShape::Directory { basename })
+        .await
+        .map(|binding| binding.root)
+}
+
 pub(super) async fn resolve(
     source: PathBuf,
     destination: PathBuf,
     contents: bool,
     links: SymlinkMode,
-) -> Result<(SourceRoot, PathBuf, SyncScope)> {
+) -> Result<(SourceRoot, PathBuf, SyncScope, Option<CopiedDirectory>)> {
     let bound = if links == SymlinkMode::Follow {
         BoundSource::open_local_following(source, contents).await
     } else {
@@ -24,9 +47,17 @@ pub(super) async fn resolve(
     tokio::task::spawn_blocking(move || {
         match bound.shape {
             SourceShape::Directory { basename } => {
-                let destination =
-                    basename.map_or(destination.clone(), |name| destination.join(name.as_path()));
-                Ok((authority, destination, SyncScope::Tree))
+                let (path, copied) = match basename {
+                    Some(basename) => (
+                        destination.join(basename.as_path()),
+                        Some(CopiedDirectory {
+                            container: destination,
+                            basename,
+                        }),
+                    ),
+                    None => (destination, None),
+                };
+                Ok((authority, path, SyncScope::Tree, copied))
             }
             SourceShape::Leaf { name: source_name } => {
                 let directory_syntax = requires_directory(&destination);
@@ -56,6 +87,7 @@ pub(super) async fn resolve(
                         source: source_name,
                         destination: destination_name,
                     },
+                    None,
                 ))
             }
         }

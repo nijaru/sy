@@ -66,6 +66,9 @@ pub enum RemoteSessionError {
     #[error(transparent)]
     Control(#[from] crate::remote::RemoteError),
 
+    #[error("SSH application handshake timed out")]
+    HandshakeTimeout,
+
     #[error(transparent)]
     RouterStart(#[from] RouterError),
 
@@ -156,7 +159,13 @@ impl ClientRemoteSession {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let negotiated = crate::remote::client_handshake(&mut reader, &mut writer, &query).await?;
+        let handshake = crate::remote::client_handshake(&mut reader, &mut writer, &query);
+        let negotiated = match config.idle_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, handshake)
+                .await
+                .map_err(|_| RemoteSessionError::HandshakeTimeout)??,
+            None => handshake.await?,
+        };
         let router = FrameRouter::start(reader, writer, RouterRole::Client, config)?;
         Ok(Self {
             operation: query.operation(),

@@ -108,6 +108,7 @@ pub struct SyncSession {
     config: SyncConfig,
     scan_options: ScanOptions,
     scope: SyncScope,
+    copied_directory: Option<super::selected::CopiedDirectory>,
     source_contents: bool,
     local_source: tokio::sync::Mutex<LocalSource>,
     #[cfg(any(feature = "ssh", all(test, unix)))]
@@ -122,6 +123,7 @@ impl SyncSession {
             config,
             scan_options: ScanOptions::default(),
             scope: SyncScope::Tree,
+            copied_directory: None,
             source_contents: true,
             local_source: tokio::sync::Mutex::new(LocalSource::Unacquired),
             #[cfg(any(feature = "ssh", all(test, unix)))]
@@ -136,7 +138,7 @@ impl SyncSession {
         contents: bool,
         config: SyncConfig,
     ) -> Result<Self> {
-        let (source, destination, scope) = super::selected::resolve(
+        let (source, destination, scope, copied) = super::selected::resolve(
             source.to_path_buf(),
             destination.to_path_buf(),
             contents,
@@ -149,6 +151,7 @@ impl SyncSession {
             config,
         );
         session.scope = scope;
+        session.copied_directory = copied;
         session.local_source = tokio::sync::Mutex::new(LocalSource::Captured(source));
         Ok(session)
     }
@@ -243,6 +246,7 @@ impl SyncSession {
         let result = super::local::run_acquired(
             source.clone(),
             self.dest.path(),
+            self.copied_directory.as_ref(),
             &self.config,
             self.scan_options,
             self.scope.clone(),
@@ -263,9 +267,11 @@ impl SyncSession {
         self.source.as_endpoint().ok_or_else(|| {
             SyncError::Config("source must be local for verification".to_string())
         })?;
-        let dest_endpoint = self.dest.as_endpoint().ok_or_else(|| {
-            SyncError::Config("destination must be local for verification".to_string())
-        })?;
+        if !self.dest.is_local() {
+            return Err(SyncError::Config(
+                "destination must be local for verification".into(),
+            ));
+        }
 
         let mut owner = self.local_source.lock().await;
         let (source_authority, attempt) = self.acquire_local_source(&mut owner).await?;
@@ -275,31 +281,30 @@ impl SyncSession {
             .map_err(sy::endpoint::local::map_source_rooted_fs_error)?;
         let source_endpoint = source_authority.endpoint();
         let source = source_endpoint.root();
-        let dest = dest_endpoint.root();
+        let dest = self.dest.path();
         let started = Instant::now();
         let mut result = VerificationResult::default();
         let source_request = super::policy::source_scan_request(&self.config, self.scan_options);
-        let destination_request = super::policy::destination_scan_request(&self.config);
-        let (source_stream, dest_stream) = match &self.scope {
-            SyncScope::Tree => (
-                source_authority.entries(source_request),
-                crate::endpoint::local_entry_scan::local_entry_stream(
-                    dest.to_path_buf(),
-                    destination_request,
-                ),
-            ),
-            SyncScope::SelectedLeaf {
-                source: source_path,
-                destination,
-            } => (
-                source_authority.selected_entries(source_path.clone(), source_request, false),
-                crate::endpoint::local_entry_scan::selected_leaf_stream(
-                    dest.to_path_buf(),
-                    destination.clone(),
-                    destination_request,
-                    true,
-                ),
-            ),
+        let mut destination_request = super::policy::destination_scan_request(&self.config);
+        destination_request.max_depth = source_request.max_depth;
+        destination_request.include_git_dir = source_request.include_git_dir;
+        let binding = super::selected::bind_destination(dest, self.copied_directory.as_ref())
+            .await
+            .map_err(sy::endpoint::local::map_rooted_fs_error)?;
+        let dest_endpoint =
+            LocalEndpoint::new(dest.to_path_buf()).with_destination_authority(binding);
+        let source_stream = match &self.scope {
+            SyncScope::Tree => source_authority.entries(source_request),
+            SyncScope::SelectedLeaf { source, .. } => {
+                source_authority.selected_entries(source.clone(), source_request, false)
+            }
+        };
+        let dest_stream = match (dest_endpoint.acquired_rooted_fs(), &self.scope) {
+            (Some(rooted), SyncScope::Tree) => rooted.entry_stream(destination_request),
+            (Some(rooted), SyncScope::SelectedLeaf { destination, .. }) => {
+                rooted.selected_entry_stream(destination.clone(), destination_request)
+            }
+            (None, _) => sy::engine::reconcile::EntryStream::new(futures::stream::empty()),
         };
         let source_stream =
             super::policy::filtered_source_stream(source_stream, self.config.filter_engine.clone());
@@ -326,6 +331,13 @@ impl SyncSession {
             OrderedReconciler::with_scope(source_stream, dest_stream, self.scope.clone());
 
         let scanned = async {
+            // Do not let DEST's ignore files hide selected differences. Only
+            // unmatched DEST entries need a policy query against the held SOURCE.
+            let mut source_ignore =
+                sy::engine::ignore_scope::SourceIgnoreScope::with_rooted_authority(
+                    source_authority.rooted(),
+                    source_request.respect_gitignore,
+                );
             while let Some(item) = reconciler.next().await? {
                 match item {
                     ReconcileItem::SourceOnly { source: entry, .. } => {
@@ -337,6 +349,28 @@ impl SyncSession {
                     }
                     ReconcileItem::DestinationOnly(entry) => {
                         if self.scope != SyncScope::Tree {
+                            continue;
+                        }
+                        let source = source_authority.clone();
+                        let path = entry.path.clone();
+                        let is_dir = entry.is_directory();
+                        let ignored;
+                        (source_ignore, ignored) = tokio::task::spawn_blocking(move || {
+                            let ignored = source
+                                .validate_blocking()
+                                .map_err(std::io::Error::other)
+                                .and_then(|()| source_ignore.prunes(path.as_path(), is_dir));
+                            (source_ignore, ignored)
+                        })
+                        .await
+                        .map_err(|error| EngineError::Endpoint {
+                            side: sy::engine::reconcile::Side::Source,
+                            source: Box::new(error),
+                        })?;
+                        if ignored.map_err(|error| EngineError::Endpoint {
+                            side: sy::engine::reconcile::Side::Source,
+                            source: Box::new(error),
+                        })? {
                             continue;
                         }
                         result.record_difference(
@@ -352,7 +386,7 @@ impl SyncSession {
                         let relative = source_entry.path.as_path();
                         match entries_match(
                             &source_endpoint,
-                            dest_endpoint,
+                            &dest_endpoint,
                             &source_entry,
                             &dest_entry,
                             self.config.preserve.symlink_mode == crate::cli::SymlinkMode::Follow,
@@ -382,6 +416,14 @@ impl SyncSession {
             (Err(error), _) | (_, Err(error)) => return Err(map_engine_error(error)),
             (Ok(()), Ok(())) => {}
         }
+        source_authority
+            .validate()
+            .await
+            .map_err(sy::endpoint::local::map_source_rooted_fs_error)?;
+        dest_endpoint
+            .validate_completion()
+            .await
+            .map_err(sy::endpoint::local::map_rooted_fs_error)?;
         result.duration = started.elapsed();
         attempt.finish();
         Ok(result)

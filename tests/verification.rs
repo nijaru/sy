@@ -55,6 +55,51 @@ fn native_names_do_not_discard_json_verification_or_operation_events() {
 }
 
 #[test]
+fn verify_only_uses_the_source_depth_and_ignore_scope() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    for root in [&source, &destination] {
+        std::fs::create_dir_all(root.join("nest")).unwrap();
+        std::fs::create_dir_all(root.join("cache")).unwrap();
+        std::fs::write(root.join("nest/data"), b"equal").unwrap();
+        std::fs::write(root.join("cache/generated"), b"equal").unwrap();
+        std::fs::write(root.join(".gitignore"), b"/cache/\n").unwrap();
+    }
+    std::fs::create_dir(source.join(".git")).unwrap();
+    std::fs::create_dir(destination.join(".git")).unwrap();
+    // DEST's .ignore must not hide a difference absent from SOURCE policy.
+    std::fs::write(destination.join(".ignore"), b"/surprise\n").unwrap();
+    std::fs::write(source.join(".ignore"), b"/unrelated\n").unwrap();
+
+    let verify = |flag: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_sy"))
+            .arg(source.join(""))
+            .arg(&destination)
+            .args(["--verify=only", "--json", flag])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)))
+    };
+    for flag in ["--dirs", "--gitignore"] {
+        let result = verify(flag);
+        assert_eq!(result["files_only_in_dest_count"], 0, "{flag}: {result}");
+        assert_eq!(result["files_mismatched_count"], 1, "{flag}: {result}");
+        assert_eq!(result["errors_count"], 0, "{flag}: {result}");
+    }
+    std::fs::write(destination.join("surprise"), b"unexpected").unwrap();
+    for flag in ["--dirs", "--gitignore"] {
+        let result = verify(flag);
+        assert_eq!(result["files_only_in_dest_count"], 1, "{flag}: {result}");
+        assert_eq!(
+            result["files_only_in_dest"][0],
+            destination.join("surprise").to_str().unwrap()
+        );
+    }
+}
+
+#[test]
 fn verify_only_reports_exact_totals_after_bounded_examples_without_writes() {
     let fixture = tempfile::tempdir().unwrap();
     let source = fixture.path().join("source");

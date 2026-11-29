@@ -36,6 +36,7 @@ async fn run(
     run_acquired(
         source_authority,
         destination_root,
+        None,
         config,
         scan_options,
         scope,
@@ -46,6 +47,7 @@ async fn run(
 pub(super) async fn run_acquired(
     source_authority: sy::endpoint::source_root::SourceRoot,
     destination_root: &Path,
+    copied: Option<&super::selected::CopiedDirectory>,
     config: &SyncConfig,
     scan_options: ScanOptions,
     scope: SyncScope,
@@ -57,15 +59,12 @@ pub(super) async fn run_acquired(
     // Capture either the root or its original held ancestor before scanning.
     // Tree and selected work both defer missing parents until a completed
     // preflight selects a Create; absence never permits a fresh pathname open.
-    let binding = sy::rooted_fs::operand::BoundDestination::open(
-        destination_root.to_path_buf(),
-        sy::rooted_fs::operand::SourceShape::Directory { basename: None },
-    )
-    .await
-    .map_err(sy::endpoint::local::map_rooted_fs_error)?;
+    let root = super::selected::bind_destination(destination_root, copied)
+        .await
+        .map_err(sy::endpoint::local::map_rooted_fs_error)?;
     let destination_endpoint =
         sy::endpoint::local::LocalEndpoint::new(destination_root.to_path_buf());
-    let (destination_endpoint, pending) = match binding.root {
+    let (destination_endpoint, pending) = match root {
         sy::rooted_fs::operand::DestinationRoot::Present(rooted) => {
             (destination_endpoint.with_rooted_authority(rooted), None)
         }
@@ -124,6 +123,7 @@ async fn run_with_authorities(
             source,
         )
     };
+    validate_source_removal(config, scope == SyncScope::Tree)?;
     let metadata_streaming =
         scope == SyncScope::Tree && config.preserve.symlink_mode != SymlinkMode::Follow;
     let selected_destination = match &scope {

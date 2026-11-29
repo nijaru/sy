@@ -713,6 +713,89 @@ async fn backup_output_cannot_replace_an_unchanged_source_name() {
 }
 
 #[tokio::test]
+async fn copied_operand_root_must_not_follow_derived_link() {
+    for direction in ["local", "push", "pull"] {
+        let fixture = tempfile::tempdir().unwrap();
+        let search_path = ssh_path(fixture.path());
+        let source = fixture.path().join("source");
+        let container = fixture.path().join("target");
+        let foreign = fixture.path().join("other");
+        for path in [&source, &container, &foreign] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(source.join("data"), b"new").unwrap();
+        std::os::unix::fs::symlink(&foreign, container.join("source")).unwrap();
+        let (source_arg, target_arg) = match direction {
+            "push" => operands(&source, &container, false),
+            "pull" => operands(&source, &container, true),
+            _ => (source.into_os_string(), container.as_os_str().to_owned()),
+        };
+        let output = run_copy(&source_arg, &target_arg, &["-a"], &search_path).await;
+        assert!(!output.status.success(), "{direction}");
+        assert!(container.join("source").is_symlink(), "{direction}");
+        assert_eq!(
+            std::fs::read_dir(&foreign).unwrap().count(),
+            0,
+            "{direction}"
+        );
+
+        // The operator's container link is intentional; only the appended
+        // child must be opened without following it.
+        std::fs::remove_file(container.join("source")).unwrap();
+        std::fs::remove_dir(&container).unwrap();
+        std::os::unix::fs::symlink(&foreign, &container).unwrap();
+        copy(&source_arg, &target_arg, &[], &search_path).await;
+        assert_eq!(std::fs::read(foreign.join("source/data")).unwrap(), b"new");
+    }
+}
+
+#[tokio::test]
+async fn directory_moves_refuse_followed_links_before_effects() {
+    for push in [false, true] {
+        let fixture = tempfile::tempdir().unwrap();
+        let search_path = ssh_path(fixture.path());
+        let source = fixture.path().join("source");
+        let target = fixture.path().join("target");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("a"), b"referent").unwrap();
+        std::os::unix::fs::symlink("a", source.join("z")).unwrap();
+        let (mut source_arg, target_arg) = if push {
+            operands(&source, &target, false)
+        } else {
+            (source.as_os_str().to_owned(), target.as_os_str().to_owned())
+        };
+        source_arg.push("/");
+        for follow in ["--copy-links", "--links=follow"] {
+            let log = fixture.path().join("unexpected-launch");
+            let output = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
+                    .args([&source_arg, &target_arg])
+                    .args(["--remove-source-files", "--parallel=1", follow])
+                    .env("PATH", &search_path)
+                    .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
+                    .env("SY_TEST_SSH_LOG", &log)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(!log.exists());
+            assert!(!output.status.success());
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("cannot be combined"), "push={push}: {error}");
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(source.join("a")).unwrap(), b"referent");
+            assert_eq!(
+                std::fs::read_link(source.join("z")).unwrap(),
+                std::path::Path::new("a")
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn excluded_selected_file_cannot_delete_its_renamed_target() {
     let fixture = tempfile::tempdir().unwrap();
     let search_path = ssh_path(fixture.path());

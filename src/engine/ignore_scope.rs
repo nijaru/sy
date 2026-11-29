@@ -450,6 +450,21 @@ impl SourceIgnoreScope {
         Ok(())
     }
 
+    /// Whether the source walk would skip this name or any of its ancestors.
+    /// Unlike deletion protection, this does not use conservative fallbacks.
+    pub(crate) fn prunes(&mut self, relative: &Path, is_dir: bool) -> io::Result<bool> {
+        for ancestor in relative
+            .ancestors()
+            .skip(1)
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            if self.source_match(ancestor, true)? {
+                return Ok(true);
+            }
+        }
+        self.source_match(relative, is_dir)
+    }
+
     /// Deletion also prunes ignored ancestors and retains the earlier
     /// source-root-anchored fallback and conservative per-directory checks.
     /// Exact source matching must not reduce established deletion protection.

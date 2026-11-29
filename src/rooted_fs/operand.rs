@@ -492,14 +492,11 @@ fn source_blocking(path: PathBuf, contents: bool) -> Result<BoundSource> {
 fn destination_blocking(path: PathBuf, shape: SourceShape) -> Result<BoundDestination> {
     match shape {
         SourceShape::Directory { basename } => {
-            let path = match basename {
-                Some(name) => path.join(name.as_path()),
-                None => path,
+            let root = match basename {
+                Some(name) => copied_directory_blocking(path, name)?,
+                None => destination_root_blocking(path)?,
             };
-            Ok(BoundDestination {
-                root: destination_root_blocking(path)?,
-                name: None,
-            })
+            Ok(BoundDestination { root, name: None })
         }
         SourceShape::Leaf { name: source_name } => {
             // Following the operator-selected destination directory symlink is
@@ -532,6 +529,59 @@ fn destination_blocking(path: PathBuf, shape: SourceShape) -> Result<BoundDestin
                     root: destination_root_blocking(parent(&path).to_path_buf())?,
                 }),
             }
+        }
+    }
+}
+
+/// The operand is an operator-selected container; its appended basename
+/// is a descendant and does not inherit permission to follow a symlink.
+#[cfg(unix)]
+fn copied_directory_blocking(
+    container: PathBuf,
+    basename: RelativePath,
+) -> Result<DestinationRoot> {
+    let Some(Component::Normal(name)) = basename.as_path().components().next() else {
+        return Err(RootedFsError::InvalidRelativePath);
+    };
+    if name != basename.as_path().as_os_str() {
+        return Err(RootedFsError::InvalidRelativePath);
+    }
+    let path = container.join(name);
+    match destination_root_blocking(container)? {
+        DestinationRoot::Present(parent) => {
+            let fd = parent.root_fd.as_raw_fd();
+            let Some(observed) = stat_at_optional(fd, name)? else {
+                return Ok(DestinationRoot::Pending(PendingRoot {
+                    ancestor: parent,
+                    path,
+                    missing: vec![name.to_owned()],
+                }));
+            };
+            if observed.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR).into());
+            }
+            let dir = open_dir_at(fd, name)?;
+            let held = stat_fd(dir.as_raw_fd())?;
+            let same_directory = |stat: &libc::stat| {
+                stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+                    && stat.st_dev == held.st_dev
+                    && stat.st_ino == held.st_ino
+            };
+            if !same_directory(&observed)
+                || !stat_at_optional(fd, name)?
+                    .as_ref()
+                    .is_some_and(same_directory)
+            {
+                return Err(RootedFsError::DestinationChanged(path));
+            }
+            Ok(DestinationRoot::Present(RootedFs::from_operand_fd(
+                path, dir,
+            )))
+        }
+        DestinationRoot::Pending(mut pending) => {
+            pending.path = path;
+            pending.missing.push(name.to_owned());
+            Ok(DestinationRoot::Pending(pending))
         }
     }
 }

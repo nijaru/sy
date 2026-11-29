@@ -22,6 +22,13 @@ pub(super) async fn run_acquired(
     config: &SyncConfig,
     scan_options: ScanOptions,
 ) -> Result<SyncStats> {
+    validate_source_removal(
+        config,
+        matches!(
+            &bound.shape,
+            sy::rooted_fs::operand::SourceShape::Directory { .. }
+        ),
+    )?;
     let source_authority =
         sy::endpoint::source_root::SourceRoot::from_rooted(bound.rooted).map_err(map_io)?;
     // Validate original operator provenance before even connecting: the peer
@@ -157,6 +164,7 @@ async fn execute_bound(
     reporter: std::sync::Arc<sy::sync::output::SyncReporter>,
 ) -> Result<(SyncStats, sy::sync::output::SyncTimings)> {
     use sy::endpoint::Endpoint;
+    validate_source_removal(config, scope == sy::engine::domain::SyncScope::Tree)?;
     source_authority.validate().await.map_err(map_io)?;
     session_intent(config)
         .preservation

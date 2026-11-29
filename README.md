@@ -111,9 +111,14 @@ burst of one second's worth of bytes. SSH push counts sent payload bytes;
 pull paces decoded file data before staging. Protocol overhead and bytes copied
 from an existing delta basis are not included, so this is not a wire-rate cap.
 
+`--contimeout` sets OpenSSH's connection timeout. `--timeout` also bounds
+the application handshake while waiting for the remote agent to respond.
+
 SSH pulls support `--delete` (with source-ignore protection and `--max-delete`).
 `--remove-source-files` and `--copy-links` (`--links=follow`) are refused on
-pulls.
+pulls. Local copies and pushes can use either option, but not both when
+copying a directory: removing one source name could invalidate another
+file's followed link.
 
 ### Filters
 
@@ -131,9 +136,10 @@ sy /source /dest --filter "+ *.rs" --filter "- *.log"
 
 Filter precedence: `--filter` rules (in CLI order), then `--include` /
 `--include-from`, then `--exclude` / `--exclude-from` / `--exclude-vcs`, then
-`--exclude-template`, then `.syignore` in a local source directory, then
-`.gitignore` when `--gitignore` is passed. A local `.syignore` that cannot be
-read or parsed stops the run, including previews. See
+`--exclude-template`, then `.syignore` in a local source directory. With
+`--gitignore`, the source scan prunes ignored entries before applying these
+filters, so `--include` cannot re-include a pruned entry. A local `.syignore`
+that cannot be read or parsed stops the run, including previews. See
 [templates/README.md](templates/README.md) for reusable ignore templates.
 
 ### Backups and verification

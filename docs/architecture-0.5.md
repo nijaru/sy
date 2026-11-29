@@ -248,8 +248,10 @@ preservation, then recheck both the destination binding/version against its
 completion observation and the copied source binding/version immediately before
 unlink. A changed or uncertain destination retains SOURCE. These ordinary checks
 leave a check/unlink race; they are not a cross-host atomic operation.
-Followed file links remove the selected link, not its referent; retain source
-directories. Confirmed unlinks may leave partial progress if a later one fails.
+For a selected followed file link, remove the link, not its referent. Directory
+copies refuse link following combined with source removal: earlier unlinks
+could invalidate later followed inputs. Retain source directories. Confirmed
+unlinks may leave partial progress if a later one fails.
 
 Retain practical completion records, bounded/spilled when necessary, not a
 distributed proof ledger. Normal own SOURCE-unlink bookkeeping can be handled
