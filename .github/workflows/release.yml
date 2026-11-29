@@ -33,52 +33,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Get version from tag or Cargo.toml
+      - name: Verify release version
         id: version
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            TAG=${GITHUB_REF#refs/tags/}
-            VERSION=${TAG#v}
-          else
-            VERSION=$(grep '^version = ' Cargo.toml | head -1 | cut -d'"' -f2)
-            TAG="v$VERSION"
-          fi
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Tag: $TAG"
-          echo "Version: $VERSION"
-
-      - name: Verify Cargo.toml version matches tag
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          TAG_VERSION=${{ steps.version.outputs.version }}
-          CARGO_VERSION=$(grep '^version = ' Cargo.toml | head -1 | cut -d'"' -f2)
-
-          echo "Tag version: $TAG_VERSION"
-          echo "Cargo.toml version: $CARGO_VERSION"
-
-          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
-            echo "ERROR: Tag version ($TAG_VERSION) doesn't match Cargo.toml ($CARGO_VERSION)"
+          VERSION=$(grep '^version = ' Cargo.toml | cut -d'"' -f2)
+          TAG="v$VERSION"
+          if [[ "$DRY_RUN" == false && "$GITHUB_REF" != refs/tags/* ]]; then
+            echo "Dispatch from the $TAG tag to publish, or enable dry-run" >&2
             exit 1
           fi
-          echo "Version match confirmed"
-
-      - name: Check if already published to crates.io
-        run: |
-          VERSION=${{ steps.version.outputs.version }}
-          CRATES_VERSION=$(curl -sf https://crates.io/api/v1/crates/sy | jq -r '.versions[0].num' || echo "0.0.0")
-
-          echo "Target version: $VERSION"
-          echo "Latest on crates.io: $CRATES_VERSION"
-
-          if [ "$VERSION" = "$CRATES_VERSION" ]; then
-            echo "WARNING: Version $VERSION already published to crates.io"
-            echo "Will skip crates.io publish step"
-            echo "ALREADY_PUBLISHED=true" >> $GITHUB_ENV
-          else
-            echo "Version $VERSION is new"
-            echo "ALREADY_PUBLISHED=false" >> $GITHUB_ENV
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo "Tag ${GITHUB_REF#refs/tags/} does not match Cargo.toml ($TAG)" >&2
+            exit 1
           fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Install system dependencies
         run: |
@@ -117,8 +88,15 @@ jobs:
       - name: Check generated manual
         run: |
           cargo install usage-cli --version 6.12.0 --locked
-          cargo run --locked --bin man-gen
+          cargo run --locked --example man-gen
           git diff --exit-code man/sy.1
+
+      - name: Verify the crates.io package
+        shell: bash
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e '[.packages[].targets[] | select(.kind == ["bin"]) | .name] == ["sy"]'
+          cargo package --locked
 
   verify-macos:
     name: Verify macOS semantics
@@ -275,13 +253,15 @@ jobs:
 
       - name: Create Draft Release
         run: |
-          gh release create ${{ needs.verify.outputs.tag }} \
-            --title "${{ needs.verify.outputs.tag }}" \
+          gh release create "$TAG" \
+            --title "$TAG" \
+            --verify-tag \
             --generate-notes \
             --draft \
             artifacts/*
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
 
   # ============================================================================
   # STAGE 4: Publish to crates.io (trusted publishing via OIDC)
@@ -301,14 +281,17 @@ jobs:
 
       - name: Check if already published
         id: check
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          VERSION=${{ needs.verify.outputs.version }}
-          CRATES_VERSION=$(curl -sf https://crates.io/api/v1/crates/sy | jq -r '.versions[0].num' || echo "0.0.0")
-          if [ "$VERSION" = "$CRATES_VERSION" ]; then
-            echo "skip=true" >> $GITHUB_OUTPUT
+          entries=$(curl -fsS --retry 3 --max-time 20 https://index.crates.io/2/sy)
+          published=$(jq -s --arg version "$VERSION" '
+            if length == 0 then error("empty registry response")
+            else any(.[]; .vers == $version) end
+          ' <<< "$entries")
+          echo "skip=$published" >> "$GITHUB_OUTPUT"
+          if [[ "$published" == true ]]; then
             echo "Version $VERSION already on crates.io, skipping"
-          else
-            echo "skip=false" >> $GITHUB_OUTPUT
           fi
 
       - name: Install system dependencies
@@ -328,6 +311,8 @@ jobs:
 
       - name: Publish to crates.io
         if: steps.check.outputs.skip != 'true'
-        run: cargo publish --token ${{ steps.crates-io-auth.outputs.token }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+        run: cargo publish --locked
 
   # Homebrew updates run only after public release publication; see homebrew.yml.

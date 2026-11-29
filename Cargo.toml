@@ -8,6 +8,7 @@ repository = "https://github.com/nijaru/sy"
 license = "MIT"
 keywords = ["rsync", "sync", "file-transfer", "backup", "cli"]
 categories = ["command-line-utilities", "filesystem"]
+autobins = false
 exclude = [
     "tmp/",
     "ai/",
@@ -17,6 +18,7 @@ exclude = [
     "man/",
     "templates/",
     "benches/",
+    "examples/",
     ".claude/",
     ".github/",
     ".pi/",
@@ -125,8 +127,8 @@ harness = false
 
 
 [[bin]]
-name = "sy-bench-gen"
-path = "src/bin/sy-bench-gen.rs"
+name = "sy"
+path = "src/main.rs"
 
 
 [[test]]

@@ -145,7 +145,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: man
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         id: usage-cache
         with:
           path: ~/.cargo/bin/usage
@@ -153,9 +153,9 @@ jobs:
       - name: Install matching usage manpage generator
         if: steps.usage-cache.outputs.cache-hit != 'true'
         run: cargo install usage-cli --version 6.12.0 --locked
-      - run: cargo run --locked --bin man-gen
+      - run: cargo run --locked --example man-gen
       - name: Check man page is up to date
-        run: git diff --exit-code man/sy.1 || (echo "Man page out of date. Run 'cargo run --bin man-gen' and commit." && exit 1)
+        run: git diff --exit-code man/sy.1 || (echo "Man page out of date. Run 'cargo run --locked --example man-gen' and commit." && exit 1)
 
   # ==========================================================================
   # Stage 2: Tests (after lint passes)

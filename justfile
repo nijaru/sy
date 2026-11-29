@@ -1,6 +1,6 @@
 # Generate man page from CLI definition
 man:
-    cargo run --locked --bin man-gen
+    cargo run --locked --example man-gen
 
 # Run all tests (default and all features)
 test:

@@ -41,7 +41,7 @@ when `/tmp` is `tmpfs`).
 For CLI/help changes, install the matching `usage-cli` version from CI, then:
 
 ```sh
-cargo run --locked --bin man-gen
+cargo run --locked --example man-gen
 git diff --exit-code man/sy.1
 ```
 

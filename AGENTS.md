@@ -20,7 +20,7 @@ filesystem transaction system.
 
 ## Navigation and checks
 
-- `src/cli/`: command definitions; `src/bin/man-gen.rs`: manpage generation.
+- `src/cli/`: command definitions; `examples/man-gen.rs`: manpage generation.
 - `src/engine/`: reconciliation, policy and bounded work.
 - `src/endpoint/`, `src/rooted_fs/`: filesystem operations and staging.
 - `src/transfer/`: byte algorithms; `src/protocol/`: bounded wire messages.
