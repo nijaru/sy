@@ -49,11 +49,14 @@ sy /path/to/project /backup
 Templates use rsync-style filter syntax:
 
 ```
-# Comments start with #
-*.log          # Exclude all .log files
-target/        # Exclude target directory and all contents
-+ *.txt        # Include .txt files (use + for explicit includes)
-- *.tmp        # Exclude .tmp files (- prefix optional, exclude is default)
+# Comments start with # on their own line
+*.log
+# Exclude target directory and all contents
+target/
+# Explicit include (+ prefix)
++ *.txt
+# Explicit exclude (- prefix is optional; exclude is default)
+- *.tmp
 ```
 
 ## Priority Order

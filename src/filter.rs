@@ -21,8 +21,10 @@ pub struct FilterRule {
     pub pattern: glob::Pattern,
     /// Original pattern string (for debugging)
     pub pattern_str: String,
-    /// Whether pattern contains '/' (affects matching behavior)
+    /// Whether pattern contains '/' or was anchored with leading '/'
     pub has_slash: bool,
+    /// Whether pattern was explicitly anchored to the transfer root with leading '/'
+    pub anchored: bool,
     /// Whether pattern ends with '/' (directory-only pattern)
     pub is_dir_only: bool,
 }
@@ -31,16 +33,22 @@ impl FilterRule {
     /// Create a new filter rule from a pattern string
     pub fn new(action: FilterAction, pattern: &str) -> Result<Self> {
         let pattern_str = pattern.to_string();
-        let is_dir_only = pattern.ends_with('/');
-
-        // Strip trailing slash for glob matching (we'll handle directory logic separately)
-        let pattern_for_glob = if is_dir_only {
-            pattern.trim_end_matches('/')
+        let anchored = pattern.starts_with('/');
+        let without_leading = if anchored {
+            pattern.trim_start_matches('/')
         } else {
             pattern
         };
+        let is_dir_only = !without_leading.is_empty() && without_leading.ends_with('/');
 
-        let has_slash = pattern_for_glob.contains('/');
+        // Strip trailing slash for glob matching (we'll handle directory logic separately)
+        let pattern_for_glob = if is_dir_only {
+            without_leading.trim_end_matches('/')
+        } else {
+            without_leading
+        };
+
+        let has_slash = anchored || pattern_for_glob.contains('/');
         let pattern = glob::Pattern::new(pattern_for_glob)
             .with_context(|| format!("Invalid filter pattern: {}", pattern))?;
 
@@ -49,15 +57,28 @@ impl FilterRule {
             pattern,
             pattern_str,
             has_slash,
+            anchored,
             is_dir_only,
         })
+    }
+
+    fn matches_str(&self, value: &str) -> bool {
+        if self.anchored {
+            let options = glob::MatchOptions {
+                require_literal_separator: true,
+                ..glob::MatchOptions::new()
+            };
+            self.pattern.matches_with(value, options)
+        } else {
+            self.pattern.matches(value)
+        }
     }
 
     /// Check if this rule matches the given path
     ///
     /// Implements rsync-style matching:
     /// - If pattern ends with '/', it's a directory pattern - match directory and all contents
-    /// - If pattern contains '/', match against full relative path
+    /// - If pattern starts with '/' or contains '/', match against full relative path
     /// - Otherwise, match against basename only
     pub fn matches(&self, path: &Path, is_dir: bool) -> bool {
         if self.is_dir_only {
@@ -65,16 +86,16 @@ impl FilterRule {
             // Matches the directory itself AND everything inside it
 
             if self.has_slash {
-                // Pattern with slash like "foo/bar/" - match against full path
+                // Pattern with slash like "foo/bar/" or "/build/" - match against full path
                 if let Some(path_str) = path.to_str() {
                     // Check if path itself matches (if it's a directory)
-                    if is_dir && self.pattern.matches(path_str) {
+                    if is_dir && self.matches_str(path_str) {
                         return true;
                     }
                     // Check if path is inside a matching directory
                     for ancestor in path.ancestors().skip(1) {
                         if let Some(ancestor_str) = ancestor.to_str() {
-                            if !ancestor_str.is_empty() && self.pattern.matches(ancestor_str) {
+                            if !ancestor_str.is_empty() && self.matches_str(ancestor_str) {
                                 return true;
                             }
                         }
@@ -119,9 +140,9 @@ impl FilterRule {
                 }
             }
         } else if self.has_slash {
-            // Pattern has '/' - match against full path
+            // Pattern has '/' or leading '/' - match against full path
             if let Some(path_str) = path.to_str() {
-                self.pattern.matches(path_str)
+                self.matches_str(path_str)
             } else {
                 false
             }
@@ -407,6 +428,23 @@ mod tests {
         assert!(!filter.should_include(Path::new("target/debug"), false));
         assert!(!filter.should_include(Path::new("node_modules/foo"), false));
         assert!(filter.should_include(Path::new("src/main.rs"), false));
+    }
+
+    #[test]
+    fn test_root_anchored_patterns() {
+        let mut filter = FilterEngine::new();
+        filter.add_exclude("/root.txt").unwrap();
+        filter.add_exclude("/*.log").unwrap();
+        filter.add_exclude("/build/").unwrap();
+
+        assert!(!filter.should_include(Path::new("root.txt"), false));
+        assert!(filter.should_include(Path::new("sub/root.txt"), false));
+        assert!(!filter.should_include(Path::new("top.log"), false));
+        assert!(filter.should_include(Path::new("sub/nested.log"), false));
+        assert!(!filter.should_include(Path::new("build"), true));
+        assert!(!filter.should_include(Path::new("build/out.o"), false));
+        assert!(filter.should_include(Path::new("sub/build"), true));
+        assert!(filter.should_include(Path::new("sub/build/out.o"), false));
     }
 
     #[test]

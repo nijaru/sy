@@ -135,7 +135,7 @@ pub enum ControllerError {
         descendant: RelativePath,
     },
 
-    #[error("unsupported type transition at '{path}': non-empty directory replacement ({discarded_entries} entries) requires identity-bearing descendant cleanup authorization, which is not implemented")]
+    #[error("unsupported type transition at '{path}': cannot replace non-empty directory ({discarded_entries} entries); non-empty directory replacement is not supported")]
     NonEmptyDirectoryReplacementUnsupported {
         path: RelativePath,
         discarded_entries: u64,

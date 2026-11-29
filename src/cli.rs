@@ -216,7 +216,7 @@ pub struct Cli {
     ///
     /// Modes:
     /// - after: Verify staged content before committing each file
-    /// - only: Audit file integrity without modifying anything
+    /// - only: Audit local file integrity without modifying anything
     /// - no: Disable verification
     #[usage(
         verbatim_doc_comment,

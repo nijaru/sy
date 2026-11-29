@@ -722,7 +722,8 @@ fn test_replace_nonempty_directory_with_file_is_refused_even_with_delete() {
         .unwrap();
 
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("cleanup authorization"));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("non-empty directory replacement is not supported"));
     assert!(dest.path().join("swap").is_dir());
     assert_eq!(
         fs::read(dest.path().join("swap/child")).unwrap(),
@@ -789,7 +790,8 @@ fn test_replace_nonempty_directory_with_symlink_is_refused_even_with_delete() {
         .unwrap();
 
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("cleanup authorization"));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("non-empty directory replacement is not supported"));
     assert!(dest.path().join("swap").is_dir());
     assert_eq!(
         fs::read(dest.path().join("swap/child")).unwrap(),

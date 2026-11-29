@@ -103,12 +103,12 @@ async fn run(cli: &mut Cli) -> Result<()> {
         // Apply profile settings (CLI args take precedence)
         if cli.source.is_none() {
             if let Some(ref source_str) = profile.source {
-                cli.source = Some(SyncPath::parse(source_str));
+                cli.source = Some(parse_profile_path(source_str));
             }
         }
         if cli.destination.is_none() {
             if let Some(ref dest_str) = profile.destination {
-                cli.destination = Some(SyncPath::parse(dest_str));
+                cli.destination = Some(parse_profile_path(dest_str));
             }
         }
 
@@ -160,11 +160,12 @@ async fn run(cli: &mut Cli) -> Result<()> {
         }
     }
 
-    // Setup logging
+    // Setup logging (always write logs to stderr so stdout stays clean for piping/--json)
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(cli.log_level().as_str()));
 
     fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .with_target(false)
         .with_thread_ids(false)
@@ -480,7 +481,11 @@ Or install from local source with: cargo install --path . --features acl"#
             event.emit();
         } else if !cli.quiet {
             // Human-readable output
-            println!("\n✓ Verification complete\n");
+            if exit_code == 0 {
+                println!("\n✓ Verification complete\n");
+            } else {
+                println!("\n✗ Verification failed\n");
+            }
             println!("  Files matched:        {}", result.files_matched);
 
             if result.counts.files_mismatched > 0 {
@@ -717,6 +722,41 @@ Or install from local source with: cargo install --path . --features acl"#
     }
 
     Ok(())
+}
+
+fn parse_profile_path(raw: &str) -> SyncPath {
+    let parsed = SyncPath::parse(raw);
+    match parsed {
+        SyncPath::Local {
+            path,
+            has_trailing_slash,
+        } => SyncPath::Local {
+            path: expand_tilde(&path),
+            has_trailing_slash,
+        },
+        other => other,
+    }
+}
+
+fn expand_tilde(path: &std::path::Path) -> std::path::PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if text == "~" {
+        return dirs::home_dir().unwrap_or_else(|| path.to_path_buf());
+    }
+    if let Some(rest) = text.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            let mut expanded = home.join(rest);
+            if text.ends_with('/') {
+                let mut os = expanded.into_os_string();
+                os.push("/");
+                expanded = std::path::PathBuf::from(os);
+            }
+            return expanded;
+        }
+    }
+    path.to_path_buf()
 }
 
 fn print_omitted(total: usize, shown: usize) {

@@ -1848,3 +1848,92 @@ fn test_dry_run_diff_without_verbose_and_dry_run_itemize() {
     assert!(!dest.path().join("new.txt").exists());
     assert!(dest.path().join("extra.txt").exists());
 }
+
+#[test]
+fn test_single_file_to_nonexistent_trailing_slash_creates_directory() {
+    let fixture = TempDir::new().unwrap();
+    let src = fixture.path().join("report.txt");
+    fs::write(&src, "hello").unwrap();
+    let dest = fixture.path().join("newdir");
+
+    let output = Command::new(sy_bin())
+        .args([src.to_str().unwrap(), &format!("{}/", dest.display())])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dest.is_dir(), "destination with trailing / must be a dir");
+    assert_eq!(
+        fs::read_to_string(dest.join("report.txt")).unwrap(),
+        "hello"
+    );
+}
+
+#[test]
+fn test_verify_only_respects_filters_and_reports_failure_header() {
+    let source = TempDir::new().unwrap();
+    let dest = TempDir::new().unwrap();
+    fs::write(source.path().join("ok.txt"), "same").unwrap();
+    fs::write(dest.path().join("ok.txt"), "same").unwrap();
+    fs::write(source.path().join("skip.log"), "src").unwrap();
+    fs::write(dest.path().join("skip.log"), "dest-different").unwrap();
+
+    // Excluded file must not cause verification failure
+    let ok = Command::new(sy_bin())
+        .args([
+            &format!("{}/", source.path().display()),
+            dest.path().to_str().unwrap(),
+            "--exclude",
+            "*.log",
+            "--verify=only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "excluded dest file broke verify=only:\n{}\n{}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Without --exclude, mismatch must exit 1 and NOT print ✓ Verification complete
+    let fail = Command::new(sy_bin())
+        .args([
+            &format!("{}/", source.path().display()),
+            dest.path().to_str().unwrap(),
+            "--verify=only",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&fail.stdout);
+    assert!(stdout.contains("Verification failed"), "{stdout}");
+    assert!(!stdout.contains("✓ Verification complete"), "{stdout}");
+}
+
+#[test]
+fn test_root_anchored_exclude_matches_only_at_root() {
+    let (source, dest) = setup_test_dir("root_anchored");
+    fs::create_dir(source.path().join("sub")).unwrap();
+    fs::write(source.path().join("root.txt"), "root").unwrap();
+    fs::write(source.path().join("sub/root.txt"), "nested").unwrap();
+
+    let output = Command::new(sy_bin())
+        .args([
+            &format!("{}/", source.path().display()),
+            dest.path().to_str().unwrap(),
+            "--exclude",
+            "/root.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!dest.path().join("root.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dest.path().join("sub/root.txt")).unwrap(),
+        "nested"
+    );
+}

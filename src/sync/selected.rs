@@ -28,16 +28,20 @@ pub(super) async fn resolve(
                 Ok((authority, destination, SyncScope::Tree))
             }
             SourceShape::Leaf { name: source_name } => {
+                let trailing_slash = destination.as_os_str().as_encoded_bytes().ends_with(b"/")
+                    || destination.as_os_str().as_encoded_bytes().ends_with(b"\\");
                 let destination = match std::fs::metadata(&destination) {
                     Ok(metadata) if metadata.is_dir() => destination.join(source_name.as_path()),
                     Ok(_) => destination,
-                    // Missing/cyclic targets cannot designate a directory.
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::NotFound
-                            || error.raw_os_error() == Some(libc::ELOOP) =>
-                    {
-                        destination
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if trailing_slash {
+                            destination.join(source_name.as_path())
+                        } else {
+                            destination
+                        }
                     }
+                    // Cyclic targets cannot designate a directory.
+                    Err(error) if error.raw_os_error() == Some(libc::ELOOP) => destination,
                     Err(error) => return Err(error.into()),
                 };
                 let destination_name = leaf_name(&destination)?;

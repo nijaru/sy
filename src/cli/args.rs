@@ -126,6 +126,14 @@ fn sync_path(path: PathBuf) -> Result<SyncPath, PathError> {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
         let bytes = path.as_os_str().as_bytes();
         let has_trailing_slash = bytes.ends_with(b"/") || bytes.ends_with(b"\\");
+        if let Some(remote) = split_bracketed_ipv6_remote(bytes)? {
+            return Ok(SyncPath::Remote {
+                user: remote.user,
+                host: remote.host,
+                path: PathBuf::from(std::ffi::OsString::from_vec(remote.path.to_vec())),
+                has_trailing_slash,
+            });
+        }
         if let Some(colon) = bytes.iter().position(|&byte| byte == b':') {
             let prefix = &bytes[..colon];
             let is_drive = matches!(prefix, [b'a'..=b'z' | b'A'..=b'Z']);
@@ -161,4 +169,56 @@ fn sync_path(path: PathBuf) -> Result<SyncPath, PathError> {
             has_trailing_slash,
         })
     }
+}
+
+#[cfg(unix)]
+struct BracketedRemote<'a> {
+    user: Option<String>,
+    host: String,
+    path: &'a [u8],
+}
+
+#[cfg(unix)]
+fn split_bracketed_ipv6_remote(bytes: &[u8]) -> Result<Option<BracketedRemote<'_>>, PathError> {
+    use std::os::unix::ffi::OsStringExt;
+    let (user_bytes, rest) = if let Some(rest) = bytes.strip_prefix(b"[") {
+        (None, rest)
+    } else if let Some(at_pos) = bytes.windows(2).position(|w| w == b"@[") {
+        let user = &bytes[..at_pos];
+        if user.is_empty() || user.contains(&b'/') || user.contains(&b':') {
+            return Ok(None);
+        }
+        (Some(user), &bytes[at_pos + 2..])
+    } else {
+        return Ok(None);
+    };
+    let Some(close_pos) = rest.windows(2).position(|w| w == b"]:") else {
+        return Ok(None);
+    };
+    let host_bytes = &rest[..close_pos];
+    if host_bytes.is_empty() || host_bytes.contains(&b'/') {
+        return Ok(None);
+    }
+    let user = match user_bytes {
+        Some(raw) => Some(
+            std::str::from_utf8(raw)
+                .map_err(|_| {
+                    PathError::RemoteAuthority(PathBuf::from(std::ffi::OsString::from_vec(
+                        bytes.to_vec(),
+                    )))
+                })?
+                .to_owned(),
+        ),
+        None => None,
+    };
+    let host = std::str::from_utf8(host_bytes)
+        .map_err(|_| {
+            PathError::RemoteAuthority(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
+        })?
+        .to_owned();
+    Ok(Some(BracketedRemote {
+        user,
+        host,
+        path: &rest[close_pos + 2..],
+    }))
 }

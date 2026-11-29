@@ -129,6 +129,16 @@ impl SyncPath {
             }
         }
 
+        // Check for bracketed IPv6 remote path: [::1]:/path or user@[::1]:/path
+        if let Some((user, host, path_part)) = parse_bracketed_ipv6_remote(s) {
+            return SyncPath::Remote {
+                host,
+                user,
+                path: PathBuf::from(path_part),
+                has_trailing_slash,
+            };
+        }
+
         // Check for remote path format (contains : before any /)
         if let Some(colon_pos) = s.find(':') {
             // Check if this is a remote path (no / before the :)
@@ -228,6 +238,25 @@ impl SyncPath {
     }
 }
 
+fn parse_bracketed_ipv6_remote(s: &str) -> Option<(Option<String>, String, &str)> {
+    let (user, rest) = if let Some(rest) = s.strip_prefix('[') {
+        (None, rest)
+    } else {
+        let at_pos = s.find("@[")?;
+        let user_part = &s[..at_pos];
+        if user_part.is_empty() || user_part.contains('/') || user_part.contains(':') {
+            return None;
+        }
+        (Some(user_part.to_string()), &s[at_pos + 2..])
+    };
+    let close_pos = rest.find("]:")?;
+    let host = &rest[..close_pos];
+    if host.is_empty() || host.contains('/') {
+        return None;
+    }
+    Some((user, host.to_string(), &rest[close_pos + 2..]))
+}
+
 impl std::fmt::Display for SyncPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -235,8 +264,15 @@ impl std::fmt::Display for SyncPath {
             SyncPath::Remote {
                 host, user, path, ..
             } => {
+                let bracketed = host.contains(':');
                 if let Some(u) = user {
-                    write!(f, "{}@{}:{}", u, host, path.display())
+                    if bracketed {
+                        write!(f, "{}@[{}]:{}", u, host, path.display())
+                    } else {
+                        write!(f, "{}@{}:{}", u, host, path.display())
+                    }
+                } else if bracketed {
+                    write!(f, "[{}]:{}", host, path.display())
                 } else {
                     write!(f, "{}:{}", host, path.display())
                 }
@@ -301,6 +337,35 @@ mod tests {
         match path {
             SyncPath::Remote { host, user, .. } => {
                 assert_eq!(host, "server");
+                assert_eq!(user, Some("nick".to_string()));
+            }
+            _ => panic!("Expected remote path"),
+        }
+    }
+
+    #[test]
+    fn test_parse_remote_ipv6() {
+        let bare = SyncPath::parse("[::1]:/remote/dir/");
+        assert!(bare.is_remote());
+        assert!(bare.has_trailing_slash());
+        assert_eq!(bare.path(), Path::new("/remote/dir/"));
+        assert_eq!(bare.to_string(), "[::1]:/remote/dir/");
+        match bare {
+            SyncPath::Remote { host, user, .. } => {
+                assert_eq!(host, "::1");
+                assert_eq!(user, None);
+            }
+            _ => panic!("Expected remote path"),
+        }
+
+        let with_user = SyncPath::parse("nick@[2001:db8::1]:/data");
+        assert!(with_user.is_remote());
+        assert!(!with_user.has_trailing_slash());
+        assert_eq!(with_user.path(), Path::new("/data"));
+        assert_eq!(with_user.to_string(), "nick@[2001:db8::1]:/data");
+        match with_user {
+            SyncPath::Remote { host, user, .. } => {
+                assert_eq!(host, "2001:db8::1");
                 assert_eq!(user, Some("nick".to_string()));
             }
             _ => panic!("Expected remote path"),

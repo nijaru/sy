@@ -133,7 +133,7 @@ sy /source /dest --backup --backup-dir /backups --suffix .bak
 # Verify staged bytes with BLAKE3 before committing local writes
 sy /source /dest --verify=after
 
-# Read-only integrity audit
+# Read-only integrity audit (local paths)
 sy /source /dest --verify=only
 ```
 
