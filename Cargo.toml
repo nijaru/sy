@@ -79,9 +79,6 @@ blake3 = "1"
 # Bounded protocol-v3 data chunk compression
 zstd = "0.14.3"
 
-# Parallel processing
-rayon = "1.10"
-
 # SSH - Optional feature (OpenSSH is invoked as an external process; no
 # embedded SSH stack is linked)
 dirs = "5"
@@ -107,6 +104,7 @@ exacl = { version = "0.12", optional = true }
 
 [dev-dependencies]
 criterion = "0.5"
+rayon = "1.10" # Dataset generator only.
 # Codec challenger in compress_bench; production uses zstd only.
 lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 tempfile = "3"
