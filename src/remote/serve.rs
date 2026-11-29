@@ -13,10 +13,10 @@ pub enum ServeError {
     #[error(transparent)]
     Session(#[from] RemoteSessionError),
 
-    #[error("v3 request handler failed: {0}")]
+    #[error("remote request handler failed: {0}")]
     Request(String),
 
-    #[error("v3 request task failed: {0}")]
+    #[error("remote request task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
 
     #[error("{primary}{}", AdditionalFailures(.additional))]

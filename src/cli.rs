@@ -377,19 +377,26 @@ impl Cli {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.parallel == 0 {
+            anyhow::bail!("--parallel must be greater than 0");
+        }
+
+        if let Some(ref mode) = self.backup {
+            if !matches!(mode.as_str(), "none" | "simple") {
+                anyhow::bail!("Invalid --backup mode '{mode}': expected 'none' or 'simple'");
+            }
+        }
+
         // --diff is a dry-run display variant; without --dry-run it silently
         // showed nothing, which reads as success while doing nothing at all.
         if self.diff && !self.dry_run {
             anyhow::bail!("--diff requires --dry-run (it details planned changes only)");
         }
 
-        // Pull (remote source -> local destination) runs on the v3 engine.
-        // Flags the v3 pull path does not implement yet are rejected up
-        // front rather than silently ignored mid-sync. Each of these has a
-        // concrete remaining design, not a legacy-transport excuse:
-        // - --remove-source-files needs confined server-side source removal;
-        // - --copy-links needs a confined remote follow-walk.
         if let (Some(source), Some(dest)) = (&self.source, &self.destination) {
+            if source.is_remote() && dest.is_remote() {
+                anyhow::bail!("Remote-to-remote sync is not supported");
+            }
             if source.is_remote() && dest.is_local() {
                 let unsupported = [
                     (self.remove_source_files, "--remove-source-files"),
@@ -402,11 +409,7 @@ impl Cli {
                 ];
                 for (enabled, flag) in unsupported {
                     if enabled {
-                        anyhow::bail!(
-                            "{flag} is not yet supported for remote->local pulls on the v3 \
-                             engine; it would be silently ignored, so it is rejected \
-                             instead."
-                        );
+                        anyhow::bail!("{flag} is not supported for remote-to-local pulls");
                     }
                 }
             }
@@ -436,6 +439,11 @@ impl Cli {
         if self.verify == VerifyMode::Only {
             if self.delete {
                 anyhow::bail!("--verify=only cannot be used with --delete (read-only mode)");
+            }
+            if self.remove_source_files {
+                anyhow::bail!(
+                    "--verify=only cannot be used with --remove-source-files (read-only mode)"
+                );
             }
             if self.dry_run {
                 anyhow::bail!("--verify=only is already read-only, --dry-run is redundant");

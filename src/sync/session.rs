@@ -69,6 +69,7 @@ pub enum SyncStrategy {
     DirectLocal,
     StreamingPush,
     StreamingPull,
+    RemoteToRemote,
     ObjectStore,
 }
 
@@ -78,6 +79,7 @@ impl std::fmt::Display for SyncStrategy {
             Self::DirectLocal => f.write_str("local"),
             Self::StreamingPush => f.write_str("SSH push"),
             Self::StreamingPull => f.write_str("SSH pull"),
+            Self::RemoteToRemote => f.write_str("remote-to-remote"),
             Self::ObjectStore => f.write_str("object store"),
         }
     }
@@ -166,7 +168,7 @@ impl SyncSession {
             (EndpointPair::Local(_), EndpointPair::Local(_)) => SyncStrategy::DirectLocal,
             (EndpointPair::Local(_), EndpointPair::Ssh { .. }) => SyncStrategy::StreamingPush,
             (EndpointPair::Ssh { .. }, EndpointPair::Local(_)) => SyncStrategy::StreamingPull,
-            _ => SyncStrategy::ObjectStore,
+            (EndpointPair::Ssh { .. }, EndpointPair::Ssh { .. }) => SyncStrategy::RemoteToRemote,
         }
     }
 
@@ -177,6 +179,9 @@ impl SyncSession {
             SyncStrategy::DirectLocal => self.direct_local().await,
             SyncStrategy::StreamingPush => self.streaming_push().await,
             SyncStrategy::StreamingPull => self.streaming_pull().await,
+            SyncStrategy::RemoteToRemote => Err(SyncError::Config(
+                "remote-to-remote SSH sync is not supported".to_string(),
+            )),
             SyncStrategy::ObjectStore => Err(SyncError::Config(
                 "object-store sync is not implemented".to_string(),
             )),

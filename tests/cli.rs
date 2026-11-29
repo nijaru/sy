@@ -259,8 +259,17 @@ fn semantic_conflicts_remain_application_errors() {
         vec!["host:/src", "/dest", "--diff"],
         vec!["host:/src", "/dest", "--min-size=2M", "--max-size=1M"],
         vec!["host:/src", "/dest", "--verify=only", "--dry-run"],
+        vec![
+            "host:/src",
+            "/dest",
+            "--verify=only",
+            "--remove-source-files",
+        ],
         vec!["host:/src", "/dest", "--remove-source-files"],
         vec!["host:/src", "/dest", "--links=follow"],
+        vec!["host:/src", "/dest", "--backup=invalid"],
+        vec!["host:/src", "/dest", "-j", "0"],
+        vec!["host1:/src", "host2:/dest"],
     ] {
         assert!(parse(&words).validate().is_err(), "{words:?}");
     }

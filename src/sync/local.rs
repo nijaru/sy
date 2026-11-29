@@ -351,20 +351,15 @@ async fn run_with_authorities(
 
     if config.dry_run {
         let diff_mode = config.diff_mode;
+        let quiet_human = config.quiet || config.json;
         let preview = preview_sync(plan, |item| {
-            if diff_mode {
-                emit_diff_line(item);
-            }
+            emit_preview_item(item, &reporter, diff_mode, quiet_human);
         })
         .await
         .map_err(map_controller_error)?;
-        let stats = preview_stats(preview)?;
-        finish_report(
-            &reporter,
-            &stats,
-            scan_started.elapsed(),
-            std::time::Duration::ZERO,
-        );
+        let mut stats = preview_stats(preview)?;
+        stats.duration = scan_started.elapsed();
+        finish_report(&reporter, &stats, stats.duration, std::time::Duration::ZERO);
         return Ok(stats);
     }
 
@@ -372,7 +367,7 @@ async fn run_with_authorities(
         SyncError::Config("parallel transfer count must be greater than zero".to_string())
     })?;
     let active_files = u32::try_from(config.max_concurrent).map_err(|_| {
-        SyncError::Config("parallel transfer count exceeds v3 scheduler range".to_string())
+        SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
     })?;
     let scheduler = Scheduler::new(ResourceBudget {
         active_files,
@@ -433,7 +428,7 @@ async fn run_with_authorities(
     // run verified every transferred file.
     if config.verify_on_write {
         stats.files_verified = usize::try_from(summary.files_transferred).map_err(|_| {
-            SyncError::Config("v3 verified counter exceeds platform usize".to_string())
+            SyncError::Config("verified file count exceeds platform usize".to_string())
         })?;
     }
     stats.duration = scan_elapsed + transfer_started.elapsed();

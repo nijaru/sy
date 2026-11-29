@@ -34,8 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Runtime `--verify=after` summary now reports `(BLAKE3)` instead of `(xxHash3)`
-- `--verify=only` duration and `Mode:` header now print human-readable values instead of raw `Debug` formatting
+- Runtime `--verify=after` summary reports `(BLAKE3)` instead of `(xxHash3)`, `--verify=only` no longer prints a duplicate header, and `Mode:` / verification `Duration:` print human-readable values
+- `--backup=none` no longer enables backups, invalid `--backup` modes are rejected, and `--backup-dir` implies simple backups
+- `--exclude-template` fails loudly when a requested template cannot be loaded instead of silently copying without it
+- `--json --stats` emits valid NDJSON without appending human summary text to stdout
+- `--dry-run --diff` prints planned changes without requiring `-v`, and `--dry-run -i` emits planned itemize lines
+- Remote-to-remote SSH arguments, `-j 0`, and `--verify=only --remove-source-files` are rejected with clear errors
+- `config.toml` `[defaults]` and profile `min_size` / `max_size` fields are applied as documented
 
 ### Removed
 

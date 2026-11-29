@@ -344,44 +344,103 @@ pub(crate) fn delete_policy(mode: &DeleteMode) -> Option<DeletePolicy> {
     }
 }
 
-/// Emit one `--diff` dry-run detail line for a planned operation or deletion,
-/// mirroring the per-file format (`Would create: path (size)`).
-pub(crate) fn emit_diff_line(item: PreviewOp<'_>) {
+/// Emit one dry-run preview item for `--diff` and `--itemize-changes`.
+pub(crate) fn emit_preview_item(
+    item: PreviewOp<'_>,
+    reporter: &sy::sync::output::SyncReporter,
+    diff_mode: bool,
+    quiet_human: bool,
+) {
+    use sy::sync::output::{ItemizeKind, ItemizeOp};
+
+    let itemize_kind = |kind: EntryKind| match kind {
+        EntryKind::File => ItemizeKind::File,
+        EntryKind::Directory => ItemizeKind::Directory,
+        EntryKind::Symlink => ItemizeKind::Symlink,
+    };
+
     match item {
-        PreviewOp::Operation(SyncOp::Create { source, .. }) => match source.kind {
-            EntryKind::File => tracing::info!(
-                "Would create: {} ({})",
-                source.path,
-                crate::resource::format_bytes(source.size)
-            ),
-            _ => tracing::info!("Would create: {}", source.path),
-        },
-        PreviewOp::Operation(SyncOp::Update { source, .. }) => match source.kind {
-            EntryKind::File => tracing::info!(
-                "Would update: {} ({}, using delta sync)",
-                source.path,
-                crate::resource::format_bytes(source.size)
-            ),
-            _ => tracing::info!("Would update: {}", source.path),
-        },
+        PreviewOp::Operation(SyncOp::Create { source, .. }) => {
+            reporter.operation(
+                ItemizeOp::Create,
+                itemize_kind(source.kind),
+                source.path.as_path(),
+            );
+            if diff_mode && !quiet_human {
+                match source.kind {
+                    EntryKind::File => println!(
+                        "Would create: {} ({})",
+                        source.path,
+                        crate::resource::format_bytes(source.size)
+                    ),
+                    _ => println!("Would create: {}", source.path),
+                }
+            }
+        }
+        PreviewOp::Operation(SyncOp::Update { source, .. }) => {
+            reporter.operation(
+                ItemizeOp::Update,
+                itemize_kind(source.kind),
+                source.path.as_path(),
+            );
+            if diff_mode && !quiet_human {
+                match source.kind {
+                    EntryKind::File => println!(
+                        "Would update: {} ({})",
+                        source.path,
+                        crate::resource::format_bytes(source.size)
+                    ),
+                    _ => println!("Would update: {}", source.path),
+                }
+            }
+        }
         PreviewOp::Operation(SyncOp::Replace { source, .. }) => {
-            tracing::info!("Would replace: {}", source.path)
+            reporter.operation(
+                ItemizeOp::Update,
+                itemize_kind(source.kind),
+                source.path.as_path(),
+            );
+            if diff_mode && !quiet_human {
+                println!("Would replace: {}", source.path);
+            }
         }
         PreviewOp::Operation(SyncOp::Metadata { source, .. }) => {
-            tracing::info!("Would update metadata: {}", source.path)
+            reporter.operation(
+                ItemizeOp::Update,
+                itemize_kind(source.kind),
+                source.path.as_path(),
+            );
+            if diff_mode && !quiet_human {
+                println!("Would update metadata: {}", source.path);
+            }
         }
         PreviewOp::Operation(SyncOp::Skip { source, .. } | SyncOp::Unchanged { source, .. }) => {
-            tracing::info!("Would skip: {}", source.path)
-        }
-        PreviewOp::Delete(delete) => tracing::info!(
-            "Would delete: {}{}",
-            delete.path,
-            if delete.is_directory {
-                " (directory)"
-            } else {
-                ""
+            if diff_mode && !quiet_human {
+                println!("Would skip: {}", source.path);
             }
-        ),
+        }
+        PreviewOp::Delete(delete) => {
+            reporter.operation(
+                ItemizeOp::Delete,
+                if delete.is_directory {
+                    ItemizeKind::Directory
+                } else {
+                    ItemizeKind::File
+                },
+                delete.path.as_path(),
+            );
+            if diff_mode && !quiet_human {
+                println!(
+                    "Would delete: {}{}",
+                    delete.path,
+                    if delete.is_directory {
+                        " (directory)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
     }
 }
 

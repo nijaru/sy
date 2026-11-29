@@ -36,7 +36,17 @@ async fn main() {
     // Parse user-facing CLI arguments only after private-agent dispatch.
     let mut cli = Cli::parse();
     if let Err(e) = run(&mut cli).await {
-        eprintln!("Error: {:#}", e);
+        let mut message = String::new();
+        for cause in e.chain() {
+            let part = cause.to_string();
+            if message.is_empty() {
+                message.push_str(&part);
+            } else if !message.ends_with(&part) {
+                message.push_str(": ");
+                message.push_str(&part);
+            }
+        }
+        eprintln!("Error: {message}");
         std::process::exit(1);
     }
 }
@@ -69,6 +79,18 @@ async fn run(cli: &mut Cli) -> Result<()> {
             None => {
                 anyhow::bail!("Profile '{}' not found", profile_name);
             }
+        }
+    }
+
+    // Apply [defaults] from config.toml before --profile / CLI overrides
+    if let Some(parallel) = config.defaults.parallel {
+        if cli.parallel == 10 {
+            cli.parallel = parallel;
+        }
+    }
+    if let Some(ref excludes) = config.defaults.exclude {
+        if cli.exclude.is_empty() {
+            cli.exclude = excludes.clone();
         }
     }
 
@@ -106,8 +128,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
             }
         }
         if let Some(parallel) = profile.parallel {
-            if cli.parallel == 10 {
-                // Default value
+            if cli.parallel == 10 || config.defaults.parallel == Some(cli.parallel) {
                 cli.parallel = parallel;
             }
         }
@@ -118,8 +139,22 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 })?);
             }
         }
+        if let Some(ref min_size_str) = profile.min_size {
+            if cli.min_size.is_none() {
+                cli.min_size = Some(cli::parse_size(min_size_str).map_err(|e| {
+                    anyhow::anyhow!("Invalid min_size in profile '{}': {}", profile_name, e)
+                })?);
+            }
+        }
+        if let Some(ref max_size_str) = profile.max_size {
+            if cli.max_size.is_none() {
+                cli.max_size = Some(cli::parse_size(max_size_str).map_err(|e| {
+                    anyhow::anyhow!("Invalid max_size in profile '{}': {}", profile_name, e)
+                })?);
+            }
+        }
         if let Some(ref excludes) = profile.exclude {
-            if cli.exclude.is_empty() {
+            if cli.exclude.is_empty() || config.defaults.exclude.as_ref() == Some(&cli.exclude) {
                 cli.exclude = excludes.clone();
             }
         }
@@ -273,9 +308,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
 
     // Load ignore templates
     for template_name in &cli.exclude_template {
-        if let Err(e) = filter_engine.add_template(template_name) {
-            tracing::warn!("Failed to load template '{}': {}", template_name, e);
-        } else if !cli.quiet && !cli.json {
+        filter_engine.add_template(template_name).map_err(|e| {
+            anyhow::anyhow!("Failed to load exclude template '{}': {}", template_name, e)
+        })?;
+        if !cli.quiet && !cli.json {
             tracing::info!("Loaded ignore template: {}", template_name);
         }
     }
@@ -372,7 +408,12 @@ Or install from local source with: cargo install --path . --features acl"#
         remove_source_files: cli.remove_source_files,
         existing: cli.existing,
         dirs: cli.dirs,
-        backup: cli.backup.clone(),
+        backup: match cli.backup.as_deref() {
+            Some("none") => None,
+            Some(mode) => Some(mode.to_string()),
+            None if cli.backup_dir.is_some() => Some("simple".to_string()),
+            None => None,
+        },
         backup_dir: cli.backup_dir.clone(),
         suffix: cli.suffix.clone(),
         timeout: cli.timeout,
@@ -511,7 +552,7 @@ Or install from local source with: cargo install --path . --features acl"#
     let stats = session.sync().await?;
 
     // Print summary (skip if JSON mode - already emitted JSON summary)
-    if (!cli.quiet && !cli.json) || cli.stats {
+    if !cli.json && (!cli.quiet || cli.stats) {
         if cli.dry_run {
             println!(
                 "\n{}\n",

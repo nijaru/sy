@@ -1697,3 +1697,154 @@ fn test_backup_dir_preserves_tree_structure() {
         "old-b"
     );
 }
+
+#[test]
+fn test_backup_none_disables_backups_and_backup_dir_enables_backups() {
+    let (source, dest) = setup_test_dir("backup_none");
+    fs::write(dest.path().join("file.txt"), "old").unwrap();
+    fs::write(source.path().join("file.txt"), "new content").unwrap();
+
+    let output = Command::new(sy_bin())
+        .args([
+            &format!("{}/", source.path().display()),
+            dest.path().to_str().unwrap(),
+            "--backup=none",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dest.path().join("file.txt~").exists());
+    assert_eq!(
+        fs::read_to_string(dest.path().join("file.txt")).unwrap(),
+        "new content"
+    );
+
+    fs::write(source.path().join("file.txt"), "newer content!").unwrap();
+    let backup_dir = dest.path().join("baks");
+    let output = Command::new(sy_bin())
+        .args([
+            &format!("{}/", source.path().display()),
+            dest.path().to_str().unwrap(),
+            "--backup-dir",
+            backup_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(backup_dir.join("file.txt~")).unwrap(),
+        "new content"
+    );
+}
+
+#[test]
+fn test_missing_exclude_template_fails_loudly() {
+    let (source, dest) = setup_test_dir("missing_template");
+    fs::write(source.path().join("file.txt"), "data").unwrap();
+
+    let output = Command::new(sy_bin())
+        .args([
+            &format!("{}/", source.path().display()),
+            dest.path().to_str().unwrap(),
+            "--exclude-template",
+            "definitely-nonexistent-template-xyz",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!dest.path().join("file.txt").exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Failed to load exclude template"),
+        "expected loud template failure, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_json_with_stats_emits_valid_ndjson_only() {
+    let (source, dest) = setup_test_dir("json_stats");
+    fs::write(source.path().join("file.txt"), "hello").unwrap();
+
+    let output = Command::new(sy_bin())
+        .args([
+            &format!("{}/", source.path().display()),
+            dest.path().to_str().unwrap(),
+            "--json",
+            "--stats",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(!lines.is_empty());
+    for line in lines {
+        serde_json::from_str::<serde_json::Value>(line)
+            .unwrap_or_else(|e| panic!("invalid NDJSON line {line:?}: {e}"));
+    }
+}
+
+#[test]
+fn test_dry_run_diff_without_verbose_and_dry_run_itemize() {
+    let (source, dest) = setup_test_dir("dry_run_preview");
+    fs::write(source.path().join("new.txt"), "hello").unwrap();
+    fs::write(dest.path().join("extra.txt"), "bye").unwrap();
+
+    let diff = Command::new(sy_bin())
+        .args([
+            &format!("{}/", source.path().display()),
+            dest.path().to_str().unwrap(),
+            "--dry-run",
+            "--diff",
+            "--delete",
+            "--force-delete",
+        ])
+        .output()
+        .unwrap();
+    assert!(diff.status.success());
+    let diff_stdout = String::from_utf8_lossy(&diff.stdout);
+    assert!(
+        diff_stdout.contains("Would create: new.txt"),
+        "{diff_stdout}"
+    );
+    assert!(
+        diff_stdout.contains("Would delete: extra.txt"),
+        "{diff_stdout}"
+    );
+
+    let itemize = Command::new(sy_bin())
+        .args([
+            &format!("{}/", source.path().display()),
+            dest.path().to_str().unwrap(),
+            "--dry-run",
+            "-i",
+            "--delete",
+            "--force-delete",
+        ])
+        .output()
+        .unwrap();
+    assert!(itemize.status.success());
+    let itemize_stderr = String::from_utf8_lossy(&itemize.stderr);
+    assert!(
+        itemize_stderr.contains(">f+++++++++ new.txt"),
+        "expected create itemize line:\n{itemize_stderr}"
+    );
+    assert!(
+        itemize_stderr.contains("*deleting   extra.txt"),
+        "expected delete itemize line:\n{itemize_stderr}"
+    );
+    assert!(!dest.path().join("new.txt").exists());
+    assert!(dest.path().join("extra.txt").exists());
+}

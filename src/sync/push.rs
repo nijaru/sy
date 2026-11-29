@@ -171,7 +171,10 @@ async fn execute_bound(
         let dir = match &config.backup_dir {
             Some(dir) => {
                 if dir.is_absolute() {
-                    return Err(SyncError::Config(format!("--backup-dir must be relative to the remote destination root for v3 push, got {}", dir.display())));
+                    return Err(SyncError::Config(format!(
+                        "--backup-dir must be relative to the remote destination root for SSH push, got {}",
+                        dir.display()
+                    )));
                 }
                 Some(sy::engine::domain::RelativePath::new(dir.clone()).map_err(map_io)?)
             }
@@ -297,10 +300,9 @@ async fn execute_bound(
 
     if config.dry_run {
         let diff_mode = config.diff_mode;
+        let quiet_human = config.quiet || config.json;
         let preview = preview_sync(plan, |item| {
-            if diff_mode {
-                emit_diff_line(item);
-            }
+            emit_preview_item(item, &reporter, diff_mode, quiet_human);
         })
         .await
         .map_err(map_controller_error)?;
@@ -318,7 +320,7 @@ async fn execute_bound(
             || SyncError::Config("parallel transfer count must be greater than zero".to_string()),
         )?;
     let active_files = u32::try_from(max_in_flight.get()).map_err(|_| {
-        SyncError::Config("parallel transfer count exceeds v3 scheduler range".to_string())
+        SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
     })?;
     let budget = ResourceBudget::remote(active_files);
     let scheduler = Scheduler::new(budget).map_err(map_io)?;
