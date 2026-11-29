@@ -323,13 +323,21 @@ timings.
 
 ## Configuration
 
-sy reads `~/.config/sy/config.toml` for defaults:
+sy supports named profiles in its configuration file (`~/.config/sy/config.toml`
+on Linux, or `~/Library/Application Support/sy/config.toml` on macOS; run
+`sy --list-profiles` to print the exact path):
 
 ```toml
-max_concurrent = 8
-compress = "auto"
+[profiles.backup]
+source = "/source"
+destination = "user@host:/backups/source"
+delete = true
+parallel = 8
 exclude = [".git", "node_modules", "*.pyc"]
 ```
+
+Run a profile with `sy --profile backup` (CLI flags override profile settings),
+or inspect configured profiles with `--list-profiles` and `--show-profile <NAME>`.
 
 ## Comparison to rsync
 
@@ -346,13 +354,13 @@ exclude = [".git", "node_modules", "*.pyc"]
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and workflow.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and verification
+gates.
 
 ```bash
-cargo build
-cargo test
-cargo clippy -- -D warnings
 cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
 ## Changelog

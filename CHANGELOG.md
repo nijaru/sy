@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Unified single-engine architecture (`src/engine/`, `src/endpoint/`, `src/rooted_fs/`) covering local sync, SSH push, and SSH pull with root-confined staged atomic replacement and BLAKE3 verification
+- Guarded copy-on-write cloning and patching: APFS `clonefileat` (≥64 KiB) on macOS and `FICLONE` fresh cloning + descriptor-bound reflink patching on Linux Btrfs/XFS
+- Private multiplexed v4.0 SSH wire protocol over external OpenSSH (`sy __serve`) with capability negotiation, uniform remote namespace preflight, single-hop small-file transfers, and pipelined transfers bounded by a 16 MiB buffer budget
+- Whole-group hardlink (`-H`) topology and metadata preservation for local sync, SSH push, and SSH pull
+- Remote-to-local pull support for `--delete`, `--max-delete`, and source-ignore protection
+- Upfront local self-sync and overlap refusal (including `--backup-dir` and `--dry-run`)
+- Bounded `--verify=only` audit reporting, `--json` sampled `planning` events, non-UTF-8 JSON path encoding, and formatted `--perf` output
+- `usage-rs` v6 CLI parser with generated man page (`man/sy.1`) and shell completions
+
+### Changed
+
+- **Breaking**: One-shot synchronization only; removed bidirectional sync (`--bisync`), watch mode (`--watch`), and command hooks
+- **Breaking**: SSH peers require matching protocol v4.0 (`sy __serve`)
+- **Breaking**: Unsupported preservation requests (`-X`, `-A`, `-F`) and unimplemented platforms (Windows) fail loudly instead of silently skipping
+- **Breaking**: `--remove-source-files` is restricted to local and SSH push transfers and requires verified commit/parity before source unlink
+- Local deletion backups now copy to staged storage before unlinking instead of renaming
+
+### Performance
+
+- Directory-batched local OS worker pool and bounded parallel stat prefetch during scanning
+- ASCII fast path for namespace normalization and collision checks
+- Coalesced SSH router frame writes, fused small-file staging/fetch, and widened SSH pipeline window (64–128 ops when `-j >= 10`)
+- Single-parent-walk directory finalization and reduced redundant metadata/ancestry syscalls
+
+### Removed
+
+- Bidirectional sync (`bisync`), watch mode (`--watch` / `notify`), and pre/post command hooks
+- Legacy unconfining direct-path transfer code paths and historical source-observation catalogues
+
 ## [0.4.1] - 2026-06-30
 
 ### Changed

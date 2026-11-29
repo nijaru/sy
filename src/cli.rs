@@ -200,7 +200,7 @@ pub struct Cli {
     #[usage(display_order = 190, long)]
     pub ignore_existing: bool,
 
-    /// Ignore modification times, always compare checksums (rsync --ignore-times)
+    /// Ignore size and modification times, always transfer files (rsync --ignore-times)
     #[usage(display_order = 200, long)]
     pub ignore_times: bool,
 
@@ -212,7 +212,7 @@ pub struct Cli {
     #[usage(display_order = 220, short = 'c', long)]
     pub checksum: bool,
 
-    /// Verify file integrity against staged BLAKE3 verification
+    /// Verify file integrity with staged BLAKE3 hashing
     ///
     /// Modes:
     /// - after: Verify staged content before committing each file

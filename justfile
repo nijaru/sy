@@ -1,14 +1,16 @@
 # Generate man page from CLI definition
 man:
-    cargo run --bin man-gen
+    cargo run --locked --bin man-gen
 
-# Run all tests
+# Run all tests (default and all features)
 test:
-    cargo test
+    cargo test --locked
+    cargo test --locked --all-features
 
-# Run clippy
+# Run clippy (default and all features)
 lint:
-    cargo clippy -- -D warnings
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo clippy --locked --all-targets --all-features -- -D warnings
 
 # Check everything before commit
 check: lint test
@@ -20,16 +22,12 @@ fmt:
 
 # Build release
 release:
-    cargo build --release
+    cargo build --locked --release
 
-# Run benchmarks
+# Compile benchmarks
 bench:
-    cargo bench --no-run
+    cargo bench --locked --no-run
 
 # Clean build artifacts
 clean:
     cargo clean
-
-# Sync to fedora for testing
-sync-fedora:
-    rsync -av --exclude=target --exclude=.git --exclude=ai --exclude=.pi --exclude=.tasks . fedora:~/github/nijaru/sy/

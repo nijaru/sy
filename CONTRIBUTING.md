@@ -25,24 +25,23 @@ Run the affected regression tests and repository gates:
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked
 cargo test --locked --all-features
 cargo deny check
 ```
 
-[CI](.github/workflows/ci.yml) owns the platform matrix, security checks and
+[CI](.github/workflows/ci.yml) owns the platform matrix, security checks, and
 static-musl verification. Test filesystem behavior on Linux and macOS; a
 cross-compile is not a semantic test. Run Linux filesystem tests unprivileged
-with `TMPDIR` on a native filesystem, not on a container's overlayfs writable
-layer. The ignored `physical_parents_protect_ancestors_not_independent_directories`
-test also needs the real filesystem root visible through `..`; a bind-mounted
-subdirectory is not enough.
+with `TMPDIR` on a native filesystem (for example `/var/tmp` on Btrfs/ext4/XFS
+when `/tmp` is `tmpfs`).
 
 For CLI/help changes, install the matching `usage-cli` version from CI, then:
 
 ```sh
-cargo run --bin man-gen
+cargo run --locked --bin man-gen
 git diff --exit-code man/sy.1
 ```
 

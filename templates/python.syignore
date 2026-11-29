@@ -1,5 +1,5 @@
 # Python ignore template for sy
-# Copy to ~/.config/sy/templates/python.syignore or use with --ignore-template python
+# Copy to ~/.config/sy/templates/python.syignore and use with --exclude-template python
 
 # Byte-compiled / optimized
 __pycache__/

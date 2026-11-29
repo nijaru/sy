@@ -11,16 +11,26 @@ categories = ["command-line-utilities", "filesystem"]
 exclude = [
     "tmp/",
     "ai/",
+    "benchmarks/",
+    "docs/",
     "scripts/",
     "man/",
     "templates/",
+    "benches/",
     ".claude/",
     ".github/",
-    "benches/",
+    ".pi/",
+    ".tasks/",
+    ".mem/",
+    ".ruff_cache/",
+    ".DS_Store",
     "AGENTS.md",
     "CLAUDE.md",
     "CONTRIBUTING.md",
     "deny.toml",
+    "justfile",
+    "handoff.md",
+    "rex-migration-handoff.md",
 ]
 
 [features]

@@ -85,7 +85,7 @@ Don't create new files on destination, only update existing
 Skip files that already exist in destination (rsync \-\-ignore\-existing)
 .TP
 \fB\-\-ignore\-times\fR
-Ignore modification times, always compare checksums (rsync \-\-ignore\-times)
+Ignore size and modification times, always transfer files (rsync \-\-ignore\-times)
 .TP
 \fB\-\-size\-only\fR
 Only compare file size, skip mtime checks (rsync \-\-size\-only)
@@ -94,7 +94,7 @@ Only compare file size, skip mtime checks (rsync \-\-size\-only)
 Always compare checksums instead of size+mtime (slow but thorough, rsync \-\-checksum)
 .TP
 \fB\-\-verify\fR \fI<VERIFY>\fR
-Verify file integrity against staged BLAKE3 verification
+Verify file integrity with staged BLAKE3 hashing
 
 Modes:
 \- after: Verify staged content before committing each file

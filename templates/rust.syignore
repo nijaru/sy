@@ -1,5 +1,5 @@
 # Rust ignore template for sy
-# Copy to ~/.config/sy/templates/rust.syignore or use with --ignore-template rust
+# Copy to ~/.config/sy/templates/rust.syignore and use with --exclude-template rust
 
 # Build artifacts
 target/

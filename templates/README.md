@@ -6,16 +6,19 @@ This directory contains example ignore templates for common project types.
 
 ### Option 1: Copy to your config directory
 
+Templates are loaded from `<config-dir>/sy/templates/` (`~/.config/sy/templates`
+on Linux, or `~/Library/Application Support/sy/templates` on macOS):
+
 ```bash
-# Create templates directory
+# Create templates directory (Linux example)
 mkdir -p ~/.config/sy/templates
 
 # Copy templates you want
 cp templates/*.syignore ~/.config/sy/templates/
 
-# Use with --ignore-template flag
-sy /source /dest --ignore-template rust
-sy /source /dest --ignore-template node --ignore-template python
+# Use with --exclude-template flag
+sy /source /dest --exclude-template rust
+sy /source /dest --exclude-template node --exclude-template python
 ```
 
 ### Option 2: Use .syignore files in your project
@@ -31,15 +34,15 @@ node_modules/
 __pycache__/
 EOF
 
-# sy will automatically load .syignore from the source directory
+# sy automatically loads .syignore from a local source directory
 sy /path/to/project /backup
 ```
 
 ## Available Templates
 
-- **rust.syignore** - For Rust projects (target/, Cargo.lock, etc.)
-- **node.syignore** - For Node.js projects (node_modules/, dist/, logs/, etc.)
-- **python.syignore** - For Python projects (\_\_pycache\_\_/, .venv/, dist/, etc.)
+- **rust.syignore** - For Rust projects (`target/`, `Cargo.lock`, etc.)
+- **node.syignore** - For Node.js projects (`node_modules/`, `dist/`, logs, etc.)
+- **python.syignore** - For Python projects (`__pycache__/`, `.venv/`, `dist/`, etc.)
 
 ## Pattern Syntax
 
@@ -55,22 +58,20 @@ target/        # Exclude target directory and all contents
 
 ## Priority Order
 
-When multiple filter sources are used, they are applied in this order:
+When multiple filter sources are used, rules are evaluated in this order (first match wins):
 
 1. `--filter` CLI flags (highest priority)
-2. `--include` and `--exclude` CLI flags
-3. `.syignore` file in source directory
-4. `--ignore-template` templates
-5. `.gitignore` patterns (lowest priority)
-
-First matching rule wins!
+2. `--include`, `--exclude`, `--include-from`, and `--exclude-from` CLI flags
+3. `--exclude-template` templates
+4. `.syignore` file in a local source directory
+5. `.gitignore` rules when `--gitignore` is enabled (lowest priority)
 
 ## Creating Custom Templates
 
-Create your own templates in `~/.config/sy/templates/`:
+Create your own templates in your config templates directory:
 
 ```bash
-# Create a custom template
+# Create a custom template (Linux example)
 cat > ~/.config/sy/templates/myproject.syignore <<'EOF'
 # Custom ignore patterns for my project
 build/
@@ -79,14 +80,14 @@ cache/
 EOF
 
 # Use it
-sy /source /dest --ignore-template myproject
+sy /source /dest --exclude-template myproject
 ```
 
 ## Examples
 
 ```bash
 # Rust project backup
-sy ~/rust-project ~/backups/rust --ignore-template rust
+sy ~/rust-project ~/backups/rust --exclude-template rust
 
 # Node.js project with custom .syignore
 cd ~/node-app
@@ -95,8 +96,8 @@ echo "dist/" >> .syignore
 sy . ~/backups/node-app
 
 # Multiple templates
-sy ~/monorepo ~/backups --ignore-template rust --ignore-template node
+sy ~/monorepo ~/backups --exclude-template rust --exclude-template node
 
 # Combine with CLI patterns
-sy ~/project ~/backup --ignore-template rust --exclude "*.bak"
+sy ~/project ~/backup --exclude-template rust --exclude "*.bak"
 ```

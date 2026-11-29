@@ -29,7 +29,6 @@ FINAL_STATUS.md
 REVIEW.md
 SESSION_SUMMARY.md
 PERFORMANCE_ANALYSIS.md
-man/
 __pycache__
 
 # AI agent local context (untracked; private notes live in knowledge).
