@@ -285,14 +285,19 @@ mutation are not an atomic compare-and-swap.
 ## Benchmarks
 
 The CLI harness compares archive-style copies of caller-owned files. On macOS
-APFS (Apple M3 Max, 5 iterations), the current 0.5 development build is faster
-than rsync 3.5.2 across local initial, delta, and unchanged runs (`small_files`,
-`source_code`, `mixed`, and `large_file`). Native Linux/Btrfs and live OpenSSH
-comparisons still need to be repeated after the local batching, COW, and remote
-pipelining work; do not assume macOS APFS timings generalize to other
-filesystems or SSH. The harness checks exact destination trees outside timing
-and reports unchanged samples only when public transfer evidence proves zero
-file payload. Rates count logical file bytes, not wire traffic.
+APFS (Apple M3 Max, 5 iterations), the current 0.5 build is faster than rsync
+3.5.2 across local initial, delta, and unchanged runs (`small_files`,
+`source_code`, `mixed`, and `large_file`). On native Linux Btrfs (Fedora x86-64,
+i9-13900KF, 5 iterations), it is faster than rsync 3.5.2 on `small_files`
+(1.18× initial, 4.51× delta, 5.70× unchanged), `mixed` (1.81× initial, 4.45×
+delta, 5.50× unchanged), `large_file` (10.09× initial via `FICLONE`), and
+`source_code`/`deep_dirs` delta and unchanged runs, while initial copies of
+directory-heavy trees (`source_code` 205 ms vs 159 ms, `deep_dirs` 96 ms vs 54 ms)
+remain slightly behind rsync due to staged per-file atomic commits. Live
+macOS ↔ Fedora OpenSSH qualification (24 tests) passes. The harness checks exact
+destination trees outside timing and reports unchanged samples only when public
+transfer evidence proves zero file payload. Rates count logical file bytes, not
+wire traffic.
 
 ```bash
 cargo build --release
