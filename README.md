@@ -102,7 +102,9 @@ sy -a /local user@host:/remote --timeout 30 --contimeout 10
 
 SSH sessions widen the transfer pipeline to hide network latency: `-j` values
 below 10 keep that limit, while values of 10 or higher allow 64–128 pipelined
-operations within a shared 16 MiB client buffer budget.
+operations within a shared 16 MiB client buffer budget. A changed file is sent
+whole when the existing destination file is smaller than 10 MiB. Larger
+basis files are eligible for delta transfers.
 
 SSH pulls support `--delete` (with source-ignore protection and `--max-delete`).
 `--remove-source-files` and `--copy-links` (`--links=follow`) are refused on
@@ -205,14 +207,17 @@ outside timing):
 
 | Workload | macOS APFS (M3 Max) — initial / delta / unchanged | Linux Btrfs (i9-13900KF) — initial / delta / unchanged |
 |----------|---------------------------------------------------|--------------------------------------------------------|
-| `large_file` (102.4 MB) | 20.1 / 20.3 / 4.9 ms (**7.3× / 7.4× / 11.2× faster**) | 7.5 / 34.9 / 5.1 ms (**10.1× / 2.6× / 9.2× faster**) |
-| `mixed` (505 files, 56.3 MB) | 103.6 / 28.1 / 15.0 ms (**2.1× / 2.0× / 4.6× faster**) | 53.7 / 12.0 / 9.0 ms (**1.8× / 4.5× / 5.5× faster**) |
-| `small_files` (1,000 × 1 KiB) | 103.0 / 30.9 / 11.3 ms (**2.5× / 2.2× / 3.5× faster**) | 67.7 / 12.2 / 8.7 ms (**1.2× / 4.5× / 5.7× faster**) |
-| `source_code` (5,000 × 5 KiB, 200 dirs) | 642.6 / 120.1 / 58.4 ms (**1.9× / 1.7× / 1.6× faster**) | 205.1 / 53.5 / 29.8 ms (1.3× slower / **2.5× / 2.2× faster**) |
-| `deep_dirs` (100 files, depth 10) | — | 96.1 / 34.5 / 15.1 ms (1.8× slower / **1.4× / 3.2× faster**) |
+| `large_file` (102.4 MB) | 20.1 / 20.3 / 4.9 ms (**7.3× / 7.4× / 11.2× faster**) | 7.8 / 28.6 / 5.3 ms (**10.2× / 2.8× / 8.9× faster**) |
+| `mixed` (505 files, 56.3 MB) | 103.6 / 28.1 / 15.0 ms (**2.1× / 2.0× / 4.6× faster**) | 62.1 / 12.4 / 9.0 ms (**1.3× / 4.4× / 5.6× faster**) |
+| `small_files` (1,000 × 1 KiB) | 103.0 / 30.9 / 11.3 ms (**2.5× / 2.2× / 3.5× faster**) | 66.1 / 16.1 / 9.4 ms (**1.1× / 3.4× / 5.4× faster**) |
+| `source_code` (5,000 × 5 KiB, 200 dirs) | 642.6 / 120.1 / 58.4 ms (**1.9× / 1.7× / 1.6× faster**) | 290.6 / 55.6 / 31.6 ms (1.8× slower / **2.1× / 2.4× faster**) |
+| `deep_dirs` (100 files, depth 10) | — | 101.1 / 39.1 / 16.3 ms (1.9× slower / **1.3× / 3.0× faster**) |
 
-On Linux Btrfs, initial copies of directory-heavy trees remain somewhat slower
-than `rsync` because every regular file goes through staged atomic replacement.
+The macOS figures are from a development build; the Linux figures are from the
+0.5.0 release candidate. Initial copies of directory-heavy trees were slower
+than `rsync` on Btrfs. These are local results: `rsync` was faster on the
+small-file and changed-block transfers tested over a simulated 20 ms round-trip
+link capped at 4 MiB/s.
 
 To run the benchmark harness locally:
 
