@@ -270,7 +270,25 @@ impl SyncExecutor {
     }
 
     pub async fn execute(&self, item: WorkItem<Action>) -> Result<WorkResult> {
-        let (action, resources) = item.into_parts();
+        let (action, mut resources) = item.into_parts();
+        if self.endpoints.remote().is_some()
+            && !self.xattrs
+            && !self.acls
+            && self.compression.is_none()
+        {
+            if let Action::TransferFile {
+                source,
+                destination,
+                ..
+            } = &action
+            {
+                resources.buffered_bytes = crate::engine::action::connected_file_working_set(
+                    source.size,
+                    destination.as_ref(),
+                    self.delta_min_size,
+                );
+            }
+        }
         action.validate()?;
         if self.hardlinks
             && matches!(&action, Action::TransferFile { source, .. } | Action::ApplyMetadata { source, .. }
@@ -280,6 +298,7 @@ impl SyncExecutor {
         }
         let permit = self.scheduler.acquire(resources).await?;
         let skip_pre_validate = match &action {
+            Action::CreateDirectory { .. } => self.endpoints.remote().is_none(),
             Action::TransferFile {
                 source,
                 destination,
@@ -302,7 +321,7 @@ impl SyncExecutor {
                 source,
                 destination_path,
             } => {
-                let identity = crate::engine::directory::prepare_create(
+                let identity = crate::engine::directory::create(
                     self.endpoints.source(),
                     self.endpoints.destination(),
                     &source,
@@ -312,8 +331,6 @@ impl SyncExecutor {
                         capture: self.capture(),
                     },
                 )
-                .await?
-                .publish()
                 .await?;
                 if let Some(reporter) = &self.reporter {
                     reporter.created(
@@ -583,8 +600,10 @@ impl SyncExecutor {
                 ..Default::default()
             })
             .await?;
-        self.endpoints.validate_destination().await?;
-        crate::engine::directory::prepare_finalize(
+        if self.endpoints.remote().is_some() || self.xattrs || self.acls || self.bsd_flags {
+            self.endpoints.validate_destination().await?;
+        }
+        crate::engine::directory::finalize(
             self.endpoints.source(),
             self.endpoints.destination(),
             metadata,
@@ -593,8 +612,6 @@ impl SyncExecutor {
                 capture: self.capture(),
             },
         )
-        .await?
-        .publish()
         .await?;
         Ok(())
     }

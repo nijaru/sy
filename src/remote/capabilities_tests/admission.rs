@@ -182,7 +182,7 @@ async fn file_acl_refusal_joins_private_cleanup_before_readiness_or_group_adopti
         let sender = client.sender();
         // Use the real destination-namespace handshake before admitting a file.
         let (qualification, begun) = tokio::join!(
-            crate::remote::namespace::begin(sender.clone(), Platform::current().os),
+            crate::remote::namespace::begin(sender.clone(), Platform::current().os, false),
             async {
                 let Some(IncomingRequest::NamespaceBegin(incoming)) =
                     server.next_request().await.unwrap()

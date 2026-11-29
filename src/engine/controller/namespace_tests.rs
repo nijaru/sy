@@ -270,3 +270,31 @@ async fn failed_seal_prevents_plan_return() {
     ));
     assert_eq!(qualification.seals.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn preorder_namespace_cache_reuses_root_and_bounds_recent_parents() {
+    let qualification = Qualification::new(
+        NamespaceSemantics::BYTE_EXACT,
+        NamespaceSemantics::BYTE_EXACT,
+    );
+    let mut detector = crate::engine::namespace::NamespaceCollisionDetector::new();
+    for n in 0..200 {
+        for name in [
+            format!("dir{n:03}"),
+            format!("dir{n:03}/first"),
+            format!("dir{n:03}/second"),
+        ] {
+            detector.record(&path(&name), &qualification).await.unwrap();
+        }
+    }
+    detector.finish().await.unwrap();
+    let parents = qualification.parents.lock().unwrap();
+    assert_eq!(parents.len(), 201);
+    assert_eq!(
+        parents
+            .iter()
+            .filter(|p| **p == NamespaceParent::Root)
+            .count(),
+        1
+    );
+}

@@ -105,6 +105,11 @@ sy user@host:/remote /local
 sy /local user@host:/remote --timeout 30
 ```
 
+SSH sessions widen the transfer pipeline to cover network latency. `-j` values
+below 10 retain that concurrency limit; values of 10 or more use a window of
+64–128 operations. The client shares a 16 MiB file-buffer budget, so larger
+files can reduce actual concurrency.
+
 Remote-to-local pulls support `--delete` with remote source-ignore protection
 and the same `--max-delete` safety threshold as local sync and push.
 `--remove-source-files` and `--copy-links` remain unsupported for pulls.

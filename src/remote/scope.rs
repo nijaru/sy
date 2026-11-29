@@ -69,6 +69,9 @@ pub(crate) fn authorize(
         }
         FrameKind::NamespaceRequest => {
             return match crate::protocol::WireNamespaceRequest::decode(payload)? {
+                crate::protocol::WireNamespaceRequest::QualifyUniform(_) => {
+                    Err(mismatch(RequestedScope::Tree))
+                }
                 // COPY backup destinations already have explicit root-confined
                 // authority. Parent profiles grant no sibling SOURCE data,
                 // metadata-setter or removal access.

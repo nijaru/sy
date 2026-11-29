@@ -9,6 +9,30 @@ use std::path::PathBuf;
 
 pub const FILE_WORKING_SET: u64 = 8 * 1024 * 1024;
 
+/// Whole transfers without optional preservation/compression have size-bound
+/// producers. Reserve room for queued chunks, reconstruction and fixed scratch.
+pub const fn whole_file_working_set(size: u64) -> u64 {
+    if size <= 16 * 1024 {
+        256 * 1024
+    } else {
+        FILE_WORKING_SET
+    }
+}
+
+/// A small SOURCE can still retain a large OLD signature index. Only shrink
+/// admission when the same basis-size threshold guarantees whole transfer.
+pub(crate) fn connected_file_working_set(
+    source_size: u64,
+    old: Option<&Entry>,
+    delta_min_size: u64,
+) -> u64 {
+    if old.is_some_and(|old| old.is_file() && old.size >= delta_min_size) {
+        FILE_WORKING_SET
+    } else {
+        whole_file_working_set(source_size)
+    }
+}
+
 /// Connected work needs network admission whether SOURCE or DESTINATION is remote.
 #[derive(Debug, Clone, Copy)]
 pub enum WorkLocation {

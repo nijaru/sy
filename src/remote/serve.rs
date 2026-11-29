@@ -241,8 +241,15 @@ fn fetch_handler(session: &ServerRemoteSession) -> Result<ServerFetchHandler> {
         rooted: session.scan_handler_rooted()?,
         sender: session.sender(),
         peer: session.client().platform.os,
-        scheduler: crate::engine::scheduler::Scheduler::new(Default::default())
-            .map_err(|error| ServeError::Request(error.to_string()))?,
+        scheduler: crate::engine::scheduler::Scheduler::new(
+            crate::engine::scheduler::ResourceBudget {
+                // Delta SOURCE indexes require 24 MiB; retain the existing server
+                // byte ceiling while widening only its file/operation permits.
+                buffered_bytes: crate::engine::scheduler::ResourceBudget::default().buffered_bytes,
+                ..crate::engine::scheduler::ResourceBudget::remote(64)
+            },
+        )
+        .map_err(|error| ServeError::Request(error.to_string()))?,
     })
 }
 
@@ -382,11 +389,7 @@ fn spawn_request(
                 let is_delta = request.is_delta();
                 let resources = crate::engine::scheduler::ResourceRequest {
                     active_files: 1,
-                    buffered_bytes: if is_delta {
-                        crate::remote::delta_pull::SERVER_WORKING_SET
-                    } else {
-                        crate::engine::action::FILE_WORKING_SET
-                    },
+                    buffered_bytes: request.working_set(),
                     metadata_ops: 1,
                     cpu_tasks: 1,
                     network_writes: 1,

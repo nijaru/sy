@@ -313,16 +313,14 @@ async fn execute_bound(
         return Ok((stats, timings));
     }
 
-    let max_in_flight = NonZeroUsize::new(config.max_concurrent).ok_or_else(|| {
-        SyncError::Config("parallel transfer count must be greater than zero".to_string())
-    })?;
-    let active_files = u32::try_from(config.max_concurrent).map_err(|_| {
+    let max_in_flight =
+        NonZeroUsize::new(sy::engine::scheduler::remote_window(config.max_concurrent)).ok_or_else(
+            || SyncError::Config("parallel transfer count must be greater than zero".to_string()),
+        )?;
+    let active_files = u32::try_from(max_in_flight.get()).map_err(|_| {
         SyncError::Config("parallel transfer count exceeds v3 scheduler range".to_string())
     })?;
-    let budget = ResourceBudget {
-        active_files,
-        ..ResourceBudget::default()
-    };
+    let budget = ResourceBudget::remote(active_files);
     let scheduler = Scheduler::new(budget).map_err(map_io)?;
     let executor = SyncExecutor::new(
         sy::endpoint::execution::EndpointPair::Push {

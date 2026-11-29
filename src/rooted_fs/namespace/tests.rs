@@ -616,3 +616,77 @@ async fn native_casefold_profile_change_refuses_admission() {
         .is_err());
     assert!(!fixture.path().join("dir/file").exists());
 }
+
+#[tokio::test]
+async fn vanished_observed_parent_is_a_destination_change() {
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::create_dir(fixture.path().join("dir")).unwrap();
+    let root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
+    let (_, proof) = root.with_namespace_qualification().await.unwrap();
+    proof
+        .qualify(NamespaceParent::Directory(rel("dir")))
+        .await
+        .unwrap();
+    std::fs::remove_dir(fixture.path().join("dir")).unwrap();
+    let error = proof.seal().await.unwrap_err();
+    let NamespacePreflightError::Io(error) = error else {
+        panic!("wrong error");
+    };
+    assert!(
+        matches!(error.get_ref().unwrap().downcast_ref::<RootedFsError>(), Some(RootedFsError::DestinationChanged(path)) if path == Path::new("dir"))
+    );
+}
+
+#[tokio::test]
+async fn discovery_captures_directory_profiles_before_uniform_hint_and_seal() {
+    use futures::TryStreamExt;
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(fixture.path().join("dir/child")).unwrap();
+    let root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
+    let (root, proof) = root.with_namespace_qualification().await.unwrap();
+    root.entry_stream(Default::default())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(proof.owner.lock().unwrap().count, 3);
+    std::fs::rename(fixture.path().join("dir"), fixture.path().join("old")).unwrap();
+    std::fs::create_dir_all(fixture.path().join("dir/child")).unwrap();
+    assert!(proof.seal().await.is_err());
+    assert!(root.create_directory_blocking(&rel("dir/new")).is_err());
+}
+
+#[tokio::test]
+async fn uniform_hint_requires_identical_inheriting_filesystem_profiles() {
+    let fixture = tempfile::tempdir().unwrap();
+    for difference in 0..3 {
+        let root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
+        let (_, proof) = root.with_namespace_qualification().await.unwrap();
+        let profile = DirectoryNamespace {
+            semantics: NamespaceSemantics::BYTE_EXACT,
+            inherits: true,
+            filesystem: [1, 2, 3],
+        };
+        {
+            let mut c = proof.owner.lock().unwrap();
+            c.uniform = Some(profile);
+        }
+        assert_eq!(proof.uniform_semantics(), Some(profile.semantics));
+        {
+            let mut c = proof.owner.lock().unwrap();
+            let mut changed = profile;
+            match difference {
+                0 => changed.semantics = NamespaceSemantics::CASE_AND_NORMALIZATION_FOLDED,
+                1 => changed.inherits = false,
+                _ => changed.filesystem[1] += 1,
+            }
+            let record = Record {
+                parent: key(Path::new("")),
+                name: "different".into(),
+                observed: Some((1, 2)),
+                profile: changed,
+            };
+            c.insert(key(Path::new("different")), &record).unwrap();
+        }
+        assert_eq!(proof.uniform_semantics(), None);
+    }
+}

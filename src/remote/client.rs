@@ -114,7 +114,15 @@ impl ClientRemoteHandle {
                 kind: FrameKind::NamespaceRequest,
             });
         }
-        let qualification = crate::remote::namespace::begin(self.sender.clone(), self.peer).await?;
+        let qualification = crate::remote::namespace::begin(
+            self.sender.clone(),
+            self.peer,
+            matches!(
+                self.binding.ready().resolved,
+                crate::protocol::ResolvedOperand::Entry { .. }
+            ),
+        )
+        .await?;
         Ok(std::sync::Arc::new(qualification))
     }
 

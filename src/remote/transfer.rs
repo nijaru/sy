@@ -1091,7 +1091,10 @@ pub(crate) fn produce_whole(
     sender: mpsc::Sender<ProducerItem>,
     compression: Option<&crate::engine::compression::CompressionPolicy>,
 ) -> Result<TransferSummary> {
-    let mut buffer = vec![0_u8; MAX_TRANSFER_DATA_SIZE];
+    let buffer_size = usize::try_from(expected_size.min(MAX_TRANSFER_DATA_SIZE as u64))
+        .unwrap_or(MAX_TRANSFER_DATA_SIZE)
+        .max(1);
+    let mut buffer = vec![0_u8; buffer_size];
     let mut hasher = blake3::Hasher::new();
     let mut file_size = 0_u64;
 

@@ -198,17 +198,14 @@ async fn execute_bound(
         .map_err(map_io)?;
     let destination_root = destination_root.as_path();
     let scan_started = Instant::now();
-    let max_in_flight = NonZeroUsize::new(config.max_concurrent).ok_or_else(|| {
-        SyncError::Config("parallel transfer count must be greater than zero".to_string())
-    })?;
-    let active_files = u32::try_from(config.max_concurrent).map_err(|_| {
+    let max_in_flight =
+        NonZeroUsize::new(sy::engine::scheduler::remote_window(config.max_concurrent)).ok_or_else(
+            || SyncError::Config("parallel transfer count must be greater than zero".to_string()),
+        )?;
+    let active_files = u32::try_from(max_in_flight.get()).map_err(|_| {
         SyncError::Config("parallel transfer count exceeds v3 scheduler range".to_string())
     })?;
-    let scheduler = Scheduler::new(ResourceBudget {
-        active_files,
-        ..ResourceBudget::default()
-    })
-    .map_err(map_io)?;
+    let scheduler = Scheduler::new(ResourceBudget::remote(active_files)).map_err(map_io)?;
     let rate_limiter = config.bwlimit.map(|limit| {
         std::sync::Arc::new(std::sync::Mutex::new(
             sy::sync::ratelimit::RateLimiter::new(limit),

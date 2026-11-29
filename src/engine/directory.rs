@@ -99,17 +99,7 @@ pub(crate) async fn prepare_finalize<'a>(
     metadata: FinalizeMetadata,
     options: DirectoryOptions,
 ) -> Result<PreparedDirectoryMetadata<'a>> {
-    let DirectoryTarget::Observed(expected) = metadata.target else {
-        return Err(DirectoryError::InvalidShape);
-    };
-    if (!metadata.preserve_source
-        && (metadata.unix_mode == Some(ModeIntent::Source)
-            || metadata.modified == Some(TimeIntent::Source)))
-        || matches!(metadata.unix_mode, Some(ModeIntent::Exact(value)) if value & !0o7777 != 0)
-        || matches!(metadata.modified, Some(TimeIntent::Exact(value)) if value.to_system_time().is_none())
-    {
-        return Err(DirectoryError::InvalidShape);
-    }
+    let expected = finalize_target(&metadata)?;
     placement(&source, &destination)?;
     let work = options
         .admission
@@ -123,7 +113,7 @@ pub(crate) async fn prepare_finalize<'a>(
     source.validate_metadata(request)?;
     destination.validate_metadata(request)?;
     let captured = if metadata.preserve_source {
-        let mut candidate = Entry::directory(metadata.source_path, Timestamp::UNIX_EPOCH);
+        let mut candidate = Entry::directory(metadata.source_path.clone(), Timestamp::UNIX_EPOCH);
         candidate.identity = Some(metadata.source_identity);
         let captured = source.capture_metadata(&candidate, request).await?;
         if !captured.metadata.is_dir {
@@ -133,6 +123,36 @@ pub(crate) async fn prepare_finalize<'a>(
     } else {
         None
     };
+    let update = finalize_update(&metadata, captured)?;
+    drop(work);
+    Ok(PreparedDirectoryMetadata {
+        destination,
+        path: metadata.path,
+        expected,
+        update,
+        admission: options.admission,
+    })
+}
+
+fn finalize_target(metadata: &FinalizeMetadata) -> Result<EntryIdentity> {
+    let DirectoryTarget::Observed(expected) = metadata.target else {
+        return Err(DirectoryError::InvalidShape);
+    };
+    if (!metadata.preserve_source
+        && (metadata.unix_mode == Some(ModeIntent::Source)
+            || metadata.modified == Some(TimeIntent::Source)))
+        || matches!(metadata.unix_mode, Some(ModeIntent::Exact(value)) if value & !0o7777 != 0)
+        || matches!(metadata.modified, Some(TimeIntent::Exact(value)) if value.to_system_time().is_none())
+    {
+        return Err(DirectoryError::InvalidShape);
+    }
+    Ok(expected)
+}
+
+fn finalize_update(
+    metadata: &FinalizeMetadata,
+    captured: Option<crate::endpoint::source_metadata::CapturedMetadata>,
+) -> Result<MetadataUpdate> {
     let unix_mode = match metadata.unix_mode {
         None => None,
         Some(ModeIntent::Exact(value)) if value & !0o7777 == 0 => Some(value),
@@ -169,19 +189,123 @@ pub(crate) async fn prepare_finalize<'a>(
     let (preservation, flags) = captured
         .map(|captured| (captured.preservation, captured.flags))
         .unwrap_or_default();
-    drop(work);
-    Ok(PreparedDirectoryMetadata {
-        destination,
-        path: metadata.path,
-        expected,
-        update: MetadataUpdate {
-            unix_mode,
-            modified,
-            preservation,
-            flags,
-        },
-        admission: options.admission,
+    Ok(MetadataUpdate {
+        unix_mode,
+        modified,
+        preservation,
+        flags,
     })
+}
+
+/// Local directory operations share a native worker for closed SOURCE capture
+/// and destination publication. Connected roles retain the same phase helpers.
+pub(crate) async fn create(
+    source: Source<'_>,
+    destination: Destination<'_>,
+    candidate: &Entry,
+    path: &RelativePath,
+    options: DirectoryOptions,
+) -> Result<EntryIdentity> {
+    if let (Source::Native(source), Destination::Native(destination)) = (&source, &destination) {
+        if !candidate.is_directory() || candidate.identity.is_none() {
+            return Err(DirectoryError::InvalidShape);
+        }
+        // Validate requested final preservation before exposing working mode.
+        Source::Native(source).validate_metadata(options.capture)?;
+        Destination::Native(destination).validate_metadata(options.capture)?;
+        let source = source.rooted();
+        let destination = destination.rooted_fs(false).await?.as_ref().clone();
+        let candidate = candidate.clone();
+        let path = path.clone();
+        return tokio::task::spawn_blocking(move || {
+            let _work = options
+                .admission
+                .admit()
+                .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
+            let capture = crate::endpoint::source_metadata::CapturedMetadata::capture_blocking(
+                source,
+                candidate,
+                CaptureRequest::default(),
+            )?;
+            if !capture.metadata.is_dir {
+                return Err(DirectoryError::InvalidShape);
+            }
+            destination.verify_root_path_blocking()?;
+            let identity = destination.create_directory_blocking(&path)?;
+            crate::endpoint::local::verify_committed_root(
+                &destination,
+                &destination.root_path().join(path.as_path()),
+            )?;
+            Ok(identity)
+        })
+        .await
+        .map_err(|e| crate::rooted_fs::RootedFsError::Worker(e.to_string()))?;
+    }
+    prepare_create(source, destination, candidate, path, options)
+        .await?
+        .publish()
+        .await
+}
+
+pub(crate) async fn finalize(
+    source: Source<'_>,
+    destination: Destination<'_>,
+    metadata: FinalizeMetadata,
+    options: DirectoryOptions,
+) -> Result<()> {
+    if let (Source::Native(source), Destination::Native(destination)) = (&source, &destination) {
+        if !options.capture.preservation.xattrs
+            && !options.capture.preservation.acl
+            && !options.capture.flags
+        {
+            let expected = finalize_target(&metadata)?;
+            let source = source.rooted();
+            let destination = destination.rooted_fs(false).await?.as_ref().clone();
+            return tokio::task::spawn_blocking(move || {
+                let _work = options
+                    .admission
+                    .admit()
+                    .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
+                let captured = if metadata.preserve_source {
+                    let mut candidate =
+                        Entry::directory(metadata.source_path.clone(), Timestamp::UNIX_EPOCH);
+                    candidate.identity = Some(metadata.source_identity);
+                    let captured =
+                        crate::endpoint::source_metadata::CapturedMetadata::capture_blocking(
+                            source,
+                            candidate,
+                            CaptureRequest::default(),
+                        )?;
+                    if !captured.metadata.is_dir {
+                        return Err(DirectoryError::InvalidShape);
+                    }
+                    Some(captured)
+                } else {
+                    None
+                };
+                let update = finalize_update(&metadata, captured)?;
+                destination.verify_root_path_blocking()?;
+                destination.finalize_directory_blocking(
+                    &metadata.path,
+                    expected,
+                    update.unix_mode,
+                    update.modified,
+                    &crate::rooted_fs::DirectoryPreservation::default(),
+                )?;
+                crate::endpoint::local::verify_committed_root(
+                    &destination,
+                    &destination.root_path().join(metadata.path.as_path()),
+                )?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| crate::rooted_fs::RootedFsError::Worker(e.to_string()))?;
+        }
+    }
+    prepare_finalize(source, destination, metadata, options)
+        .await?
+        .publish()
+        .await
 }
 
 impl PreparedDirectory<'_> {

@@ -27,6 +27,28 @@ impl Default for ResourceBudget {
     }
 }
 
+/// Keep explicitly small windows; the ordinary SSH window amortizes WAN RTTs.
+/// Leave half the default router's streams free for control and nested RPCs.
+pub fn remote_window(requested: usize) -> usize {
+    if requested < 10 {
+        requested
+    } else {
+        requested.clamp(64, 128)
+    }
+}
+
+impl ResourceBudget {
+    pub fn remote(window: u32) -> Self {
+        Self {
+            active_files: window,
+            buffered_bytes: 16 * 1024 * 1024,
+            metadata_ops: window,
+            cpu_tasks: window,
+            network_writes: window,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ResourceRequest {
     /// Number of concurrently active file jobs represented by this work item.
@@ -273,6 +295,22 @@ mod tests {
             metadata_ops: 2,
             cpu_tasks: 1,
             network_writes: 1,
+        }
+    }
+
+    #[test]
+    fn remote_windows_preserve_small_limits_and_bound_large_ones() {
+        for small in 0..10 {
+            assert_eq!(remote_window(small), small);
+        }
+        for (requested, expected) in [(10, 64), (64, 64), (96, 96), (128, 128), (usize::MAX, 128)] {
+            let window = remote_window(requested);
+            assert_eq!(window, expected);
+            let budget = ResourceBudget::remote(window as u32);
+            assert_eq!(budget.buffered_bytes, 16 * 1024 * 1024);
+            assert_eq!(budget.active_files, expected as u32);
+            assert_eq!(budget.network_writes, expected as u32);
+            assert_eq!(budget.metadata_ops, expected as u32);
         }
     }
 

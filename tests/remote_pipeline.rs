@@ -58,7 +58,7 @@ where
 const FILES: u64 = 96;
 const RTT: Duration = Duration::from_millis(20);
 
-async fn copy_tree(source: &Path, destination: &Path, pull: bool) -> Duration {
+async fn copy_tree(source: &Path, destination: &Path, pull: bool, window: usize) -> Duration {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
         .arg("__serve")
         .stdin(Stdio::piped())
@@ -96,7 +96,7 @@ async fn copy_tree(source: &Path, destination: &Path, pull: bool) -> Duration {
         },
         ..Default::default()
     };
-    let scheduler = Scheduler::new(ResourceBudget::default()).unwrap();
+    let scheduler = Scheduler::new(ResourceBudget::remote(window as u32)).unwrap();
     let (executor, entries, namespace, old) = if pull {
         let mut executor = SyncExecutor::new(
             EndpointPair::Pull {
@@ -145,7 +145,7 @@ async fn copy_tree(source: &Path, destination: &Path, pull: bool) -> Duration {
     .await
     .unwrap();
     let start = Instant::now();
-    let summary = SyncController::new(executor, NonZeroUsize::new(8).unwrap())
+    let summary = SyncController::new(executor, NonZeroUsize::new(window).unwrap())
         .execute(plan)
         .await
         .unwrap();
@@ -176,9 +176,13 @@ async fn small_tree_push_and_pull_pipeline_over_delayed_process_pipes() {
                     std::fs::write(source.path().join(dir).join(format!("f{file}")), vec![file as u8; 1024]).unwrap();
                 }
             }
-            let elapsed = copy_tree(source.path(), destination.path(), pull).await;
+            let window = sy::engine::scheduler::remote_window(10);
+            let baseline = tempfile::tempdir().unwrap();
+            let narrow = copy_tree(source.path(), baseline.path(), pull, 2).await;
+            let elapsed = copy_tree(source.path(), destination.path(), pull, window).await;
+            assert!(elapsed < narrow / 2, "window {window} took {elapsed:?}; window 2 took {narrow:?}");
             let sequential = RTT * (2 * FILES as u32);
-            eprintln!("{}: {FILES} files, 20 ms RTT, execution {elapsed:?}, sequential two-RTT floor {sequential:?}", if pull { "pull" } else { "push" });
+            eprintln!("{}: {FILES} files, 20 ms RTT, execution {elapsed:?}, window 2 {narrow:?}, sequential two-RTT floor {sequential:?}", if pull { "pull" } else { "push" });
             assert!(elapsed < sequential / 2, "small tree exceeded half the sequential two-RTT floor: {elapsed:?}");
             for dir in ["a", "a/child", "b", "b/child", "c", "c/child"] {
                 assert_eq!(std::fs::metadata(source.path().join(dir)).unwrap().modified().unwrap(), std::fs::metadata(destination.path().join(dir)).unwrap().modified().unwrap());

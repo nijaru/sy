@@ -426,6 +426,18 @@ pub(crate) struct DecodedFileFetch {
 }
 
 impl DecodedFileFetch {
+    pub(crate) fn working_set(&self) -> u64 {
+        if self.is_delta() {
+            crate::remote::delta_pull::SERVER_WORKING_SET
+        } else if self.request.compression() == crate::protocol::WireFetchCompression::None
+            && !self.request.preserve_xattrs()
+            && !self.request.preserve_acls()
+        {
+            crate::engine::action::whole_file_working_set(self.request.file_size())
+        } else {
+            crate::engine::action::FILE_WORKING_SET
+        }
+    }
     pub(crate) fn is_delta(&self) -> bool {
         self.delta.is_some()
     }

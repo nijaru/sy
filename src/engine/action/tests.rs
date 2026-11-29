@@ -333,3 +333,34 @@ fn symlink_lowering_preserves_destination_and_requested_time() {
         assert_eq!(modified, Some(source.modified));
     }
 }
+
+#[test]
+fn tiny_sources_with_large_delta_bases_keep_the_full_working_set() {
+    let mut old = Entry::file(
+        RelativePath::new("old").unwrap(),
+        20 * 1024 * 1024,
+        Timestamp::UNIX_EPOCH,
+    );
+    old.identity = Some(EntryIdentity::from_bytes([1; 32]));
+    old.unix_mode = Some(0o644);
+    let minimum = crate::engine::file::DEFAULT_DELTA_MIN_SIZE;
+    assert_eq!(connected_file_working_set(1024, None, minimum), 256 * 1024);
+    assert_eq!(
+        connected_file_working_set(1024, Some(&old), minimum),
+        FILE_WORKING_SET
+    );
+    old.size = minimum - 1;
+    assert_eq!(
+        connected_file_working_set(1024, Some(&old), minimum),
+        256 * 1024
+    );
+    old.size = minimum;
+    assert_eq!(
+        connected_file_working_set(1024, Some(&old), minimum),
+        FILE_WORKING_SET
+    );
+    assert_eq!(
+        connected_file_working_set(1024 * 1024, None, minimum),
+        FILE_WORKING_SET
+    );
+}

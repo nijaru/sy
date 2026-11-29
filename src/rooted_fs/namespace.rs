@@ -210,6 +210,7 @@ pub(super) struct Catalogue {
     count: u64,
     healthy: bool,
     sealed: bool,
+    uniform: Option<DirectoryNamespace>,
 }
 impl Catalogue {
     fn new(anchor: Arc<OwnedFd>, buffer_small: bool) -> Result<Self> {
@@ -228,6 +229,11 @@ impl Catalogue {
             count: 0,
             healthy: true,
             sealed: false,
+            uniform: Some(root.profile).filter(|p| {
+                p.inherits
+                    && p.semantics.case != Folding::Unspecified
+                    && p.semantics.normalization != Folding::Unspecified
+            }),
         };
         c.insert(key(Path::new("")), &root)?;
         Ok(c)
@@ -285,6 +291,12 @@ impl Catalogue {
         Ok(Some(record))
     }
     fn insert(&mut self, k: Key, r: &Record) -> Result<()> {
+        if self
+            .uniform
+            .is_some_and(|profile| profile != r.profile || !r.profile.inherits)
+        {
+            self.uniform = None;
+        }
         let b = r.encode(k);
         if b.len() > MAX_RECORD {
             return Err(invalid());
@@ -389,7 +401,8 @@ impl Catalogue {
             let (next, child) = match (&fd, original) {
                 (Some(parent), Some(original)) => match original.observed {
                     Some(_) => {
-                        let child = open_dir_at(parent.as_raw_fd(), name)?;
+                        let child = open_dir_at(parent.as_raw_fd(), name)
+                            .map_err(|error| observed_open_error(error, &prefix))?;
                         original.verify(child.as_raw_fd(), &prefix)?;
                         (original, Some(child))
                     }
@@ -486,7 +499,24 @@ impl Catalogue {
     }
 }
 
+fn observed_open_error(error: RootedFsError, path: &Path) -> RootedFsError {
+    match error {
+        RootedFsError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
+            RootedFsError::DestinationChanged(path.to_owned())
+        }
+        other => other,
+    }
+}
+
 impl NamespaceQualification for DestinationNamespace {
+    fn uniform_semantics(&self) -> Option<NamespaceSemantics> {
+        let c = self.owner.lock().ok()?;
+        c.healthy
+            .then_some(c.uniform)
+            .flatten()
+            .map(|p| p.semantics)
+    }
+
     fn qualify<'a>(
         &'a self,
         parent: NamespaceParent,
@@ -602,7 +632,8 @@ fn walk_sealed_chain(
                 let parent_raw = current_fd
                     .as_ref()
                     .map_or(held.as_raw_fd(), |fd| fd.as_raw_fd());
-                let child = open_dir_at(parent_raw, name)?;
+                let child = open_dir_at(parent_raw, name)
+                    .map_err(|error| observed_open_error(error, &prefix))?;
                 original.verify(child.as_raw_fd(), &prefix)?;
                 current_fd = Some(child);
             }
@@ -645,6 +676,51 @@ pub(super) enum QualifiedDirectory {
 }
 
 impl RootedFs {
+    /// The caller resolved the qualified parent once and verified its named
+    /// child against this held FD. Require the child's own original profile
+    /// without walking that same parent chain again.
+    pub(super) fn verify_namespace_child(&self, path: &Path, child: RawFd) -> Result<()> {
+        let Some(owner) = &self.destination_namespace else {
+            return Ok(());
+        };
+        let path = self.namespace_prefix.join(path);
+        let mut c = owner.lock().map_err(|_| invalid())?;
+        if !c.sealed {
+            return Ok(());
+        }
+        c.operation(|c| {
+            c.get(key(&path))?
+                .ok_or_else(|| RootedFsError::NamespaceUnqualified(path.clone()))?
+                .verify(child, &path)
+        })
+    }
+
+    /// Capture scan-time directories from the FD inspected by discovery.
+    /// No extra tree walk or descriptors; seal retains the original authority.
+    pub(super) fn observe_namespace_directory(&self, path: &Path, fd: RawFd) -> Result<()> {
+        let Some(owner) = &self.destination_namespace else {
+            return Ok(());
+        };
+        let path = self.namespace_prefix.join(path);
+        let mut c = owner.lock().map_err(|_| invalid())?;
+        if c.sealed {
+            return Ok(());
+        }
+        c.operation(|c| {
+            let k = key(&path);
+            if let Some(original) = c.get(k)? {
+                return original.verify(fd, &path);
+            }
+            let parent = path.parent().ok_or_else(invalid)?;
+            if c.get(key(parent))?.is_none() {
+                return Err(invalid());
+            }
+            let name = path.file_name().ok_or_else(invalid)?.to_owned();
+            let record = Record::observed(fd, key(parent), name)?;
+            c.insert(k, &record)
+        })
+    }
+
     pub(super) fn verify_backup_address_blocking(&self, path: &Path) -> Result<()> {
         self.require_namespace_sealed()?;
         let owner = self

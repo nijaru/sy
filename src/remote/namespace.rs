@@ -10,9 +10,12 @@ use crate::remote::path::{
 };
 use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, StreamInbox};
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NamespaceRpcError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
     #[error(transparent)]
@@ -61,7 +64,43 @@ impl NamespaceHandler {
                         NamespaceParent::Directory(decode_relative_path(path, self.peer)?)
                     }
                 };
-                WireNamespaceResult::Qualified(self.authority.qualify(parent).await?.into())
+                let root = matches!(parent, NamespaceParent::Root);
+                let profile = self.authority.qualify(parent).await?;
+                if !backup && root && self.authority.uniform_semantics() == Some(profile) {
+                    WireNamespaceResult::QualifiedUniform(profile.into())
+                } else {
+                    WireNamespaceResult::Qualified(profile.into())
+                }
+            }
+            WireNamespaceRequest::QualifyUniform(paths) => {
+                if matches!(self.resolved, ResolvedOperand::Entry { .. }) {
+                    return Err(ProtocolError::InvalidMessage(
+                        "selected leaf namespace query escaped its containing root",
+                    )
+                    .into());
+                }
+                let profile =
+                    self.authority
+                        .uniform_semantics()
+                        .ok_or(ProtocolError::InvalidMessage(
+                            "namespace is no longer uniform",
+                        ))?;
+                for path in paths {
+                    let parent = NamespaceParent::Directory(decode_relative_path(path, self.peer)?);
+                    if self.authority.qualify(parent).await? != profile {
+                        return Err(ProtocolError::InvalidMessage(
+                            "namespace uniform profile changed",
+                        )
+                        .into());
+                    }
+                }
+                if self.authority.uniform_semantics() != Some(profile) {
+                    return Err(ProtocolError::InvalidMessage(
+                        "namespace uniform filesystem changed",
+                    )
+                    .into());
+                }
+                WireNamespaceResult::UniformRegistered
             }
             WireNamespaceRequest::ValidateBackupAddress(path) => {
                 self.authority
@@ -122,6 +161,7 @@ pub(super) async fn reply_and_ack(
 pub(super) async fn begin(
     sender: RouterSender,
     peer: PlatformOs,
+    selected_leaf: bool,
 ) -> Result<RemoteNamespaceQualification> {
     if request(&sender, WireNamespaceRequest::Begin).await? != WireNamespaceResult::Begun {
         return Err(ProtocolError::InvalidMessage("namespace begin got wrong-phase reply").into());
@@ -130,6 +170,8 @@ pub(super) async fn begin(
         sender,
         peer,
         backup: false,
+        selected_leaf,
+        uniform: tokio::sync::Mutex::new(UniformCache::default()),
     })
 }
 
@@ -139,6 +181,111 @@ pub(super) struct RemoteNamespaceQualification {
     sender: RouterSender,
     peer: PlatformOs,
     backup: bool,
+    selected_leaf: bool,
+    uniform: tokio::sync::Mutex<UniformCache>,
+}
+
+#[derive(Default)]
+struct UniformCache {
+    profile: Option<NamespaceSemantics>,
+    parents: Vec<crate::protocol::RelativeWirePath>,
+    bytes: usize,
+    spool: Option<tokio::fs::File>,
+    spool_bytes: u64,
+    batches: u64,
+}
+
+impl UniformCache {
+    async fn spill(&mut self) -> Result<()> {
+        let payload =
+            WireNamespaceRequest::QualifyUniform(std::mem::take(&mut self.parents)).encode()?;
+        if self.spool.is_none() {
+            let file = tokio::task::spawn_blocking(tempfile::tempfile)
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))??;
+            self.spool = Some(tokio::fs::File::from_std(file));
+        }
+        let file = self.spool.as_mut().expect("spool initialized above");
+        file.write_u32(
+            u32::try_from(payload.len())
+                .map_err(|_| ProtocolError::InvalidMessage("namespace batch length overflow"))?,
+        )
+        .await?;
+        file.write_all(&payload).await?;
+        self.spool_bytes = self
+            .spool_bytes
+            .checked_add(payload.len() as u64 + 4)
+            .ok_or(ProtocolError::InvalidMessage(
+                "namespace spool length overflow",
+            ))?;
+        self.batches = self
+            .batches
+            .checked_add(1)
+            .ok_or(ProtocolError::InvalidMessage(
+                "namespace batch count overflow",
+            ))?;
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
+impl RemoteNamespaceQualification {
+    async fn flush_uniform(&self, cache: &mut UniformCache) -> Result<()> {
+        // Qualification itself never waits for network registration. Wide
+        // trees spill bounded batches locally; seal replays them before the
+        // native verification RPC, retaining authority for absent parents too.
+        if let Some(file) = &mut cache.spool {
+            file.flush().await?;
+            if file.metadata().await?.len() != cache.spool_bytes {
+                return Err(ProtocolError::InvalidMessage("namespace spool extent changed").into());
+            }
+            file.seek(std::io::SeekFrom::Start(0)).await?;
+            let mut consumed = 0_u64;
+            for _ in 0..cache.batches {
+                let length = file.read_u32().await? as usize;
+                if length == 0 || length > crate::protocol::MAX_WIRE_PATH_BYTES + 5 {
+                    return Err(ProtocolError::InvalidMessage(
+                        "namespace spool batch exceeds bound",
+                    )
+                    .into());
+                }
+                let mut payload = vec![0; length];
+                file.read_exact(&mut payload).await?;
+                let batch = WireNamespaceRequest::decode(&payload)?;
+                if !matches!(batch, WireNamespaceRequest::QualifyUniform(_)) {
+                    return Err(
+                        ProtocolError::InvalidMessage("invalid namespace spool batch").into(),
+                    );
+                }
+                if request(&self.sender, batch).await? != WireNamespaceResult::UniformRegistered {
+                    return Err(ProtocolError::InvalidMessage(
+                        "namespace registration got wrong-phase reply",
+                    )
+                    .into());
+                }
+                consumed += length as u64 + 4;
+            }
+            if consumed != cache.spool_bytes {
+                return Err(ProtocolError::InvalidMessage("namespace spool count changed").into());
+            }
+        }
+        if !cache.parents.is_empty() {
+            let parents = std::mem::take(&mut cache.parents);
+            if request(&self.sender, WireNamespaceRequest::QualifyUniform(parents)).await?
+                != WireNamespaceResult::UniformRegistered
+            {
+                return Err(ProtocolError::InvalidMessage(
+                    "namespace registration got wrong-phase reply",
+                )
+                .into());
+            }
+            cache.bytes = 0;
+        }
+        cache.spool.take();
+        cache.batches = 0;
+        cache.spool_bytes = 0;
+        Ok(())
+    }
 }
 
 pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQualification {
@@ -146,6 +293,8 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
         sender,
         peer,
         backup: true,
+        selected_leaf: false,
+        uniform: tokio::sync::Mutex::new(UniformCache::default()),
     }
 }
 
@@ -157,12 +306,33 @@ impl NamespaceQualification for RemoteNamespaceQualification {
         Box::pin(async move {
             let result = async {
                 ensure_compatible_path_encoding(self.peer)?;
+                if self.selected_leaf && matches!(parent, NamespaceParent::Directory(_)) {
+                    return Err(ProtocolError::InvalidMessage(
+                        "selected leaf namespace query escaped its containing root",
+                    )
+                    .into());
+                }
+                let root = matches!(parent, NamespaceParent::Root);
                 let parent = match parent {
                     NamespaceParent::Root => WireNamespaceParent::Root,
                     NamespaceParent::Directory(path) => {
                         WireNamespaceParent::Directory(encode_relative_path(path.as_path())?)
                     }
                 };
+                let mut cache = self.uniform.lock().await;
+                if let Some(profile) = cache.profile {
+                    if let WireNamespaceParent::Directory(path) = parent {
+                        let bytes = path.as_encoded().len() + 3;
+                        if cache.parents.len() == 64
+                            || cache.bytes + bytes > crate::protocol::MAX_WIRE_PATH_BYTES
+                        {
+                            cache.spill().await?;
+                        }
+                        cache.bytes += bytes;
+                        cache.parents.push(path);
+                    }
+                    return Ok(profile);
+                }
                 let message = if self.backup {
                     WireNamespaceRequest::QualifyBackup(parent)
                 } else {
@@ -170,6 +340,10 @@ impl NamespaceQualification for RemoteNamespaceQualification {
                 };
                 match request(&self.sender, message).await? {
                     WireNamespaceResult::Qualified(profile) => Ok(profile.into()),
+                    WireNamespaceResult::QualifiedUniform(profile) if root && !self.backup => {
+                        cache.profile = Some(profile.into());
+                        Ok(profile.into())
+                    }
                     _ => Err(ProtocolError::InvalidMessage(
                         "namespace qualify got wrong-phase reply",
                     )
@@ -209,13 +383,19 @@ impl NamespaceQualification for RemoteNamespaceQualification {
 
     fn seal(&self) -> futures::future::BoxFuture<'_, crate::engine::namespace::Result<()>> {
         Box::pin(async move {
-            let result = match request(&self.sender, WireNamespaceRequest::Seal).await {
-                Ok(WireNamespaceResult::Sealed) => Ok(()),
-                Ok(_) => Err(
-                    ProtocolError::InvalidMessage("namespace seal got wrong-phase reply").into(),
-                ),
-                Err(error) => Err(error),
-            };
+            let result = async {
+                let mut cache = self.uniform.lock().await;
+                self.flush_uniform(&mut cache).await?;
+                match request(&self.sender, WireNamespaceRequest::Seal).await {
+                    Ok(WireNamespaceResult::Sealed) => Ok(()),
+                    Ok(_) => Err(ProtocolError::InvalidMessage(
+                        "namespace seal got wrong-phase reply",
+                    )
+                    .into()),
+                    Err(error) => Err(error),
+                }
+            }
+            .await;
             result.map_err(qualification_error)
         })
     }
@@ -282,6 +462,174 @@ fn require_frame(frame: &Frame, id: StreamId, kind: FrameKind, flags: FrameFlags
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Authority {
+        uniform: bool,
+        seals: AtomicUsize,
+        parents: std::sync::Mutex<Vec<NamespaceParent>>,
+        backups: AtomicUsize,
+    }
+    impl NamespaceQualification for Authority {
+        fn uniform_semantics(&self) -> Option<NamespaceSemantics> {
+            self.uniform.then_some(NamespaceSemantics::BYTE_EXACT)
+        }
+        fn qualify(
+            &self,
+            parent: NamespaceParent,
+        ) -> futures::future::BoxFuture<'_, crate::engine::namespace::Result<NamespaceSemantics>>
+        {
+            Box::pin(async move {
+                let profile = if !self.uniform && matches!(parent, NamespaceParent::Directory(_)) {
+                    NamespaceSemantics::CASE_AND_NORMALIZATION_FOLDED
+                } else {
+                    NamespaceSemantics::BYTE_EXACT
+                };
+                self.parents.lock().unwrap().push(parent);
+                Ok(profile)
+            })
+        }
+        fn validate_backup_address(
+            &self,
+            _: crate::engine::domain::RelativePath,
+        ) -> futures::future::BoxFuture<'_, crate::engine::namespace::Result<()>> {
+            Box::pin(async {
+                self.backups.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+        fn seal(&self) -> futures::future::BoxFuture<'_, crate::engine::namespace::Result<()>> {
+            Box::pin(async {
+                self.seals.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn uniform_hint_eliminates_individual_directory_rpcs_but_registers_and_seals() {
+        use crate::remote::router::{FrameRouter, RouterConfig, RouterRole};
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for uniform in [false, true] {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let (cr, cw) = tokio::io::split(client_io);
+                let (sr, sw) = tokio::io::split(server_io);
+                let mut client =
+                    FrameRouter::start(cr, cw, RouterRole::Client, RouterConfig::default())
+                        .unwrap();
+                let mut server =
+                    FrameRouter::start(sr, sw, RouterRole::Server, RouterConfig::default())
+                        .unwrap();
+                let authority = Arc::new(Authority {
+                    uniform,
+                    seals: AtomicUsize::new(0),
+                    parents: Default::default(),
+                    backups: AtomicUsize::new(0),
+                });
+                let native = authority.clone();
+                let directory_rpcs = Arc::new(AtomicUsize::new(0));
+                let count = directory_rpcs.clone();
+                let server_task = tokio::spawn(async move {
+                    let handler = NamespaceHandler {
+                        authority: native,
+                        sender: server.sender(),
+                        peer: crate::protocol::Platform::current().os,
+                        resolved: ResolvedOperand::Tree,
+                    };
+                    while let Some(incoming) = server.incoming().recv().await.unwrap() {
+                        let request =
+                            WireNamespaceRequest::decode(incoming.first.frame().payload()).unwrap();
+                        let seal = request == WireNamespaceRequest::Seal;
+                        if matches!(
+                            request,
+                            WireNamespaceRequest::Qualify(WireNamespaceParent::Directory(_))
+                        ) {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if request == WireNamespaceRequest::Begin {
+                            let (_, inbox) = decode_request(incoming).unwrap();
+                            reply_and_ack(&handler.sender, inbox, WireNamespaceResult::Begun)
+                                .await
+                                .unwrap();
+                        } else {
+                            handler.serve(incoming).await.unwrap();
+                        }
+                        if seal {
+                            break;
+                        }
+                    }
+                    server.finish().await.unwrap();
+                });
+                let mut namespace = begin(
+                    client.sender(),
+                    crate::protocol::Platform::current().os,
+                    false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    namespace.qualify(NamespaceParent::Root).await.unwrap(),
+                    NamespaceSemantics::BYTE_EXACT
+                );
+                for n in 0..96 {
+                    let profile = namespace
+                        .qualify(NamespaceParent::Directory(
+                            crate::engine::domain::RelativePath::new(format!("dir{n}")).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        profile,
+                        if uniform {
+                            NamespaceSemantics::BYTE_EXACT
+                        } else {
+                            NamespaceSemantics::CASE_AND_NORMALIZATION_FOLDED
+                        }
+                    );
+                }
+                if uniform {
+                    assert_eq!(
+                        authority.parents.lock().unwrap().len(),
+                        1,
+                        "uniform qualification sent registration before seal"
+                    );
+                }
+                // Local guards must run before consulting the cached hint.
+                namespace.selected_leaf = true;
+                assert!(namespace
+                    .qualify(NamespaceParent::Directory(
+                        crate::engine::domain::RelativePath::new("forbidden").unwrap()
+                    ))
+                    .await
+                    .is_err());
+                namespace.selected_leaf = false;
+                namespace.peer = PlatformOs::Windows;
+                #[cfg(unix)]
+                assert!(namespace.qualify(NamespaceParent::Root).await.is_err());
+                namespace.peer = crate::protocol::Platform::current().os;
+                namespace
+                    .validate_backup_address(
+                        crate::engine::domain::RelativePath::new("file~").unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                namespace.seal().await.unwrap();
+                assert_eq!(
+                    directory_rpcs.load(Ordering::SeqCst),
+                    if uniform { 0 } else { 96 }
+                );
+                assert_eq!(authority.parents.lock().unwrap().len(), 97);
+                assert_eq!(authority.seals.load(Ordering::SeqCst), 1);
+                assert_eq!(authority.backups.load(Ordering::SeqCst), 1);
+                drop(namespace);
+                client.finish().await.unwrap();
+                server_task.await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn backup_namespace_frames_require_exact_readonly_flags() {

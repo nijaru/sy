@@ -270,3 +270,109 @@ async fn directory_setup_and_finalization_are_mapped_readless_and_cancellable_in
         }
     }
 }
+
+#[tokio::test]
+async fn fused_native_directories_verify_source_and_observe_run_cancellation() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let destination_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(source_dir.path().join("source")).unwrap();
+    let root = SourceRoot::open(source_dir.path().into()).await.unwrap();
+    let mut candidate = root
+        .entries(ScanRequest::default())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let target = RelativePath::new("target").unwrap();
+    let (endpoint, namespace) = LocalEndpoint::new(destination_dir.path().into())
+        .with_namespace_qualification()
+        .await
+        .unwrap();
+    qualify(namespace.as_ref(), &target).await;
+    let admission = Arc::new(PublicationAdmission::default());
+    let options = || DirectoryOptions {
+        admission: admission.clone(),
+        capture: CaptureRequest::default(),
+    };
+    std::fs::rename(
+        source_dir.path().join("source"),
+        source_dir.path().join("old"),
+    )
+    .unwrap();
+    std::fs::create_dir(source_dir.path().join("source")).unwrap();
+    assert!(create(
+        Source::Native(&root),
+        Destination::Native(&endpoint),
+        &candidate,
+        &target,
+        options()
+    )
+    .await
+    .is_err());
+    assert!(!destination_dir.path().join("target").exists());
+    candidate = root
+        .entries(ScanRequest::default())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.path == RelativePath::new("source").unwrap())
+        .unwrap();
+    let expected = create(
+        Source::Native(&root),
+        Destination::Native(&endpoint),
+        &candidate,
+        &target,
+        options(),
+    )
+    .await
+    .unwrap();
+    let record = FinalizeMetadata {
+        path: target.clone(),
+        source_path: candidate.path.clone(),
+        source_identity: candidate.identity.unwrap(),
+        target: DirectoryTarget::Observed(expected),
+        preserve_source: true,
+        unix_mode: Some(ModeIntent::Source),
+        modified: Some(TimeIntent::Source),
+    };
+    finalize(
+        Source::Native(&root),
+        Destination::Native(&endpoint),
+        record.clone(),
+        options(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        observation(&source_dir.path().join("source")).1,
+        observation(&destination_dir.path().join("target")).1
+    );
+    let before = observation(&destination_dir.path().join("target"));
+    std::fs::rename(
+        source_dir.path().join("source"),
+        source_dir.path().join("later"),
+    )
+    .unwrap();
+    std::fs::create_dir(source_dir.path().join("source")).unwrap();
+    assert!(finalize(
+        Source::Native(&root),
+        Destination::Native(&endpoint),
+        record.clone(),
+        options()
+    )
+    .await
+    .is_err());
+    assert_eq!(observation(&destination_dir.path().join("target")), before);
+    admission.close();
+    assert!(finalize(
+        Source::Native(&root),
+        Destination::Native(&endpoint),
+        record,
+        options()
+    )
+    .await
+    .is_err());
+    assert_eq!(observation(&destination_dir.path().join("target")), before);
+}

@@ -32,7 +32,7 @@ impl CapturedMetadata {
     }
 
     #[cfg(unix)]
-    fn capture_blocking(
+    pub(crate) fn capture_blocking(
         rooted: crate::rooted_fs::RootedFs,
         candidate: Entry,
         request: CaptureRequest,
@@ -105,7 +105,7 @@ impl CapturedMetadata {
     }
 
     #[cfg(not(unix))]
-    fn capture_blocking(
+    pub(crate) fn capture_blocking(
         _rooted: crate::rooted_fs::RootedFs,
         _candidate: Entry,
         _request: CaptureRequest,

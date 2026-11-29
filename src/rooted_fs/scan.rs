@@ -479,6 +479,13 @@ pub(super) fn walk_tree_with(
             }
             inspected
         };
+        if scope.is_none() {
+            if let Some(child) = &inspected.directory {
+                rooted
+                    .observe_namespace_directory(relative.as_path(), child.as_raw_fd())
+                    .map_err(|error| RootedScanError::Consumer(Box::new(error)))?;
+            }
+        }
         if !consume(inspected.entry).map_err(RootedScanError::Consumer)? {
             return Ok(());
         }

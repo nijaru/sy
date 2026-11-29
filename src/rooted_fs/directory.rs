@@ -16,21 +16,6 @@ pub struct DirectoryPreservationRequest {
 }
 
 impl RootedFs {
-    #[cfg(unix)]
-    fn observed_directory(&self, path: &RelativePath, expected: EntryIdentity) -> Result<File> {
-        let file = self.open_xattr_entry_blocking(path.as_path(), EntryKind::Directory)?;
-        let stat = stat_fd(file.as_raw_fd())?;
-        let identity = identity_from_stat(&stat);
-        if identity != Some(expected)
-            || self.path_identity_blocking(path)? != Some((EntryKind::Directory, expected))
-        {
-            return Err(RootedFsError::DestinationChanged(
-                path.as_path().to_path_buf(),
-            ));
-        }
-        Ok(file)
-    }
-
     /// In-place canonical finalization, not rollback-capable replacement.
     /// Admission covers this multi-field operation, not atomicity: after it
     /// starts, cancellation cannot interrupt it and failures may leave some
@@ -55,7 +40,19 @@ impl RootedFs {
                 bsd_flags: preservation.bsd_flags,
             };
             preservation.validate()?;
-            let file = self.observed_directory(path, expected)?;
+            let changed = || RootedFsError::DestinationChanged(path.as_path().to_path_buf());
+            let (parent, leaf) = self.open_parent_blocking(path.as_path())?;
+            let file = File::from(open_dir_at(parent.as_raw_fd(), &leaf)?);
+            let held = stat_fd(file.as_raw_fd())?;
+            let named = stat_at_no_follow(parent.as_raw_fd(), &leaf)?;
+            if identity_from_stat(&held) != Some(expected)
+                || identity_from_stat(&named) != Some(expected)
+                || held.st_mode & libc::S_IFMT != libc::S_IFDIR
+                || named.st_mode & libc::S_IFMT != libc::S_IFDIR
+            {
+                return Err(changed());
+            }
+            self.verify_namespace_child(path.as_path(), file.as_raw_fd())?;
             if preservation.basic_only() && unix_mode.is_none() && modified.is_none() {
                 // Empty basic finalization is observation work, not permission
                 // to mutate a directory or demand a full SOURCE data census.
@@ -79,7 +76,10 @@ impl RootedFs {
             // never adopt the identity of a fresh pathname lookup.
             let current = identity_from_stat(&stat_fd(file.as_raw_fd())?)
                 .ok_or_else(|| RootedFsError::DestinationChanged(path.as_path().to_path_buf()))?;
-            if self.path_identity_blocking(path)? != Some((EntryKind::Directory, current)) {
+            let named = stat_at_no_follow(parent.as_raw_fd(), &leaf)?;
+            if named.st_mode & libc::S_IFMT != libc::S_IFDIR
+                || identity_from_stat(&named) != Some(current)
+            {
                 return Err(RootedFsError::DestinationChanged(
                     path.as_path().to_path_buf(),
                 ));

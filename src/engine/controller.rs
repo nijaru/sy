@@ -596,10 +596,8 @@ where
                     .await?;
                 if !policy.existing_only {
                     if source.is_directory() {
-                        qualification
-                            .qualify(crate::engine::namespace::NamespaceParent::Directory(
-                                destination_path.clone(),
-                            ))
+                        collision_detector
+                            .qualify_directory(&destination_path, qualification)
                             .await?;
                     }
                     pending_dir_finalize =
@@ -624,10 +622,8 @@ where
                     continue;
                 }
                 if source.is_directory() && destination.is_directory() {
-                    qualification
-                        .qualify(crate::engine::namespace::NamespaceParent::Directory(
-                            destination.path.clone(),
-                        ))
+                    collision_detector
+                        .qualify_directory(&destination.path, qualification)
                         .await?;
                 }
                 pending_dir_finalize = directory_finalize_metadata(
@@ -1573,75 +1569,143 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         let mut runtime_finalize = FinalizeJournal::new().await?;
         let mut next_directory = finalize.next_forward().await?;
         let mut destination_prepared = false;
-        while let Some(operation) = reader.next().await? {
-            self.check_active()?;
-            if !destination_prepared && matches!(operation, SyncOp::Create { .. }) {
-                self.executor
-                    .prepare_destination_for_create(operation.path())
-                    .await
-                    .map_err(|error| ControllerError::backend("destination acquisition", error))?;
-                destination_prepared = true;
-            }
-            let directory = if next_directory
-                .as_ref()
-                .is_some_and(|record| &record.path == operation.path())
-            {
-                let record = next_directory.take();
-                next_directory = finalize.next_forward().await?;
-                record
-            } else {
-                None
-            };
-            if let Some(record) = &directory {
-                if matches!(record.target, DirectoryTarget::Observed(_)) {
-                    runtime_finalize.append(record).await?;
+        // Retain receipts in admission (preorder) order, even when siblings
+        // finish out of order. Reverse replay therefore stays postorder.
+        let mut pending = std::collections::VecDeque::<PendingDirectory<E::Error>>::new();
+        let result: Result<()> = async {
+            while let Some(operation) = reader.next().await? {
+                self.check_active()?;
+                if !destination_prepared && matches!(operation, SyncOp::Create { .. }) {
+                    self.executor
+                        .prepare_destination_for_create(operation.path())
+                        .await
+                        .map_err(|error| {
+                            ControllerError::backend("destination acquisition", error)
+                        })?;
+                    destination_prepared = true;
                 }
-            }
-            if !operation.source().is_directory() {
-                if directory.is_some() {
-                    return Err(ControllerError::InvalidDirectoryReceipt(
-                        operation.path().clone(),
-                    ));
+                let directory = if next_directory
+                    .as_ref()
+                    .is_some_and(|r| &r.path == operation.path())
+                {
+                    let record = next_directory.take();
+                    next_directory = finalize.next_forward().await?;
+                    record
+                } else {
+                    None
+                };
+                if !operation.source().is_directory() {
+                    if directory.is_some() {
+                        return Err(ControllerError::InvalidDirectoryReceipt(
+                            operation.path().clone(),
+                        ));
+                    }
+                    // Leaf work starts only after this entire preparation pass drains.
+                    continue;
                 }
-                continue;
-            }
-            let path = operation.path().clone();
-            let main = self
-                .executor
-                .lower(operation, policy)
-                .map_err(|error| ControllerError::backend("directory preparation", error))?;
-            let Some(main) = main else {
-                if directory.is_some_and(|record| record.target == DirectoryTarget::Create) {
+                let path = operation.path().clone();
+                let main = self
+                    .executor
+                    .lower(operation, policy)
+                    .map_err(|error| ControllerError::backend("directory preparation", error))?;
+                let Some(main) = main else {
+                    if let Some(record) = directory {
+                        if record.target == DirectoryTarget::Create {
+                            return Err(ControllerError::InvalidDirectoryReceipt(path));
+                        }
+                        while pending.len() >= self.max_in_flight.get() {
+                            collect_directory(&mut pending, &mut runtime_finalize).await?;
+                        }
+                        pending.push_back(PendingDirectory {
+                            record,
+                            worker: None,
+                        });
+                    }
+                    continue;
+                };
+                if !self.executor.is_directory_action(main.action()) {
                     return Err(ControllerError::InvalidDirectoryReceipt(path));
                 }
-                continue;
-            };
-            if !self.executor.is_directory_action(main.action()) {
-                return Err(ControllerError::InvalidDirectoryReceipt(path));
+                let Some(record) = directory.filter(|r| r.target == DirectoryTarget::Create) else {
+                    return Err(ControllerError::InvalidDirectoryReceipt(path));
+                };
+                // A child must not start until every admitted ancestor mkdir
+                // has completed. Independent siblings can occupy the full window.
+                while pending.len() >= self.max_in_flight.get()
+                    || pending.iter().any(|p| {
+                        p.worker.is_some() && path.as_path().starts_with(p.record.path.as_path())
+                    })
+                {
+                    collect_directory(&mut pending, &mut runtime_finalize).await?;
+                }
+                self.check_active()?;
+                summary.main_operations =
+                    checked_add(summary.main_operations, 1, "main operation")?;
+                let executor = Arc::clone(&self.executor);
+                pending.push_back(PendingDirectory {
+                    record,
+                    worker: Some(tokio::spawn(async move { executor.execute(main).await })),
+                });
             }
-            summary.main_operations = checked_add(summary.main_operations, 1, "main operation")?;
-            let result = self
-                .executor
-                .execute(main)
-                .await
-                .map_err(|error| ControllerError::backend("directory preparation", error))?;
-            let Some(mut record) = directory else {
-                return Err(ControllerError::InvalidDirectoryReceipt(path));
-            };
-            let WorkResult::DirectoryPrepared(identity) = result else {
-                return Err(ControllerError::InvalidDirectoryReceipt(record.path));
-            };
-            if record.target != DirectoryTarget::Create {
+            while !pending.is_empty() {
+                collect_directory(&mut pending, &mut runtime_finalize).await?;
+            }
+            if let Some(record) = next_directory.take() {
                 return Err(ControllerError::InvalidDirectoryReceipt(record.path));
             }
-            record.target = DirectoryTarget::Observed(identity);
-            runtime_finalize.append(&record).await?;
+            Ok(())
         }
-        if let Some(record) = next_directory {
-            return Err(ControllerError::InvalidDirectoryReceipt(record.path));
+        .await;
+        if result.is_err() {
+            self.executor.cancel_mutations();
         }
+        // Native mkdir work is non-abortable. Join every admitted task on all
+        // errors, including journal/reader failures and cancellation.
+        let mut result = result;
+        while let Some(pending) = pending.pop_front() {
+            if let Some(worker) = pending.worker {
+                let drained = match worker.await {
+                    Ok(Ok(WorkResult::DirectoryPrepared(_))) => Ok(()),
+                    Ok(Ok(_)) => Err(ControllerError::InvalidDirectoryReceipt(
+                        pending.record.path,
+                    )),
+                    Ok(Err(error)) => Err(ControllerError::backend("directory preparation", error)),
+                    Err(error) => Err(ControllerError::Worker(error.to_string())),
+                };
+                result = combine_owned_result(result, drained);
+            }
+        }
+        result?;
         Ok(runtime_finalize.seal().await?)
     }
+}
+
+struct PendingDirectory<E> {
+    record: FinalizeMetadata,
+    worker: Option<tokio::task::JoinHandle<std::result::Result<WorkResult, E>>>,
+}
+
+async fn collect_directory<E: std::error::Error + Send + Sync + 'static>(
+    pending: &mut std::collections::VecDeque<PendingDirectory<E>>,
+    journal: &mut FinalizeJournal,
+) -> Result<()> {
+    let Some(mut pending) = pending.pop_front() else {
+        return Err(ControllerError::Worker("missing directory worker".into()));
+    };
+    if let Some(worker) = pending.worker {
+        let result = worker
+            .await
+            .map_err(|error| ControllerError::Worker(error.to_string()))?
+            .map_err(|error| ControllerError::backend("directory preparation", error))?;
+        let WorkResult::DirectoryPrepared(identity) = result else {
+            return Err(ControllerError::InvalidDirectoryReceipt(
+                pending.record.path,
+            ));
+        };
+        pending.record.target = DirectoryTarget::Observed(identity);
+    }
+    journal.append(&pending.record).await?;
+    Ok(())
 }
 
 fn directory_finalize_metadata(

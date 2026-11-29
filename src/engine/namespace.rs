@@ -145,6 +145,10 @@ pub enum NamespaceParent {
 /// that authority. `seal` validates the completed qualification set, but does not
 /// establish collision proof or turn an incomplete scan into an admitted plan.
 pub trait NamespaceQualification: Send + Sync {
+    /// Planning hint only; native seal still verifies every original binding.
+    fn uniform_semantics(&self) -> Option<NamespaceSemantics> {
+        None
+    }
     fn qualify<'a>(&'a self, parent: NamespaceParent) -> BoxFuture<'a, Result<NamespaceSemantics>>;
     /// Prove that native lookup of a derived backup does not reach an unscanned
     /// differently spelled name, including its original in-root ancestors.
@@ -716,11 +720,11 @@ pub struct NamespaceCollisionDetector {
     buffer: Vec<SortRecord>,
     buffered_bytes: usize,
     levels: Vec<Vec<RunFile>>,
-    // Bounded single-entry hints for sequential preorder streams: avoid
-    // repeating ancestor recordings and parent qualifications across siblings.
-    last_parent: Option<(usize, Option<RelativePath>, NamespaceSemantics)>,
+    // Bounded LRU shared by leaf and ancestor recordings.
+    parents: std::collections::VecDeque<(usize, Option<RelativePath>, NamespaceSemantics)>,
     last_ancestors: Option<(usize, RelativePath)>,
     parent_bytes: Vec<u8>,
+    encoded_parent: Option<RelativePath>,
     #[cfg(test)]
     peak_buffered_bytes: usize,
     #[cfg(test)]
@@ -747,9 +751,10 @@ impl NamespaceCollisionDetector {
             buffer: Vec::new(),
             buffered_bytes: 0,
             levels: Vec::new(),
-            last_parent: None,
+            parents: std::collections::VecDeque::new(),
             last_ancestors: None,
             parent_bytes: Vec::new(),
+            encoded_parent: None,
             #[cfg(test)]
             peak_buffered_bytes: 0,
             #[cfg(test)]
@@ -766,30 +771,14 @@ impl NamespaceCollisionDetector {
     ) -> Result<()> {
         let qual_id = std::ptr::from_ref(qualification).cast::<()>() as usize;
         let parent = path.parent();
-        let semantics = match &self.last_parent {
-            Some((id, cached_parent, semantics))
-                if *id == qual_id
-                    && cached_parent
-                        .as_ref()
-                        .map(|path| path.as_path().as_os_str())
-                        == parent.as_ref().map(|path| path.as_path().as_os_str()) =>
-            {
-                *semantics
-            }
-            _ => {
-                let ns_parent = match parent.clone() {
-                    Some(parent) => NamespaceParent::Directory(parent),
-                    None => NamespaceParent::Root,
-                };
-                let semantics = qualification.qualify(ns_parent).await?;
+        let semantics = self.parent_semantics(parent.clone(), qualification).await?;
+        if !semantics.is_byte_exact() {
+            if self.encoded_parent != parent {
                 self.parent_bytes = parent.as_ref().map_or_else(Vec::new, |parent| {
                     native_path::encode(parent.as_path().as_os_str())
                 });
-                self.last_parent = Some((qual_id, parent.clone(), semantics));
-                semantics
+                self.encoded_parent = parent.clone();
             }
-        };
-        if !semantics.is_byte_exact() {
             let record = SortRecord::with_parent(semantics, path, &self.parent_bytes)?;
             self.push_sort_record(record).await?;
         }
@@ -813,12 +802,47 @@ impl NamespaceCollisionDetector {
         path: &RelativePath,
         qualification: &dyn NamespaceQualification,
     ) -> Result<()> {
-        let parent = match path.parent() {
-            Some(parent) => NamespaceParent::Directory(parent),
-            None => NamespaceParent::Root,
-        };
-        let semantics = qualification.qualify(parent).await?;
+        let semantics = self.parent_semantics(path.parent(), qualification).await?;
         self.push_record(path, semantics).await
+    }
+
+    /// Directory finalization needs the target's own qualification even when
+    /// empty; share the same bounded cache with child collision recordings.
+    pub async fn qualify_directory(
+        &mut self,
+        path: &RelativePath,
+        qualification: &dyn NamespaceQualification,
+    ) -> Result<()> {
+        self.parent_semantics(Some(path.clone()), qualification)
+            .await?;
+        Ok(())
+    }
+
+    async fn parent_semantics(
+        &mut self,
+        parent: Option<RelativePath>,
+        qualification: &dyn NamespaceQualification,
+    ) -> Result<NamespaceSemantics> {
+        let id = std::ptr::from_ref(qualification).cast::<()>() as usize;
+        if let Some(index) = self
+            .parents
+            .iter()
+            .position(|(cached_id, cached, _)| *cached_id == id && *cached == parent)
+        {
+            let entry = self.parents.remove(index).expect("located cache entry");
+            let semantics = entry.2;
+            self.parents.push_back(entry);
+            return Ok(semantics);
+        }
+        let ns_parent = parent
+            .clone()
+            .map_or(NamespaceParent::Root, NamespaceParent::Directory);
+        let semantics = qualification.qualify(ns_parent).await?;
+        if self.parents.len() == 64 {
+            self.parents.pop_front();
+        }
+        self.parents.push_back((id, parent, semantics));
+        Ok(semantics)
     }
 
     async fn push_record(
