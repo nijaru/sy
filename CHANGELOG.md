@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-29
+
 ### Added
 
 - Single sync engine across local sync, SSH push, and SSH pull with root-confined staged atomic commits and BLAKE3 verification
@@ -22,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking**: One-shot synchronization only; removed bidirectional sync, watch mode, and command hooks
 - **Breaking**: SSH sync requires matching v4.0 `sy` binaries on both peers
-- **Breaking**: Unsupported preservation flags (`-X`, `-A`, `-F`) and unimplemented platforms (Windows) fail loudly instead of silently skipping
+- **Breaking**: Requests for metadata that either endpoint cannot preserve fail instead of being silently skipped. Windows builds refuse synchronization.
 - **Breaking**: `--remove-source-files` is restricted to local and SSH push transfers and unlinks sources only after verified commit and preservation
 - Local deletion backups copy into staging before unlinking instead of renaming
 

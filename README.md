@@ -3,11 +3,6 @@
 > [!WARNING]
 > **Experimental software.** `sy` is pre-1.0 and still evolving; test on
 > disposable copies before relying on it for irreplaceable data.
->
-> `main` carries the 0.5 rewrite, which is substantially safer, cleaner, and
-> faster than the older 0.4.x crate published on crates.io (unified sync engine,
-> staged atomic commits, BLAKE3-verified SSH v4.0 transfers, COW cloning). If
-> you are trying `sy` today, build from `main` rather than installing 0.4.x.
 
 [![CI](https://github.com/nijaru/sy/actions/workflows/ci.yml/badge.svg)](https://github.com/nijaru/sy/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -15,18 +10,28 @@
 Fast one-way file synchronization in Rust, using rsync's CLI mental model
 without attempting rsync wire compatibility.
 
-## Building from source
+## Install
 
-Requires stable Rust. Linux and macOS are supported; Windows is compile-checked
-only and refuses synchronization until root-confined filesystem operations are
-implemented there.
+`sy` supports Linux and macOS. Windows is compile-checked only and does not
+support synchronization. Use the same `sy` version on both ends of an SSH
+transfer; 0.5 is not wire-compatible with 0.4.
+
+Download a binary from [GitHub Releases](https://github.com/nijaru/sy/releases)
+or install 0.5.0 from crates.io with stable Rust:
 
 ```bash
-cargo build --release
+cargo install sy --version 0.5.0 --locked
+sy /source /destination --dry-run
+```
+
+To try an unreleased checkout, build from source:
+
+```bash
+cargo build --locked --release
 ./target/release/sy /source /destination --dry-run
 ```
 
-For ACL preservation (`-A`), build with `cargo build --release --features acl`
+For ACL preservation (`-A`), build with `cargo build --locked --release --features acl`
 (requires `libacl` development headers on Linux). Static Linux/musl builds omit
 ACL support so they remain standalone remote-agent binaries.
 
