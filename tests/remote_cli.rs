@@ -1183,7 +1183,7 @@ async fn paced_ssh_uses_delta_for_mid_sized_bases() {
     let source = fixture.path().join("source");
     let destination = fixture.path().join("destination");
     let mut old = vec![b'a'; 4 * 1024 * 1024];
-    for (index, block) in old.chunks_exact_mut(4096).enumerate() {
+    for (index, block) in old.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
         block[..4].copy_from_slice(&(index as u32).to_le_bytes());
     }
     let mut updated = old.clone();

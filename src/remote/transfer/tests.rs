@@ -139,7 +139,7 @@ fn delta_producer_coalesces_only_contiguous_copies_within_the_wire_limit() {
     const BLOCK: usize = 4096;
     let max = MAX_DELTA_COPY_SIZE as usize;
     let mut basis = vec![0; max + 2 * BLOCK];
-    for (index, block) in basis.chunks_exact_mut(BLOCK).enumerate() {
+    for (index, block) in basis.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
         // No basis match can start inside the following 0xff literal.
         block[0] = b'R';
         block[1..5].copy_from_slice(&(index as u32).to_le_bytes());
