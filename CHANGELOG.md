@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Parallel local directory-batched transfers and bounded parallel stat prefetching during scans
 - Faster ASCII path normalization and collision checks
 - Coalesced SSH frame writes, single-round-trip small-file transfers, and wider bounded SSH pipelining (64–128 operations when `-j >= 10`)
+- SSH delta transfers combine contiguous matches into fewer copy frames. With `--bwlimit` at or below 4 MiB/s, existing files as small as 4 MiB can use delta.
 
 ### Fixed
 

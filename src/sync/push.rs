@@ -333,6 +333,7 @@ async fn execute_bound(
     )
     .with_remove_source_files(config.remove_source_files)
     .map_err(map_io)?
+    .with_delta_bandwidth_hint(config.bwlimit)
     .with_backup(backup_plan)
     .with_compression(compression_policy(config))
     .with_hardlinks(config.preserve.hardlinks)

@@ -253,6 +253,7 @@ async fn execute_bound(
     .with_xattrs(config.preserve.xattrs)
     .with_acls(config.preserve.acls)
     .with_bsd_flags(config.preserve.flags)
+    .with_delta_bandwidth_hint(config.bwlimit)
     .with_rate_limiter(rate_limiter);
     reporter.start(source_root, destination_root);
     // Pin local destination authority before admitting the remote producer.

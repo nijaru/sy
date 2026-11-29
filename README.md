@@ -102,9 +102,10 @@ sy -a /local user@host:/remote --timeout 30 --contimeout 10
 
 SSH sessions widen the transfer pipeline to hide network latency: `-j` values
 below 10 keep that limit, while values of 10 or higher allow 64–128 pipelined
-operations within a shared 16 MiB client buffer budget. A changed file is sent
-whole when the existing destination file is smaller than 10 MiB. Larger
-basis files are eligible for delta transfers.
+operations within a shared 16 MiB client buffer budget. Changed files are
+eligible for delta transfer when the existing destination is at least 10 MiB.
+For bandwidth-limited SSH transfers, `--bwlimit=4194304` (4 MiB/s) or a lower
+limit makes existing files of 4 MiB or larger eligible.
 
 SSH pulls support `--delete` (with source-ignore protection and `--max-delete`).
 `--remove-source-files` and `--copy-links` (`--links=follow`) are refused on
@@ -215,9 +216,11 @@ outside timing):
 
 The macOS figures are from a development build; the Linux figures are from the
 0.5.0 release candidate. Initial copies of directory-heavy trees were slower
-than `rsync` on Btrfs. These are local results: `rsync` was faster on the
-small-file and changed-block transfers tested over a simulated 20 ms round-trip
-link capped at 4 MiB/s.
+than `rsync` on Btrfs. Over a simulated 20 ms round-trip link capped at
+4 MiB/s, SSH delta tuning cut the time to sync a 64 KiB edit to an 8 MiB file
+from 2.22 s to 0.31 s on push and from 2.16 s to 0.28 s on pull. Both `sy`
+builds used `--bwlimit=4194304`. `rsync` still took about 0.23 s in both
+directions and was also faster on the small-file SSH workload.
 
 To run the benchmark harness locally:
 

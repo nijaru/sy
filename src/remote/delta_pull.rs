@@ -39,6 +39,7 @@ pub(crate) fn candidate(
     old.is_file()
         && old.identity.is_some()
         && old.size >= minimum
+        && old.unix_mode.is_none_or(|mode| mode & 0o444 != 0)
         && capabilities.delta_pull
         && capabilities.blake3
         && old.size.div_ceil(u64::from(

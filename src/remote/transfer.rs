@@ -1,11 +1,10 @@
 #[cfg(test)]
 use crate::engine::domain::Timestamp;
 use crate::engine::domain::{Entry, EntryIdentity, EntryKind, RelativePath};
-use crate::engine::reconcile::BoxError;
 use crate::engine::work::TransferSummary;
 use crate::protocol::{
     Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, StreamId, WireData, WireDeltaCopy,
-    WireFileBasis, WireFileBegin, WireFileEnd, MAX_TRANSFER_DATA_SIZE,
+    WireFileBasis, WireFileBegin, WireFileEnd, MAX_DELTA_COPY_SIZE, MAX_TRANSFER_DATA_SIZE,
 };
 use crate::remote::path::{
     decode_relative_path, encode_relative_path, ensure_compatible_path_encoding, RemotePathError,
@@ -1049,23 +1048,40 @@ fn produce_file(
     let mut file = file;
     let summary = if let Some(basis) = basis {
         let mut encoder = LiteralEncoder::new(compression.as_ref(), expected_size)?;
-        let delta = match_delta(&mut file, &basis, |op| {
-            let item = match op {
-                DeltaOp::Literal(bytes) => encoder
-                    .encode(bytes)
-                    .map_err(|error| Box::new(error) as BoxError)?,
-                DeltaOp::Copy { basis_offset, len } => ProducerItem::Copy(
-                    WireDeltaCopy::new(basis_offset, len)
-                        .map_err(|error| Box::new(error) as BoxError)?,
-                ),
-            };
+        let send = |item| {
             sender.blocking_send(item).map_err(|_| {
-                Box::new(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "file transfer consumer closed",
-                )) as BoxError
+                io::Error::new(io::ErrorKind::BrokenPipe, "file transfer consumer closed")
             })
+        };
+        // The matcher verifies each block independently. Adjacent basis ranges
+        // can share one wire copy and one receiver seek without changing the
+        // reconstructed bytes, digest, or the receiver's existing size bound.
+        let mut pending: Option<WireDeltaCopy> = None;
+        let delta = match_delta(&mut file, &basis, |op| {
+            match op {
+                DeltaOp::Literal(bytes) => {
+                    if let Some(run) = pending.take() {
+                        send(ProducerItem::Copy(run))?;
+                    }
+                    send(encoder.encode(bytes)?)?;
+                }
+                DeltaOp::Copy { basis_offset, len } => {
+                    if let Some(run) = pending.as_mut() {
+                        if run.end()? == basis_offset && len <= MAX_DELTA_COPY_SIZE - run.copy_len()
+                        {
+                            *run = WireDeltaCopy::new(run.basis_offset(), run.copy_len() + len)?;
+                            return Ok(());
+                        }
+                        send(ProducerItem::Copy(*run))?;
+                    }
+                    pending = Some(WireDeltaCopy::new(basis_offset, len)?);
+                }
+            }
+            Ok(())
         })?;
+        if let Some(run) = pending {
+            send(ProducerItem::Copy(run))?;
+        }
         TransferSummary {
             file_size: delta.source_bytes,
             digest: delta.source_digest,

@@ -1177,6 +1177,47 @@ async fn remote_selected_missing_parents_are_acquired_only_for_chosen_create() {
 }
 
 #[tokio::test]
+async fn paced_ssh_uses_delta_for_mid_sized_bases() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    let mut old = vec![b'a'; 4 * 1024 * 1024];
+    for (index, block) in old.chunks_exact_mut(4096).enumerate() {
+        block[..4].copy_from_slice(&(index as u32).to_le_bytes());
+    }
+    let mut updated = old.clone();
+    updated[65536..69632].fill(b'b');
+    updated.push(b'!');
+    std::fs::write(&source, &updated).unwrap();
+    for pull in [false, true] {
+        let (source, destination_arg) = operands(&source, &destination, pull);
+        for paced in [false, true] {
+            std::fs::write(&destination, &old).unwrap();
+            let mut flags = vec!["--json"];
+            if paced {
+                flags.push("--bwlimit=4194304");
+            }
+            let output = copy(&source, &destination_arg, &flags, &search_path).await;
+            let event = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|event| event["type"] == "update")
+                .expect("expected a file update");
+            assert_eq!(event["delta_used"], paced, "pull={pull}");
+            let bytes = event["bytes_transferred"].as_u64().unwrap();
+            if paced {
+                assert!(bytes < 16 * 1024, "pull={pull}: {bytes} literal bytes");
+            } else {
+                assert_eq!(bytes, updated.len() as u64);
+            }
+            assert!(std::fs::read(&destination).unwrap() == updated);
+        }
+    }
+}
+
+#[tokio::test]
 async fn unreadable_selected_destination_is_replaced_without_old_payload_reads() {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no pointer arguments or side effects.
@@ -1188,13 +1229,9 @@ async fn unreadable_selected_destination_is_replaced_without_old_payload_reads()
         std::fs::create_dir(&scope).unwrap();
         let source = scope.join("original");
         let destination = scope.join("renamed");
-        // The push old file qualifies by size for optional signatures. Mode 000
-        // must select whole bytes rather than fail that optimization request.
-        let old_size = if pull {
-            3
-        } else {
-            sy::engine::file::DEFAULT_DELTA_MIN_SIZE as usize
-        };
+        // OLD qualifies by size for optional signatures, but mode 000 must
+        // select whole bytes rather than fail that optimization request.
+        let old_size = sy::engine::file::DEFAULT_DELTA_MIN_SIZE as usize;
         let payload = vec![b'n'; old_size + 1];
         std::fs::write(&source, &payload).unwrap();
         std::fs::write(&destination, vec![b'o'; old_size]).unwrap();

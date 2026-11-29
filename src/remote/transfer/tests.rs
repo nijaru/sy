@@ -134,6 +134,52 @@ fn compression_keeps_every_encoded_and_decoded_chunk_within_the_wire_limit() {
     }
 }
 
+#[test]
+fn delta_producer_coalesces_only_contiguous_copies_within_the_wire_limit() {
+    const BLOCK: usize = 4096;
+    let max = MAX_DELTA_COPY_SIZE as usize;
+    let mut basis = vec![0; max + 2 * BLOCK];
+    for (index, block) in basis.chunks_exact_mut(BLOCK).enumerate() {
+        // No basis match can start inside the following 0xff literal.
+        block[0] = b'R';
+        block[1..5].copy_from_slice(&(index as u32).to_le_bytes());
+    }
+    let mut source = basis.clone();
+    let literal = vec![0xff; BLOCK];
+    source.extend_from_slice(&literal);
+    source.extend_from_slice(&basis[..BLOCK]);
+    source.extend_from_slice(&basis[2 * BLOCK..3 * BLOCK]);
+
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&source).unwrap();
+    file.rewind().unwrap();
+    // Room for the uncoalesced blocks too, so regressions fail instead of hanging.
+    let (tx, mut rx) = mpsc::channel(source.len() / BLOCK + 1);
+    let summary = produce_file(
+        &file,
+        source.len() as u64,
+        Some(basis_index(&basis, BLOCK)),
+        tx,
+        None,
+    )
+    .unwrap();
+    let take_copy = |rx: &mut mpsc::Receiver<ProducerItem>, offset, len| {
+        let ProducerItem::Copy(copy) = rx.try_recv().unwrap() else {
+            panic!("expected copy at {offset}");
+        };
+        assert_eq!(copy, WireDeltaCopy::new(offset, len).unwrap());
+    };
+    take_copy(&mut rx, 0, MAX_DELTA_COPY_SIZE);
+    take_copy(&mut rx, max as u64, (2 * BLOCK) as u32);
+    assert!(matches!(rx.try_recv().unwrap(), ProducerItem::Data(bytes) if bytes == literal));
+    take_copy(&mut rx, 0, BLOCK as u32);
+    take_copy(&mut rx, (2 * BLOCK) as u64, BLOCK as u32);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(summary.digest, *blake3::hash(&source).as_bytes());
+    assert_eq!(summary.literal_bytes, BLOCK as u64);
+    assert_eq!(summary.reused_bytes, (source.len() - BLOCK) as u64);
+}
+
 #[tokio::test]
 async fn producer_join_preserves_transport_and_native_source_failures() {
     use std::time::Duration;

@@ -190,6 +190,10 @@ impl SyncExecutor {
         self.delta_min_size = bytes;
         self
     }
+    /// Tune delta eligibility for a known cap; configure pacing separately.
+    pub const fn with_delta_bandwidth_hint(self, bytes_per_second: Option<u64>) -> Self {
+        self.with_delta_min_size(super::file::connected_delta_min_size(bytes_per_second))
+    }
     pub const fn with_delta_limits(
         mut self,
         limits: crate::transfer::delta::BasisIndexLimits,
