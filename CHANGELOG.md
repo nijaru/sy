@@ -41,7 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--dry-run --diff` prints planned changes without requiring `-v`, and `--dry-run -i` emits planned itemize lines
 - Remote-to-remote SSH arguments, `-j 0`, and `--verify=only --remove-source-files` are rejected with clear errors
 - `config.toml` `[defaults]` and profile `min_size` / `max_size` / `~` home paths are applied as documented
-- Single-file sync to a nonexistent trailing-slash destination (`sy file dir/`) creates `dir/file` instead of a regular file named `dir`
+- A single-file copy to `dir/` keeps its basename in local sync, SSH push, and SSH pull. A directory operand never replaces a dangling or cyclic symlink.
+- On Unix, a final backslash stays part of the filename rather than being treated as a separator.
 - Root-anchored filter patterns (`/foo`, `/*.log`, `/build/`) match relative to the transfer root
 - `--verify=only` applies filters, size limits, and `--links=skip` symmetrically to destination entries and prints `✗ Verification failed` when differences are found
 - Bracketed IPv6 SSH targets (`[::1]:/path`, `user@[::1]:/path`) parse cleanly

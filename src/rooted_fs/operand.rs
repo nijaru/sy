@@ -1,6 +1,8 @@
 //! Initial operator-selected operand binding. No transfer reopens these paths.
 use super::*;
 use crate::engine::domain::RelativePath;
+#[cfg(unix)]
+use crate::path::requires_directory;
 
 #[cfg(unix)]
 mod pending;
@@ -431,13 +433,6 @@ fn name(path: &Path) -> Result<RelativePath> {
 }
 
 #[cfg(unix)]
-fn requires_directory(path: &Path) -> bool {
-    // Preserve POSIX directory syntax before extracting a normalized leaf.
-    let bytes = path.as_os_str().as_bytes();
-    bytes.ends_with(b"/") || bytes.ends_with(b"/.")
-}
-
-#[cfg(unix)]
 fn source_blocking(path: PathBuf, contents: bool) -> Result<BoundSource> {
     let requires_directory = requires_directory(&path);
     if requires_directory {
@@ -508,8 +503,8 @@ fn destination_blocking(path: PathBuf, shape: SourceShape) -> Result<BoundDestin
         }
         SourceShape::Leaf { name: source_name } => {
             // Following the operator-selected destination directory symlink is
-            // intentional, once. A dangling/cyclic symlink remains an opaque
-            // replaceable leaf. No descendants are followed after root binding.
+            // intentional, once. Without directory syntax, a dangling or
+            // cyclic symlink remains a replaceable leaf.
             let directory_syntax = requires_directory(&path);
             match classify_destination(&path)? {
                 DestinationClassification::Directory(rooted) => Ok(BoundDestination {
@@ -589,7 +584,7 @@ fn classify_destination(path: &Path) -> Result<DestinationClassification> {
             };
             if fd < 0 {
                 let error = std::io::Error::last_os_error();
-                if directory_syntax && error.raw_os_error() == Some(libc::ENOTDIR) {
+                if directory_syntax {
                     return Err(error.into());
                 }
                 if matches!(

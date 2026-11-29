@@ -1,5 +1,13 @@
 use std::path::{Path, PathBuf};
 
+/// Inspect the original spelling before Path components normalize it.
+pub(crate) fn requires_directory(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.ends_with(b"/")
+        || bytes.ends_with(b"/.")
+        || (cfg!(windows) && (bytes.ends_with(b"\\") || bytes.ends_with(b"\\.")))
+}
+
 /// Represents a sync path that can be either local, remote (SSH), or S3
 #[derive(Debug, Clone, PartialEq)]
 pub enum SyncPath {
@@ -48,7 +56,7 @@ impl SyncPath {
                 s.ends_with('/')
             }
         } else {
-            s.ends_with('/') || s.ends_with('\\')
+            requires_directory(Path::new(s))
         };
         // Check for S3 URL format
         if let Some(remainder) = s.strip_prefix("s3://") {

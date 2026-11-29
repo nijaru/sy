@@ -1087,6 +1087,40 @@ async fn remote_selected_links_are_opaque_and_type_transitions_are_transactional
 }
 
 #[tokio::test]
+async fn remote_selected_directory_spelling_keeps_basename_and_protects_links() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let source = fixture.path().join("original");
+    std::fs::write(&source, b"selected bytes").unwrap();
+    for pull in [false, true] {
+        let scope = fixture.path().join(if pull { "pull" } else { "push" });
+        std::fs::create_dir(&scope).unwrap();
+        let destination = scope.join("missing/nested/");
+        let (source_arg, destination_arg) = operands(&source, &destination, pull);
+        copy(&source_arg, &destination_arg, &["--dry-run"], &search_path).await;
+        assert!(!scope.join("missing").exists());
+        copy(&source_arg, &destination_arg, &[], &search_path).await;
+        assert_eq!(
+            std::fs::read(destination.join("original")).unwrap(),
+            b"selected bytes"
+        );
+
+        for (name, target) in [("dangling", "absent"), ("cycle", "cycle")] {
+            let link = scope.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let destination = scope.join(format!("{name}/"));
+            let (source_arg, destination_arg) = operands(&source, &destination, pull);
+            let output = run_copy(&source_arg, &destination_arg, &[], &search_path).await;
+            assert!(!output.status.success(), "accepted {destination:?}");
+            assert_eq!(
+                std::fs::read_link(&link).unwrap(),
+                std::path::Path::new(target)
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn remote_selected_missing_parents_are_acquired_only_for_chosen_create() {
     let fixture = tempfile::tempdir().unwrap();
     let search_path = ssh_path(fixture.path());

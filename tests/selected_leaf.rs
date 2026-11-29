@@ -68,6 +68,40 @@ fn preserved_symlink_loops_do_not_require_target_resolution() {
 
 #[cfg(unix)]
 #[test]
+fn directory_spelling_never_replaces_a_dangling_or_cyclic_link() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("original");
+    std::fs::write(&source, b"source bytes").unwrap();
+    for (name, target) in [("dangling", "missing"), ("cycle", "cycle")] {
+        let link = root.path().join(name);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        for suffix in ["/", "/."] {
+            let destination = root.path().join(format!("{name}{suffix}"));
+            assert!(!run(&source, &destination, &[]).status.success());
+            assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(target));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn trailing_backslash_is_part_of_the_native_name() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source\\");
+    let destination = root.path().join("directory");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("file"), b"source bytes").unwrap();
+    success(run(&source, &destination, &[]));
+    let leaf = destination.join("source\\/file");
+    assert_eq!(std::fs::read(&leaf).unwrap(), b"source bytes");
+
+    let renamed = root.path().join("renamed\\");
+    success(run(&leaf, &renamed, &[]));
+    assert_eq!(std::fs::read(&renamed).unwrap(), b"source bytes");
+}
+
+#[cfg(unix)]
+#[test]
 fn unreadable_visible_destination_and_backup_obey_selected_overwrite_policy() {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

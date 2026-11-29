@@ -1,6 +1,7 @@
 //! Local operand binding and selected-source effect protection.
 use crate::cli::SymlinkMode;
 use crate::error::{Result, SyncError};
+use crate::path::requires_directory;
 use std::path::{Path, PathBuf};
 use sy::endpoint::source_root::SourceRoot;
 use sy::engine::domain::{RelativePath, SyncScope};
@@ -28,20 +29,23 @@ pub(super) async fn resolve(
                 Ok((authority, destination, SyncScope::Tree))
             }
             SourceShape::Leaf { name: source_name } => {
-                let trailing_slash = destination.as_os_str().as_encoded_bytes().ends_with(b"/")
-                    || destination.as_os_str().as_encoded_bytes().ends_with(b"\\");
+                let directory_syntax = requires_directory(&destination);
                 let destination = match std::fs::metadata(&destination) {
                     Ok(metadata) if metadata.is_dir() => destination.join(source_name.as_path()),
                     Ok(_) => destination,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        if trailing_slash {
+                        if directory_syntax {
                             destination.join(source_name.as_path())
                         } else {
                             destination
                         }
                     }
-                    // Cyclic targets cannot designate a directory.
-                    Err(error) if error.raw_os_error() == Some(libc::ELOOP) => destination,
+                    // Only a leaf spelling can replace a cyclic link.
+                    Err(error)
+                        if !directory_syntax && error.raw_os_error() == Some(libc::ELOOP) =>
+                    {
+                        destination
+                    }
                     Err(error) => return Err(error.into()),
                 };
                 let destination_name = leaf_name(&destination)?;

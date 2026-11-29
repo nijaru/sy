@@ -1,5 +1,5 @@
 use super::{parse_size, Cli, CompressionDetection};
-use crate::path::SyncPath;
+use crate::path::{requires_directory, SyncPath};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -119,13 +119,13 @@ fn sync_path(path: PathBuf) -> Result<SyncPath, PathError> {
         return Err(PathError::ObjectUrl(path));
     }
 
+    let has_trailing_slash = requires_directory(&path);
     // Remote roots are native paths too. Parse only the UTF-8 host prefix;
     // retain the bytes after ':' and the original trailing-slash semantics.
     #[cfg(unix)]
     {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
         let bytes = path.as_os_str().as_bytes();
-        let has_trailing_slash = bytes.ends_with(b"/") || bytes.ends_with(b"\\");
         if let Some(remote) = split_bracketed_ipv6_remote(bytes)? {
             return Ok(SyncPath::Remote {
                 user: remote.user,
@@ -162,8 +162,6 @@ fn sync_path(path: PathBuf) -> Result<SyncPath, PathError> {
     }
     #[cfg(not(unix))]
     {
-        let has_trailing_slash = path.as_os_str().as_encoded_bytes().ends_with(b"/")
-            || path.as_os_str().as_encoded_bytes().ends_with(b"\\");
         Ok(SyncPath::Local {
             path,
             has_trailing_slash,
