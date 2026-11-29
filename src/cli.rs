@@ -458,7 +458,9 @@ impl Cli {
         // If using --profile, source/destination come from profile (validated later)
         // Otherwise, source and destination must be provided
         if self.profile.is_none() && (self.source.is_none() || self.destination.is_none()) {
-            anyhow::bail!("Source and destination are required (or use --profile)");
+            anyhow::bail!(
+                "Source and destination are required (or use --profile). Run 'sy --help' for usage."
+            );
         }
 
         // Only validate local source paths (remote paths are validated during connection)

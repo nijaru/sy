@@ -189,7 +189,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
         println!("Syncing {} → {}", source, destination);
 
         if cli.dry_run {
-            println!("Mode: Dry-run (no changes will be made)\n");
+            println!("Mode: dry-run (no changes will be made)");
         }
     }
 
@@ -531,9 +531,14 @@ Or install from local source with: cargo install --path . --features acl"#
             }
 
             if result.counts.errors > 0 {
+                let noun = if result.counts.errors == 1 {
+                    "error"
+                } else {
+                    "errors"
+                };
                 println!(
-                    "\n{} errors occurred during verification:\n",
-                    result.counts.errors
+                    "\n{} {} occurred during verification:\n",
+                    result.counts.errors, noun
                 );
                 for (i, error) in result.errors.iter().enumerate() {
                     println!("{}. [{}] {}", i + 1, error.action, error.path.display());
@@ -552,7 +557,7 @@ Or install from local source with: cargo install --path . --features acl"#
     }
 
     if !cli.quiet && !cli.json && !cli.dry_run {
-        println!("Mode: {}\n", session.select_strategy());
+        println!("Mode: {}", session.select_strategy());
     }
     let stats = session.sync().await?;
 
@@ -659,19 +664,21 @@ Or install from local source with: cargo install --path . --features acl"#
 
         // Transfer stats
         println!();
-        println!(
-            "  Bytes transferred: {}",
-            format_bytes(stats.bytes_transferred).cyan()
-        );
-
-        // Calculate and display transfer rate
-        let duration_secs = stats.duration.as_secs_f64();
-        if duration_secs > 0.0 && stats.bytes_transferred > 0 {
-            let bytes_per_sec = stats.bytes_transferred as f64 / duration_secs;
+        if !cli.dry_run {
             println!(
-                "  Transfer rate:     {}",
-                format!("{}/s", format_bytes(bytes_per_sec as u64)).cyan()
+                "  Bytes transferred: {}",
+                format_bytes(stats.bytes_transferred).cyan()
             );
+
+            // Calculate and display transfer rate
+            let duration_secs = stats.duration.as_secs_f64();
+            if duration_secs > 0.0 && stats.bytes_transferred > 0 {
+                let bytes_per_sec = stats.bytes_transferred as f64 / duration_secs;
+                println!(
+                    "  Transfer rate:     {}",
+                    format!("{}/s", format_bytes(bytes_per_sec as u64)).cyan()
+                );
+            }
         }
 
         println!(
@@ -706,14 +713,14 @@ Or install from local source with: cargo install --path . --features acl"#
             println!();
             if stats.verification_failures > 0 {
                 println!(
-                    "  {}    {} verified, {} failed",
+                    "  {}      {} verified, {} failed",
                     "Verification:".red(),
                     stats.files_verified.to_string().red(),
                     stats.verification_failures.to_string().red().bold()
                 );
             } else if stats.files_verified > 0 {
                 println!(
-                    "  {}    {} files (BLAKE3)",
+                    "  {}      {} files (BLAKE3)",
                     "Verification:".green(),
                     stats.files_verified.to_string().green(),
                 );

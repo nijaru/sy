@@ -81,7 +81,9 @@ impl SshRemoteSession {
             let reader = child.stdout.take().context("failed to open SSH stdout")?;
             ClientRemoteSession::connect(reader, writer, query, router_config)
                 .await
-                .context("SSH handshake failed")
+                .context(
+                    "SSH handshake failed (ensure a matching sy binary is installed on the remote PATH)",
+                )
         }
         .await;
         match connection {

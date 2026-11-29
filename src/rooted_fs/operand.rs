@@ -510,11 +510,24 @@ fn destination_blocking(path: PathBuf, shape: SourceShape) -> Result<BoundDestin
             // Following the operator-selected destination directory symlink is
             // intentional, once. A dangling/cyclic symlink remains an opaque
             // replaceable leaf. No descendants are followed after root binding.
+            let directory_syntax = requires_directory(&path);
             match classify_destination(&path)? {
                 DestinationClassification::Directory(rooted) => Ok(BoundDestination {
                     root: DestinationRoot::Present(rooted),
                     name: Some(source_name),
                 }),
+                DestinationClassification::Leaf {
+                    parent: _,
+                    present: false,
+                }
+                | DestinationClassification::MissingParent
+                    if directory_syntax =>
+                {
+                    Ok(BoundDestination {
+                        root: destination_root_blocking(path)?,
+                        name: Some(source_name),
+                    })
+                }
                 DestinationClassification::Leaf { parent, .. } => Ok(BoundDestination {
                     name: Some(name(&path)?),
                     root: DestinationRoot::Present(parent),
@@ -673,6 +686,25 @@ fn destination_root_blocking(path: PathBuf) -> Result<DestinationRoot> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[tokio::test]
+    async fn leaf_destination_with_trailing_slash_binds_pending_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let target = fixture.path().join("newdir/");
+        let bound = BoundDestination::open(
+            target.clone(),
+            SourceShape::Leaf {
+                name: RelativePath::new(PathBuf::from("report.txt")).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(bound.root.path(), target.as_path());
+        assert_eq!(
+            bound.name.as_ref().map(|n| n.as_path()),
+            Some(Path::new("report.txt"))
+        );
+    }
 
     #[tokio::test]
     async fn classified_directory_authorities_survive_relocation_but_local_paths_fail() {
