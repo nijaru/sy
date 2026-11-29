@@ -496,6 +496,7 @@ where
         _ => None,
     };
     let mut collision_detector = crate::engine::namespace::NamespaceCollisionDetector::new();
+    let backups_enabled = namespace.backup.is_some();
     let mut operations = 0_u64;
     let mut semantic_summary = SyncSummary::default();
     let mut has_directory_operations = false;
@@ -597,6 +598,11 @@ where
                     .record(&destination_path, qualification)
                     .await?;
                 if !policy.existing_only {
+                    if backups_enabled {
+                        collision_detector
+                            .record_source_claim(&destination_path)
+                            .await?;
+                    }
                     if source.is_directory() {
                         collision_detector
                             .qualify_directory(&destination_path, qualification)
@@ -620,6 +626,11 @@ where
                 collision_detector
                     .record(&destination.path, qualification)
                     .await?;
+                if backups_enabled {
+                    collision_detector
+                        .record_source_claim(&destination.path)
+                        .await?;
+                }
                 if !plan_in_scope(&source) {
                     continue;
                 }

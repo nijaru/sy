@@ -14,7 +14,7 @@ struct Declarations<'a> {
     )>,
 }
 impl Declarations<'_> {
-    async fn record(&mut self, path: RelativePath) -> Result<()> {
+    async fn record(&mut self, path: RelativePath, claim_output: bool) -> Result<()> {
         let Some(backup) = &self.preflight.backup else {
             return Ok(());
         };
@@ -33,6 +33,9 @@ impl Declarations<'_> {
                     ));
                 }
                 self.main.record(&output, backup.qualification).await?;
+                if claim_output {
+                    self.main.record_backup_claim(&output).await?;
+                }
                 backup
                     .qualification
                     .validate_backup_address(output.clone())
@@ -132,7 +135,7 @@ pub(super) async fn complete(
                     _ => None,
                 };
                 if let Some(path) = candidate {
-                    declarations.lock().await.record(path).await?;
+                    declarations.lock().await.record(path, true).await?;
                 }
                 Ok(())
             }
@@ -144,7 +147,7 @@ pub(super) async fn complete(
                     let declarations = &declarations;
                     async move {
                         if action.kind == crate::engine::domain::EntryKind::File {
-                            declarations.lock().await.record(action.path).await?;
+                            declarations.lock().await.record(action.path, false).await?;
                         }
                         Ok::<_, ControllerError>(())
                     }
@@ -152,9 +155,33 @@ pub(super) async fn complete(
                 .await?;
         }
     }
-    let declarations = declarations.into_inner();
+    let mut declarations = declarations.into_inner();
     if let Some(delete) = &mut plan.delete {
-        delete.retain_backups(declarations.retained_backups).await?;
+        delete
+            .retain_backups(std::mem::take(&mut declarations.retained_backups))
+            .await?;
+        // A slot retained for rotation is not a deletion input. Only claim
+        // backup outputs of the final actions that can actually execute.
+        if let Some(backup) = &preflight.backup {
+            let detector = tokio::sync::Mutex::new(&mut declarations.main);
+            delete
+                .validate_actions(|action| {
+                    let detector = &detector;
+                    async move {
+                        if action.kind == crate::engine::domain::EntryKind::File {
+                            let address =
+                                backup.policy.destination(&action.path).map_err(|error| {
+                                    ControllerError::backend("backup address", error)
+                                })?;
+                            if let BackupAddress::Main(output) = address {
+                                detector.lock().await.record_backup_claim(&output).await?;
+                            }
+                        }
+                        Ok::<_, ControllerError>(())
+                    }
+                })
+                .await?;
+        }
         delete.enforce_policy()?;
     }
     declarations.main.finish().await?;
@@ -230,6 +257,37 @@ mod tests {
                 .unwrap();
             assert_eq!(paths, vec![RelativePath::new("stale/child").unwrap()]);
         }
+    }
+
+    #[tokio::test]
+    async fn retained_rotation_slot_is_not_a_backup_input() {
+        let qualification = FixedNamespaceQualification(NamespaceSemantics::BYTE_EXACT);
+        let policy = crate::engine::backup::BackupPolicy::in_root(None, ".bak".into());
+        let plan = preflight_sync(
+            entries(vec![file("report", 2), file("report.bak.bak", 1)]),
+            entries(vec![
+                file("report", 1),
+                file("report.bak", 1),
+                file("report.bak.bak", 1),
+            ]),
+            ComparisonPolicy::default(),
+            Some(DeletePolicy {
+                limit: crate::engine::delete_plan::DeleteLimit::Count(1),
+                force: false,
+            }),
+            NamespacePreflight::new(&qualification).with_backup(BackupNamespace {
+                policy: &policy,
+                qualification: &qualification,
+                external: None,
+                potential_hardlinks: false,
+            }),
+            |_| true,
+        )
+        .await
+        .unwrap();
+        // A hypothetical deletion of report.bak would back up into a live
+        // name, but report.bak must instead be retained as the rotation slot.
+        assert_eq!(plan.delete_candidates(), 0);
     }
 
     #[tokio::test]

@@ -317,6 +317,9 @@ pub enum NamespacePreflightError {
     #[error(transparent)]
     Ambiguity(#[from] NamespaceAmbiguity),
 
+    #[error("backup output '{0}' overlaps a source-backed destination")]
+    BackupOverlapsDestination(RelativePath),
+
     #[error("native byte collation is unqualified for non-UTF-8 destination name: {0}")]
     UnqualifiedByteCollation(RelativePath),
 
@@ -361,11 +364,23 @@ impl Default for SpillBudget {
 /// One alias-check record: parent-scoped keys and the full native diagnostic path.
 /// Both keys start with an exact, length-tagged containing-parent spelling.
 /// Ancestor aliases are checked as children in their own containing directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum RecordRole {
+    Name,
+    Source,
+    Backup,
+}
+
+// Disjoint from the normal key's length-tagged parent prefix.
+const EXACT_CLAIM_LANE: [u8; 4] = u32::MAX.to_be_bytes();
+
 #[derive(Debug, Clone)]
 struct SortRecord {
     lenient_key: Vec<u8>,
     strict_key: Option<Vec<u8>>,
     path: Vec<u8>,
+    role: RecordRole,
 }
 
 impl SortRecord {
@@ -428,6 +443,7 @@ impl SortRecord {
             lenient_key,
             strict_key,
             path: native_path::encode(native.as_os_str()),
+            role: RecordRole::Name,
         };
         let size = record.encoded_len();
         if size > MAX_RECORD_BYTES {
@@ -439,8 +455,42 @@ impl SortRecord {
         Ok(record)
     }
 
+    fn claim(path: &RelativePath, role: RecordRole) -> Result<Self> {
+        debug_assert_ne!(role, RecordRole::Name);
+        let canonical: std::path::PathBuf = path.as_path().components().collect();
+        let path = native_path::encode(canonical.as_os_str());
+        let mut lenient_key = EXACT_CLAIM_LANE.to_vec();
+        lenient_key.extend_from_slice(&path);
+        let record = Self {
+            lenient_key,
+            strict_key: None,
+            path,
+            role,
+        };
+        let size = record.encoded_len();
+        if size > MAX_RECORD_BYTES {
+            return Err(NamespacePreflightError::RecordTooLarge {
+                actual: size,
+                maximum: MAX_RECORD_BYTES,
+            });
+        }
+        Ok(record)
+    }
+
+    fn duplicate_of(&self, previous: &Self) -> Result<bool> {
+        if self.path != previous.path {
+            return Ok(false);
+        }
+        if self.role != previous.role {
+            return Err(NamespacePreflightError::BackupOverlapsDestination(
+                self.relative_path()?,
+            ));
+        }
+        Ok(true)
+    }
+
     fn encoded_len(&self) -> usize {
-        self.lenient_key.len() + self.strict_key.as_ref().map_or(0, Vec::len) + self.path.len() + 12
+        self.lenient_key.len() + self.strict_key.as_ref().map_or(0, Vec::len) + self.path.len() + 13
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
@@ -453,6 +503,7 @@ impl SortRecord {
             out.extend_from_slice(&(field.len() as u32).to_be_bytes());
             out.extend_from_slice(field);
         }
+        out.push(self.role as u8);
     }
 
     fn same_strict_key(&self, other: &Self) -> bool {
@@ -534,10 +585,29 @@ mod codec {
                 .map_err(map_truncated)?;
             let strict_key = self.field().await?;
             let path = self.field().await?;
+            let role = match self.file.read_u8().await.map_err(map_truncated)? {
+                0 => super::RecordRole::Name,
+                1 => super::RecordRole::Source,
+                2 => super::RecordRole::Backup,
+                _ => {
+                    return Err(NamespacePreflightError::InvalidRecord(
+                        "unknown namespace record role",
+                    ))
+                }
+            };
+            let in_claim_lane = lenient_key.starts_with(&super::EXACT_CLAIM_LANE);
+            if in_claim_lane != (role != super::RecordRole::Name)
+                || (in_claim_lane && (!strict_key.is_empty() || lenient_key[4..] != path))
+            {
+                return Err(NamespacePreflightError::InvalidRecord(
+                    "inconsistent namespace claim",
+                ));
+            }
             let record = super::SortRecord {
                 lenient_key,
                 strict_key: (!strict_key.is_empty()).then_some(strict_key),
                 path,
+                role,
             };
             if record.encoded_len() > MAX_RECORD_BYTES {
                 return Err(NamespacePreflightError::InvalidRecord(
@@ -587,7 +657,7 @@ impl AliasScanner {
 
         match previous.lenient_key.cmp(&record.lenient_key) {
             Ordering::Equal => {
-                if previous.path == record.path {
+                if record.duplicate_of(previous)? {
                     return Ok(None);
                 }
                 // Distinct names alias under lenient folding. Equal strict keys
@@ -870,8 +940,18 @@ impl NamespaceCollisionDetector {
         Ok(())
     }
 
-    /// Prove that no two recorded names alias. Runs complete before any
-    /// destination mutation.
+    pub(crate) async fn record_source_claim(&mut self, path: &RelativePath) -> Result<()> {
+        self.push_sort_record(SortRecord::claim(path, RecordRole::Source)?)
+            .await
+    }
+
+    pub(crate) async fn record_backup_claim(&mut self, path: &RelativePath) -> Result<()> {
+        self.push_sort_record(SortRecord::claim(path, RecordRole::Backup)?)
+            .await
+    }
+
+    /// Prove that no two recorded names alias and no in-tree backup occupies
+    /// a source-backed destination. Runs complete before any mutation.
     pub async fn finish(mut self) -> Result<()> {
         if self.levels.is_empty() {
             return scan_buffered(std::mem::take(&mut self.buffer));
@@ -1068,6 +1148,7 @@ impl Ord for SortRecord {
                 }
             })
             .then_with(|| self.path.cmp(&other.path))
+            .then_with(|| self.role.cmp(&other.role))
     }
 }
 impl PartialOrd for SortRecord {
@@ -1089,7 +1170,7 @@ fn scan_buffered(mut records: Vec<SortRecord>) -> Result<()> {
             } else {
                 // Match the spill scanner: duplicate paths must not replace
                 // the previous observation, even across different profiles.
-                if prior.path == record.path {
+                if record.duplicate_of(prior)? {
                     continue;
                 }
                 if prior.same_strict_key(record) {
@@ -1254,6 +1335,42 @@ mod tests {
             detector.record(&rel(path), &qualification).await?;
         }
         detector.finish().await
+    }
+
+    #[tokio::test]
+    async fn backup_claim_conflicts_survive_buffering_and_run_merges() {
+        for run_bytes in [1, 4096] {
+            for has_source in [false, true] {
+                let mut detector = NamespaceCollisionDetector::with_budget(SpillBudget {
+                    run_bytes,
+                    merge_fan_in: 2,
+                });
+                detector
+                    .record_backup_claim(&rel("report.bak"))
+                    .await
+                    .unwrap();
+                detector
+                    .record_backup_claim(&rel("report.bak"))
+                    .await
+                    .unwrap();
+                if has_source {
+                    detector
+                        .record_source_claim(&rel("report.bak"))
+                        .await
+                        .unwrap();
+                }
+                let result = detector.finish().await;
+                if has_source {
+                    assert!(matches!(
+                        result,
+                        Err(NamespacePreflightError::BackupOverlapsDestination(path))
+                            if path == rel("report.bak")
+                    ));
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
     }
 
     #[tokio::test]

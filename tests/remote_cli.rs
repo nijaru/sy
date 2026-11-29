@@ -667,6 +667,52 @@ fn operands(
 }
 
 #[tokio::test]
+async fn backup_output_cannot_replace_an_unchanged_source_name() {
+    for direction in ["local", "push", "pull"] {
+        let fixture = tempfile::tempdir().unwrap();
+        let search_path = ssh_path(fixture.path());
+        let source = fixture.path().join("source");
+        let destination = fixture.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(source.join("report"), b"new report").unwrap();
+        std::fs::write(source.join("pending"), b"new file").unwrap();
+        std::fs::write(destination.join("report"), b"old").unwrap();
+        for root in [&source, &destination] {
+            let kept = root.join("report.bak");
+            std::fs::write(&kept, b"unrelated").unwrap();
+            filetime::set_file_mtime(kept, filetime::FileTime::from_unix_time(1_600_000_000, 0))
+                .unwrap();
+        }
+        let (mut source, target) = match direction {
+            "push" => operands(&source, &destination, false),
+            "pull" => operands(&source, &destination, true),
+            _ => (source.into_os_string(), destination.as_os_str().to_owned()),
+        };
+        source.push("/");
+        for preview in [true, false] {
+            let mut flags = vec!["-a", "--backup=simple", "--suffix=.bak"];
+            if preview {
+                flags.push("--dry-run");
+            }
+            let output = run_copy(&source, &target, &flags, &search_path).await;
+            assert!(!output.status.success(), "{direction}, preview={preview}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("backup output") && error.contains("report.bak"),
+                "{direction}, preview={preview}: {error}"
+            );
+            assert_eq!(std::fs::read(destination.join("report")).unwrap(), b"old");
+            assert_eq!(
+                std::fs::read(destination.join("report.bak")).unwrap(),
+                b"unrelated"
+            );
+            assert!(!destination.join("pending").exists());
+        }
+    }
+}
+
+#[tokio::test]
 async fn excluded_selected_file_cannot_delete_its_renamed_target() {
     let fixture = tempfile::tempdir().unwrap();
     let search_path = ssh_path(fixture.path());
