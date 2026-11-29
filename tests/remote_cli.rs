@@ -1,4 +1,4 @@
-//! CLI-to-v3 integration with only the external SSH transport substituted.
+//! CLI integration with only the external SSH transport substituted.
 //! Authentication/configuration behavior belongs in real OpenSSH tests.
 
 #![cfg(all(unix, feature = "ssh"))]
@@ -709,6 +709,125 @@ async fn backup_output_cannot_replace_an_unchanged_source_name() {
             );
             assert!(!destination.join("pending").exists());
         }
+    }
+}
+
+#[tokio::test]
+async fn archive_preserves_copied_operand_root() {
+    for direction in ["local", "push", "pull"] {
+        for layout in ["missing-container", "existing-container", "existing-copy"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let search_path = ssh_path(fixture.path());
+            let source = fixture.path().join("source");
+            let container = fixture.path().join("target");
+            let copied = container.join("source");
+            std::fs::create_dir(&source).unwrap();
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(source.join("data"), b"private content").unwrap();
+            let mtime = filetime::FileTime::from_unix_time(1_600_000_000, 123_000_000);
+            filetime::set_file_mtime(&source, mtime).unwrap();
+            match layout {
+                "existing-container" => std::fs::create_dir(&container).unwrap(),
+                "existing-copy" => {
+                    std::fs::create_dir_all(&copied).unwrap();
+                    std::fs::set_permissions(&copied, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+                _ => {}
+            }
+            let (source_arg, target_arg) = match direction {
+                "push" => operands(&source, &container, false),
+                "pull" => operands(&source, &container, true),
+                _ => (source.into_os_string(), container.into_os_string()),
+            };
+            copy(&source_arg, &target_arg, &["-a"], &search_path).await;
+            let metadata = std::fs::metadata(&copied).unwrap();
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o700,
+                "{direction}, {layout}"
+            );
+            assert_eq!(
+                filetime::FileTime::from_last_modification_time(&metadata),
+                mtime,
+                "{direction}, {layout}"
+            );
+            assert_eq!(
+                std::fs::read(copied.join("data")).unwrap(),
+                b"private content"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn empty_and_filtered_copied_roots_follow_creation_policy() {
+    for direction in ["local", "push", "pull"] {
+        let fixture = tempfile::tempdir().unwrap();
+        let search_path = ssh_path(fixture.path());
+        let source = fixture.path().join("source");
+        let dest = fixture.path().join("absent/nested");
+        let copied = dest.join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o701)).unwrap();
+        let (mut source_arg, dest_arg) = match direction {
+            "push" => operands(&source, &dest, false),
+            "pull" => operands(&source, &dest, true),
+            _ => (source.as_os_str().to_owned(), dest.as_os_str().to_owned()),
+        };
+        for flags in [&["-a", "--existing"][..], &["-a", "--dry-run"][..]] {
+            copy(&source_arg, &dest_arg, flags, &search_path).await;
+            assert!(!dest.parent().unwrap().exists(), "{direction}, {flags:?}");
+        }
+        let rejected = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
+            .args([&source_arg, &dest_arg])
+            .arg("-X")
+            .env("PATH", &search_path)
+            .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
+            .env("SY_TEST_SSH_LOG", fixture.path().join("extended-attempt"))
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(!rejected.status.success());
+        let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            diagnostic.contains("copied directory root"),
+            "{direction}: {diagnostic}"
+        );
+        assert!(!dest.parent().unwrap().exists());
+
+        let mtime = filetime::FileTime::from_unix_time(1_650_000_000, 123_000_000);
+        filetime::set_file_mtime(&source, mtime).unwrap();
+        copy(&source_arg, &dest_arg, &["-a"], &search_path).await;
+        let stat = std::fs::metadata(&copied).unwrap();
+        assert_eq!(stat.permissions().mode() & 0o777, 0o701);
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&stat),
+            mtime
+        );
+        assert_eq!(std::fs::read_dir(&copied).unwrap().count(), 0);
+
+        // Empty contents-only copy leaves the chosen operator root alone.
+        let previous = filetime::FileTime::from_unix_time(1_610_000_000, 0);
+        filetime::set_file_mtime(&dest, previous).unwrap();
+        source_arg.push("/");
+        copy(&source_arg, &dest_arg, &["-a"], &search_path).await;
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&dest).unwrap()),
+            previous
+        );
+        source_arg = OsString::from_vec(source_arg.into_vec().strip_suffix(b"/").unwrap().to_vec());
+
+        std::fs::remove_dir(&copied).unwrap();
+        std::fs::write(source.join("ignored"), b"not selected").unwrap();
+        filetime::set_file_mtime(&source, mtime).unwrap();
+        copy(&source_arg, &dest_arg, &["-a", "--exclude=*"], &search_path).await;
+        assert_eq!(std::fs::read_dir(&copied).unwrap().count(), 0);
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&copied).unwrap()),
+            mtime
+        );
     }
 }
 

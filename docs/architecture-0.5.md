@@ -106,6 +106,20 @@ no-follow directory handles rather than validating a string and later following
 it. User-selected root links are classified once; unexpected descendant links
 must not redirect destination writes.
 
+A directory copied under its source basename has a separate, pathless
+operation. It binds the derived slot without following a link and does not
+require a selected child to exist. Contents-only copies do not preserve
+metadata on the operator-selected root. `--existing` prevents creation of a
+missing copied root; `--ignore-existing` skips metadata on a present one.
+Requested xattrs, ACLs and BSD flags on a copied root are rejected before
+writes; they are still supported on entries inside a contents-only copy.
+With permission preservation, create the copied root owner-only and isolate
+inherited ACLs before adding entries. Do not widen an existing directory for
+work; remove access not permitted by the source mode before populating it,
+or fail if that restriction cannot be enforced. After child work and staging
+cleanup drain, set the copied root's mtime before applying its final mode,
+then admit SOURCE retirement.
+
 Preserve source symlinks by default. Explicit following is a source policy with
 cycle/depth/error handling, not a relaxation of destination path handling.
 Negotiate that policy with the source endpoint; a connector may restrict what
@@ -315,9 +329,9 @@ not architectural truths or unverified performance claims.
 
 ## Protocol and future connectors
 
-Replace the unreleased v3 application contract with one exact **v4.0** schema;
-public package version and private wire version are independent. Reject a
-mismatch before operand access. No v3 compatibility layer or legacy agent.
+Use one exact **v4.1** schema. The package and private wire version are
+independent. Reject every earlier version before operand access; do not
+negotiate a legacy schema or launch a legacy agent.
 
 Use one bounded length-prefixed frame format over generic asynchronous byte
 I/O, compact typed Postcard/Serde control messages, and raw byte chunks for bulk
@@ -331,7 +345,10 @@ unknown-invalid, wrong-role and wrong-phase messages.
 Negotiate operand roles, preservation/following intent and actual capabilities.
 Paths are protocol data, never SSH shell arguments. A SOURCE session rejects
 ordinary destination mutations; optional source removal needs explicit intent
-and its terminal phase. Session-scoped operation IDs are handles, not global
+and its terminal phase. Copied-root controls are pathless and role-checked:
+PULL reads metadata from its held SOURCE, and PUSH prepares and finalizes its
+copied destination at drained barriers. A PUSH peer cannot use an ordinary
+first-child acquisition to bypass copied-root preparation. Session-scoped operation IDs are handles, not global
 filesystem identities or cryptographic source references.
 
 File capture and publication are separate events. PUSH acknowledges verified

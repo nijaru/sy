@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Single sync engine across local sync, SSH push, and SSH pull with root-confined staged atomic commits and BLAKE3 verification
 - Guarded copy-on-write cloning and patching: APFS `clonefileat` (≥64 KiB) on macOS and `FICLONE` fresh clones + reflink patching on Linux Btrfs/XFS
-- Private multiplexed v4.0 SSH protocol (`sy __serve`) with capability negotiation, pipelined small-file transfers, and a 16 MiB client buffer budget
+- Private multiplexed v4.1 SSH protocol (`sy __serve`) with capability negotiation, pipelined small-file transfers, and a 16 MiB client buffer budget
 - Whole-group hardlink (`-H`) topology and metadata preservation for local sync, SSH push, and SSH pull
 - Remote-to-local pull support for `--delete`, `--max-delete`, and source-ignore protection
 - Upfront refusal of overlapping local `SOURCE`, `DESTINATION`, and `--backup-dir` paths (including dry runs)
@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking**: One-shot synchronization only; removed bidirectional sync, watch mode, and command hooks
-- **Breaking**: SSH sync requires matching v4.0 `sy` binaries on both peers
+- **Breaking**: SSH sync requires matching v4.1 `sy` binaries on both peers
 - **Breaking**: Requests for metadata that either endpoint cannot preserve fail instead of being silently skipped. Windows builds refuse synchronization.
 - **Breaking**: `--remove-source-files` is restricted to local and SSH push transfers and unlinks sources only after verified commit and preservation
 - Local deletion backups copy into staging before unlinking instead of renaming
@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An unreadable or malformed `.syignore` stops the run before any changes. Explicit CLI excludes and parallelism take precedence over configured values.
 - Selected-file sync never schedules mirror deletion, including when an SSH push filters a source copied under a different name.
 - Refuse backups whose output would overwrite a source-backed destination, including otherwise unchanged files.
-- Do not follow a destination symlink at a directory name derived from the source operand.
+- Preserve the copied operand directory's mode and mtime, without following a destination symlink at its derived basename. New roots stay private while copying with `-p` or `-a`.
 - Refuse source-file removal with link following in directory copies.
 - Make verification respect source depth and ignore scope without using the destination's ignore rules.
 - Bound the SSH application handshake with `--timeout`.

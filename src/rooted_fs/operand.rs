@@ -4,8 +4,13 @@ use crate::engine::domain::RelativePath;
 #[cfg(unix)]
 use crate::path::requires_directory;
 
+mod copied;
 #[cfg(unix)]
 mod pending;
+
+pub(crate) use copied::CopiedRootMetadata;
+#[cfg(unix)]
+pub(super) use copied::CopiedRootSlot;
 
 #[derive(Debug, Clone)]
 pub enum SourceShape {
@@ -38,6 +43,7 @@ pub struct BoundDestination {
 pub struct PendingRoot {
     ancestor: RootedFs,
     path: PathBuf,
+    copied: bool,
     #[cfg(unix)]
     missing: Vec<OsString>,
 }
@@ -79,7 +85,7 @@ impl DestinationRoot {
             Self::Pending(pending) => {
                 let prefix: PathBuf = pending.missing.iter().collect();
                 let address = prefix.join(path.as_path());
-                pending.acquire_checked(local, Some(&address))
+                pending.acquire_checked(local, Some(&address), false)
             }
         }
     }
@@ -555,6 +561,7 @@ fn copied_directory_blocking(
                     ancestor: parent,
                     path,
                     missing: vec![name.to_owned()],
+                    copied: true,
                 }));
             };
             if observed.st_mode & libc::S_IFMT != libc::S_IFDIR {
@@ -574,13 +581,17 @@ fn copied_directory_blocking(
             {
                 return Err(RootedFsError::DestinationChanged(path));
             }
-            Ok(DestinationRoot::Present(RootedFs::from_operand_fd(
-                path, dir,
-            )))
+            let mut rooted = RootedFs::from_operand_fd(path, dir);
+            rooted.copied_root_slot = Some(Arc::new(CopiedRootSlot::new(
+                parent.root_fd,
+                name.to_owned(),
+            )));
+            Ok(DestinationRoot::Present(rooted))
         }
         DestinationRoot::Pending(mut pending) => {
             pending.path = path;
             pending.missing.push(name.to_owned());
+            pending.copied = true;
             Ok(DestinationRoot::Pending(pending))
         }
     }
@@ -688,6 +699,7 @@ fn destination_root_blocking(path: PathBuf) -> Result<DestinationRoot> {
                     ancestor: rooted,
                     path,
                     missing,
+                    copied: false,
                 }));
             }
             DestinationClassification::Leaf { present: true, .. } => {
@@ -708,6 +720,7 @@ fn destination_root_blocking(path: PathBuf) -> Result<DestinationRoot> {
                     ancestor,
                     path,
                     missing,
+                    copied: false,
                 }));
             }
             DestinationClassification::MissingParent => {

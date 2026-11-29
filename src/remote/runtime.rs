@@ -430,6 +430,7 @@ impl ClientRemoteSession {
 
 pub enum IncomingRequest {
     AcquireRoot(IncomingStream),
+    CopiedRoot(CopiedRootCommand),
     NamespaceBegin(IncomingStream),
     Namespace(IncomingStream),
     Scan(IncomingStream),
@@ -599,9 +600,21 @@ impl ServerBsdFlagsHandler {
     }
 }
 
+pub struct CopiedRootCommand {
+    request: crate::protocol::copied_root::CopiedRootRequest,
+    inbox: crate::remote::router::StreamInbox,
+}
+
+enum CopiedDestinationPhase {
+    Initial,
+    Prepared { mode: Option<u32> },
+    Finalized,
+}
+
 pub struct ServerRemoteSession {
     opened: OpenedServerSession,
     router: FrameRouter,
+    copied_destination_phase: CopiedDestinationPhase,
     namespace: Option<std::sync::Arc<dyn crate::engine::namespace::NamespaceQualification>>,
 }
 
@@ -645,6 +658,7 @@ impl ServerRemoteSession {
         Ok(Self {
             opened,
             router,
+            copied_destination_phase: CopiedDestinationPhase::Initial,
             namespace: None,
         })
     }
@@ -884,6 +898,87 @@ impl ServerRemoteSession {
         Ok(())
     }
 
+    /// At the same drained barrier as ordinary root acquisition. In particular
+    /// no in-flight child mutation may outlive the final mode change.
+    pub(crate) async fn copied_root(&mut self, command: CopiedRootCommand) -> Result<bool> {
+        use crate::protocol::copied_root::{self, CopiedRootRequest};
+        use crate::protocol::{Frame, FrameFlags};
+        use crate::rooted_fs::operand::DestinationRoot;
+        use CopiedDestinationPhase::{Finalized, Initial, Prepared};
+        let CopiedRootCommand { request, inbox } = command;
+        let (payload, rebuild) = match (self.operation(), &self.copied_destination_phase, request) {
+            (Operation::Pull, _, CopiedRootRequest::Inspect) => {
+                let metadata = self
+                    .scan_handler_rooted()?
+                    .copied_source_metadata()
+                    .await
+                    .map_err(crate::remote::RemoteError::from)?;
+                (
+                    copied_root::encode_metadata(metadata)
+                        .map_err(crate::remote::RemoteError::from)?,
+                    false,
+                )
+            }
+            (Operation::Push, Initial, CopiedRootRequest::Prepare { mode }) => {
+                let requested = self.opened.intent.preservation;
+                if requested.xattrs || requested.acls || requested.flags {
+                    return Err(crate::remote::RemoteError::PreservationUnavailable {
+                        feature: "copied directory root extended metadata",
+                    }
+                    .into());
+                }
+                let binding = match &self.opened.rooted {
+                    SessionRoot::Present(rooted) => DestinationRoot::Present(rooted.clone()),
+                    SessionRoot::Pending(pending) => DestinationRoot::Pending(pending.clone()),
+                };
+                let rooted = binding
+                    .prepare_copied_root(false, mode)
+                    .await
+                    .map_err(crate::remote::RemoteError::from)?;
+                self.opened.rooted = SessionRoot::Present(rooted);
+                self.opened.ready.pending = false;
+                self.copied_destination_phase = Prepared { mode };
+                (
+                    self.ready()
+                        .encode()
+                        .map_err(crate::remote::RemoteError::from)?,
+                    true,
+                )
+            }
+            (
+                Operation::Push,
+                Prepared { mode: planned },
+                CopiedRootRequest::Finalize { mode, modified },
+            ) if *planned == mode => {
+                let modified = modified
+                    .map(copied_root::decode_timestamp)
+                    .transpose()
+                    .map_err(crate::remote::RemoteError::from)?;
+                self.scan_handler_rooted()?
+                    .finalize_copied_root(mode, modified)
+                    .await
+                    .map_err(crate::remote::RemoteError::from)?;
+                self.copied_destination_phase = Finalized;
+                (bytes::Bytes::new(), false)
+            }
+            _ => {
+                return Err(crate::remote::RemoteError::InvalidRoot(
+                    "copied root request is out of phase",
+                )
+                .into())
+            }
+        };
+        let ack = Frame::new(
+            FrameKind::Ack,
+            FrameFlags::empty(),
+            inbox.stream_id(),
+            payload,
+        )
+        .map_err(crate::remote::RemoteError::from)?;
+        self.sender().send(ack).await?;
+        Ok(rebuild)
+    }
+
     fn require_acl_capability(&self, frame: &crate::protocol::Frame) -> Result<()> {
         let payload = frame.payload();
         let requested = match frame.kind() {
@@ -927,7 +1022,10 @@ impl ServerRemoteSession {
         if !self.has_root()
             && !matches!(
                 kind,
-                FrameKind::ScanRequest | FrameKind::AcquireRoot | FrameKind::NamespaceRequest
+                FrameKind::ScanRequest
+                    | FrameKind::AcquireRoot
+                    | FrameKind::NamespaceRequest
+                    | FrameKind::CopiedRoot
             )
         {
             return Err(RemoteSessionError::OperationMismatch {
@@ -935,9 +1033,52 @@ impl ServerRemoteSession {
                 kind,
             });
         }
+        if self.opened.ready.copied_root
+            && self.operation() == Operation::Push
+            && !matches!(
+                self.copied_destination_phase,
+                CopiedDestinationPhase::Prepared { .. }
+            )
+            && matches!(
+                kind,
+                FrameKind::FileBegin
+                    | FrameKind::GroupOpen
+                    | FrameKind::Metadata
+                    | FrameKind::Mutation
+            )
+        {
+            return Err(crate::remote::RemoteError::InvalidRoot(
+                "copied root does not admit child mutations in this phase",
+            )
+            .into());
+        }
         let request = match kind {
-            FrameKind::AcquireRoot if self.operation() == Operation::Push && !self.has_root() => {
+            FrameKind::AcquireRoot
+                if self.operation() == Operation::Push
+                    && !self.has_root()
+                    && !self.opened.ready.copied_root =>
+            {
                 Ok(Some(IncomingRequest::AcquireRoot(incoming)))
+            }
+            FrameKind::CopiedRoot
+                if self.opened.ready.copied_root && self.operation() != Operation::PreviewPush =>
+            {
+                use crate::protocol::{copied_root::CopiedRootRequest, FrameFlags};
+                let IncomingStream { first, inbox } = incoming;
+                if first.frame().flags() != (FrameFlags::FINAL | FrameFlags::ACK_REQUIRED) {
+                    return Err(crate::remote::RemoteError::InvalidRoot(
+                        "invalid copied root request flags",
+                    )
+                    .into());
+                }
+                let request = CopiedRootRequest::decode(first.frame().payload())
+                    .map_err(crate::remote::RemoteError::from)?;
+                // Drop the opening frame's budget before the barrier drains
+                // previously admitted handlers that may need inbound frames.
+                return Ok(Some(IncomingRequest::CopiedRoot(CopiedRootCommand {
+                    request,
+                    inbox,
+                })));
             }
             FrameKind::NamespaceRequest if self.operation() != Operation::Pull => {
                 let request =
@@ -1104,8 +1245,9 @@ impl ServerRemoteSession {
             }
             actual => Err(RemoteSessionError::UnsupportedRequest(actual)),
         }?;
-        if let Some(request) = &request {
-            let incoming = match request {
+        if let Some(requested) = &request {
+            let incoming = match requested {
+                IncomingRequest::CopiedRoot(_) => return Ok(request),
                 IncomingRequest::AcquireRoot(incoming)
                 | IncomingRequest::Scan(incoming)
                 | IncomingRequest::SourceIgnore(incoming)
@@ -1439,6 +1581,7 @@ mod tests {
                     | IncomingRequest::Acl(_)
                     | IncomingRequest::BsdFlags(_)
                     | IncomingRequest::AcquireRoot(_)
+                    | IncomingRequest::CopiedRoot(_)
                     | IncomingRequest::NamespaceBegin(_)
                     | IncomingRequest::Namespace(_) => {
                         panic!("unexpected mutation request")

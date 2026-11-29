@@ -231,16 +231,15 @@ fn clear_linux_default_acl(fd: RawFd) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn clear_macos_acl(fd: RawFd) -> Result<()> {
-    use std::ffi::c_void;
+unsafe extern "C" {
+    fn acl_get_fd(fd: libc::c_int) -> *mut std::ffi::c_void;
+    fn acl_init(count: libc::c_int) -> *mut std::ffi::c_void;
+    fn acl_set_fd(fd: libc::c_int, acl: *mut std::ffi::c_void) -> libc::c_int;
+    fn acl_free(object: *mut std::ffi::c_void) -> libc::c_int;
+}
 
-    unsafe extern "C" {
-        fn acl_get_fd(fd: libc::c_int) -> *mut c_void;
-        fn acl_init(count: libc::c_int) -> *mut c_void;
-        fn acl_set_fd(fd: libc::c_int, acl: *mut c_void) -> libc::c_int;
-        fn acl_free(object: *mut c_void) -> libc::c_int;
-    }
-
+#[cfg(target_os = "macos")]
+pub(super) fn macos_acl_present(fd: RawFd) -> Result<bool> {
     let inherited = unsafe {
         // SAFETY: `fd` is the live staging directory descriptor.
         acl_get_fd(fd)
@@ -254,7 +253,7 @@ fn clear_macos_acl(fd: RawFd) -> Result<()> {
         {
             // No extended ACL is present or supported; owner-only mode remains
             // the complete access-control mechanism on this filesystem.
-            return Ok(());
+            return Ok(false);
         }
         return Err(error.into());
     }
@@ -262,7 +261,14 @@ fn clear_macos_acl(fd: RawFd) -> Result<()> {
         // SAFETY: `inherited` was returned by `acl_get_fd` and is freed exactly once.
         acl_free(inherited);
     }
+    Ok(true)
+}
 
+#[cfg(target_os = "macos")]
+fn clear_macos_acl(fd: RawFd) -> Result<()> {
+    if !macos_acl_present(fd)? {
+        return Ok(());
+    }
     let acl = unsafe {
         // SAFETY: `acl_init(0)` allocates an empty ACL object owned by this call.
         acl_init(0)

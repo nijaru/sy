@@ -5,9 +5,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 // Ready dominates the budget: two bounded paths (three-byte length prefixes),
-// two u64 varints and five tags. Open has four operand tags and five intent
+// two u64 varints and six tags. Open has four operand tags and five intent
 // booleans, so its maximum is smaller even with both paths present.
-const MAX_SESSION_BYTES: usize = 2 * (MAX_WIRE_PATH_BYTES + 3) + 25;
+const MAX_SESSION_BYTES: usize = 2 * (MAX_WIRE_PATH_BYTES + 3) + 26;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
@@ -85,6 +85,8 @@ pub struct SessionReady {
     pub resolved: ResolvedOperand,
     pub source_shape: Option<SourceShape>,
     pub pending: bool,
+    /// The source basename selects a directory operation outside the entry tree.
+    pub copied_root: bool,
 }
 
 impl SessionReady {
@@ -95,6 +97,7 @@ impl SessionReady {
             resolved: ResolvedOperand::Tree,
             source_shape: None,
             pending: false,
+            copied_root: false,
         }
     }
 
@@ -126,7 +129,12 @@ impl SessionReady {
             ) => true,
             _ => false,
         };
-        if valid {
+        let shape = match &open.operand {
+            OperandRequest::Source { .. } => self.source_shape.as_ref(),
+            OperandRequest::Destination { source } => Some(source),
+        };
+        let copied = matches!(shape, Some(SourceShape::Directory { basename: Some(_) }));
+        if valid && self.copied_root == copied {
             Ok(())
         } else {
             Err(ProtocolError::InvalidMessage(
@@ -361,6 +369,7 @@ mod tests {
             1_u8,
             name,
             false,
+            false,
         ))
         .unwrap();
         assert_eq!(ready.encode().unwrap().as_ref(), payload);
@@ -369,7 +378,7 @@ mod tests {
 
     #[test]
     fn session_payload_bound_precedes_field_decoding() {
-        let maximum = 2 * MAX_WIRE_PATH_BYTES + 31;
+        let maximum = 2 * MAX_WIRE_PATH_BYTES + 32;
         let payload = vec![0; maximum + 1];
         assert!(
             matches!(SessionOpen::decode(&payload), Err(ProtocolError::PayloadTooLarge { len, max }) if len == payload.len() && max == maximum)
@@ -403,8 +412,9 @@ mod tests {
             basename: Some(name),
         });
         ready.pending = true;
+        ready.copied_root = true;
         let payload = ready.encode().unwrap();
-        assert_eq!(payload.len(), 2 * MAX_WIRE_PATH_BYTES + 31);
+        assert_eq!(payload.len(), 2 * MAX_WIRE_PATH_BYTES + 32);
         assert_eq!(SessionReady::decode(&payload).unwrap(), ready);
     }
 }

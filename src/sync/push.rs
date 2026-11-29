@@ -29,6 +29,13 @@ pub(super) async fn run_acquired(
             sy::rooted_fs::operand::SourceShape::Directory { .. }
         ),
     )?;
+    super::policy::validate_copied_root_preservation(
+        config,
+        matches!(
+            &bound.shape,
+            sy::rooted_fs::operand::SourceShape::Directory { basename: Some(_) }
+        ),
+    )?;
     let source_authority =
         sy::endpoint::source_root::SourceRoot::from_rooted(bound.rooted).map_err(map_io)?;
     // Validate original operator provenance before even connecting: the peer

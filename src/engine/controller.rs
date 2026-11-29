@@ -11,7 +11,7 @@ use crate::engine::planner::{
 };
 use crate::engine::reconcile::{EngineError, EntryStream, OrderedReconciler, ReconcileItem};
 
-use crate::engine::planner::ExecutionPolicy;
+use crate::engine::planner::{CopiedRootPlan, ExecutionPolicy};
 use crate::engine::work::WorkItem;
 use crate::engine::work::{TransferSummary, WorkResult};
 use std::future::Future;
@@ -185,6 +185,8 @@ pub struct SyncPlan {
     operations: u64,
     delete: Option<DeletePlan>,
     execution_policy: ExecutionPolicy,
+    create_copied_root: bool,
+    update_copied_root: bool,
 }
 
 enum HardlinkPreflight {
@@ -789,6 +791,8 @@ where
             operations,
             delete,
             execution_policy,
+            create_copied_root: !policy.existing_only,
+            update_copied_root: !policy.ignore_existing,
         },
         collision_detector,
     ))
@@ -943,6 +947,22 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
     fn prepare_destination_for_create(
         &self,
         _create: &RelativePath,
+    ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
+    fn prepare_copied_root(
+        &self,
+        _policy: ExecutionPolicy,
+        _allow_create: bool,
+        _allow_update: bool,
+    ) -> impl Future<Output = std::result::Result<Option<CopiedRootPlan>, Self::Error>> + Send {
+        async { Ok(None) }
+    }
+
+    fn finalize_copied_root(
+        &self,
+        _root: CopiedRootPlan,
     ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send {
         async { Ok(()) }
     }
@@ -1217,8 +1237,16 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             operations,
             delete,
             execution_policy,
+            create_copied_root,
+            update_copied_root,
         } = plan;
         hardlinks.revalidate(&reader).await?;
+        self.check_active()?;
+        let copied_root = self
+            .executor
+            .prepare_copied_root(execution_policy, create_copied_root, update_copied_root)
+            .await
+            .map_err(|error| ControllerError::backend("copied directory preparation", error))?;
         let delete_candidates = delete.as_ref().map_or(0, DeletePlan::delete_candidates);
         let mut summary = SyncSummary {
             planned_operations: operations,
@@ -1505,6 +1533,15 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             .await?;
 
         self.check_active()?;
+        if let Some(root) = copied_root {
+            self.executor
+                .finalize_copied_root(root)
+                .await
+                .map_err(|error| {
+                    ControllerError::backend("copied directory finalization", error)
+                })?;
+            self.check_active()?;
+        }
         self.executor
             .finish_deferred_source_removals()
             .await

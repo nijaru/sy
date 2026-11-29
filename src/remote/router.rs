@@ -917,6 +917,7 @@ fn is_stream_opening_kind(kind: FrameKind) -> bool {
             | FrameKind::SourceIgnoreRequest
             | FrameKind::NamespaceRequest
             | FrameKind::AcquireRoot
+            | FrameKind::CopiedRoot
             | FrameKind::GroupOpen
     )
 }

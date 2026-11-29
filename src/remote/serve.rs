@@ -78,7 +78,7 @@ pub struct ServerFetchHandler {
     scheduler: crate::engine::scheduler::Scheduler,
 }
 
-/// Serve one negotiated v3 transport with bounded request-task ownership.
+/// Serve one negotiated transport with bounded request-task ownership.
 ///
 /// The frame router independently bounds active streams, queued frames, and
 /// queued bytes. This loop additionally caps spawned handler tasks at the same
@@ -122,6 +122,16 @@ async fn serve_requests(
                             while !tasks.is_empty() { check_joined(tasks.join_next().await)?; }
                             session.acquire_root(incoming).await?;
                             handlers = RequestHandlers::new(session)?;
+                            Ok(())
+                        }.await;
+                        drained
+                    }
+                    Ok(Some(IncomingRequest::CopiedRoot(incoming))) => {
+                        let drained = async {
+                            while !tasks.is_empty() { check_joined(tasks.join_next().await)?; }
+                            if session.copied_root(incoming).await? {
+                                handlers = RequestHandlers::new(session)?;
+                            }
                             Ok(())
                         }.await;
                         drained
@@ -292,8 +302,10 @@ fn spawn_request(
     request: IncomingRequest,
 ) -> Result<()> {
     match request {
-        IncomingRequest::AcquireRoot(_) => {
-            return Err(ServeError::Request("acquisition bypassed barrier".into()))
+        IncomingRequest::AcquireRoot(_) | IncomingRequest::CopiedRoot(_) => {
+            return Err(ServeError::Request(
+                "root operation bypassed barrier".into(),
+            ))
         }
         IncomingRequest::NamespaceBegin(_) => {
             return Err(ServeError::Request(

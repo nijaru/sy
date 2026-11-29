@@ -1063,7 +1063,9 @@ async fn runtime_push_commits_delete_before_restoring_parent_metadata() {
                 IncomingRequest::Xattr(_) => panic!("unexpected xattr request"),
                 IncomingRequest::Acl(_) => panic!("unexpected acl request"),
                 IncomingRequest::BsdFlags(_) => panic!("unexpected bsd flags request"),
-                IncomingRequest::AcquireRoot(_) => panic!("unexpected acquisition request"),
+                IncomingRequest::AcquireRoot(_) | IncomingRequest::CopiedRoot(_) => {
+                    panic!("unexpected operand root operation")
+                }
                 IncomingRequest::NamespaceBegin(_) | IncomingRequest::Namespace(_) => {
                     panic!("unexpected namespace request")
                 }

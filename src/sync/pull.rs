@@ -190,6 +190,7 @@ async fn execute_bound(
     reporter: std::sync::Arc<sy::sync::output::SyncReporter>,
 ) -> Result<(SyncStats, sy::sync::output::SyncTimings)> {
     use sy::endpoint::Endpoint;
+    super::policy::validate_copied_root_preservation(config, destination.root.is_copied_root())?;
     let destination_root = destination.root.path().to_path_buf();
     let local = sy::endpoint::local::LocalEndpoint::new(destination_root.clone());
     session_intent(config)

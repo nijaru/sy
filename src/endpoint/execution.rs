@@ -64,6 +64,21 @@ impl NativeDestination {
         self.endpoint.validate_completion().await
     }
 
+    pub(crate) async fn copied_root_presence(&self) -> crate::rooted_fs::Result<Option<bool>> {
+        use crate::rooted_fs::operand::DestinationRoot;
+        let binding = self.endpoint.destination_authority().await?;
+        Ok(binding
+            .is_copied_root()
+            .then_some(matches!(binding, DestinationRoot::Present(_))))
+    }
+
+    pub(crate) async fn prepare_copied_root(
+        &self,
+        mode: Option<u32>,
+    ) -> crate::rooted_fs::Result<()> {
+        self.endpoint.prepare_copied_root(mode).await
+    }
+
     pub(crate) async fn entries(
         &mut self,
         request: crate::engine::scan::ScanRequest,

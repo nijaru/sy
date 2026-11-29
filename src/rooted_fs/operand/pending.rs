@@ -3,18 +3,28 @@ use super::*;
 
 impl PendingRoot {
     pub(super) fn acquire_blocking(self, local: bool) -> Result<RootedFs> {
-        self.acquire_checked(local, None)
+        if self.copied {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "copied directory must be prepared before child creation",
+            )
+            .into());
+        }
+        self.acquire_checked(local, None, false)
     }
 
     pub(super) fn acquire_checked(
         self,
         local: bool,
         backup_address: Option<&Path>,
+        private_copy: bool,
     ) -> Result<RootedFs> {
         self.ancestor.require_writable()?;
         let mut fd = self.ancestor.root_fd.try_clone()?;
         let mut prefix = PathBuf::new();
-        for name in &self.missing {
+        let mut copied_slot = None;
+        for (i, name) in self.missing.iter().enumerate() {
+            let copied_leaf = self.copied && i + 1 == self.missing.len();
             if local {
                 self.ancestor.verify_root_path_blocking()?;
             }
@@ -23,7 +33,6 @@ impl PendingRoot {
             if stat_at_optional(fd.as_raw_fd(), name)?.is_some() {
                 return Err(RootedFsError::DestinationChanged(self.path));
             }
-            let name_c = component_cstring(name)?;
             self.ancestor
                 .namespace_predicts_absent(&prefix, fd.as_raw_fd())?;
             if let Some(address) = backup_address {
@@ -36,25 +45,36 @@ impl PendingRoot {
             if let Some(address) = backup_address {
                 self.ancestor.verify_backup_address_blocking(address)?;
             }
-            // SAFETY: fd is held, name_c is one live NUL-terminated component.
-            if unsafe { libc::mkdirat(fd.as_raw_fd(), name_c.as_ptr(), 0o777) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            let observed = stat_at_optional(fd.as_raw_fd(), name)?
-                .ok_or_else(|| RootedFsError::DestinationChanged(self.path.clone()))?;
-            let child = open_dir_at(fd.as_raw_fd(), name)?;
-            let opened = stat_fd(child.as_raw_fd())?;
-            if observed.st_dev != opened.st_dev
-                || observed.st_ino != opened.st_ino
-                || observed.st_mode & libc::S_IFMT != libc::S_IFDIR
-            {
-                return Err(RootedFsError::DestinationChanged(self.path));
-            }
+            let child = if copied_leaf && private_copy {
+                // No file or child directory is admitted until POSIX mode and
+                // inherited ACLs have both been checked on this held inode.
+                create_private_staging_dir_at(&self.ancestor, fd.as_raw_fd(), name)?
+            } else {
+                let name_c = component_cstring(name)?;
+                // SAFETY: fd is held, name_c is one live NUL-terminated component.
+                if unsafe { libc::mkdirat(fd.as_raw_fd(), name_c.as_ptr(), 0o777) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                let observed = stat_at_optional(fd.as_raw_fd(), name)?
+                    .ok_or_else(|| RootedFsError::DestinationChanged(self.path.clone()))?;
+                let child = open_dir_at(fd.as_raw_fd(), name)?;
+                let opened = stat_fd(child.as_raw_fd())?;
+                if observed.st_dev != opened.st_dev
+                    || observed.st_ino != opened.st_ino
+                    || observed.st_mode & libc::S_IFMT != libc::S_IFDIR
+                {
+                    return Err(RootedFsError::DestinationChanged(self.path));
+                }
+                child
+            };
             self.ancestor.advance_namespace_directory(
                 &prefix,
                 fd.as_raw_fd(),
                 child.as_raw_fd(),
             )?;
+            if copied_leaf {
+                copied_slot = Some(Arc::new(CopiedRootSlot::new(Arc::new(fd), name.clone())));
+            }
             fd = child;
         }
         if local {
@@ -69,6 +89,7 @@ impl PendingRoot {
             return Err(RootedFsError::DestinationChanged(self.path));
         }
         let mut rooted = RootedFs::from_operand_fd(self.path, fd);
+        rooted.copied_root_slot = copied_slot;
         rooted.mutation_admission = self.ancestor.mutation_admission;
         rooted.run_admission = self.ancestor.run_admission;
         rooted.retirement = self.ancestor.retirement;

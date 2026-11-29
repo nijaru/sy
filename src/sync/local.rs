@@ -62,6 +62,7 @@ pub(super) async fn run_acquired(
     let root = super::selected::bind_destination(destination_root, copied)
         .await
         .map_err(sy::endpoint::local::map_rooted_fs_error)?;
+    super::policy::validate_copied_root_preservation(config, root.is_copied_root())?;
     let destination_endpoint =
         sy::endpoint::local::LocalEndpoint::new(destination_root.to_path_buf());
     let (destination_endpoint, pending) = match root {

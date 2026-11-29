@@ -30,6 +30,13 @@ pub struct ExecutionPolicy {
     pub preserve_times: bool,
 }
 
+/// Runtime receipt for the independent, pathless operand-root operation.
+#[derive(Debug, Clone, Copy)]
+pub struct CopiedRootPlan {
+    pub(crate) mode: Option<u32>,
+    pub(crate) preserve_time: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanDecision {
     Ready(SyncOp),

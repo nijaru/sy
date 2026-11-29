@@ -330,6 +330,8 @@ pub struct RootedFs {
     #[cfg(unix)]
     root_fd: Arc<OwnedFd>,
     #[cfg(unix)]
+    copied_root_slot: Option<Arc<operand::CopiedRootSlot>>,
+    #[cfg(unix)]
     retirement: Arc<std::sync::Mutex<RetirementLineage>>,
 }
 
@@ -1426,6 +1428,9 @@ impl RootedFs {
     /// a divergent pathname.
     #[cfg(unix)]
     pub fn verify_root_path_blocking(&self) -> Result<()> {
+        if self.copied_root_slot.is_some() {
+            self.verify_copied_root_slot()?;
+        }
         verify_root_path_identity(&self.root_path, self.root_fd.as_raw_fd())
     }
 
@@ -2187,6 +2192,7 @@ impl RootedFs {
             file_observation_pause: Arc::new(std::sync::Mutex::new(None)),
             root_path: Arc::new(root),
             root_fd: Arc::new(root_fd),
+            copied_root_slot: None,
             retirement: Arc::new(std::sync::Mutex::new(RetirementLineage::default())),
         }
     }

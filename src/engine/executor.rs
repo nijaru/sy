@@ -6,7 +6,7 @@ use crate::engine::action::{Action, ActionError, WorkLocation, FILE_WORKING_SET}
 use crate::engine::backup::FileBackup;
 use crate::engine::domain::{Entry, RelativePath};
 use crate::engine::file::{FileOptions, FilePlan};
-use crate::engine::planner::ExecutionPolicy;
+use crate::engine::planner::{CopiedRootPlan, ExecutionPolicy};
 use crate::engine::scheduler::{ResourceRequest, Scheduler};
 use crate::engine::work::{WorkItem, WorkResult};
 use std::path::PathBuf;
@@ -86,6 +86,10 @@ pub enum ExecutionError {
     NativeDestinationRequired,
     #[error("Create address differs from the selected destination: {0}")]
     DestinationAddressMismatch(RelativePath),
+    #[error("copied directory root does not yet support -X, -A or -F; use a trailing slash to copy only its contents")]
+    CopiedRootExtendedMetadata,
+    #[error("SOURCE copied directory permissions changed during synchronization")]
+    CopiedRootModeChanged,
 }
 
 pub type Result<T> = std::result::Result<T, ExecutionError>;
@@ -243,6 +247,17 @@ impl SyncExecutor {
             rate_limiter: self.rate_limiter.clone(),
         }
     }
+    async fn copied_source_metadata(
+        &self,
+    ) -> Result<crate::rooted_fs::operand::CopiedRootMetadata> {
+        match &self.endpoints {
+            EndpointPair::Local { source, .. } | EndpointPair::Push { source, .. } => {
+                Ok(source.rooted().copied_source_metadata().await?)
+            }
+            EndpointPair::Pull { source, .. } => Ok(source.inspect_copied_source().await?),
+        }
+    }
+
     pub async fn acquire_destination_for_create(&self, create: &RelativePath) -> Result<()> {
         if let Some(native) = self.endpoints.native_destination() {
             if !native.accepts_create(create) {
@@ -679,6 +694,75 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
     }
     async fn prepare_destination_for_create(&self, create: &RelativePath) -> Result<()> {
         self.acquire_destination_for_create(create).await
+    }
+    async fn prepare_copied_root(
+        &self,
+        policy: ExecutionPolicy,
+        allow_create: bool,
+        allow_update: bool,
+    ) -> Result<Option<CopiedRootPlan>> {
+        let present = match &self.endpoints {
+            EndpointPair::Local { destination, .. } | EndpointPair::Pull { destination, .. } => {
+                destination.copied_root_presence().await?
+            }
+            EndpointPair::Push { destination, .. } => destination
+                .binding()
+                .copied_root
+                .then(|| !destination.binding().pending),
+        };
+        let Some(present) = present else {
+            return Ok(None);
+        };
+        if !present && !allow_create {
+            return Ok(None);
+        }
+        if self.xattrs || self.acls || self.bsd_flags {
+            return Err(ExecutionError::CopiedRootExtendedMetadata);
+        }
+        let preserve = !present || allow_update;
+        let mode = if preserve && policy.preserve_permissions {
+            Some(self.copied_source_metadata().await?.mode)
+        } else {
+            None
+        };
+        match &self.endpoints {
+            EndpointPair::Local { destination, .. } | EndpointPair::Pull { destination, .. } => {
+                destination.prepare_copied_root(mode).await?;
+            }
+            EndpointPair::Push { destination, .. } => {
+                destination.prepare_copied_destination(mode).await?;
+            }
+        }
+        Ok(Some(CopiedRootPlan {
+            mode,
+            preserve_time: preserve && policy.preserve_times,
+        }))
+    }
+    async fn finalize_copied_root(&self, root: CopiedRootPlan) -> Result<()> {
+        let modified = if root.mode.is_some() || root.preserve_time {
+            let current = self.copied_source_metadata().await?;
+            if root.mode.is_some_and(|mode| mode != current.mode) {
+                return Err(ExecutionError::CopiedRootModeChanged);
+            }
+            root.preserve_time.then_some(current.modified)
+        } else {
+            None
+        };
+        match &self.endpoints {
+            EndpointPair::Local { destination, .. } | EndpointPair::Pull { destination, .. } => {
+                destination
+                    .rooted()
+                    .await?
+                    .finalize_copied_root(root.mode, modified)
+                    .await?;
+            }
+            EndpointPair::Push { destination, .. } => {
+                destination
+                    .finalize_copied_destination(root.mode, modified)
+                    .await?;
+            }
+        }
+        Ok(())
     }
     async fn execute(&self, item: WorkItem<Action>) -> Result<WorkResult> {
         Self::execute(self, item).await

@@ -195,13 +195,75 @@ impl ClientRemoteHandle {
             create: crate::remote::path::encode_relative_path(create.as_path())
                 .map_err(|error| crate::remote::RemoteError::Io(std::io::Error::other(error)))?,
         };
+        let payload = self
+            .root_control(FrameKind::AcquireRoot, request.encode())
+            .await?;
+        self.decode_root_acquisition(&payload)
+    }
+
+    pub(crate) async fn inspect_copied_source(
+        &self,
+    ) -> Result<crate::rooted_fs::operand::CopiedRootMetadata> {
+        use crate::protocol::copied_root::{self, CopiedRootRequest};
+        let payload = self.copied_root_control(CopiedRootRequest::Inspect).await?;
+        Ok(copied_root::decode_metadata(&payload).map_err(crate::remote::RemoteError::from)?)
+    }
+
+    pub(crate) async fn prepare_copied_destination(&self, mode: Option<u32>) -> Result<()> {
+        use crate::protocol::copied_root::CopiedRootRequest;
+        self.binding
+            .acquired
+            .get_or_try_init(|| async {
+                let mut attempt = AcquisitionAttempt(Some(self.sender.clone()));
+                let payload = self
+                    .copied_root_control(CopiedRootRequest::Prepare { mode })
+                    .await?;
+                let ready = self.decode_root_acquisition(&payload)?;
+                attempt.0 = None;
+                Ok::<_, RemoteSessionError>(ready)
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn finalize_copied_destination(
+        &self,
+        mode: Option<u32>,
+        modified: Option<Timestamp>,
+    ) -> Result<()> {
+        use crate::protocol::copied_root::CopiedRootRequest;
+        if !self
+            .copied_root_control(CopiedRootRequest::finalize(mode, modified))
+            .await?
+            .is_empty()
+        {
+            return Err(crate::remote::RemoteError::InvalidRoot(
+                "invalid copied root finalization acknowledgement",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    async fn copied_root_control(
+        &self,
+        request: crate::protocol::copied_root::CopiedRootRequest,
+    ) -> Result<bytes::Bytes> {
+        self.root_control(
+            FrameKind::CopiedRoot,
+            request.encode().map_err(crate::remote::RemoteError::from)?,
+        )
+        .await
+    }
+
+    async fn root_control(&self, kind: FrameKind, payload: bytes::Bytes) -> Result<bytes::Bytes> {
         let mut inbox = self.sender.open_stream()?;
         let id = inbox.stream_id();
         let frame = crate::protocol::Frame::new(
-            FrameKind::AcquireRoot,
+            kind,
             crate::protocol::FrameFlags::FINAL | crate::protocol::FrameFlags::ACK_REQUIRED,
             id,
-            request.encode(),
+            payload,
         )
         .map_err(crate::remote::RemoteError::from)?;
         self.sender.send(frame).await?;
@@ -219,7 +281,11 @@ impl ClientRemoteHandle {
             )
             .into());
         }
-        let ready = crate::protocol::SessionReady::decode(frame.payload())
+        Ok(frame.payload().clone())
+    }
+
+    fn decode_root_acquisition(&self, payload: &[u8]) -> Result<crate::protocol::SessionReady> {
+        let ready = crate::protocol::SessionReady::decode(payload)
             .map_err(crate::remote::RemoteError::from)?;
         crate::remote::validate_session_intent(
             self.operation,
@@ -240,6 +306,7 @@ impl ClientRemoteHandle {
         if ready.pending
             || ready.resolved != self.binding.initial.resolved
             || ready.source_shape != self.binding.initial.source_shape
+            || ready.copied_root != self.binding.initial.copied_root
         {
             return Err(crate::remote::RemoteError::Protocol(
                 crate::protocol::ProtocolError::InvalidMessage(

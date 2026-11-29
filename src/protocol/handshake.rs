@@ -31,7 +31,7 @@ pub struct ProtocolVersion {
     pub minor: u16,
 }
 
-pub const PROTOCOL_V4: ProtocolVersion = ProtocolVersion { major: 4, minor: 0 };
+pub const PROTOCOL_V4: ProtocolVersion = ProtocolVersion { major: 4, minor: 1 };
 
 /// Both handshake entrypoints reject other schemas before opening operands.
 pub const SUPPORTED_VERSIONS: VersionRange = VersionRange::exact(PROTOCOL_V4);
@@ -426,14 +426,14 @@ mod tests {
     }
 
     #[test]
-    fn current_wire_contract_rejects_v3() {
+    fn current_wire_contract_rejects_earlier_versions() {
         assert_eq!(SUPPORTED_VERSIONS, VersionRange::exact(PROTOCOL_V4));
         assert_eq!(
             negotiate_version(SUPPORTED_VERSIONS, SUPPORTED_VERSIONS).unwrap(),
             PROTOCOL_V4
         );
-        for minor in 0..=13 {
-            let previous = ProtocolVersion { major: 3, minor };
+        let v3 = (0..=13).map(|minor| ProtocolVersion { major: 3, minor });
+        for previous in v3.chain([ProtocolVersion { major: 4, minor: 0 }]) {
             let previous = VersionRange::exact(previous);
             for (client, server) in [
                 (previous, SUPPORTED_VERSIONS),
@@ -519,7 +519,7 @@ mod tests {
         let client =
             ClientHello::new(SUPPORTED_VERSIONS, capabilities(), platform, "build").unwrap();
         let client_payload = postcard::to_allocvec(&(
-            [[4_u16, 0], [4_u16, 0]],
+            [[4_u16, 1], [4_u16, 1]],
             capabilities().bits(),
             [1_u8, 2],
             "build",
@@ -530,7 +530,7 @@ mod tests {
 
         let server = ServerHello::new(PROTOCOL_V4, capabilities(), platform, "build").unwrap();
         let server_payload =
-            postcard::to_allocvec(&([4_u16, 0], capabilities().bits(), [1_u8, 2], "build"))
+            postcard::to_allocvec(&([4_u16, 1], capabilities().bits(), [1_u8, 2], "build"))
                 .unwrap();
         assert_eq!(server.encode().unwrap().as_ref(), server_payload);
         assert_eq!(ServerHello::decode(&server_payload).unwrap(), server);
@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn invalid_version_ranges_are_never_emitted() {
         let invalid = VersionRange {
-            min: ProtocolVersion { major: 4, minor: 1 },
+            min: ProtocolVersion { major: 4, minor: 2 },
             max: PROTOCOL_V4,
         };
         assert!(ClientHello::new(invalid, capabilities(), Platform::current(), "build").is_err());

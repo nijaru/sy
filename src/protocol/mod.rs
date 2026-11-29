@@ -1,6 +1,7 @@
 mod acl;
 mod bsdflags;
 mod codec;
+pub(crate) mod copied_root;
 mod directory;
 pub use directory::{WireDirectoryMetadata, WireDirectoryPreservation, DIRECTORY_FINALIZE};
 mod entry;

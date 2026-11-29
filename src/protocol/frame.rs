@@ -92,6 +92,8 @@ pub enum FrameKind {
     FileAborted = 49,
     /// Adopt the ready private creator for bounded group publication on this stream.
     FileGroup = 50,
+    /// Pathless SOURCE metadata or copied destination root lifecycle operation.
+    CopiedRoot = 51,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -148,6 +150,7 @@ impl TryFrom<u8> for FrameKind {
             48 => Ok(Self::FileAbort),
             49 => Ok(Self::FileAborted),
             50 => Ok(Self::FileGroup),
+            51 => Ok(Self::CopiedRoot),
             other => Err(ProtocolError::UnknownFrameKind(other)),
         }
     }

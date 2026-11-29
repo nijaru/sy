@@ -217,6 +217,15 @@ pub(crate) async fn observed_hash(
     .map_err(|error| SyncError::Io(std::io::Error::other(error)))?
 }
 
+pub(super) fn validate_copied_root_preservation(config: &SyncConfig, copied: bool) -> Result<()> {
+    if copied && (config.preserve.xattrs || config.preserve.acls || config.preserve.flags) {
+        return Err(SyncError::Config(
+            sy::engine::executor::ExecutionError::CopiedRootExtendedMetadata.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_source_removal(config: &SyncConfig, tree: bool) -> Result<()> {
     if tree && config.remove_source_files && config.preserve.symlink_mode == SymlinkMode::Follow {
         // A tree may select both a referent and a link to it for retirement.

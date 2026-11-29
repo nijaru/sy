@@ -196,7 +196,7 @@ where
         &EndpointCapabilities::from_negotiated_wire(capabilities, 0),
     )?;
     let path = expand_tilde(decode_native_root(open.path)?);
-    let (rooted, resolved, source_shape) = match open.operand {
+    let (rooted, resolved, source_shape, copied_root) = match open.operand {
         crate::protocol::OperandRequest::Source { contents } => {
             let source = crate::rooted_fs::operand::BoundSource::open(path, contents).await?;
             let resolved = match &source.shape {
@@ -210,7 +210,16 @@ where
                 }
             };
             let shape = operand::native_shape(&source.shape)?;
-            (SessionRoot::Present(source.rooted), resolved, Some(shape))
+            let copied = matches!(
+                shape,
+                crate::protocol::SourceShape::Directory { basename: Some(_) }
+            );
+            (
+                SessionRoot::Present(source.rooted),
+                resolved,
+                Some(shape),
+                copied,
+            )
         }
         crate::protocol::OperandRequest::Destination { source } => {
             let source = operand::decode_shape(source)?;
@@ -222,6 +231,7 @@ where
                     name: encode_target_root(name.as_path(), Platform::current().os)?,
                 },
             };
+            let copied = destination.root.is_copied_root();
             let root = match destination.root {
                 crate::rooted_fs::operand::DestinationRoot::Present(rooted) => {
                     SessionRoot::Present(rooted)
@@ -230,7 +240,7 @@ where
                     SessionRoot::Pending(pending)
                 }
             };
-            (root, resolved, None)
+            (root, resolved, None, copied)
         }
     };
     let root = match &rooted {
@@ -244,6 +254,7 @@ where
     ready.resolved = resolved;
     ready.source_shape = source_shape;
     ready.pending = matches!(rooted, SessionRoot::Pending(_));
+    ready.copied_root = copied_root;
     let frame = Frame::control(FrameKind::SessionReady, ready.encode()?)?;
     write_frame(writer, &frame).await?;
     writer.flush().await?;
@@ -728,10 +739,7 @@ mod tests {
     async fn incompatible_client_is_rejected_before_root_creation() {
         let parent = tempfile::TempDir::new().unwrap();
         let root = parent.path().join("must-not-be-created");
-        let old = VersionRange::exact(crate::protocol::ProtocolVersion {
-            major: 3,
-            minor: 13,
-        });
+        let old = VersionRange::exact(crate::protocol::ProtocolVersion { major: 4, minor: 0 });
         let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (mut reader, mut writer) = tokio::io::split(server_io);
         let hello =
@@ -779,10 +787,7 @@ mod tests {
                 SUPPORTED_VERSIONS
             );
             let response = ServerHello::new(
-                crate::protocol::ProtocolVersion {
-                    major: 3,
-                    minor: 13,
-                },
+                crate::protocol::ProtocolVersion { major: 4, minor: 0 },
                 process_capabilities(),
                 Platform::current(),
                 "old",

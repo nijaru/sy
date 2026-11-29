@@ -89,10 +89,18 @@ Pass `-t` or `-a` if you want incremental runs to skip unchanged files by
 timestamp. Without `-t`, `sy` does not copy source mtimes, so a later bare sync
 may recopy files whose timestamps differ.
 
+`sy -a src dest` copies `src` as `dest/src` and preserves that directory's
+mode and mtime. A new copied directory stays owner-only until the contents
+are ready. `sy -a src/ dest` copies just the contents and leaves the
+operator-selected destination root's metadata alone. `-X`, `-A` and `-F`
+currently require the trailing slash for directory operands; they do not
+apply to `dest/src` itself.
+
 ### Remote sync (SSH)
 
 `sy` uses external OpenSSH to launch `sy __serve` on the remote host over a
-private multiplexed v4.0 protocol. Both peers must run a compatible v4.0 build.
+private multiplexed v4.1 protocol. Both peers must support v4.1; earlier
+wire versions are rejected before opening the remote operand.
 
 ```bash
 sy -a /local user@host:/remote
@@ -168,7 +176,7 @@ SSH transfers are always BLAKE3-verified before the destination commit;
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Local sync | Supported | Root-confined staged atomic replacement; APFS `clonefileat` (≥64 KiB) and Btrfs/XFS `FICLONE` |
-| SSH push & pull | Supported | Private v4.0 protocol over OpenSSH (`sy __serve`), delta sync (rolling + BLAKE3), zstd compression |
+| SSH push & pull | Supported | Private v4.1 protocol over OpenSSH (`sy __serve`), delta sync (rolling + BLAKE3), zstd compression |
 | Filters & ignore files | Supported | `--filter`, `--include`/`--exclude`, `*-from`, `--exclude-template`, `.syignore`, `--gitignore`, `--exclude-vcs` |
 | Mirror deletion (`--delete`) | Supported | Local, push, and pull; source-ignore protection and `--max-delete` threshold (default: 50%) |
 | Hard links (`-H`) | Supported | Whole-group topology and metadata for local, SSH push, and SSH pull |
@@ -275,7 +283,7 @@ inspect profiles with `--list-profiles` and `--show-profile <NAME>`.
 
 | Feature | sy | rsync |
 |---------|-----|-------|
-| Wire protocol | Private v4.0 (`sy __serve`) | rsync protocol |
+| Wire protocol | Private v4.1 (`sy __serve`) | rsync protocol |
 | Delta sync | Rolling + BLAKE3 | Rolling + MD5/xxHash |
 | COW cloning | APFS (`clonefileat`), Btrfs/XFS (`FICLONE`) | No |
 | Compression | zstd | zlib / zstd / lz4 |
