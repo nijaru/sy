@@ -19,6 +19,43 @@ mod directory_access;
 mod write_failure;
 
 #[tokio::test]
+async fn default_client_window_respects_the_peers_low_fd_limit() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path_with_limit(fixture.path(), Some(32));
+    let source = fixture.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    for index in 0..1_200_u32 {
+        std::fs::write(
+            source.join(format!("file-{index:05}")),
+            index.to_le_bytes().repeat(256),
+        )
+        .unwrap();
+    }
+    for direction in ["push", "pull"] {
+        let destination = fixture.path().join(direction);
+        let (src, dst) = if direction == "push" {
+            (
+                format!("{}/", source.display()),
+                format!("test-peer:{}", destination.display()),
+            )
+        } else {
+            (
+                format!("test-peer:{}/", source.display()),
+                destination.display().to_string(),
+            )
+        };
+        copy(src.as_ref(), dst.as_ref(), &["-a"], &search_path).await;
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1_200);
+        for index in 0..1_200_u32 {
+            let name = format!("file-{index:05}");
+            let expected = index.to_le_bytes().repeat(256);
+            assert_eq!(std::fs::read(source.join(&name)).unwrap(), expected);
+            assert_eq!(std::fs::read(destination.join(&name)).unwrap(), expected);
+        }
+    }
+}
+
+#[tokio::test]
 async fn remote_roots_and_filenames_survive_cli_dispatch_in_both_directions() {
     let fixture = tempfile::TempDir::new().unwrap();
     let search_path = ssh_path(fixture.path());
@@ -2148,11 +2185,20 @@ async fn namespace_publications_emit_json_events() {
 }
 
 fn ssh_path(root: &std::path::Path) -> OsString {
+    ssh_path_with_limit(root, None)
+}
+
+fn ssh_path_with_limit(root: &std::path::Path, fd_limit: Option<u32>) -> OsString {
     let bin = root.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let ssh = bin.join("ssh");
     // Only transport is substituted; paths remain real protocol data.
-    std::fs::write(&ssh, b"#!/bin/sh\n[ \"$#\" -eq 5 ] && [ \"$1\" = -T ] && [ \"$2\" = -- ] && [ \"$3\" = test-peer ] && [ \"$4\" = sy ] && [ \"$5\" = __serve ] || exit 91\nprintf 'launch\\n' >> \"$SY_TEST_SSH_LOG\"\nexec \"$SY_TEST_AGENT\" __serve\n").unwrap();
+    let mut launch = String::from("#!/bin/sh\n[ \"$#\" -eq 5 ] && [ \"$1\" = -T ] && [ \"$2\" = -- ] && [ \"$3\" = test-peer ] && [ \"$4\" = sy ] && [ \"$5\" = __serve ] || exit 91\nprintf 'launch\\n' >> \"$SY_TEST_SSH_LOG\"\n");
+    if let Some(limit) = fd_limit {
+        launch.push_str(&format!("ulimit -n {limit} || exit 92\n"));
+    }
+    launch.push_str("exec \"$SY_TEST_AGENT\" __serve\n");
+    std::fs::write(&ssh, launch).unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut search_path = vec![bin];
     search_path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));

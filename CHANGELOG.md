@@ -13,7 +13,7 @@ Planned for `0.5.0`.
 
 - Single sync engine across local sync, SSH push, and SSH pull with root-confined staged atomic commits and BLAKE3 verification
 - Guarded copy-on-write cloning and patching: APFS `clonefileat` (≥64 KiB) on macOS and `FICLONE` fresh clones + reflink patching on Linux Btrfs/XFS
-- Private multiplexed v4.2 SSH protocol (`sy __serve`) with capability negotiation, pipelined small-file transfers, and a 16 MiB client buffer budget
+- Private multiplexed v4.3 SSH protocol (`sy __serve`) with capability negotiation, pipelined small-file transfers, and a 16 MiB client buffer budget
 - Whole-group hardlink (`-H`) topology and metadata preservation for local sync, SSH push, and SSH pull
 - Remote-to-local pull support for `--delete`, `--max-delete`, and source-ignore protection
 - Upfront refusal of overlapping local `SOURCE`, `DESTINATION`, and `--backup-dir` paths (including dry runs)
@@ -23,7 +23,7 @@ Planned for `0.5.0`.
 ### Changed
 
 - **Breaking**: One-shot synchronization only; removed bidirectional sync, watch mode, and command hooks
-- **Breaking**: SSH sync requires matching v4.2 `sy` binaries on both peers
+- **Breaking**: SSH sync requires matching v4.3 `sy` binaries on both peers
 - Permission preservation protects directory access before publishing children, including on failure or cancellation
 - **Breaking**: Requests for metadata that either endpoint cannot preserve fail instead of being silently skipped. Windows builds refuse synchronization.
 - **Breaking**: `--remove-source-files` is restricted to local and SSH push transfers and unlinks sources only after verified commit and preservation
@@ -34,7 +34,7 @@ Planned for `0.5.0`.
 - Parallel local directory-batched transfers and bounded parallel stat prefetching during scans
 - Faster ASCII path normalization and collision checks
 - Coalesced SSH frame writes, single-round-trip small-file transfers, and a wider automatic SSH pipeline. Explicit parallel limits are not widened.
-- Both the CLI and SSH agent automatically reduce concurrent work and transport buffering under tight Linux cgroup v2 or Unix descriptor limits. Nested copies avoid pinning ancestor chains in constrained processes.
+- Both the CLI and SSH agent automatically reduce concurrent work and transport buffering under tight Linux cgroup v2 or Unix descriptor limits. A constrained agent narrows the client's window too. Nested copies avoid pinning ancestor chains in constrained processes.
 - SSH delta transfers combine contiguous matches into fewer copy frames. With `--bwlimit` at or below 4 MiB/s, existing files as small as 4 MiB can use delta.
 
 ### Fixed

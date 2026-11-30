@@ -205,9 +205,10 @@ async fn execute_bound(
         .map_err(map_io)?;
     let destination_root = destination_root.as_path();
     let scan_started = Instant::now();
-    let max_in_flight = NonZeroUsize::new(config.file_window(true)).ok_or_else(|| {
-        SyncError::Config("parallel transfer count must be greater than zero".to_string())
-    })?;
+    let max_in_flight = NonZeroUsize::new(remote.limit_file_window(config.file_window(true)))
+        .ok_or_else(|| {
+            SyncError::Config("parallel transfer count must be greater than zero".to_string())
+        })?;
     let active_files = u32::try_from(max_in_flight.get()).map_err(|_| {
         SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
     })?;

@@ -176,12 +176,11 @@ where
     let client = ClientHello::decode(frame.payload())?;
 
     let version = negotiate_version(client.versions, SUPPORTED_VERSIONS)?;
-    let server = ServerHello::new(
-        version,
-        process_capabilities(),
-        Platform::current(),
-        BUILD_ID,
-    )?;
+    let mut capabilities = process_capabilities();
+    if crate::resource::ProcessProfile::current() == crate::resource::ProcessProfile::Constrained {
+        capabilities.insert(CapabilitySet::SERIAL_FILE_WINDOW);
+    }
+    let server = ServerHello::new(version, capabilities, Platform::current(), BUILD_ID)?;
     let frame = Frame::control(FrameKind::ServerHello, server.encode()?)?;
     write_frame(writer, &frame).await?;
     writer.flush().await?;
@@ -356,6 +355,8 @@ fn process_capabilities() -> CapabilitySet {
 
 fn negotiated_capabilities(client: &ClientHello, server: &ServerHello) -> CapabilitySet {
     let mut capabilities = client.capabilities & server.capabilities;
+    // The server's admission limit is not a mutually enabled operation.
+    capabilities.remove(CapabilitySet::SERIAL_FILE_WINDOW);
     // A common text codec does not translate POSIX UID/GID entries into
     // macOS UUID principals (or ordered allow/deny ACEs into POSIX policy).
     if !matches!(

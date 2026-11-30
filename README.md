@@ -125,7 +125,7 @@ they do not apply to `dest/src` itself.
 ### Remote sync (SSH)
 
 `sy` uses external OpenSSH to launch `sy __serve` on the remote host over a
-private multiplexed v4.2 protocol. Both peers must support v4.2; earlier
+private multiplexed v4.3 protocol. Both peers must support v4.3; earlier
 wire versions are rejected before opening the remote operand.
 
 ```bash
@@ -138,9 +138,9 @@ By default, local sync allows up to 10 concurrent file operations. SSH uses a
 wider automatic window to hide network latency. Set `--parallel` or a profile
 value to limit concurrency further. When Linux cgroup v2 reports a tight memory
 or task limit, both the CLI and the SSH agent reduce concurrent work and use
-smaller transport queues automatically. Low open-file limits on Unix also
-trigger this behavior and keep nested copies from holding full directory
-chains open. These measures do not guarantee a minimum RAM requirement:
+smaller transport queues automatically. A constrained SSH agent also tells
+the client to reduce its file window. Low open-file limits on Unix trigger the
+same behavior and keep nested copies from holding full directory chains open. These measures do not guarantee a minimum RAM requirement:
 staging, temporary files and the OS page cache also use resources.
 
 Changed SSH files are eligible for delta transfer when the existing destination
@@ -212,7 +212,7 @@ SSH transfers are always BLAKE3-verified before the destination commit;
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Local sync | Supported | Root-confined staged atomic replacement; APFS `clonefileat` (≥64 KiB) and Btrfs/XFS `FICLONE` |
-| SSH push & pull | Supported | Private v4.2 protocol over OpenSSH (`sy __serve`), delta sync (rolling + BLAKE3), zstd compression |
+| SSH push & pull | Supported | Private v4.3 protocol over OpenSSH (`sy __serve`), delta sync (rolling + BLAKE3), zstd compression |
 | Filters & ignore files | Supported | `--filter`, `--include`/`--exclude`, `*-from`, `--exclude-template`, `.syignore`, `--gitignore`, `--exclude-vcs` |
 | Mirror deletion (`--delete`) | Supported | Local, push, and pull; source-ignore protection and `--max-delete` threshold (default: 50%) |
 | Hard links (`-H`) | Supported | Whole-group topology and metadata for local, SSH push, and SSH pull |
@@ -319,7 +319,7 @@ inspect profiles with `--list-profiles` and `--show-profile <NAME>`.
 
 | Feature | sy | rsync |
 |---------|-----|-------|
-| Wire protocol | Private v4.2 (`sy __serve`) | rsync protocol |
+| Wire protocol | Private v4.3 (`sy __serve`) | rsync protocol |
 | Delta sync | Rolling + BLAKE3 | Rolling + MD5/xxHash |
 | COW cloning | APFS (`clonefileat`), Btrfs/XFS (`FICLONE`) | No |
 | Compression | zstd | zlib / zstd / lz4 |

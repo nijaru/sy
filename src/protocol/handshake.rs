@@ -31,7 +31,7 @@ pub struct ProtocolVersion {
     pub minor: u16,
 }
 
-pub const PROTOCOL_V4: ProtocolVersion = ProtocolVersion { major: 4, minor: 2 };
+pub const PROTOCOL_V4: ProtocolVersion = ProtocolVersion { major: 4, minor: 3 };
 
 /// Both handshake entrypoints reject other schemas before opening operands.
 pub const SUPPORTED_VERSIONS: VersionRange = VersionRange::exact(PROTOCOL_V4);
@@ -93,6 +93,9 @@ bitflags! {
         const ZSTD = 1 << 14;
         /// Read-only delta generation from uploaded bounded OLD signatures.
         const DELTA_PULL = 1 << 15;
+        /// ServerHello only: the client must admit at most one file operation
+        /// at a time, including directory preparation and finalization.
+        const SERIAL_FILE_WINDOW = 1 << 16;
     }
 }
 
@@ -433,7 +436,9 @@ mod tests {
             PROTOCOL_V4
         );
         let v3 = (0..=13).map(|minor| ProtocolVersion { major: 3, minor });
-        for previous in v3.chain((0..=1).map(|minor| ProtocolVersion { major: 4, minor })) {
+        for previous in
+            v3.chain((0..PROTOCOL_V4.minor).map(|minor| ProtocolVersion { major: 4, minor }))
+        {
             let previous = VersionRange::exact(previous);
             for (client, server) in [
                 (previous, SUPPORTED_VERSIONS),

@@ -11,7 +11,7 @@ use crate::engine::domain::{Entry, EntryIdentity, EntryKind, RelativePath, Times
 use crate::engine::reconcile::EntryStream;
 use crate::engine::scan::ScanRequest;
 use crate::engine::work::TransferSummary;
-use crate::protocol::{FrameKind, Operation, PlatformOs, ProtocolVersion};
+use crate::protocol::{CapabilitySet, FrameKind, Operation, PlatformOs, ProtocolVersion};
 use crate::remote::hash::{request_content_hash, require_blake3};
 use crate::remote::router::RouterSender;
 use crate::remote::scan::{request_entry_scan, request_scan};
@@ -41,6 +41,7 @@ pub struct ClientRemoteHandle {
     operation: Operation,
     peer: PlatformOs,
     protocol_version: ProtocolVersion,
+    serial_file_window: bool,
     capabilities: EndpointCapabilities,
     sender: RouterSender,
     binding: std::sync::Arc<ClientRootBinding>,
@@ -96,6 +97,10 @@ impl ClientRemoteSession {
             operation: self.operation,
             peer: self.server.platform.os,
             protocol_version: self.server.version,
+            serial_file_window: self
+                .server
+                .capabilities
+                .contains(CapabilitySet::SERIAL_FILE_WINDOW),
             capabilities: self.capabilities,
             sender: self.router.sender(),
             binding: std::sync::Arc::clone(&self.binding),
@@ -104,6 +109,17 @@ impl ClientRemoteSession {
 }
 
 impl ClientRemoteHandle {
+    /// Combine local work admission with the peer's advertised limit before
+    /// opening transfer streams. Waiting on the server after Data arrives
+    /// could instead exhaust router receive permits.
+    pub const fn limit_file_window(&self, requested: usize) -> usize {
+        if self.serial_file_window && requested > 1 {
+            1
+        } else {
+            requested
+        }
+    }
+
     /// Close remote admission and unblock outstanding requests. The session
     /// owner must still drain local work and join the transport.
     pub fn cancel_requests(&self) {

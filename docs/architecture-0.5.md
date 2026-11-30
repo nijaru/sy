@@ -345,7 +345,7 @@ not architectural truths or unverified performance claims.
 
 ## Protocol and future connectors
 
-Use one exact **v4.2** schema. The package and private wire version are
+Use one exact **v4.3** schema. The package and private wire version are
 independent. Reject every earlier version before operand access; do not
 negotiate a legacy schema or launch a legacy agent.
 
@@ -373,8 +373,9 @@ before local publication. A capture acknowledgment does not mean destination
 success. Normal file completion carries the actual required result; no second
 SOURCE proof exchange is added afterward.
 
-Multiplex independent files with bounded fairness. Reserve/advertise receive
-capacity before producers send; metadata/control operations must not wait for
+Multiplex independent files with bounded fairness. A constrained agent declares
+a one-file window in ServerHello, which the client applies before opening
+requests. Reserve/advertise receive capacity before producers send; metadata/control operations must not wait for
 buffers held by the work they resolve. Discovery capture releases network
 permits continuously. Delta signature upload requires receiver readiness.
 Prepared work resolves on its existing admitted operation/stream rather than
