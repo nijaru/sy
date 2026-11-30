@@ -20,6 +20,21 @@ impl GroupIntent {
             || destination(member).and_then(|entry| entry.identity) != self.coalesced_identity;
     }
 }
+pub(super) fn validate_member(member: &SyncOp, first: &Entry) -> Result<(), super::GroupError> {
+    let source = member.source();
+    if !source.is_file()
+        || source.identity.is_none()
+        || source.identity != first.identity
+        || source.hardlink_group.is_none()
+        || source.hardlink_group != first.hardlink_group
+        || destination(member)
+            .is_some_and(|old| old.path != *member.path() || old.identity.is_none())
+    {
+        return Err(super::GroupError::Invalid("invalid group member"));
+    }
+    Ok(())
+}
+
 pub(crate) fn destination(operation: &SyncOp) -> Option<&Entry> {
     match operation {
         SyncOp::Create { .. } | SyncOp::Skip { .. } => None,

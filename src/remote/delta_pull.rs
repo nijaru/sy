@@ -209,6 +209,7 @@ pub(crate) async fn prepare_delta(
     }
     .await;
     if let Err(operation) = admitted {
+        inbox.abandon_fetch();
         let aborted = tokio::task::spawn_blocking(move || prepared.abort_blocking())
             .await
             .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))
@@ -345,6 +346,7 @@ pub(crate) async fn prepare_delta(
     }
     .await;
     if result.is_err() {
+        inbox.abandon_fetch();
         if let Err(error) = crate::remote::fetch::cancel_fetch(sender, stream_id).await {
             tracing::debug!(%error, "failed to cancel delta PULL");
         }

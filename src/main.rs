@@ -4,19 +4,33 @@ use sy::cli::{self, Cli, VerifyMode};
 use sy::config::Config;
 use sy::filter::FilterEngine;
 use sy::path::SyncPath;
-use sy::resource::format_bytes;
+use sy::resource::{format_bytes, ProcessProfile};
 use sy::sync;
 use sy::sync::session::{EndpointPair, SyncSession};
 use tracing_subscriber::{fmt, EnvFilter};
 
-#[tokio::main]
-async fn main() {
-    // Set RUST_BACKTRACE=0 unless user explicitly set it.
+fn main() {
+    // Set the environment before the runtime starts any threads.
     if std::env::var("RUST_BACKTRACE").is_err() {
         std::env::set_var("RUST_BACKTRACE", "0");
     }
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(ProcessProfile::current().worker_threads(available))
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Error: cannot start sync runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    runtime.block_on(main_async());
+}
 
-    // The private v3 SSH agent bypasses the parser and normal CLI setup so stdout
+async fn main_async() {
+    // The private SSH agent bypasses the parser and normal CLI setup so stdout
     // remains protocol-only from the first byte. The remote root is negotiated
     // in SessionOpen; it is deliberately not accepted as an argv pathname.
     let mut raw_args = std::env::args_os();
@@ -365,6 +379,7 @@ Or install from local source with: cargo install --path . --features acl"#
         },
         quiet: cli.quiet || cli.json,
         max_concurrent: cli.parallel,
+        automatic_parallel: !parallel_explicit && configured_parallel.is_none(),
         min_size: cli.min_size,
         max_size: cli.max_size,
         filter_engine,

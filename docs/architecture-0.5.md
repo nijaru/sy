@@ -173,6 +173,14 @@ Plan all destructive candidates and enforce requested deletion limits before
 performing destructive work. Filters and incomplete/unreadable source scope
 must never become evidence that the destination should be empty.
 
+Choose process admission before runtime startup. A detected small Linux cgroup
+v2 limit narrows the file window, async workers, stat prefetch, and transport
+queues without changing the synchronization contract. Explicit worker limits
+are ceilings, not requests to widen the SSH pipeline. Internal reservations do
+not account for every allocator or kernel charge; they are not a process RAM
+quota. Verify the real client and agent under separate caps, including failure
+after partial publication.
+
 ## Per-file custody and publication
 
 The main interface is an owned phase transition, not a set of booleans:

@@ -148,9 +148,11 @@ impl Prefetch {
     pub(crate) fn new(budget: SortBudget, eligible: bool) -> Self {
         let concurrency = if eligible && budget.bytes >= MIN_BYTES && budget.records >= MIN_RECORDS
         {
-            std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(MAX_WORKERS)
+            crate::resource::ProcessProfile::current().file_window(
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(MAX_WORKERS),
+            )
         } else {
             1
         };

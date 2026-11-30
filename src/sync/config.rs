@@ -11,6 +11,7 @@ pub struct SyncConfig {
     pub delete: DeleteMode,
     pub quiet: bool,
     pub max_concurrent: usize,
+    pub automatic_parallel: bool,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
     pub filter_engine: FilterEngine,
@@ -37,6 +38,15 @@ pub struct SyncConfig {
 }
 
 impl SyncConfig {
+    pub(super) fn file_window(&self, remote: bool) -> usize {
+        let requested = if remote {
+            sy::engine::scheduler::remote_window(self.max_concurrent, self.automatic_parallel)
+        } else {
+            self.max_concurrent
+        };
+        sy::resource::ProcessProfile::current().file_window(requested)
+    }
+
     pub fn test_default() -> Self {
         Self {
             dry_run: false,
@@ -44,6 +54,7 @@ impl SyncConfig {
             delete: DeleteMode::Disabled,
             quiet: true,
             max_concurrent: 4,
+            automatic_parallel: false,
             min_size: None,
             max_size: None,
             filter_engine: FilterEngine::new(),

@@ -27,13 +27,13 @@ impl Default for ResourceBudget {
     }
 }
 
-/// Keep explicitly small windows; the ordinary SSH window amortizes WAN RTTs.
-/// Leave half the default router's streams free for control and nested RPCs.
-pub fn remote_window(requested: usize) -> usize {
-    if requested < 10 {
-        requested
-    } else {
+/// The automatic SSH window amortizes WAN RTTs. An explicit worker limit is
+/// never widened. Leave half the router's streams free for nested requests.
+pub fn remote_window(requested: usize, automatic: bool) -> usize {
+    if automatic && requested >= 10 {
         requested.clamp(64, 128)
+    } else {
+        requested.min(128)
     }
 }
 
@@ -299,12 +299,21 @@ mod tests {
     }
 
     #[test]
-    fn remote_windows_preserve_small_limits_and_bound_large_ones() {
+    fn remote_windows_only_widen_the_automatic_default() {
         for small in 0..10 {
-            assert_eq!(remote_window(small), small);
+            assert_eq!(remote_window(small, true), small);
+            assert_eq!(remote_window(small, false), small);
         }
-        for (requested, expected) in [(10, 64), (64, 64), (96, 96), (128, 128), (usize::MAX, 128)] {
-            let window = remote_window(requested);
+        for (requested, explicit, expected) in [
+            (10, 10, 64),
+            (16, 16, 64),
+            (64, 64, 64),
+            (96, 96, 96),
+            (128, 128, 128),
+            (usize::MAX, 128, 128),
+        ] {
+            assert_eq!(remote_window(requested, false), explicit);
+            let window = remote_window(requested, true);
             assert_eq!(window, expected);
             let budget = ResourceBudget::remote(window as u32);
             assert_eq!(budget.buffered_bytes, 16 * 1024 * 1024);

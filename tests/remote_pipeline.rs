@@ -176,7 +176,7 @@ async fn small_tree_push_and_pull_pipeline_over_delayed_process_pipes() {
                     std::fs::write(source.path().join(dir).join(format!("f{file}")), vec![file as u8; 1024]).unwrap();
                 }
             }
-            let window = sy::engine::scheduler::remote_window(10);
+            let window = sy::engine::scheduler::remote_window(10, true);
             let baseline = tempfile::tempdir().unwrap();
             let narrow = copy_tree(source.path(), baseline.path(), pull, 2).await;
             let elapsed = copy_tree(source.path(), destination.path(), pull, window).await;

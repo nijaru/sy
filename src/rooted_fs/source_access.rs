@@ -112,10 +112,13 @@ pub(super) fn target_at(parent: RawFd, name: &OsStr) -> Result<PathBuf> {
 }
 
 impl RootedFs {
+    pub(crate) fn mark_source_session(&self) {
+        self.source.session.store(true, Ordering::Release);
+    }
+
     pub(crate) fn is_source_authority(&self) -> bool {
-        self.source.session.load(Ordering::Acquire)
-            || self.source_path_continuity
-            || matches!(self.mutation_admission, RootedMutationAdmission::ReadOnly)
+        // A read-only PUSH preview still observes DESTINATION versions.
+        self.source.session.load(Ordering::Acquire) || self.source_path_continuity
     }
 
     pub(crate) fn source_run_cancellation(&self) -> Result<Arc<AtomicBool>> {

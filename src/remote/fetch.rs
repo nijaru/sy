@@ -132,6 +132,7 @@ pub async fn fetch_file(
     }
     .await;
     if result.is_err() {
+        inbox.abandon_fetch();
         if let Err(error) = cancel_fetch(sender, stream_id).await {
             tracing::debug!(%error, stream_id = stream_id.get(), "failed to cancel aborted file fetch");
         }

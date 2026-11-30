@@ -15,6 +15,9 @@ mod acl_principals;
 #[path = "remote_cli/directory_access.rs"]
 mod directory_access;
 
+#[path = "remote_cli/write_failure.rs"]
+mod write_failure;
+
 #[tokio::test]
 async fn remote_roots_and_filenames_survive_cli_dispatch_in_both_directions() {
     let fixture = tempfile::TempDir::new().unwrap();
@@ -1634,6 +1637,167 @@ async fn unreadable_selected_destination_is_replaced_without_old_payload_reads()
         assert_eq!(std::fs::read(&source).unwrap(), payload);
         assert_eq!(source_observation(), before);
         assert_eq!(std::fs::read(scope.join("sibling")).unwrap(), b"untouched");
+    }
+}
+
+#[tokio::test]
+async fn hardlink_topology_preview_matches_apply_with_backups_and_an_excluded_alias() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for direction in ["local", "push", "pull"] {
+        let source = fixture.path().join(format!("{direction}-src"));
+        let dest = fixture.path().join(format!("{direction}-dst"));
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(source.join("a"), b"same data").unwrap();
+        std::fs::File::open(source.join("a"))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        for name in ["b", "c"] {
+            std::fs::hard_link(source.join("a"), source.join(name)).unwrap();
+        }
+        for name in ["a", "b", "c"] {
+            std::fs::write(dest.join(name), b"same data").unwrap();
+            std::fs::File::open(dest.join(name))
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+        let inodes =
+            || ["a", "b", "c"].map(|name| std::fs::metadata(dest.join(name)).unwrap().ino());
+        let before = inodes();
+        let src_arg = OsString::from(format!(
+            "{}{}/",
+            if direction == "pull" {
+                "test-peer:"
+            } else {
+                ""
+            },
+            source.display()
+        ));
+        let dest_arg = OsString::from(format!(
+            "{}{}",
+            if direction == "push" {
+                "test-peer:"
+            } else {
+                ""
+            },
+            dest.display()
+        ));
+        let flags = [
+            "-aHi",
+            "--backup=simple",
+            "--suffix=.bak",
+            "--exclude=c",
+            "--json",
+        ];
+        for preview in [true, false] {
+            let mut args = flags.to_vec();
+            if preview {
+                args.push("--dry-run");
+            }
+            let output = copy(&src_arg, &dest_arg, &args, &search_path).await;
+            let summary = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|event| event["type"] == "summary")
+                .unwrap();
+            assert_eq!(summary["files_updated"], 2, "{direction}/{preview}");
+            assert_eq!(summary["files_skipped"], 0, "{direction}/{preview}");
+            let after = inodes();
+            if preview {
+                assert_eq!(before, after);
+            } else {
+                assert_eq!(after[0], after[1]);
+                assert_eq!(before[2], after[2]);
+                assert_ne!(after[0], after[2]);
+            }
+            for name in ["a", "b"] {
+                assert_eq!(dest.join(format!("{name}.bak")).exists(), !preview);
+            }
+            assert!(!dest.join("c.bak").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn checksum_mirror_preview_matches_apply_for_equal_size_and_mtime() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for direction in ["local", "push", "pull"] {
+        let source = fixture.path().join(format!("{direction}-source"));
+        let destination = fixture.path().join(format!("{direction}-destination"));
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        for (path, bytes) in [
+            (source.join("file"), b"NEW"),
+            (destination.join("file"), b"OLD"),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+        std::fs::write(source.join("excluded"), b"source").unwrap();
+        std::fs::write(destination.join("excluded"), b"protected").unwrap();
+        std::fs::write(destination.join("stale"), b"stale").unwrap();
+        let source_arg = OsString::from(format!(
+            "{}{}/",
+            if direction == "pull" {
+                "test-peer:"
+            } else {
+                ""
+            },
+            source.display()
+        ));
+        let destination_arg = OsString::from(format!(
+            "{}{}",
+            if direction == "push" {
+                "test-peer:"
+            } else {
+                ""
+            },
+            destination.display()
+        ));
+        let options = [
+            "-a",
+            "--checksum",
+            "--delete",
+            "--max-delete=1",
+            "--exclude=excluded",
+            "--json",
+        ];
+        for preview in [true, false] {
+            let mut args = options.to_vec();
+            if preview {
+                args.push("--dry-run");
+            }
+            let output = copy(&source_arg, &destination_arg, &args, &search_path).await;
+            let summary = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|event| event["type"] == "summary")
+                .unwrap();
+            assert_eq!(summary["files_updated"], 1, "{direction}/{preview}");
+            assert_eq!(summary["files_deleted"], 1, "{direction}/{preview}");
+            assert_eq!(std::fs::read(source.join("file")).unwrap(), b"NEW");
+            assert_eq!(
+                std::fs::read(destination.join("excluded")).unwrap(),
+                b"protected"
+            );
+            assert_eq!(
+                std::fs::read(destination.join("file")).unwrap(),
+                if preview { b"OLD" } else { b"NEW" }
+            );
+            assert_eq!(destination.join("stale").exists(), preview);
+        }
     }
 }
 

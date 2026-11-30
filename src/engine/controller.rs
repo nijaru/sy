@@ -861,7 +861,37 @@ pub async fn preview_sync(
         ..SyncPreview::default()
     };
 
-    while let Some(operation) = reader.next().await? {
+    while let Some(record) = reader.next_record().await? {
+        let operation = record.operation;
+        if let HardlinkPreflight::Ready(catalogue) = &hardlinks {
+            if let Some(key) = operation.source().hardlink_group.filter(|_| {
+                operation.source().is_file() && !matches!(operation, SyncOp::Skip { .. })
+            }) {
+                let group = crate::engine::hardlink_runtime::HardlinkGroupPlan::new(
+                    catalogue,
+                    &reader,
+                    *key.as_bytes(),
+                )
+                .await?;
+                if group.members().await?.first_position().await? == record.position {
+                    let (_, intent) = group.intent().await?;
+                    let mut members = group.members().await?;
+                    while let Some(member) = members.next().await? {
+                        if intent.canonical_source && matches!(member, SyncOp::Unchanged { .. }) {
+                            // These paths need replacement to restore the source
+                            // topology, even though their individual bytes match.
+                            preview.files_updated =
+                                checked_add(preview.files_updated, 1, "preview hardlink repair")?;
+                            diff_detail(PreviewOp::RepairHardlink(member.path()));
+                        } else {
+                            diff_detail(PreviewOp::Operation(&member));
+                            record_preview_operation(&mut preview, &member)?;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         diff_detail(PreviewOp::Operation(&operation));
         record_preview_operation(&mut preview, &operation)?;
     }
@@ -881,6 +911,7 @@ pub async fn preview_sync(
 /// deletion.
 pub enum PreviewOp<'a> {
     Operation(&'a SyncOp),
+    RepairHardlink(&'a RelativePath),
     Delete(PreviewDelete),
 }
 
@@ -945,6 +976,10 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
         _action: &'a Self::Action,
     ) -> Option<(&'a std::path::Path, &'a std::path::Path)> {
         None
+    }
+    /// Upper bound on concurrently useful dedicated batch workers.
+    fn directory_batch_workers(&self, window: usize) -> usize {
+        window
     }
     fn execute_directory_batch_blocking(
         &self,

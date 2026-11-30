@@ -77,6 +77,16 @@ pub enum RemoteTransferError {
     #[error(transparent)]
     Io(#[from] io::Error),
 
+    #[error("publication of {path} may have committed: peer did not confirm it")]
+    PublicationUnconfirmed {
+        path: RelativePath,
+        #[source]
+        source: Box<RemoteTransferError>,
+    },
+
+    #[error("file transfer stream {stream_id} ended before {expected:?}")]
+    MissingFileControl { stream_id: u32, expected: FrameKind },
+
     #[error("file transfer requires a regular-file source entry")]
     InvalidSource,
 
@@ -452,7 +462,15 @@ impl PreparedRemoteFile {
         crate::endpoint::source_input::CopiedInput,
     )> {
         let stream_id = self.inbox.stream_id();
-        let ack = receive_ack(&mut self.inbox, stream_id).await?;
+        let ack = match receive_ack(&mut self.inbox, stream_id).await {
+            Ok(ack) => ack,
+            Err(source) => {
+                return Err(RemoteTransferError::PublicationUnconfirmed {
+                    path: self.path,
+                    source: Box::new(source),
+                })
+            }
+        };
         Ok((
             self.summary,
             crate::rooted_fs::PublishedFileProof {
@@ -510,9 +528,17 @@ impl SentRemoteFile {
                 Bytes::new(),
             )?)
             .await?;
-        // FIFO preserves verification before publication on the server. Still
-        // validate both responses, including an Error at either boundary.
-        self.ready().await?.receive_publication().await
+        // FIFO preserves verification before publication on the server, but
+        // it may have consumed FilePublish even if FileReady never reached us.
+        let path = self.0.path.clone();
+        self.ready()
+            .await
+            .map_err(|source| RemoteTransferError::PublicationUnconfirmed {
+                path,
+                source: Box::new(source),
+            })?
+            .receive_publication()
+            .await
     }
 }
 
@@ -1296,8 +1322,9 @@ async fn receive_file_control(
     let routed = inbox
         .recv()
         .await?
-        .ok_or(RemoteTransferError::UnexpectedStreamEnd {
+        .ok_or(RemoteTransferError::MissingFileControl {
             stream_id: stream_id.get(),
+            expected,
         })?;
     let frame = routed.frame();
     require_stream(frame, stream_id)?;
@@ -1325,8 +1352,9 @@ pub(crate) async fn receive_ack(
     let routed = inbox
         .recv()
         .await?
-        .ok_or(RemoteTransferError::UnexpectedStreamEnd {
+        .ok_or(RemoteTransferError::MissingFileControl {
             stream_id: stream_id.get(),
+            expected: FrameKind::Ack,
         })?;
     let frame = routed.frame();
     require_stream(frame, stream_id)?;

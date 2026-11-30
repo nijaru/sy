@@ -85,9 +85,7 @@ impl RootedFs {
     }
 
     pub(crate) fn source_entry_stream(&self, request: ScanRequest) -> EntryStream {
-        self.source
-            .session
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.mark_source_session();
         let rooted = self.clone();
         EntryStream::spawn_blocking(CHANNEL_CAPACITY, move |sender| {
             scan_worker(rooted, request, sender, true)
@@ -99,9 +97,7 @@ impl RootedFs {
         path: RelativePath,
         request: ScanRequest,
     ) -> EntryStream {
-        self.source
-            .session
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.mark_source_session();
         self.selected_entry_stream_with_policy(path, request, true)
     }
 

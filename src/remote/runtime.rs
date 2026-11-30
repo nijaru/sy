@@ -646,10 +646,16 @@ impl ServerRemoteSession {
         }
         let router = FrameRouter::start(reader, writer, RouterRole::Server, config)?;
         match &mut opened.rooted {
-            SessionRoot::Present(rooted) => rooted.bind_session_mutations(
-                router.sender().publication_admission(),
-                opened.operation != Operation::Push,
-            ),
+            SessionRoot::Present(rooted) => {
+                #[cfg(unix)]
+                if opened.operation == Operation::Pull {
+                    rooted.mark_source_session();
+                }
+                rooted.bind_session_mutations(
+                    router.sender().publication_admission(),
+                    opened.operation != Operation::Push,
+                );
+            }
             SessionRoot::Pending(pending) => pending.bind_mutations(
                 router.sender().publication_admission(),
                 opened.operation != Operation::Push,

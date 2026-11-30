@@ -362,10 +362,10 @@ async fn run_with_authorities(
         return Ok(stats);
     }
 
-    let max_in_flight = NonZeroUsize::new(config.max_concurrent).ok_or_else(|| {
+    let max_in_flight = NonZeroUsize::new(config.file_window(false)).ok_or_else(|| {
         SyncError::Config("parallel transfer count must be greater than zero".to_string())
     })?;
-    let active_files = u32::try_from(config.max_concurrent).map_err(|_| {
+    let active_files = u32::try_from(max_in_flight.get()).map_err(|_| {
         SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
     })?;
     let scheduler = Scheduler::new(ResourceBudget {

@@ -433,6 +433,12 @@ fn emit_preview_item(
                 }
             }
         }
+        PreviewOp::RepairHardlink(path) => {
+            reporter.operation(ItemizeOp::Update, ItemizeKind::File, path.as_path());
+            if diff_mode && !quiet_human {
+                println!("Would repair hardlink: {path}");
+            }
+        }
         PreviewOp::Delete(delete) => {
             reporter.operation(
                 ItemizeOp::Delete,

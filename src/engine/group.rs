@@ -3,7 +3,7 @@
 use super::backup::FileBackup;
 use super::domain::{Entry, SyncOp};
 use super::file::{FileOptions, FilePlan, PreparedGroupInput};
-use super::hardlink_runtime::intent::{destination, GroupIntent};
+use super::hardlink_runtime::intent::destination;
 use super::hardlink_runtime::{GroupError, HardlinkGroupPlan};
 use super::planner::ExecutionPolicy;
 use super::work::{TransferSummary, WorkResult};
@@ -136,17 +136,7 @@ pub(crate) async fn prepare(
                 );
             }
         }
-        let mut members = group.members().await?;
-        let first = members
-            .next()
-            .await?
-            .ok_or(GroupError::Invalid("empty group"))?;
-        let mut intent = GroupIntent::new(&first);
-        validate_member(&first, first.source())?;
-        while let Some(member) = members.next().await? {
-            validate_member(&member, first.source())?;
-            intent.include(&member);
-        }
+        let (first, intent) = group.intent().await?;
         if intent.canonical_source {
             super::file::validate_endpoints(&source, &destination_role, &options)?;
         } else {
@@ -400,21 +390,6 @@ async fn probe_candidates(
         probe = probe.declare(member.source()).await?;
     }
     Ok(probe.finish().await?)
-}
-
-fn validate_member(member: &SyncOp, first: &Entry) -> Result<()> {
-    let source = member.source();
-    if !source.is_file()
-        || source.identity.is_none()
-        || source.identity != first.identity
-        || source.hardlink_group.is_none()
-        || source.hardlink_group != first.hardlink_group
-        || destination(member)
-            .is_some_and(|old| old.path != *member.path() || old.identity.is_none())
-    {
-        return Err(GroupError::Invalid("invalid group member").into());
-    }
-    Ok(())
 }
 
 impl PreparedGroup {

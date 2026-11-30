@@ -96,7 +96,7 @@ Run `sy --help` or see [man/sy.1](man/sy.1) for the complete flag reference.
 | `--include <PATTERN>` | Include files matching pattern (evaluated before `--exclude`) |
 | `--filter <RULE>` | rsync-style `+`/`-` rules evaluated strictly in CLI order |
 | `-z, --compress[=MODE]` | zstd compression (`auto`, `extension`, `always`, `never`) |
-| `-j, --parallel <N>` | Worker concurrency (default: 10) |
+| `-j, --parallel <N>` | Upper limit on file concurrency; defaults adapt to the operation and resource limits |
 
 Pass `-t` or `-a` if you want incremental runs to skip unchanged files by
 timestamp. Without `-t`, `sy` does not copy source mtimes, so a later bare sync
@@ -134,10 +134,15 @@ sy -a user@host:/remote /local
 sy -a /local user@host:/remote --timeout 30 --contimeout 10
 ```
 
-SSH sessions widen the transfer pipeline to hide network latency: `-j` values
-below 10 keep that limit, while values of 10 or higher allow 64–128 pipelined
-operations within a shared 16 MiB client buffer budget. Changed files are
-eligible for delta transfer when the existing destination is at least 10 MiB.
+By default, local sync allows up to 10 concurrent file operations. SSH uses a
+wider automatic window to hide network latency. Set `--parallel` or a profile
+value to limit concurrency further. When Linux cgroup v2 reports a tight memory
+or task limit, both the CLI and the SSH agent reduce concurrent work and use
+smaller transport queues automatically. This is not a hard RAM guarantee: staging,
+temporary files and the OS page cache also use resources.
+
+Changed SSH files are eligible for delta transfer when the existing destination
+is at least 10 MiB.
 For bandwidth-limited SSH transfers, `--bwlimit=4194304` (4 MiB/s) or a lower
 limit makes existing files of 4 MiB or larger eligible. The limit must be
 positive. One budget covers all concurrent file payloads, with an initial

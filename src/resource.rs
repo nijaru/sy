@@ -1,5 +1,64 @@
 //! Resource and formatting utilities.
 
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[derive(Default)]
+struct Limits {
+    memory: Option<u64>,
+    memory_high: Option<u64>,
+    tasks: Option<u64>,
+}
+
+/// Select an admission profile once, before starting the CLI or SSH agent.
+/// It is not a memory quota: allocator overhead, cache and other processes in
+/// a shared hierarchy are outside the application's control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessProfile {
+    Normal,
+    Constrained,
+}
+
+impl ProcessProfile {
+    pub fn current() -> Self {
+        static PROFILE: std::sync::OnceLock<ProcessProfile> = std::sync::OnceLock::new();
+        *PROFILE.get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            let limits = linux::limits();
+            #[cfg(not(target_os = "linux"))]
+            let limits = Limits::default();
+            Self::from_limits(limits)
+        })
+    }
+
+    fn from_limits(limits: Limits) -> Self {
+        if [limits.memory, limits.memory_high]
+            .into_iter()
+            .flatten()
+            .any(|limit| limit <= 64 * MB)
+            || limits.tasks.is_some_and(|limit| limit <= 32)
+        {
+            Self::Constrained
+        } else {
+            Self::Normal
+        }
+    }
+
+    pub fn worker_threads(self, available: usize) -> usize {
+        match self {
+            Self::Normal => available.clamp(1, 8),
+            Self::Constrained => 1,
+        }
+    }
+
+    pub fn file_window(self, requested: usize) -> usize {
+        match self {
+            Self::Normal => requested,
+            Self::Constrained => requested.min(1),
+        }
+    }
+}
+
 const KB: u64 = 1024;
 const MB: u64 = 1024 * KB;
 const GB: u64 = 1024 * MB;
@@ -23,6 +82,35 @@ pub fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_a_compact_profile_from_each_kind_of_limit() {
+        for limits in [
+            Limits {
+                memory: Some(64 * MB),
+                ..Limits::default()
+            },
+            Limits {
+                memory_high: Some(48 * MB),
+                ..Limits::default()
+            },
+            Limits {
+                tasks: Some(24),
+                ..Limits::default()
+            },
+        ] {
+            let profile = ProcessProfile::from_limits(limits);
+            assert_eq!(profile, ProcessProfile::Constrained);
+            assert_eq!(profile.worker_threads(128), 1);
+            assert_eq!(profile.file_window(64), 1);
+            assert_eq!(profile.file_window(0), 0);
+        }
+        let profile = ProcessProfile::from_limits(Limits::default());
+        assert_eq!(profile, ProcessProfile::Normal);
+        assert_eq!(profile.worker_threads(128), 8);
+        assert_eq!(profile.worker_threads(2), 2);
+        assert_eq!(profile.file_window(64), 64);
+    }
 
     #[test]
     fn test_format_bytes() {

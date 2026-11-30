@@ -67,7 +67,7 @@ pub(super) async fn run(
         outbound_payload_limit: None,
         // --timeout bounds I/O stalls, not intentional payload pacing.
         idle_timeout: config.timeout.map(std::time::Duration::from_secs),
-        ..RouterConfig::default()
+        ..RouterConfig::for_process()
     };
     let launch = SshLaunchOptions {
         connect_timeout: config.contimeout,
@@ -205,10 +205,9 @@ async fn execute_bound(
         .map_err(map_io)?;
     let destination_root = destination_root.as_path();
     let scan_started = Instant::now();
-    let max_in_flight =
-        NonZeroUsize::new(sy::engine::scheduler::remote_window(config.max_concurrent)).ok_or_else(
-            || SyncError::Config("parallel transfer count must be greater than zero".to_string()),
-        )?;
+    let max_in_flight = NonZeroUsize::new(config.file_window(true)).ok_or_else(|| {
+        SyncError::Config("parallel transfer count must be greater than zero".to_string())
+    })?;
     let active_files = u32::try_from(max_in_flight.get()).map_err(|_| {
         SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
     })?;

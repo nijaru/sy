@@ -140,7 +140,7 @@ pub struct Cli {
     #[usage(display_order = 40, long)]
     pub dirs: bool,
 
-    /// Number of parallel file transfers
+    /// Cap parallel file transfers; resource limits may lower this
     #[usage(display_order = 50, short = 'j', long, default = "10")]
     pub parallel: usize,
 

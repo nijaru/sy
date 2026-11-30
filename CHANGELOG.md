@@ -33,7 +33,8 @@ Planned for `0.5.0`.
 
 - Parallel local directory-batched transfers and bounded parallel stat prefetching during scans
 - Faster ASCII path normalization and collision checks
-- Coalesced SSH frame writes, single-round-trip small-file transfers, and wider bounded SSH pipelining (64–128 operations when `-j >= 10`)
+- Coalesced SSH frame writes, single-round-trip small-file transfers, and a wider automatic SSH pipeline. Explicit parallel limits are not widened.
+- Both the CLI and SSH agent automatically reduce concurrent work and transport buffering under tight Linux cgroup v2 memory or task limits.
 - SSH delta transfers combine contiguous matches into fewer copy frames. With `--bwlimit` at or below 4 MiB/s, existing files as small as 4 MiB can use delta.
 
 ### Fixed
@@ -54,6 +55,8 @@ Planned for `0.5.0`.
 - `--exclude-template` fails loudly when a requested template cannot be loaded instead of silently copying without it
 - `--json --stats` emits valid NDJSON without appending human summary text to stdout
 - `--dry-run --diff` and `--dry-run -i` use the mapped destination names, identify the effective destination root, and describe planned copied-root metadata preservation. `--diff` does not require `-v`.
+- Read-only SSH push previews compare destination checksums correctly, and all three directions report planned hardlink topology repairs.
+- SSH pulls preserve the destination write error when data was already in flight at cancellation. A missing SSH push publication acknowledgement is reported as unconfirmed, not as a completed update.
 - Remote-to-remote SSH arguments, `-j 0`, and `--verify=only --remove-source-files` are rejected with clear errors
 - `config.toml` `[defaults]` and profile `min_size` / `max_size` / `~` home paths are applied as documented
 - A single-file copy to `dir/` keeps its basename in local sync, SSH push, and SSH pull. A directory operand never replaces a dangling or cyclic symlink.

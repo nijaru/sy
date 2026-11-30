@@ -673,6 +673,11 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
             None
         }
     }
+    fn directory_batch_workers(&self, window: usize) -> usize {
+        // Every native file in a batch acquires one of these CPU permits.
+        window.min(self.scheduler.budget().cpu_tasks as usize)
+    }
+
     fn execute_directory_batch_blocking(
         &self,
         items: Vec<WorkItem<Action>>,

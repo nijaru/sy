@@ -463,6 +463,45 @@ async fn invalid_publication_controls_abort_private_capture() {
 }
 
 #[tokio::test]
+async fn sent_publication_without_acknowledgement_is_unconfirmed() {
+    let (client_io, mut peer) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(client_io);
+    let router =
+        FrameRouter::start(read, write, RouterRole::Client, RouterConfig::default()).unwrap();
+    let sender = router.sender();
+    let inbox = sender.open_stream().unwrap();
+    let id = inbox.stream_id();
+    let path = RelativePath::new("report").unwrap();
+    let prepared = PreparedRemoteFile {
+        sender,
+        inbox,
+        path: path.clone(),
+        summary: TransferSummary {
+            file_size: 0,
+            digest: *blake3::hash(b"").as_bytes(),
+            literal_bytes: 0,
+            reused_bytes: 0,
+        },
+        copied_input: crate::endpoint::source_input::CopiedInput {
+            input: crate::endpoint::source_input::ClosedInput {
+                version: None,
+                preservation: None,
+            },
+            digest: [0; 32],
+        },
+    };
+    let (result, ()) = tokio::join!(prepared.publish(), async {
+        let request = crate::protocol::read_frame(&mut peer).await.unwrap();
+        assert_eq!(request.kind(), FrameKind::FilePublish);
+        assert_eq!(request.stream_id(), id);
+        drop(peer);
+    });
+    assert!(
+        matches!(result, Err(RemoteTransferError::PublicationUnconfirmed { path: actual, .. }) if actual == path)
+    );
+}
+
+#[tokio::test]
 async fn transport_loss_after_capture_joins_cleanup_without_publication() {
     let captured = capture().await;
     drop((captured.inbox, captured.client));

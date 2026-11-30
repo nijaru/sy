@@ -231,13 +231,13 @@ async fn serve_requests(
     }
 }
 
-/// Run the private v3 agent over stdin/stdout. No logging or user-facing output
+/// Run the private agent over stdin/stdout. No logging or user-facing output
 /// is initialized here; stdout is reserved exclusively for protocol frames.
 pub async fn run_stdio() -> Result<()> {
     serve_transport(
         tokio::io::stdin(),
         tokio::io::stdout(),
-        RouterConfig::default(),
+        RouterConfig::for_process(),
     )
     .await
 }
@@ -256,7 +256,9 @@ fn fetch_handler(session: &ServerRemoteSession) -> Result<ServerFetchHandler> {
                 // Delta SOURCE indexes require 24 MiB; retain the existing server
                 // byte ceiling while widening only its file/operation permits.
                 buffered_bytes: crate::engine::scheduler::ResourceBudget::default().buffered_bytes,
-                ..crate::engine::scheduler::ResourceBudget::remote(64)
+                ..crate::engine::scheduler::ResourceBudget::remote(
+                    crate::resource::ProcessProfile::current().file_window(64) as u32,
+                )
             },
         )
         .map_err(|error| ServeError::Request(error.to_string()))?,

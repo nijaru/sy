@@ -64,6 +64,21 @@ impl<'a> HardlinkGroupPlan<'a> {
         })
     }
 
+    pub(crate) async fn intent(&self) -> Result<(SyncOp, intent::GroupIntent), GroupError> {
+        let mut members = self.members().await?;
+        let first = members
+            .next()
+            .await?
+            .ok_or(GroupError::Invalid("empty group"))?;
+        let mut intent = intent::GroupIntent::new(&first);
+        intent::validate_member(&first, first.source())?;
+        while let Some(member) = members.next().await? {
+            intent::validate_member(&member, first.source())?;
+            intent.include(&member);
+        }
+        Ok((first, intent))
+    }
+
     /// Called only with the endpoint's final original-FD proof, after anchor
     /// cleanup and required flags. Exact path/order and one final inode identity
     /// are checked against the sealed catalogue, not against caller counters.

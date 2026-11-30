@@ -61,6 +61,19 @@ pub struct RouterConfig {
     pub idle_timeout: Option<std::time::Duration>,
 }
 
+impl RouterConfig {
+    pub fn for_process() -> Self {
+        match crate::resource::ProcessProfile::current() {
+            crate::resource::ProcessProfile::Normal => Self::default(),
+            crate::resource::ProcessProfile::Constrained => Self {
+                max_inbound_bytes: 4 * 1024 * 1024,
+                max_outbound_bytes: 4 * 1024 * 1024,
+                ..Self::default()
+            },
+        }
+    }
+}
+
 impl Default for RouterConfig {
     fn default() -> Self {
         Self {
@@ -233,9 +246,16 @@ impl fmt::Debug for RoutedFrame {
     }
 }
 
+enum StreamRoute {
+    Deliver(mpsc::UnboundedSender<RoutedFrame>),
+    // The local owner failed before its fetch footer. Bytes already sent by
+    // the peer can cross Cancel on the pipe while the session shuts down.
+    AbandonedFetch,
+}
+
 struct RouterInner {
     // This lock serializes registry/admission changes with terminal publication.
-    streams: Mutex<HashMap<StreamId, mpsc::UnboundedSender<RoutedFrame>>>,
+    streams: Mutex<HashMap<StreamId, StreamRoute>>,
     terminal: watch::Sender<Option<Terminal>>,
     closing: watch::Sender<bool>,
     publication: Arc<crate::endpoint::publication::PublicationAdmission>,
@@ -384,6 +404,19 @@ impl StreamInbox {
         self.stream_id
     }
 
+    pub(crate) fn abandon_fetch(self) {
+        if let Some(inner) = self.inner.upgrade() {
+            debug_assert!(inner.role.local_owns(self.stream_id));
+            if let Ok(mut streams) = inner.streams.lock() {
+                if let Some(route) = streams.get_mut(&self.stream_id) {
+                    *route = StreamRoute::AbandonedFetch;
+                }
+            }
+        }
+        // Drop queued frames (and permits) with the receiver. Retain only the
+        // bounded registry slot, until terminal transport cleanup removes it.
+    }
+
     pub(crate) async fn wait_closed(&self) -> SharedRouterError {
         terminated(&mut self.terminal.clone()).await.error()
     }
@@ -415,7 +448,9 @@ impl Drop for StreamInbox {
             return;
         };
         if let Ok(mut streams) = inner.streams.lock() {
-            streams.remove(&self.stream_id);
+            if matches!(streams.get(&self.stream_id), Some(StreamRoute::Deliver(_))) {
+                streams.remove(&self.stream_id);
+            }
         };
     }
 }
@@ -922,10 +957,25 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
     if inner.terminal.borrow().is_some() {
         return Err(RouterError::ShuttingDown);
     }
-    if let Some(sender) = streams.get(&stream_id) {
-        sender
-            .send(routed)
-            .map_err(|_| RouterError::StreamClosed(stream_id.get()))
+    if let Some(route) = streams.get(&stream_id) {
+        match route {
+            StreamRoute::Deliver(sender) => sender
+                .send(routed)
+                .map_err(|_| RouterError::StreamClosed(stream_id.get())),
+            StreamRoute::AbandonedFetch => match routed.frame.kind() {
+                FrameKind::DeltaFetchReady
+                | FrameKind::FileMetadata
+                | FrameKind::FileXattrs
+                | FrameKind::FileAcls
+                | FrameKind::Data
+                | FrameKind::DeltaCopy
+                | FrameKind::FileEnd => Ok(()),
+                kind => Err(RouterError::InvalidStreamOpen {
+                    stream_id: stream_id.get(),
+                    kind,
+                }),
+            },
+        }
     } else {
         if !inner.role.peer_owns(stream_id) {
             return Err(RouterError::InvalidPeerStreamId {
@@ -941,7 +991,7 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
         }
         ensure_stream_capacity(inner, &streams)?;
         let (sender, receiver) = mpsc::unbounded_channel();
-        streams.insert(stream_id, sender);
+        streams.insert(stream_id, StreamRoute::Deliver(sender));
         let inbox = StreamInbox {
             stream_id,
             receiver,
@@ -1002,7 +1052,7 @@ fn register_stream(
     }
     ensure_stream_capacity(inner, &streams).map_err(Arc::new)?;
     let (sender, receiver) = mpsc::unbounded_channel();
-    streams.insert(stream_id, sender);
+    streams.insert(stream_id, StreamRoute::Deliver(sender));
     Ok(StreamInbox {
         stream_id,
         receiver,
@@ -1013,7 +1063,7 @@ fn register_stream(
 
 fn ensure_stream_capacity(
     inner: &RouterInner,
-    streams: &HashMap<StreamId, mpsc::UnboundedSender<RoutedFrame>>,
+    streams: &HashMap<StreamId, StreamRoute>,
 ) -> Result<(), RouterError> {
     if streams.len() >= inner.config.max_active_streams as usize {
         return Err(RouterError::TooManyStreams(inner.config.max_active_streams));
@@ -1995,6 +2045,61 @@ mod tests {
                 stream_id: 3
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn aborted_fetch_discards_queued_and_late_payload_without_unbinding_other_streams() {
+        let (router_io, peer_io) = tokio::io::duplex(4096);
+        let (router_reader, router_writer) = tokio::io::split(router_io);
+        let (_peer_reader, mut peer_writer) = tokio::io::split(peer_io);
+        let config = RouterConfig {
+            max_active_streams: 2,
+            max_inbound_frames: 1,
+            ..RouterConfig::default()
+        };
+        let router =
+            FrameRouter::start(router_reader, router_writer, RouterRole::Client, config).unwrap();
+        let sender = router.sender();
+        let mut abandoned = sender.open_stream().unwrap();
+        let old = abandoned.stream_id();
+        let mut live = sender.open_stream().unwrap();
+        write_frame(
+            &mut peer_writer,
+            &frame(FrameKind::Data, old, b"before cancel"),
+        )
+        .await
+        .unwrap();
+        assert!(abandoned.recv().await.unwrap().is_some());
+
+        abandoned.abandon_fetch();
+        assert!(
+            matches!(sender.open_stream(), Err(error) if matches!(*error, RouterError::TooManyStreams(2)))
+        );
+        write_frame(&mut peer_writer, &frame(FrameKind::Data, old, b"late data"))
+            .await
+            .unwrap();
+        write_frame(
+            &mut peer_writer,
+            &frame(FrameKind::FileEnd, old, b"late footer"),
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut peer_writer,
+            &frame(
+                FrameKind::HashResult,
+                live.stream_id(),
+                b"independent reply",
+            ),
+        )
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), live.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.frame().payload().as_ref(), b"independent reply");
     }
 
     #[tokio::test]

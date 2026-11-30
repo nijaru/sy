@@ -49,8 +49,9 @@ pub(super) struct DirectoryPool<E: SyncPlanExecutor> {
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 impl<E: SyncPlanExecutor> DirectoryPool<E> {
-    async fn new(executor: Arc<E>, count: usize) -> Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel::<BatchJob<E>>(count);
+    async fn new(executor: Arc<E>, window: usize) -> Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel::<BatchJob<E>>(window);
+        let count = executor.directory_batch_workers(window);
         let receiver = Arc::new(Mutex::new(receiver));
         let runtime = tokio::runtime::Handle::current();
         let mut pool = Self {

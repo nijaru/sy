@@ -64,7 +64,7 @@ pub(super) async fn run_acquired(
         outbound_payload_limit: config.bwlimit,
         // --timeout bounds I/O stalls, not intentional payload pacing.
         idle_timeout: config.timeout.map(std::time::Duration::from_secs),
-        ..RouterConfig::default()
+        ..RouterConfig::for_process()
     };
     let launch = SshLaunchOptions {
         // --contimeout bounds the OpenSSH connection establishment.
@@ -344,10 +344,9 @@ async fn execute_bound(
         return Ok((stats, timings));
     }
 
-    let max_in_flight =
-        NonZeroUsize::new(sy::engine::scheduler::remote_window(config.max_concurrent)).ok_or_else(
-            || SyncError::Config("parallel transfer count must be greater than zero".to_string()),
-        )?;
+    let max_in_flight = NonZeroUsize::new(config.file_window(true)).ok_or_else(|| {
+        SyncError::Config("parallel transfer count must be greater than zero".to_string())
+    })?;
     let active_files = u32::try_from(max_in_flight.get()).map_err(|_| {
         SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
     })?;
