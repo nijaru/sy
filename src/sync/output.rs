@@ -263,13 +263,50 @@ impl SyncReporter {
         }
     }
 
-    pub fn start(&self, source: &Path, destination: &Path) {
+    pub fn start(
+        &self,
+        source: &Path,
+        destination: &Path,
+        scope: &crate::engine::domain::SyncScope,
+        diff: bool,
+    ) {
         if self.json {
             SyncEvent::Start {
                 source: source.to_path_buf(),
                 destination: destination.to_path_buf(),
             }
             .emit();
+        } else if !self.quiet && *scope == crate::engine::domain::SyncScope::Tree {
+            if self.itemize {
+                eprintln!("Itemized paths are relative to: {}", destination.display());
+            }
+            if diff {
+                println!("Diff paths are relative to: {}", destination.display());
+            }
+        }
+    }
+
+    /// Report root metadata separately: `.` is display-only, never a work path.
+    pub fn copied_root_preservation(&self, mode: bool, time: bool, preview: bool, diff: bool) {
+        if self.quiet || (!self.itemize && !diff) {
+            return;
+        }
+        let metadata = match (mode, time) {
+            (true, true) => "permissions and modification time",
+            (true, false) => "permissions",
+            (false, true) => "modification time",
+            (false, false) => return,
+        };
+        let action = if preview {
+            "Would preserve"
+        } else {
+            "Preserved"
+        };
+        if self.itemize {
+            eprintln!("{action} copied root {metadata}: .");
+        }
+        if diff {
+            println!("{action} copied root {metadata}: .");
         }
     }
 

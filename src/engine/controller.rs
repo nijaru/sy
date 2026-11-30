@@ -13,7 +13,7 @@ use crate::engine::planner::{
 };
 use crate::engine::reconcile::{EngineError, EntryStream, OrderedReconciler, ReconcileItem};
 
-use crate::engine::planner::{CopiedRootPlan, ExecutionPolicy};
+use crate::engine::planner::{CopiedRootPlan, CopiedRootPolicy, ExecutionPolicy};
 use crate::engine::work::WorkItem;
 use crate::engine::work::{TransferSummary, WorkResult};
 use std::future::Future;
@@ -187,8 +187,7 @@ pub struct SyncPlan {
     operations: u64,
     delete: Option<DeletePlan>,
     execution_policy: ExecutionPolicy,
-    create_copied_root: bool,
-    update_copied_root: bool,
+    copied_root: CopiedRootPolicy,
 }
 
 enum HardlinkPreflight {
@@ -284,6 +283,13 @@ impl SyncPlan {
         self.delete
             .as_ref()
             .map_or(0, DeletePlan::eligible_destination_entries)
+    }
+
+    /// Metadata intent for a copied basename, not a comparison against OLD.
+    pub fn copied_root_preservation(&self, present: Option<bool>) -> ExecutionPolicy {
+        present
+            .map(|present| self.copied_root.final_preservation(present))
+            .unwrap_or_default()
     }
 
     pub fn delete_candidates(&self) -> u64 {
@@ -797,8 +803,11 @@ where
             operations,
             delete,
             execution_policy,
-            create_copied_root: !policy.existing_only,
-            update_copied_root: !policy.ignore_existing,
+            copied_root: CopiedRootPolicy {
+                allow_create: !policy.existing_only,
+                allow_update: !policy.ignore_existing,
+                preservation: execution_policy,
+            },
         },
         collision_detector,
     ))
@@ -959,9 +968,7 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
 
     fn prepare_copied_root(
         &self,
-        _policy: ExecutionPolicy,
-        _allow_create: bool,
-        _allow_update: bool,
+        _policy: CopiedRootPolicy,
         _has_create_or_delete: bool,
     ) -> impl Future<Output = std::result::Result<Option<CopiedRootPlan>, Self::Error>> + Send {
         async { Ok(None) }
@@ -1252,8 +1259,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             operations,
             delete,
             execution_policy,
-            create_copied_root,
-            update_copied_root,
+            copied_root: copied_root_policy,
         } = plan;
         hardlinks.revalidate(&reader).await?;
         self.check_active()?;
@@ -1261,9 +1267,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         let copied_root = self
             .executor
             .prepare_copied_root(
-                execution_policy,
-                create_copied_root,
-                update_copied_root,
+                copied_root_policy,
                 first_create.is_some() || delete_candidates != 0,
             )
             .await

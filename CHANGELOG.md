@@ -53,7 +53,7 @@ Planned for `0.5.0`.
 - `--backup=none` no longer enables backups, invalid `--backup` modes are rejected, and `--backup-dir` implies simple backups
 - `--exclude-template` fails loudly when a requested template cannot be loaded instead of silently copying without it
 - `--json --stats` emits valid NDJSON without appending human summary text to stdout
-- `--dry-run --diff` prints planned changes without requiring `-v`, and `--dry-run -i` emits planned itemize lines
+- `--dry-run --diff` and `--dry-run -i` use the mapped destination names, identify the effective destination root, and describe planned copied-root metadata preservation. `--diff` does not require `-v`.
 - Remote-to-remote SSH arguments, `-j 0`, and `--verify=only --remove-source-files` are rejected with clear errors
 - `config.toml` `[defaults]` and profile `min_size` / `max_size` / `~` home paths are applied as documented
 - A single-file copy to `dir/` keeps its basename in local sync, SSH push, and SSH pull. A directory operand never replaces a dangling or cyclic symlink.

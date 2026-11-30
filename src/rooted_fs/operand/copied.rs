@@ -32,6 +32,12 @@ impl DestinationRoot {
         }
     }
 
+    /// `None` for ordinary roots, or whether the bound copied slot exists.
+    pub fn copied_root_presence(&self) -> Option<bool> {
+        self.is_copied_root()
+            .then_some(matches!(self, Self::Present(_)))
+    }
+
     pub(crate) async fn prepare_copied_root(
         self,
         local: bool,

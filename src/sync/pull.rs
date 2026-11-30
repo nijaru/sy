@@ -16,7 +16,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
 use sy::engine::controller::{
-    preflight_sync_scoped_with_content, preview_sync, ControllerError, SyncController, SyncSummary,
+    preflight_sync_scoped_with_content, ControllerError, SyncController, SyncSummary,
 };
 use sy::engine::executor::SyncExecutor;
 use sy::engine::reconcile::OrderedReconciler;
@@ -196,6 +196,7 @@ async fn execute_bound(
     use sy::endpoint::Endpoint;
     let reporter = &ssh_run.reporter;
     super::policy::validate_copied_root_preservation(config, destination.root.is_copied_root())?;
+    let copied_root = destination.root.copied_root_presence();
     let destination_root = destination.root.path().to_path_buf();
     let local = sy::endpoint::local::LocalEndpoint::new(destination_root.clone());
     session_intent(config)
@@ -263,7 +264,7 @@ async fn execute_bound(
     let plan = ssh_run
         .interrupt
         .during_preflight(&remote, async {
-            reporter.start(source_root, destination_root);
+            reporter.start(source_root, destination_root, &scope, config.diff_mode);
             // Pin local destination authority before admitting the remote producer.
             // Its complete scan never inherits source selection rules.
             let (namespace, mut destination) = executor
@@ -390,14 +391,7 @@ async fn execute_bound(
         .await?;
 
     if config.dry_run {
-        let diff_mode = config.diff_mode;
-        let quiet_human = config.quiet || config.json;
-        let preview = preview_sync(plan, |item| {
-            emit_preview_item(item, reporter, diff_mode, quiet_human);
-        })
-        .await
-        .map_err(map_controller_error)?;
-        let mut stats = preview_stats(preview)?;
+        let mut stats = report_preview(plan, copied_root, reporter, config).await?;
         stats.duration = scan_started.elapsed();
         let timings = sy::sync::output::SyncTimings {
             scan: stats.duration,

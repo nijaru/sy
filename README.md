@@ -47,18 +47,21 @@ ACL support so they remain standalone remote-agent binaries.
 
 ## Quick start
 
+These examples use 0.5. If you built it above, use `./target/release/sy`
+where the examples say `sy`.
+
 ```bash
-# Sync a directory
-sy /source /destination
+# Copy the contents of /source into /destination
+sy /source/ /destination
 
-# Preview changes without modifying anything
-sy /source /destination --dry-run
+# Preview a mirror with a list of the proposed changes
+sy -ani --delete /source/ /destination
 
-# Archive mode (permissions, timestamps, symlinks)
+# Apply the mirror: delete destination-only entries in scope
+sy -ai --delete /source/ /destination
+
+# Archive the directory itself as /destination/source, without deletions
 sy -a /source /destination
-
-# Mirror (delete files missing from source)
-sy -a --delete /source /destination
 
 # Remote sync over SSH (requires the same sy version on the remote host)
 sy -a /local user@host:/remote
@@ -101,7 +104,14 @@ may recopy files whose timestamps differ.
 
 `sy -a src dest` copies `src` as `dest/src` and preserves that directory's
 mode and mtime. `sy -a src/ dest` copies just the contents and leaves the
-operator-selected destination root's metadata alone.
+operator-selected destination root's metadata alone. With `--delete`, those
+same forms mirror `dest/src` or all of `dest`, respectively. Exclusions protect
+matching destination entries from deletion.
+
+Use `--dry-run --itemize-changes` before mirroring. For directory copies, the
+header gives the destination root for the listed paths. `.` refers to the
+copied root itself; its metadata line shows what will be preserved, not
+a comparison of old and new values.
 
 With `-p`, new copied directories stay owner-only until their contents are
 ready. Existing copied directories are narrowed before writing children if

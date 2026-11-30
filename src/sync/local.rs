@@ -15,7 +15,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use sy::engine::controller::{
-    preflight_with_options, preview_sync, ControllerError, PlanOptions, SyncController, SyncSummary,
+    preflight_with_options, ControllerError, PlanOptions, SyncController, SyncSummary,
 };
 use sy::engine::domain::{Entry, SyncScope};
 use sy::engine::executor::SyncExecutor;
@@ -138,7 +138,7 @@ async fn run_with_authorities(
     let destination_root = destination_root_owned.as_path();
     let reporter = sync_reporter(config);
     let scan_started = Instant::now();
-    reporter.start(source_root, destination_root);
+    reporter.start(source_root, destination_root, &scope, config.diff_mode);
 
     // Complete fallible discovery before either scan producer is admitted.
     // Query only the stored observation, never retry the root pathname here.
@@ -351,14 +351,12 @@ async fn run_with_authorities(
     }
 
     if config.dry_run {
-        let diff_mode = config.diff_mode;
-        let quiet_human = config.quiet || config.json;
-        let preview = preview_sync(plan, |item| {
-            emit_preview_item(item, &reporter, diff_mode, quiet_human);
-        })
-        .await
-        .map_err(map_controller_error)?;
-        let mut stats = preview_stats(preview)?;
+        let copied_root = destination_endpoint
+            .destination_authority()
+            .await
+            .map_err(map_io)?
+            .copied_root_presence();
+        let mut stats = report_preview(plan, copied_root, &reporter, config).await?;
         stats.duration = scan_started.elapsed();
         finish_report(&reporter, &stats, stats.duration, std::time::Duration::ZERO);
         return Ok(stats);

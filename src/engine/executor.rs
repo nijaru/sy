@@ -6,7 +6,7 @@ use crate::engine::action::{Action, ActionError, WorkLocation, FILE_WORKING_SET}
 use crate::engine::backup::FileBackup;
 use crate::engine::domain::{Entry, EntryIdentity, RelativePath};
 use crate::engine::file::{FileOptions, FilePlan};
-use crate::engine::planner::{CopiedRootPlan, ExecutionPolicy};
+use crate::engine::planner::{CopiedRootPlan, CopiedRootPolicy, ExecutionPolicy};
 use crate::engine::scheduler::{ResourceRequest, Scheduler};
 use crate::engine::work::{WorkItem, WorkResult};
 use std::path::PathBuf;
@@ -699,9 +699,7 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
     }
     async fn prepare_copied_root(
         &self,
-        policy: ExecutionPolicy,
-        allow_create: bool,
-        allow_update: bool,
+        policy: CopiedRootPolicy,
         has_create_or_delete: bool,
     ) -> Result<Option<CopiedRootPlan>> {
         let present = match &self.endpoints {
@@ -716,19 +714,20 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
         let Some(present) = present else {
             return Ok(None);
         };
-        if !present && !allow_create {
+        if !policy.prepares(present) {
             return Ok(None);
         }
         if self.xattrs || self.acls || self.bsd_flags {
             return Err(ExecutionError::CopiedRootExtendedMetadata);
         }
-        let preserve = !present || allow_update;
+        let preserve = policy.preserves(present);
+        let final_preservation = policy.final_preservation(present);
         // --ignore-existing leaves the copied slot alone. No working access
         // check is needed unless a missing or destination-only child changes.
         if !preserve && !has_create_or_delete {
             return Ok(None);
         }
-        let source_mode = if policy.preserve_permissions {
+        let source_mode = if policy.preservation.preserve_permissions {
             Some(self.copied_source_metadata().await?.mode)
         } else {
             None
@@ -747,8 +746,8 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
             }
         }
         Ok(Some(CopiedRootPlan {
-            mode: source_mode.filter(|_| preserve),
-            preserve_time: preserve && policy.preserve_times,
+            mode: source_mode.filter(|_| final_preservation.preserve_permissions),
+            preserve_time: final_preservation.preserve_times,
         }))
     }
     async fn finalize_copied_root(&self, root: CopiedRootPlan) -> Result<()> {
@@ -774,6 +773,14 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
                     .finalize_copied_destination(root.mode, modified)
                     .await?;
             }
+        }
+        if let Some(reporter) = &self.reporter {
+            reporter.copied_root_preservation(
+                root.mode.is_some(),
+                root.preserve_time,
+                false,
+                false,
+            );
         }
         Ok(())
     }

@@ -16,7 +16,9 @@ use crate::sync::stats::SyncStats;
 use futures::future;
 #[cfg(feature = "ssh")]
 use sy::engine::compression::CompressionPolicy;
-use sy::engine::controller::{ControllerError, PreviewOp, SyncPreview, SyncSummary};
+use sy::engine::controller::{
+    preview_sync, ControllerError, PreviewOp, SyncPlan, SyncPreview, SyncSummary,
+};
 use sy::engine::delete_plan::{DeletePlanError, DeletePolicy};
 use sy::engine::domain::{Entry, EntryKind, RelativePath, SyncOp};
 use sy::engine::namespace::NamespacePreflightError;
@@ -364,8 +366,35 @@ pub(crate) fn delete_policy(mode: &DeleteMode) -> Option<DeletePolicy> {
     }
 }
 
+/// Render the completed plan without preparing or mutating either endpoint.
+pub(crate) async fn report_preview(
+    plan: SyncPlan,
+    copied_root: Option<bool>,
+    reporter: &sy::sync::output::SyncReporter,
+    config: &SyncConfig,
+) -> Result<SyncStats> {
+    let root = plan.copied_root_preservation(copied_root);
+    let preview = preview_sync(plan, |item| {
+        emit_preview_item(
+            item,
+            reporter,
+            config.diff_mode,
+            config.quiet || config.json,
+        );
+    })
+    .await
+    .map_err(map_controller_error)?;
+    reporter.copied_root_preservation(
+        root.preserve_permissions,
+        root.preserve_times,
+        true,
+        config.diff_mode,
+    );
+    preview_stats(preview)
+}
+
 /// Emit one dry-run preview item for `--diff` and `--itemize-changes`.
-pub(crate) fn emit_preview_item(
+fn emit_preview_item(
     item: PreviewOp<'_>,
     reporter: &sy::sync::output::SyncReporter,
     diff_mode: bool,
@@ -380,63 +409,28 @@ pub(crate) fn emit_preview_item(
     };
 
     match item {
-        PreviewOp::Operation(SyncOp::Create { source, .. }) => {
-            reporter.operation(
-                ItemizeOp::Create,
-                itemize_kind(source.kind),
-                source.path.as_path(),
-            );
+        PreviewOp::Operation(operation) => {
+            let (itemize, description, has_payload) = match operation {
+                SyncOp::Create { .. } => (Some(ItemizeOp::Create), "create", true),
+                SyncOp::Update { .. } => (Some(ItemizeOp::Update), "update", true),
+                SyncOp::Replace { .. } => (Some(ItemizeOp::Update), "replace", false),
+                SyncOp::Metadata { .. } => (Some(ItemizeOp::Update), "update metadata", false),
+                SyncOp::Skip { .. } | SyncOp::Unchanged { .. } => (None, "skip", false),
+            };
+            let source = operation.source();
+            let path = operation.path();
+            if let Some(itemize) = itemize {
+                reporter.operation(itemize, itemize_kind(source.kind), path.as_path());
+            }
             if diff_mode && !quiet_human {
-                match source.kind {
-                    EntryKind::File => println!(
-                        "Would create: {} ({})",
-                        source.path,
+                if has_payload && source.kind == EntryKind::File {
+                    println!(
+                        "Would {description}: {path} ({})",
                         crate::resource::format_bytes(source.size)
-                    ),
-                    _ => println!("Would create: {}", source.path),
+                    );
+                } else {
+                    println!("Would {description}: {path}");
                 }
-            }
-        }
-        PreviewOp::Operation(SyncOp::Update { source, .. }) => {
-            reporter.operation(
-                ItemizeOp::Update,
-                itemize_kind(source.kind),
-                source.path.as_path(),
-            );
-            if diff_mode && !quiet_human {
-                match source.kind {
-                    EntryKind::File => println!(
-                        "Would update: {} ({})",
-                        source.path,
-                        crate::resource::format_bytes(source.size)
-                    ),
-                    _ => println!("Would update: {}", source.path),
-                }
-            }
-        }
-        PreviewOp::Operation(SyncOp::Replace { source, .. }) => {
-            reporter.operation(
-                ItemizeOp::Update,
-                itemize_kind(source.kind),
-                source.path.as_path(),
-            );
-            if diff_mode && !quiet_human {
-                println!("Would replace: {}", source.path);
-            }
-        }
-        PreviewOp::Operation(SyncOp::Metadata { source, .. }) => {
-            reporter.operation(
-                ItemizeOp::Update,
-                itemize_kind(source.kind),
-                source.path.as_path(),
-            );
-            if diff_mode && !quiet_human {
-                println!("Would update metadata: {}", source.path);
-            }
-        }
-        PreviewOp::Operation(SyncOp::Skip { source, .. } | SyncOp::Unchanged { source, .. }) => {
-            if diff_mode && !quiet_human {
-                println!("Would skip: {}", source.path);
             }
         }
         PreviewOp::Delete(delete) => {

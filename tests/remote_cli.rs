@@ -1637,6 +1637,171 @@ async fn unreadable_selected_destination_is_replaced_without_old_payload_reads()
     }
 }
 
+#[tokio::test]
+async fn preview_names_the_selected_destination_like_apply() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    for (direction, pull) in [("local", None), ("push", Some(false)), ("pull", Some(true))] {
+        let root = fixture.path().join(direction);
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("original");
+        let destination = root.join("renamed");
+        std::fs::write(&source, b"new data").unwrap();
+        let (source_arg, destination_arg) = match pull {
+            Some(pull) => operands(&source, &destination, pull),
+            None => (
+                source.clone().into_os_string(),
+                destination.clone().into_os_string(),
+            ),
+        };
+        let preview = copy(
+            &source_arg,
+            &destination_arg,
+            &["-n", "-i", "--diff"],
+            &search_path,
+        )
+        .await;
+        assert!(!destination.exists());
+        let actual = copy(&source_arg, &destination_arg, &["-i"], &search_path).await;
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new data");
+        for run in [&preview, &actual] {
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(
+                stderr.lines().any(|line| line == ">f+++++++++ renamed"),
+                "{direction}: {stderr}"
+            );
+        }
+        assert!(String::from_utf8_lossy(&preview.stdout).contains("Would create: renamed ("));
+
+        std::fs::write(&source, b"different size").unwrap();
+        let preview = copy(
+            &source_arg,
+            &destination_arg,
+            &["-n", "-i", "--diff"],
+            &search_path,
+        )
+        .await;
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new data");
+        let actual = copy(&source_arg, &destination_arg, &["-i"], &search_path).await;
+        assert_eq!(std::fs::read(&destination).unwrap(), b"different size");
+        for run in [&preview, &actual] {
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(
+                stderr.lines().any(|line| line == ">f......... renamed"),
+                "{direction}: {stderr}"
+            );
+        }
+        assert!(String::from_utf8_lossy(&preview.stdout).contains("Would update: renamed ("));
+    }
+}
+
+#[tokio::test]
+async fn itemized_mirror_identifies_the_bound_copied_root() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    for (direction, pull) in [("local", None), ("push", Some(false)), ("pull", Some(true))] {
+        let root = fixture.path().join(direction);
+        let source = root.join("source");
+        let destination = root.join("container");
+        let copied_root = destination.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&copied_root).unwrap();
+        std::fs::write(copied_root.join("stale"), b"delete this").unwrap();
+        std::fs::write(destination.join("stale"), b"outside the mirror").unwrap();
+        let (source_arg, destination_arg) = match pull {
+            Some(pull) => operands(&source, &destination, pull),
+            None => (source.into_os_string(), destination.as_os_str().to_owned()),
+        };
+        let flags = ["-ai", "--delete", "--max-delete=1"];
+        let preview = copy(
+            &source_arg,
+            &destination_arg,
+            &[&flags[..], &["-n", "--diff"]].concat(),
+            &search_path,
+        )
+        .await;
+        assert!(copied_root.join("stale").exists());
+        let diff_header = format!("Diff paths are relative to: {}", copied_root.display());
+        assert!(String::from_utf8_lossy(&preview.stdout)
+            .lines()
+            .any(|line| line == diff_header));
+        let actual = copy(&source_arg, &destination_arg, &flags, &search_path).await;
+        assert!(!copied_root.join("stale").exists());
+        assert!(destination.join("stale").exists());
+        let header = format!("Itemized paths are relative to: {}", copied_root.display());
+        for run in [&preview, &actual] {
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            let mut lines = stderr.lines();
+            assert!(lines.any(|line| line == header), "{direction}: {stderr}");
+            assert!(
+                lines.any(|line| line == "*deleting   stale"),
+                "{direction}: {stderr}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn itemize_reports_copied_root_preservation_without_preview_writes() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    for (direction, pull) in [("local", None), ("push", Some(false)), ("pull", Some(true))] {
+        let root = fixture.path().join(direction);
+        let source = root.join("source");
+        let destination = root.join("container");
+        let copied_root = destination.join("source");
+        for (path, mode, modified) in [
+            (&source, 0o700, 1600000000),
+            (&copied_root, 0o755, 1600000100),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(modified, 0))
+                .unwrap();
+        }
+        let observed = || {
+            let metadata = copied_root.metadata().unwrap();
+            (metadata.mode() & 0o7777, metadata.mtime())
+        };
+        let (source_arg, destination_arg) = match pull {
+            Some(pull) => operands(&source, &destination, pull),
+            None => (source.into_os_string(), destination.into_os_string()),
+        };
+        let skipped = copy(
+            &source_arg,
+            &destination_arg,
+            &["-ain", "--ignore-existing"],
+            &search_path,
+        )
+        .await;
+        assert!(!String::from_utf8_lossy(&skipped.stderr).contains("copied root permissions"));
+        assert_eq!(observed(), (0o755, 1600000100));
+        let preview = copy(&source_arg, &destination_arg, &["-ain"], &search_path).await;
+        assert_eq!(observed(), (0o755, 1600000100));
+        let actual = copy(&source_arg, &destination_arg, &["-ai"], &search_path).await;
+        assert_eq!(observed(), (0o700, 1600000000));
+        for (run, verb) in [(&preview, "Would preserve"), (&actual, "Preserved")] {
+            let expected = format!("{verb} copied root permissions and modification time: .");
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(
+                stderr.lines().any(|line| line == expected),
+                "{direction}: {stderr}"
+            );
+        }
+        std::fs::remove_dir(&copied_root).unwrap();
+        let absent = copy(
+            &source_arg,
+            &destination_arg,
+            &["-ain", "--existing"],
+            &search_path,
+        )
+        .await;
+        assert!(!String::from_utf8_lossy(&absent.stderr).contains("copied root permissions"));
+        assert!(!copied_root.exists());
+    }
+}
+
 async fn namespace_publication_reports(json: bool) {
     use std::os::unix::fs::MetadataExt;
     let fixture = tempfile::tempdir().unwrap();

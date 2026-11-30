@@ -30,6 +30,32 @@ pub struct ExecutionPolicy {
     pub preserve_times: bool,
 }
 
+/// Policy for the independent, pathless operand-root operation.
+#[derive(Debug, Clone, Copy)]
+pub struct CopiedRootPolicy {
+    pub(crate) allow_create: bool,
+    pub(crate) allow_update: bool,
+    pub(crate) preservation: ExecutionPolicy,
+}
+
+impl CopiedRootPolicy {
+    pub(crate) fn prepares(self, present: bool) -> bool {
+        present || self.allow_create
+    }
+
+    pub(crate) fn preserves(self, present: bool) -> bool {
+        self.prepares(present) && (!present || self.allow_update)
+    }
+
+    pub(crate) fn final_preservation(self, present: bool) -> ExecutionPolicy {
+        if self.preserves(present) {
+            self.preservation
+        } else {
+            ExecutionPolicy::default()
+        }
+    }
+}
+
 /// Runtime receipt for the independent, pathless operand-root operation.
 #[derive(Debug, Clone, Copy)]
 pub struct CopiedRootPlan {

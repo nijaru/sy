@@ -7,7 +7,7 @@ use crate::sync::{SyncConfig, SyncStats};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
-use sy::engine::controller::{preflight_sync_scoped_with_content, preview_sync, SyncController};
+use sy::engine::controller::{preflight_sync_scoped_with_content, SyncController};
 use sy::engine::executor::SyncExecutor;
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
 use sy::remote::hash::{hash_rooted_file, RemoteHashError};
@@ -106,9 +106,17 @@ pub(super) async fn run_acquired(
                 ))
             }
         };
+        // This is the display root only. The peer still owns the held
+        // destination binding established by the original operand query.
+        let effective_destination = match &bound.shape {
+            sy::rooted_fs::operand::SourceShape::Directory {
+                basename: Some(name),
+            } => std::borrow::Cow::Owned(destination_root.join(name.as_path())),
+            _ => std::borrow::Cow::Borrowed(destination_root),
+        };
         execute_bound(
             source_authority,
-            destination_root,
+            &effective_destination,
             remote,
             config,
             scan_options,
@@ -225,7 +233,7 @@ async fn execute_bound(
                     potential_hardlinks: config.preserve.hardlinks,
                 });
             }
-            reporter.start(source_root, destination_root);
+            reporter.start(source_root, destination_root, &scope, config.diff_mode);
             let selected = match &scope {
                 sy::engine::domain::SyncScope::Tree => None,
                 sy::engine::domain::SyncScope::SelectedLeaf { destination, .. } => {
@@ -325,14 +333,9 @@ async fn execute_bound(
         .await?;
 
     if config.dry_run {
-        let diff_mode = config.diff_mode;
-        let quiet_human = config.quiet || config.json;
-        let preview = preview_sync(plan, |item| {
-            emit_preview_item(item, reporter, diff_mode, quiet_human);
-        })
-        .await
-        .map_err(map_controller_error)?;
-        let mut stats = preview_stats(preview)?;
+        let binding = remote.binding();
+        let copied_root = binding.copied_root.then_some(!binding.pending);
+        let mut stats = report_preview(plan, copied_root, reporter, config).await?;
         stats.duration = scan_started.elapsed();
         let timings = sy::sync::output::SyncTimings {
             scan: stats.duration,
