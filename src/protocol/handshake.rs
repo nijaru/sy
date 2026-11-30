@@ -521,10 +521,20 @@ mod tests {
             os: PlatformOs::Linux,
             arch: PlatformArch::Aarch64,
         };
-        let client =
-            ClientHello::new(SUPPORTED_VERSIONS, capabilities(), platform, "build").unwrap();
+        // Keep the wire-layout fixture independent of the production version.
+        let version = ProtocolVersion {
+            major: 4,
+            minor: 12,
+        };
+        let client = ClientHello::new(
+            VersionRange::exact(version),
+            capabilities(),
+            platform,
+            "build",
+        )
+        .unwrap();
         let client_payload = postcard::to_allocvec(&(
-            [[4_u16, 2], [4_u16, 2]],
+            [[4_u16, 12], [4_u16, 12]],
             capabilities().bits(),
             [1_u8, 2],
             "build",
@@ -533,9 +543,9 @@ mod tests {
         assert_eq!(client.encode().unwrap().as_ref(), client_payload);
         assert_eq!(ClientHello::decode(&client_payload).unwrap(), client);
 
-        let server = ServerHello::new(PROTOCOL_V4, capabilities(), platform, "build").unwrap();
+        let server = ServerHello::new(version, capabilities(), platform, "build").unwrap();
         let server_payload =
-            postcard::to_allocvec(&([4_u16, 2], capabilities().bits(), [1_u8, 2], "build"))
+            postcard::to_allocvec(&([4_u16, 12], capabilities().bits(), [1_u8, 2], "build"))
                 .unwrap();
         assert_eq!(server.encode().unwrap().as_ref(), server_payload);
         assert_eq!(ServerHello::decode(&server_payload).unwrap(), server);
@@ -623,8 +633,8 @@ mod tests {
     #[test]
     fn invalid_version_ranges_are_never_emitted() {
         let invalid = VersionRange {
-            min: ProtocolVersion { major: 4, minor: 3 },
-            max: PROTOCOL_V4,
+            min: ProtocolVersion { major: 4, minor: 1 },
+            max: ProtocolVersion { major: 4, minor: 0 },
         };
         assert!(ClientHello::new(invalid, capabilities(), Platform::current(), "build").is_err());
         let mut client = ClientHello::new(
