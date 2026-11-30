@@ -21,20 +21,35 @@ jobs:
           repository: nijaru/homebrew-tap
           token: ${{ secrets.TAP_UPDATE_TOKEN }}
 
-      - name: Download checksums
+      - name: Download Apple Silicon archive and checksum
         run: |
           gh release download "$TAG" \
             --repo nijaru/sy \
-            --pattern '*.sha256'
+            --dir "$RUNNER_TEMP" \
+            --pattern 'sy-aarch64-apple-darwin.tar.gz' \
+            --pattern 'sy-aarch64-apple-darwin.tar.gz.sha256'
         env:
           GH_TOKEN: ${{ github.token }}
 
       - name: Update formula
+        shell: bash
         run: |
           VERSION=${TAG#v}
 
-          ARM64_SHA=$(cat sy-aarch64-apple-darwin.tar.gz.sha256 | awk '{print $1}')
-          SOURCE_SHA=$(curl -fsSL "https://github.com/nijaru/sy/archive/refs/tags/$TAG.tar.gz" | shasum -a 256 | awk '{print $1}')
+          ARCHIVE=sy-aarch64-apple-darwin.tar.gz
+          ARM64_SHA=$(shasum -a 256 "$RUNNER_TEMP/$ARCHIVE" | awk '{print $1}')
+          read -r EXPECTED_SHA FILENAME < "$RUNNER_TEMP/$ARCHIVE.sha256"
+          if [[ "$FILENAME" != "$ARCHIVE" || "$EXPECTED_SHA" != "$ARM64_SHA" ]]; then
+            echo '::error::Apple Silicon archive checksum mismatch'
+            exit 1
+          fi
+
+          SOURCE=$(mktemp "$RUNNER_TEMP/sy-source.XXXXXXXX")
+          trap 'rm -f -- "$SOURCE"' EXIT
+          curl -fsSL --retry 3 --max-time 60 \
+            "https://github.com/nijaru/sy/archive/refs/tags/$TAG.tar.gz" -o "$SOURCE"
+          tar -tzf "$SOURCE" >/dev/null
+          SOURCE_SHA=$(shasum -a 256 "$SOURCE" | awk '{print $1}')
 
           sed -i "s/version \".*\"/version \"$VERSION\"/" Formula/sy.rb
           sed -i "s|url \"https://github.com/nijaru/sy/releases/download/v.*/sy-aarch64-apple-darwin.tar.gz\"|url \"https://github.com/nijaru/sy/releases/download/$TAG/sy-aarch64-apple-darwin.tar.gz\"|" Formula/sy.rb
