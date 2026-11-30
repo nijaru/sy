@@ -158,26 +158,43 @@ impl Idle {
 
     pub(super) async fn read_expired(idle: Option<&Self>) {
         match idle {
-            Some(idle) => expired(idle.read.subscribe(), ReadClock::expires).await,
+            Some(idle) => {
+                expired(
+                    idle.read.subscribe(),
+                    ReadClock::expires,
+                    tokio::time::sleep_until,
+                )
+                .await
+            }
             None => std::future::pending().await,
         }
     }
 
     pub(super) async fn write_expired(idle: Option<&Self>) {
         match idle {
-            Some(idle) => expired(idle.write.subscribe(), |at| *at).await,
+            Some(idle) => expired(idle.write.subscribe(), |at| *at, tokio::time::sleep_until).await,
             None => std::future::pending().await,
         }
     }
 }
 
-async fn expired<T>(mut state: watch::Receiver<T>, at: impl Fn(&T) -> Instant) {
+async fn expired<T, F: std::future::Future<Output = ()>>(
+    mut state: watch::Receiver<T>,
+    at: impl Fn(&T) -> Instant,
+    mut sleep_until: impl FnMut(Instant) -> F,
+) {
     loop {
         let expires = at(&state.borrow_and_update());
         tokio::select! {
             biased;
             result = state.changed() => if result.is_err() { return },
-            () = tokio::time::sleep_until(expires) => return,
+            () = sleep_until(expires) => {
+                // Progress on another worker can land after changed() was
+                // polled but before this timer wins.
+                if at(&state.borrow()) <= Instant::now() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -261,6 +278,37 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Transport<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn progress_after_polling_the_watch_supersedes_the_old_timer() {
+        let old = Instant::now();
+        let extended = old + Duration::from_secs(60);
+        let (tx, rx) = watch::channel(old);
+        let expiry = expired(
+            rx,
+            |at| *at,
+            |deadline| {
+                let tx = &tx;
+                std::future::poll_fn(move |_| {
+                    if deadline == old {
+                        // Invoke this only when the timer is polled, not when it
+                        // is constructed, to put progress between select arms.
+                        tx.send_replace(extended);
+                        Poll::Ready(())
+                    } else if deadline == extended {
+                        Poll::Pending
+                    } else {
+                        assert!(deadline < old);
+                        Poll::Ready(())
+                    }
+                })
+            },
+        );
+        let mut expiry = std::pin::pin!(expiry);
+        assert!(futures::poll!(&mut expiry).is_pending());
+        tx.send_replace(old - Duration::from_secs(1));
+        expiry.await;
+    }
 
     #[test]
     fn a_matured_reservation_does_not_grant_a_second_pause_without_progress() {

@@ -796,12 +796,26 @@ where
         let result = tokio::select! {
             biased;
             _ = terminated(&mut terminal) => return Ok(()),
-            result = receive => result?,
+            result = receive => result,
             () = Idle::read_expired(idle) => return Err(Arc::new(RouterError::IdleTimeoutExceeded)),
         };
-        if !result {
-            publish_terminal(inner, Terminal::Eof);
-            return Ok(());
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                publish_terminal(inner, Terminal::Eof);
+                return Ok(());
+            }
+            Err(error)
+                if matches!(
+                    *error,
+                    RouterError::BudgetClosed { .. } | RouterError::ShuttingDown
+                ) && terminal.borrow().is_some() =>
+            {
+                // Terminal publication can close admission while this poll
+                // is in progress. That is cancellation, not a new I/O error.
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         }
     }
 }

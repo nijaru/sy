@@ -41,6 +41,65 @@ async fn shutdown_reports_both_actor_failures_without_rejoining_consumed_handles
     assert_eq!(rendered, repeated.to_string());
 }
 
+// Terminate from inside the final frame read, after reader_loop polled its
+// terminal branch but before it can acquire inbound capacity.
+struct ReadAtTermination {
+    frame: std::io::Cursor<Vec<u8>>,
+    sender: oneshot::Receiver<RouterSender>,
+    fail_read: bool,
+}
+
+impl AsyncRead for ReadAtTermination {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let result = std::pin::Pin::new(&mut self.frame).poll_read(cx, buf);
+        if self.frame.position() as usize == self.frame.get_ref().len() {
+            let sender = self.sender.try_recv().unwrap();
+            sender.fail(Arc::new(RouterError::PeerError));
+            if self.fail_read {
+                return std::task::Poll::Ready(Err(std::io::Error::other("failed read")));
+            }
+        }
+        result
+    }
+}
+
+#[tokio::test]
+async fn terminal_admission_closure_is_not_a_second_reader_failure() {
+    for fail_read in [false, true] {
+        let mut encoded = Vec::new();
+        write_frame(
+            &mut encoded,
+            &frame(FrameKind::Data, StreamId::new(2), b"data"),
+        )
+        .await
+        .unwrap();
+        let (sender_tx, sender) = oneshot::channel();
+        let mut router = FrameRouter::start(
+            ReadAtTermination {
+                frame: std::io::Cursor::new(encoded),
+                sender,
+                fail_read,
+            },
+            tokio::io::sink(),
+            RouterRole::Client,
+            RouterConfig::default(),
+        )
+        .unwrap();
+        assert!(sender_tx.send(router.sender()).is_ok());
+        let error = router.finish().await.unwrap_err();
+        if fail_read {
+            assert!(matches!(*error, RouterError::Protocol(_)), "{error:?}");
+        } else {
+            assert!(matches!(*error, RouterError::PeerError), "{error:?}");
+            assert!(matches!(router.tasks.reader_result, Some(Ok(()))));
+        }
+    }
+}
+
 /// The peer can read an Ack while its writer is still awaiting flush.
 /// Hold that flush until the reader has observed peer EOF, then complete
 /// (or fail) it. This interleaving must not invent an EOF handler failure.
