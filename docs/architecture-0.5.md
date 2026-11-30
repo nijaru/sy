@@ -422,22 +422,14 @@ tests, notes and dependencies as their replacements become usable.
    process-pipe tests cover parallel bulk data, interrupted partial writes,
    1-slot client queues, four concurrent delta pulls, injected peer loss, late
    exit failures, and delayed 20 ms RTT process-pipe pipelining.
-4. **Qualification complete; ready for 0.5.0 release cut.** Linux, macOS,
-   static musl (`x86_64` and `aarch64`), Windows compile surface, Clippy,
-   format, manpage, `cargo-deny` and security audit checks pass in CI (12/12).
-   Native Fedora x86-64 Btrfs default and `--all-features` suites pass, and all
-   24 live macOS ↔ Fedora OpenSSH tests (`tests/sync/ssh.rs`) pass.
+4. **Finish release qualification.** Check the exact candidate against the
+   gates below. Native Fedora x86-64/Btrfs tests and benchmarks on earlier
+   builds do not qualify a replacement candidate. Keep real OpenSSH results
+   separate from process-pipe tests, and virtualized Linux results separate
+   from native Btrfs results. [README benchmarks](../README.md#benchmarks)
+   describe the measured builds and workloads.
 
-On Apple M3 Max APFS (5 iterations), `sy` beats rsync 3.5.2 across
-`small_files`, `source_code`, `mixed` and `large_file` (1.58×–11.20×). On native
-Fedora x86-64 Btrfs (i9-13900KF, 5 iterations), `sy` beats rsync 3.5.2 across 13
-of 15 local cases (`large_file` 7.5 vs 75.1 ms via `FICLONE`, `small_files` 67.7
-vs 79.8 ms initial / 12.2 vs 55.2 ms delta / 8.7 vs 49.6 ms unchanged, `mixed`
-53.7 vs 97.2 ms initial, `source_code` 53.5 vs 135.1 ms delta / 29.8 vs 64.2 ms
-unchanged), while initial copies of directory-heavy trees (`source_code` 205.1
-vs 159.0 ms, `deep_dirs` 96.1 vs 53.6 ms) remain modestly slower due to staged
-atomic replacement. Remaining step: bump version to `0.5.0` and cut the release
-when requested.
+The package version is already `0.5.0`; publication is on hold.
 
 ## 0.5 release gates
 

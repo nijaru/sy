@@ -12,19 +12,21 @@ without attempting rsync wire compatibility.
 
 ## Install
 
-`sy` supports Linux and macOS. Windows is compile-checked only and does not
-support synchronization. Use the same `sy` version on both ends of an SSH
-transfer; 0.5 is not wire-compatible with 0.4.
-
-Download a binary from [GitHub Releases](https://github.com/nijaru/sy/releases)
-or install 0.5.0 from crates.io with stable Rust:
+This README describes the unreleased 0.5 development branch. The latest
+published version is [0.4.0](https://github.com/nijaru/sy/tree/v0.4.0).
+Download it from [GitHub Releases](https://github.com/nijaru/sy/releases) or
+install it from crates.io with stable Rust:
 
 ```bash
-cargo install sy --version 0.5.0 --locked
+cargo install sy --version 0.4.0 --locked
 sy /source /destination --dry-run
 ```
 
-To try an unreleased checkout, build from source:
+To try 0.5 on Linux or macOS, build this checkout from source. Windows is
+compile-checked only and does not support synchronization. For SSH, use
+binaries built from the same 0.5 revision on both ends; development builds can
+use different wire protocols even when their package version matches. 0.5 is
+not wire-compatible with 0.4.
 
 ```bash
 cargo build --locked --release
@@ -246,14 +248,14 @@ outside timing):
 | `source_code` (5,000 × 5 KiB, 200 dirs) | 642.6 / 120.1 / 58.4 ms (**1.9× / 1.7× / 1.6× faster**) | 290.6 / 55.6 / 31.6 ms (1.8× slower / **2.1× / 2.4× faster**) |
 | `deep_dirs` (100 files, depth 10) | — | 101.1 / 39.1 / 16.3 ms (1.9× slower / **1.3× / 3.0× faster**) |
 
-The macOS figures are from a development build; the Linux figures are from the
-0.5.0 release candidate. Initial copies of directory-heavy trees were slower
-than `rsync` on Btrfs. Over a simulated 20 ms round-trip link capped at
-4 MiB/s, SSH delta tuning cut the time to sync a 64 KiB edit to an 8 MiB file
-from 2.22 s to 0.31 s on push and from 2.16 s to 0.28 s on pull. Both `sy`
-builds used `--bwlimit=4194304`; the link simulator independently enforced
-the cap. `rsync` still took about 0.23 s in both
-directions and was also faster on the small-file SSH workload.
+These figures are from earlier development builds (Linux: `b42ab10`), not
+measurements of the current release candidate. Initial copies of
+directory-heavy trees were slower than `rsync` on Btrfs. Over a simulated
+20 ms round-trip link capped at 4 MiB/s, SSH delta tuning cut the time to sync
+a 64 KiB edit to an 8 MiB file from 2.22 s to 0.31 s on push and from 2.16 s
+to 0.28 s on pull. Both `sy` builds used `--bwlimit=4194304`; the link
+simulator independently enforced the cap. `rsync` still took about 0.23 s in
+both directions and was also faster on the small-file SSH workload.
 
 To run the benchmark harness locally:
 
