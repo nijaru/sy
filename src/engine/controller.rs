@@ -411,6 +411,7 @@ where
             comparison: policy,
             delete: delete_policy,
             retain_unchanged_leaves: true,
+            stop: PreflightStop::default(),
         },
         namespace,
         plan_in_scope,
@@ -426,6 +427,37 @@ pub struct PlanOptions {
     /// Required for preview, optional metadata work, hardlink groups and
     /// source retirement. Counts always include these semantic operations.
     pub retain_unchanged_leaves: bool,
+    pub stop: PreflightStop,
+}
+
+/// One stop signal for every producer owned by a local preflight.
+#[derive(Clone, Default)]
+pub struct PreflightStop(Option<tokio::sync::watch::Receiver<bool>>);
+
+impl PreflightStop {
+    pub fn channel() -> (tokio::sync::watch::Sender<bool>, Self) {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        (sender, Self(Some(receiver)))
+    }
+
+    pub fn watch(&self, entries: EntryStream) -> EntryStream {
+        match self.0.clone() {
+            Some(mut receiver) => entries.interruptible(async move {
+                if receiver.wait_for(|stopped| *stopped).await.is_err() {
+                    // A closed sender that never requested a stop is not a stop.
+                    std::future::pending::<()>().await;
+                }
+            }),
+            None => entries,
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.0.as_ref().is_some_and(|stop| *stop.borrow()) {
+            return Err(ControllerError::Cancelled { removed_sources: 0 });
+        }
+        Ok(())
+    }
 }
 
 pub async fn preflight_with_options<F, Fut, D, DFut>(
@@ -442,6 +474,7 @@ where
     D: FnMut(&Entry) -> DFut,
     DFut: Future<Output = Result<bool>>,
 {
+    let stop = options.stop.clone();
     let result = collect_preflight_plan(
         &mut reconciler,
         options,
@@ -460,7 +493,7 @@ where
         (Err(operation), _) => Err(operation),
         (_, Err(drain)) => Err(drain.into()),
         (Ok((plan, detector)), Ok(())) => {
-            backup_preflight::complete(plan, detector, &namespace).await
+            backup_preflight::complete(plan, detector, &namespace, &stop).await
         }
     }
 }
@@ -488,6 +521,7 @@ where
         comparison: policy,
         delete: delete_policy,
         retain_unchanged_leaves,
+        ..
     } = options;
     reconciler
         .capture_inputs(policy.mode == crate::engine::planner::ComparisonMode::Checksum)

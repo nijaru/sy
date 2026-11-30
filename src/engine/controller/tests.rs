@@ -700,6 +700,7 @@ async fn execution_only_plan_counts_unchanged_leaves_without_journaling_them() {
             comparison: ComparisonPolicy::default(),
             delete: None,
             retain_unchanged_leaves: false,
+            stop: PreflightStop::default(),
         },
         crate::engine::namespace::NamespacePreflight::new(&TEST_NAMESPACE),
         |_| true,

@@ -1,24 +1,25 @@
 use super::*;
 use crate::engine::backup::BackupAddress;
-use crate::engine::namespace::{NamespaceCollisionDetector, NamespacePreflight};
+use crate::engine::delete_plan::BackupRetention;
+use crate::engine::namespace::{
+    BackupNamespace, NamespaceCollisionDetector, NamespacePreflight, NamespaceQualification,
+};
 use futures::StreamExt;
 
 struct Declarations<'a> {
-    preflight: &'a NamespacePreflight<'a>,
+    backup: &'a BackupNamespace<'a>,
+    stop: &'a PreflightStop,
     main: NamespaceCollisionDetector,
-    retained_backups: crate::engine::delete_plan::BackupRetention,
-    deletion_enabled: bool,
+    retained_backups: Option<BackupRetention>,
     external: Option<(
         NamespaceCollisionDetector,
         crate::rooted_fs::DestinationNamespace,
     )>,
 }
 impl Declarations<'_> {
-    fn address(&self, path: &RelativePath) -> Result<Option<BackupAddress>> {
-        let Some(backup) = &self.preflight.backup else {
-            return Ok(None);
-        };
-        let address = backup
+    fn address(&self, path: &RelativePath) -> Result<BackupAddress> {
+        let address = self
+            .backup
             .policy
             .destination(path)
             .map_err(|error| ControllerError::backend("backup address", error))?;
@@ -28,15 +29,13 @@ impl Declarations<'_> {
                 crate::rooted_fs::RootedFsError::BackupAliasesSource(path.as_path().to_path_buf()),
             ));
         }
-        Ok(Some(address))
+        Ok(address)
     }
 
     async fn retain(&mut self, address: &BackupAddress) -> Result<()> {
-        if !self.deletion_enabled {
-            return Ok(());
-        }
-        if let BackupAddress::Main(output) = address {
-            self.retained_backups
+        if let (Some(retained), BackupAddress::Main(output)) = (&mut self.retained_backups, address)
+        {
+            retained
                 .record(output.clone())
                 .await
                 .map_err(DeletePlanError::from)?;
@@ -45,7 +44,7 @@ impl Declarations<'_> {
     }
 
     async fn validate_output(&mut self, address: BackupAddress) -> Result<()> {
-        let backup = self.preflight.backup.as_ref().expect("declared backup");
+        let backup = self.backup;
         match address {
             BackupAddress::Main(output) => {
                 self.main.record(&output, backup.qualification).await?;
@@ -60,28 +59,11 @@ impl Declarations<'_> {
                             std::io::Error::other("missing original backup authority"),
                         )
                     })?;
-                    let (qualification, mut entries) = root
+                    let (qualification, entries) = root
                         .prepare()
                         .await
                         .map_err(|error| ControllerError::backend("backup root", error))?;
-                    let mut detector = NamespaceCollisionDetector::new();
-                    let result = async {
-                        while let Some(entry) = entries.next().await {
-                            let entry = entry.map_err(|error| ControllerError::Backend {
-                                phase: "backup scan",
-                                source: error,
-                            })?;
-                            detector.record(&entry.path, &qualification).await?;
-                        }
-                        Ok::<_, ControllerError>(())
-                    }
-                    .await;
-                    let drained = entries.close().await;
-                    result?;
-                    drained.map_err(|error| ControllerError::Backend {
-                        phase: "backup scan drain",
-                        source: error,
-                    })?;
+                    let detector = scan_external(entries, &qualification, self.stop).await?;
                     self.external = Some((detector, qualification));
                 }
                 let (detector, qualification) = self.external.as_mut().ok_or_else(|| {
@@ -98,108 +80,130 @@ impl Declarations<'_> {
     }
 }
 
+async fn scan_external(
+    entries: EntryStream,
+    qualification: &dyn NamespaceQualification,
+    stop: &PreflightStop,
+) -> Result<NamespaceCollisionDetector> {
+    let mut entries = stop.watch(entries);
+    let mut detector = NamespaceCollisionDetector::new();
+    let result = async {
+        while let Some(entry) = entries.next().await {
+            let entry = entry.map_err(|source| ControllerError::Backend {
+                phase: "backup scan",
+                source,
+            })?;
+            detector.record(&entry.path, qualification).await?;
+        }
+        Ok::<_, ControllerError>(())
+    }
+    .await;
+    let drained = entries
+        .close()
+        .await
+        .map_err(|source| EngineError::Endpoint {
+            side: crate::engine::reconcile::Side::Destination,
+            source,
+        });
+    match (result, drained) {
+        (Err(operation), Err(drain)) => Err(ControllerError::PreflightDrain {
+            operation: Box::new(operation),
+            drain,
+        }),
+        (Err(operation), _) => Err(operation),
+        (_, Err(drain)) => Err(drain.into()),
+        (Ok(()), Ok(())) => Ok(detector),
+    }
+}
+
 pub(super) async fn complete(
     mut plan: SyncPlan,
     detector: NamespaceCollisionDetector,
     preflight: &NamespacePreflight<'_>,
+    stop: &PreflightStop,
 ) -> Result<SyncPlan> {
-    let mut declarations = tokio::sync::Mutex::new(Declarations {
-        preflight,
+    stop.check()?;
+    let Some(backup) = &preflight.backup else {
+        detector.finish().await?;
+        preflight.destination.seal().await?;
+        return Ok(plan);
+    };
+
+    let mut declarations = Declarations {
+        backup,
+        stop,
         main: detector,
-        retained_backups: crate::engine::delete_plan::BackupRetention::default(),
-        deletion_enabled: plan.delete.is_some(),
+        retained_backups: plan.delete.is_some().then(BackupRetention::default),
         external: None,
-    });
-    if preflight.backup.is_some() {
-        plan.validate_operations(|operation| {
-            let declarations = &declarations;
-            async move {
-                let candidate = match operation {
-                    SyncOp::Update { destination, .. } | SyncOp::Replace { destination, .. }
-                        if destination.is_file() =>
-                    {
-                        Some(destination.path)
-                    }
-                    SyncOp::Metadata {
-                        source,
-                        destination,
-                    }
-                    | SyncOp::Unchanged {
-                        source,
-                        destination,
-                        ..
-                    } if source.is_file()
-                        && destination.is_file()
-                        && preflight
-                            .backup
-                            .as_ref()
-                            .is_some_and(|backup| backup.potential_hardlinks) =>
-                    {
-                        Some(destination.path)
-                    }
-                    _ => None,
-                };
-                if let Some(path) = candidate {
-                    let mut declarations = declarations.lock().await;
-                    if let Some(address) = declarations.address(&path)? {
-                        declarations.retain(&address).await?;
-                        declarations.validate_output(address).await?;
-                    }
-                }
-                Ok(())
+    };
+    while let Some(operation) = plan.reader.next().await? {
+        stop.check()?;
+        let candidate = match operation {
+            SyncOp::Update { destination, .. } | SyncOp::Replace { destination, .. }
+                if destination.is_file() =>
+            {
+                Some(destination.path)
             }
-        })
-        .await?;
-        if let Some(delete) = &mut plan.delete {
-            delete
-                .validate_actions(|action| {
-                    let declarations = &declarations;
-                    async move {
-                        if action.kind == crate::engine::domain::EntryKind::File {
-                            let mut declarations = declarations.lock().await;
-                            if let Some(address) = declarations.address(&action.path)? {
-                                declarations.retain(&address).await?;
-                            }
-                        }
-                        Ok::<_, ControllerError>(())
-                    }
-                })
-                .await?;
+            SyncOp::Metadata {
+                source,
+                destination,
+            }
+            | SyncOp::Unchanged {
+                source,
+                destination,
+                ..
+            } if backup.potential_hardlinks && source.is_file() && destination.is_file() => {
+                Some(destination.path)
+            }
+            _ => None,
+        };
+        if let Some(path) = candidate {
+            let address = declarations.address(&path)?;
+            declarations.retain(&address).await?;
+            declarations.validate_output(address).await?;
         }
     }
+    plan.reader.rewind()?;
+
     if let Some(delete) = &mut plan.delete {
-        delete
-            .retain_backups(std::mem::take(&mut declarations.get_mut().retained_backups))
-            .await?;
+        while let Some(action) = delete.next_action().await? {
+            stop.check()?;
+            if action.kind == crate::engine::domain::EntryKind::File {
+                let address = declarations.address(&action.path)?;
+                declarations.retain(&address).await?;
+            }
+        }
+        delete.rewind_actions().await?;
+        stop.check()?;
+        let retained = declarations
+            .retained_backups
+            .take()
+            .expect("a delete plan has a retention index");
+        delete.retain_backups(retained).await?;
         // A slot retained for rotation is not a deletion input. Only check
         // native spellings and claim outputs of actions that can execute.
-        if preflight.backup.is_some() {
-            delete
-                .validate_actions(|action| {
-                    let declarations = &declarations;
-                    async move {
-                        if action.kind == crate::engine::domain::EntryKind::File {
-                            let mut declarations = declarations.lock().await;
-                            if let Some(address) = declarations.address(&action.path)? {
-                                declarations.validate_output(address).await?;
-                            }
-                        }
-                        Ok::<_, ControllerError>(())
-                    }
-                })
-                .await?;
+        while let Some(action) = delete.next_action().await? {
+            stop.check()?;
+            if action.kind == crate::engine::domain::EntryKind::File {
+                let address = declarations.address(&action.path)?;
+                declarations.validate_output(address).await?;
+            }
         }
+        delete.rewind_actions().await?;
         delete.enforce_policy()?;
     }
-    let declarations = declarations.into_inner();
+    stop.check()?;
     declarations.main.finish().await?;
-    if let Some((detector, qualification)) = declarations.external {
+    // All collision proofs must complete before either native owner seals.
+    let external = if let Some((detector, qualification)) = declarations.external {
         detector.finish().await?;
-        // All collision proofs must complete before either native owner seals.
-        preflight.destination.seal().await?;
-        qualification.seal().await?;
+        Some(qualification)
     } else {
-        preflight.destination.seal().await?;
+        None
+    };
+    preflight.destination.seal().await?;
+    if let Some(qualification) = external {
+        qualification.seal().await?;
     }
     Ok(plan)
 }
@@ -222,6 +226,35 @@ mod tests {
             size,
             Timestamp::UNIX_EPOCH,
         )
+    }
+
+    #[tokio::test]
+    async fn interrupted_external_backup_scan_closes_and_joins_its_producer() {
+        let (request_stop, stop) = PreflightStop::channel();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let entries = EntryStream::spawn_blocking(1, move |tx| {
+            entered.send(()).unwrap();
+            blocked.recv().unwrap();
+            assert!(tx.blocking_send(Ok(file("not admitted", 1))).is_err());
+            Ok(())
+        });
+        let qualification = FixedNamespaceQualification(NamespaceSemantics::BYTE_EXACT);
+        let mut scan = std::pin::pin!(scan_external(entries, &qualification, &stop));
+        waiting.await.unwrap();
+        assert!(futures::poll!(&mut scan).is_pending());
+        request_stop.send_replace(true);
+        assert!(
+            futures::poll!(&mut scan).is_pending(),
+            "returned without a joined producer"
+        );
+        release.send(()).unwrap();
+        let result = scan.await;
+        assert!(
+            matches!(result, Err(ControllerError::Backend { phase: "backup scan", source })
+                if source.downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted))
+        );
     }
 
     #[tokio::test]

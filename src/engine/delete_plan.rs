@@ -282,8 +282,7 @@ impl DeletePlan {
                 retained = checked_add(retained, 1, "retained backup")?;
             }
         }
-        self.replay.journal.rewind().await?;
-        self.replay.protected_directories.clear();
+        self.rewind_actions().await?;
         // Transition-owned descendant cleanup also counts toward the limit but
         // is absent from this journal. Subtract only actually retained actions.
         self.delete_candidates = checked_sub(self.delete_candidates, retained, "delete candidate")?;
@@ -302,6 +301,16 @@ impl DeletePlan {
         self.delete_candidates
     }
 
+    pub(super) async fn next_action(&mut self) -> Result<Option<DeleteAction>> {
+        self.replay.next_action().await
+    }
+
+    pub(super) async fn rewind_actions(&mut self) -> Result<()> {
+        self.replay.journal.rewind().await?;
+        self.replay.protected_directories.clear();
+        Ok(())
+    }
+
     /// Replay the exact protected action set without consuming execution.
     pub async fn validate_actions<F, Fut, E>(
         &mut self,
@@ -312,15 +321,10 @@ impl DeletePlan {
         Fut: std::future::Future<Output = std::result::Result<(), E>>,
         E: From<DeletePlanError>,
     {
-        while let Some(action) = self.replay.next_action().await? {
+        while let Some(action) = self.next_action().await? {
             validate(action).await?;
         }
-        self.replay
-            .journal
-            .rewind()
-            .await
-            .map_err(DeletePlanError::from)?;
-        self.replay.protected_directories.clear();
+        self.rewind_actions().await?;
         Ok(())
     }
 

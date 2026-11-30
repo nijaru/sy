@@ -15,7 +15,8 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use sy::engine::controller::{
-    preflight_with_options, ControllerError, PlanOptions, SyncController, SyncSummary,
+    preflight_with_options, ControllerError, PlanOptions, PreflightStop, SyncController,
+    SyncSummary,
 };
 use sy::engine::domain::{Entry, SyncScope};
 use sy::engine::executor::SyncExecutor;
@@ -256,13 +257,9 @@ async fn run_with_authorities(
             ),
         ),
     };
-    let (stop_scan, cancelled) = tokio::sync::watch::channel(false);
-    async fn scan_cancelled(mut cancelled: tokio::sync::watch::Receiver<bool>) {
-        let _ = cancelled.wait_for(|stopped| *stopped).await;
-    }
-    let source = filtered_source_stream(source, config.filter_engine.clone())
-        .interruptible(scan_cancelled(cancelled.clone()));
-    let destination = destination.interruptible(scan_cancelled(cancelled));
+    let (stop_scan, stop) = PreflightStop::channel();
+    let source = stop.watch(filtered_source_stream(source, config.filter_engine.clone()));
+    let destination = stop.watch(destination);
     let tree_scope = scope == SyncScope::Tree;
 
     let min_size = config.min_size;
@@ -297,6 +294,7 @@ async fn run_with_authorities(
                     || config.preserve.xattrs
                     || config.preserve.acls
                     || config.preserve.flags,
+                stop,
             },
             preflight,
             move |entry| {
