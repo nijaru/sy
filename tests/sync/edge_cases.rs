@@ -800,6 +800,47 @@ fn test_replace_nonempty_directory_with_symlink_is_refused_even_with_delete() {
 }
 
 #[test]
+fn retained_backup_slot_does_not_qualify_a_hypothetical_backup() {
+    let (source, dest) = setup_test_dir();
+    fs::write(source.path().join("report"), b"NEW").unwrap();
+    fs::write(source.path().join("REPORT.BAK.BAK"), b"KEEP").unwrap();
+    fs::write(dest.path().join("report"), b"old report").unwrap();
+    fs::write(dest.path().join("report.bak"), b"old backup").unwrap();
+    fs::write(dest.path().join("REPORT.BAK.BAK"), b"KEEP").unwrap();
+
+    let flags = [
+        "--checksum",
+        "--backup",
+        "--suffix=.bak",
+        "--delete",
+        "--max-delete=0",
+    ];
+    for preview in [true, false] {
+        let mut flags = flags.to_vec();
+        if preview {
+            flags.push("--dry-run");
+        }
+        let output = Command::new(sy_bin())
+            .args(sync_args(&source, &dest, &flags))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: &[u8] = if preview { b"old report" } else { b"NEW" };
+        let backup: &[u8] = if preview {
+            b"old backup"
+        } else {
+            b"old report"
+        };
+        assert_eq!(fs::read(dest.path().join("report")).unwrap(), report);
+        assert_eq!(fs::read(dest.path().join("report.bak")).unwrap(), backup);
+        assert_eq!(
+            fs::read(dest.path().join("REPORT.BAK.BAK")).unwrap(),
+            b"KEEP"
+        );
+    }
+}
+
+#[test]
 fn test_case_collision_preflight_on_case_insensitive_target() {
     let (source, dest) = setup_test_dir();
     fs::write(source.path().join("case_test.txt"), "source content").unwrap();

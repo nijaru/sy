@@ -14,38 +14,43 @@ struct Declarations<'a> {
     )>,
 }
 impl Declarations<'_> {
-    async fn record(&mut self, path: RelativePath, claim_output: bool) -> Result<()> {
+    fn address(&self, path: &RelativePath) -> Result<Option<BackupAddress>> {
         let Some(backup) = &self.preflight.backup else {
-            return Ok(());
+            return Ok(None);
         };
         let address = backup
             .policy
-            .destination(&path)
+            .destination(path)
             .map_err(|error| ControllerError::backend("backup address", error))?;
+        if matches!(&address, BackupAddress::Main(output) if output == path) {
+            return Err(ControllerError::backend(
+                "backup address",
+                crate::rooted_fs::RootedFsError::BackupAliasesSource(path.as_path().to_path_buf()),
+            ));
+        }
+        Ok(Some(address))
+    }
+
+    async fn retain(&mut self, address: &BackupAddress) -> Result<()> {
+        if !self.deletion_enabled {
+            return Ok(());
+        }
+        if let BackupAddress::Main(output) = address {
+            self.retained_backups
+                .record(output.clone())
+                .await
+                .map_err(DeletePlanError::from)?;
+        }
+        Ok(())
+    }
+
+    async fn validate_output(&mut self, address: BackupAddress) -> Result<()> {
+        let backup = self.preflight.backup.as_ref().expect("declared backup");
         match address {
             BackupAddress::Main(output) => {
-                if output == path {
-                    return Err(ControllerError::backend(
-                        "backup address",
-                        crate::rooted_fs::RootedFsError::BackupAliasesSource(
-                            output.as_path().to_path_buf(),
-                        ),
-                    ));
-                }
                 self.main.record(&output, backup.qualification).await?;
-                if claim_output {
-                    self.main.record_backup_claim(&output).await?;
-                }
-                backup
-                    .qualification
-                    .validate_backup_address(output.clone())
-                    .await?;
-                if self.deletion_enabled {
-                    self.retained_backups
-                        .record(output)
-                        .await
-                        .map_err(DeletePlanError::from)?;
-                }
+                self.main.record_backup_claim(&output).await?;
+                backup.qualification.validate_backup_address(output).await?;
             }
             BackupAddress::FixedRoot(path) => {
                 if self.external.is_none() {
@@ -98,7 +103,7 @@ pub(super) async fn complete(
     detector: NamespaceCollisionDetector,
     preflight: &NamespacePreflight<'_>,
 ) -> Result<SyncPlan> {
-    let declarations = tokio::sync::Mutex::new(Declarations {
+    let mut declarations = tokio::sync::Mutex::new(Declarations {
         preflight,
         main: detector,
         retained_backups: crate::engine::delete_plan::BackupRetention::default(),
@@ -135,7 +140,11 @@ pub(super) async fn complete(
                     _ => None,
                 };
                 if let Some(path) = candidate {
-                    declarations.lock().await.record(path, true).await?;
+                    let mut declarations = declarations.lock().await;
+                    if let Some(address) = declarations.address(&path)? {
+                        declarations.retain(&address).await?;
+                        declarations.validate_output(address).await?;
+                    }
                 }
                 Ok(())
             }
@@ -147,7 +156,10 @@ pub(super) async fn complete(
                     let declarations = &declarations;
                     async move {
                         if action.kind == crate::engine::domain::EntryKind::File {
-                            declarations.lock().await.record(action.path, false).await?;
+                            let mut declarations = declarations.lock().await;
+                            if let Some(address) = declarations.address(&action.path)? {
+                                declarations.retain(&address).await?;
+                            }
                         }
                         Ok::<_, ControllerError>(())
                     }
@@ -155,26 +167,21 @@ pub(super) async fn complete(
                 .await?;
         }
     }
-    let mut declarations = declarations.into_inner();
     if let Some(delete) = &mut plan.delete {
         delete
-            .retain_backups(std::mem::take(&mut declarations.retained_backups))
+            .retain_backups(std::mem::take(&mut declarations.get_mut().retained_backups))
             .await?;
-        // A slot retained for rotation is not a deletion input. Only claim
-        // backup outputs of the final actions that can actually execute.
-        if let Some(backup) = &preflight.backup {
-            let detector = tokio::sync::Mutex::new(&mut declarations.main);
+        // A slot retained for rotation is not a deletion input. Only check
+        // native spellings and claim outputs of actions that can execute.
+        if preflight.backup.is_some() {
             delete
                 .validate_actions(|action| {
-                    let detector = &detector;
+                    let declarations = &declarations;
                     async move {
                         if action.kind == crate::engine::domain::EntryKind::File {
-                            let address =
-                                backup.policy.destination(&action.path).map_err(|error| {
-                                    ControllerError::backend("backup address", error)
-                                })?;
-                            if let BackupAddress::Main(output) = address {
-                                detector.lock().await.record_backup_claim(&output).await?;
+                            let mut declarations = declarations.lock().await;
+                            if let Some(address) = declarations.address(&action.path)? {
+                                declarations.validate_output(address).await?;
                             }
                         }
                         Ok::<_, ControllerError>(())
@@ -184,6 +191,7 @@ pub(super) async fn complete(
         }
         delete.enforce_policy()?;
     }
+    let declarations = declarations.into_inner();
     declarations.main.finish().await?;
     if let Some((detector, qualification)) = declarations.external {
         detector.finish().await?;
