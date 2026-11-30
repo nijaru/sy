@@ -1,7 +1,6 @@
 pub mod config;
 #[cfg(all(test, unix))]
 mod hardlink_tests;
-#[cfg(feature = "ssh")]
 mod interrupt;
 mod json_path;
 mod local;

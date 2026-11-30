@@ -1,17 +1,22 @@
-use super::policy::{map_io, sync_reporter};
-use super::SyncConfig;
+use super::policy::map_io;
 use crate::error::Result;
 use std::future::Future;
-use std::sync::Arc;
-use sy::remote::runtime::ClientRemoteHandle;
-use sy::remote::ssh::SshCompletionError;
-use sy::sync::output::SyncReporter;
 
+#[cfg(feature = "ssh")]
+use {
+    super::{policy::sync_reporter, SyncConfig},
+    std::sync::Arc,
+    sy::remote::{runtime::ClientRemoteHandle, ssh::SshCompletionError},
+    sy::sync::output::SyncReporter,
+};
+
+#[cfg(feature = "ssh")]
 pub(super) struct SshRun {
     pub reporter: Arc<SyncReporter>,
     pub interrupt: Interrupt,
 }
 
+#[cfg(feature = "ssh")]
 impl SshRun {
     pub(super) fn start(config: &SyncConfig) -> Result<Self> {
         Ok(Self {
@@ -83,6 +88,7 @@ impl Interrupt {
         }
     }
 
+    #[cfg(feature = "ssh")]
     pub(super) async fn during_preflight<T>(
         &mut self,
         remote: &ClientRemoteHandle,
