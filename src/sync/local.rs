@@ -97,6 +97,7 @@ async fn run_with_authorities(
     scope: SyncScope,
 ) -> Result<SyncStats> {
     use sy::endpoint::Endpoint;
+    let mut interrupt = super::interrupt::Interrupt::listen()?;
     let destination_endpoint = match pending {
         Some(authority) => destination_endpoint.with_destination_authority(authority),
         None => destination_endpoint,
@@ -255,7 +256,13 @@ async fn run_with_authorities(
             ),
         ),
     };
-    let source = filtered_source_stream(source, config.filter_engine.clone());
+    let (stop_scan, cancelled) = tokio::sync::watch::channel(false);
+    async fn scan_cancelled(mut cancelled: tokio::sync::watch::Receiver<bool>) {
+        let _ = cancelled.wait_for(|stopped| *stopped).await;
+    }
+    let source = filtered_source_stream(source, config.filter_engine.clone())
+        .interruptible(scan_cancelled(cancelled.clone()));
+    let destination = destination.interruptible(scan_cancelled(cancelled));
     let tree_scope = scope == SyncScope::Tree;
 
     let min_size = config.min_size;
@@ -276,7 +283,7 @@ async fn run_with_authorities(
     let mut plan = {
         let source_authority = source_authority.clone();
         let destination_endpoint = destination_endpoint.clone();
-        preflight_with_options(
+        let planning = preflight_with_options(
             OrderedReconciler::with_scope(source, destination, scope.clone())
                 .with_local_metadata_streaming(metadata_streaming)
                 .with_progress(reporter.planning_observer()),
@@ -324,9 +331,15 @@ async fn run_with_authorities(
                     Ok(source_hash == destination_hash)
                 }
             },
-        )
-        .await
-        .map_err(map_controller_error)?
+        );
+        interrupt
+            .during_local_preflight(
+                || {
+                    stop_scan.send_replace(true);
+                },
+                async { planning.await.map_err(map_controller_error) },
+            )
+            .await?
     };
 
     source_authority
@@ -356,7 +369,9 @@ async fn run_with_authorities(
             .await
             .map_err(map_io)?
             .copied_root_presence();
-        let mut stats = report_preview(plan, copied_root, &reporter, config).await?;
+        let mut stats = interrupt
+            .during_local_preflight(|| {}, report_preview(plan, copied_root, &reporter, config))
+            .await?;
         stats.duration = scan_started.elapsed();
         finish_report(&reporter, &stats, stats.duration, std::time::Duration::ZERO);
         return Ok(stats);
@@ -418,7 +433,7 @@ async fn run_with_authorities(
     let transfer_started = Instant::now();
     let controller = SyncController::new(executor, max_in_flight);
     let summary: SyncSummary = controller
-        .execute_until(plan, tokio::signal::ctrl_c())
+        .execute_until(plan, interrupt.controller_stop())
         .await
         .map_err(map_controller_error)?;
     let mut stats = summary_stats(summary)?;

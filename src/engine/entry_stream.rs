@@ -1,6 +1,8 @@
 use super::domain::Entry;
 use super::reconcile::BoxError;
+use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
@@ -14,6 +16,7 @@ type Entries = Pin<Box<dyn Stream<Item = Result<Entry, BoxError>> + Send>>;
 pub struct EntryStream {
     entries: Option<Entries>,
     worker: Option<JoinHandle<Result<(), BoxError>>>,
+    interrupt: Option<BoxFuture<'static, ()>>,
     captured: bool,
 }
 
@@ -22,6 +25,7 @@ impl EntryStream {
         Self {
             entries: Some(Box::pin(stream)),
             worker: None,
+            interrupt: None,
             captured: false,
         }
     }
@@ -50,7 +54,9 @@ impl EntryStream {
             capture.append(&entry).await?;
             observe(&entry);
         }
-        *self = capture.seal().await?;
+        let mut replay = capture.seal().await?;
+        replay.interrupt = self.interrupt.take();
+        *self = replay;
         Ok(())
     }
 
@@ -68,8 +74,16 @@ impl EntryStream {
         Self {
             entries: Some(Box::pin(stream)),
             worker: Some(worker),
+            interrupt: None,
             captured: false,
         }
+    }
+
+    /// Stop delivering entries when interrupted, including after capture.
+    /// The consumer must still close the stream to join native work.
+    pub fn interruptible(mut self, interrupt: impl Future<Output = ()> + Send + 'static) -> Self {
+        self.interrupt = Some(Box::pin(interrupt));
+        self
     }
 
     /// Retain worker ownership when selection wraps the underlying queue.
@@ -108,6 +122,18 @@ impl Stream for EntryStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if this
+            .interrupt
+            .as_mut()
+            .is_some_and(|interrupt| interrupt.as_mut().poll(cx).is_ready())
+        {
+            this.interrupt.take();
+            this.stop();
+            return Poll::Ready(Some(Err(std::io::Error::from(
+                std::io::ErrorKind::Interrupted,
+            )
+            .into())));
+        }
         if let Some(entries) = this.entries.as_mut() {
             match entries.as_mut().poll_next(cx) {
                 Poll::Ready(None) => {
@@ -161,6 +187,23 @@ mod tests {
             assert!(entries.next().await.is_none());
             entries.close().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn interrupt_applies_to_captured_replay() {
+        use crate::engine::domain::{RelativePath, Timestamp};
+        let (stop, interrupted) = tokio::sync::oneshot::channel();
+        let entry = Entry::file(RelativePath::new("file").unwrap(), 0, Timestamp::UNIX_EPOCH);
+        let mut entries = EntryStream::new(futures::stream::iter([Ok(entry)]))
+            .interruptible(async { interrupted.await.unwrap() });
+        entries.capture(|_| {}).await.unwrap();
+        stop.send(()).unwrap();
+        let error = entries.next().await.unwrap().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        entries.close().await.unwrap();
     }
 
     #[tokio::test]

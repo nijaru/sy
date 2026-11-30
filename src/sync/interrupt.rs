@@ -34,12 +34,12 @@ type Signal = tokio::signal::unix::Signal;
 #[cfg(windows)]
 type Signal = tokio::signal::windows::CtrlC;
 
-/// Register before launching OpenSSH, so one listener spans handshake,
-/// planning, execution and the connector's final exit.
+/// Register before starting owned work. One listener spans local planning
+/// and execution, or the SSH handshake through the connector's final exit.
 pub(super) struct Interrupt(Option<Signal>);
 
 impl Interrupt {
-    fn listen() -> Result<Self> {
+    pub(super) fn listen() -> Result<Self> {
         #[cfg(unix)]
         let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
         #[cfg(windows)]
@@ -59,6 +59,28 @@ impl Interrupt {
     pub(super) async fn controller_stop(&mut self) -> std::io::Result<()> {
         self.wait().await;
         Ok(())
+    }
+
+    pub(super) async fn during_local_preflight<T>(
+        &mut self,
+        stop_work: impl FnOnce(),
+        preflight: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        tokio::pin!(preflight);
+        tokio::select! {
+            biased;
+            () = self.wait() => {
+                stop_work();
+                // Do not drop the planner: it owns both scan producers and
+                // may be awaiting fallible native work.
+                let interrupted = "local sync interrupted before execution";
+                match preflight.await {
+                    Ok(_) => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, interrupted).into()),
+                    Err(error) => Err(map_io(anyhow::Error::new(error).context(interrupted))),
+                }
+            }
+            result = &mut preflight => result,
+        }
     }
 
     pub(super) async fn during_preflight<T>(
