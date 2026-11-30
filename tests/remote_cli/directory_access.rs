@@ -192,7 +192,10 @@ async fn unrelated_retained_directory_does_not_block_a_copy() {
 #[cfg(all(target_os = "linux", feature = "acl"))]
 #[tokio::test]
 async fn final_mode_does_not_reactivate_a_masked_inherited_access_acl() {
-    for direction in ["local", "push", "pull"] {
+    let cases = ["local", "push", "pull"]
+        .into_iter()
+        .flat_map(|direction| ["rwx", "r-x"].map(|owner| (direction, owner)));
+    for (direction, owner) in cases {
         for copied_root in [false, true] {
             let fixture = tempfile::tempdir().unwrap();
             let search_path = ssh_path(fixture.path());
@@ -208,13 +211,24 @@ async fn final_mode_does_not_reactivate_a_masked_inherited_access_acl() {
             std::fs::write(original.join("file"), b"fixture").unwrap();
             std::fs::create_dir(&dst).unwrap();
             assert!(std::process::Command::new("setfacl")
-                .args(["-m", "d:u::rwx,d:u:12345:r-x,d:g::r-x,d:m::r-x,d:o::---"])
+                .arg("-m")
+                .arg(format!(
+                    "d:u::{owner},d:u:12345:r-x,d:g::r-x,d:m::r-x,d:o::---"
+                ))
                 .arg(&dst)
                 .status()
                 .unwrap()
                 .success());
             let control = dst.join("inherited-control");
-            std::fs::create_dir(&control).unwrap();
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&control)
+                .unwrap();
+            assert_eq!(
+                std::fs::metadata(&control).unwrap().permissions().mode() & 0o777,
+                if owner == "rwx" { 0o700 } else { 0o500 }
+            );
             std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o750)).unwrap();
             assert!(xattr::get(&control, "system.posix_acl_access")
                 .unwrap()
@@ -236,7 +250,7 @@ async fn final_mode_does_not_reactivate_a_masked_inherited_access_acl() {
                 assert_eq!(
                     xattr::get(&copied, attribute).unwrap(),
                     None,
-                    "{direction} copied_root={copied_root}: {attribute}"
+                    "{direction} copied_root={copied_root} owner={owner}: {attribute}"
                 );
             }
         }

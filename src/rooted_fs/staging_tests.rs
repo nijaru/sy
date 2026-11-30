@@ -397,6 +397,45 @@ fn failed_staging_descriptor_duplication_does_not_authorize_cleanup() {
         Err(RootedFsError::StagingAbortFailed { .. })
     ));
     assert_eq!(std::fs::read_link(&contents).unwrap(), Path::new("owned"));
+
+    // Pause real symlink preparation after its private directory and leaf exist,
+    // but before opening the inode. One slot is sufficient to take custody.
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    rooted.pause_mutation_at(
+        0,
+        PublicationPause {
+            point: PublicationPausePoint::AfterSymlinkCreation,
+            reached,
+            resume: resume_rx,
+        },
+    );
+    let worker = std::thread::spawn(move || {
+        rooted.begin_staged_symlink_blocking(
+            &relative("link"),
+            Path::new("target"),
+            ExpectedDestination::Absent,
+            None,
+        )
+    });
+    reached_rx.blocking_recv().unwrap();
+    let mut occupied = Vec::new();
+    loop {
+        match File::open("/dev/null") {
+            Ok(file) => occupied.push(file),
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                break;
+            }
+        }
+    }
+    drop(occupied.pop().unwrap());
+    resume.send(()).unwrap();
+    let result = worker.join().unwrap();
+    drop(occupied);
+    result.unwrap().abort().unwrap();
+    // Only the deliberately unowned entry from the first part remains.
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
 }
 
 #[test]

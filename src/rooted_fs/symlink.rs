@@ -124,19 +124,22 @@ impl RootedFs {
                         relative.as_path().to_path_buf(),
                     ));
                 }
-                namespace.register_observed_staging(&held, created)?;
+                namespace.take_staging_pin(held, created, staging::StagingObjectOrigin::Allocated);
+                namespace.observe_staging()?;
                 if let Some(modified) = modified {
                     #[cfg(test)]
                     self.pause_mutation(PublicationPausePoint::BeforeSymlinkMetadata);
                     namespace.verify_private_cleanup_directory_blocking()?;
-                    namespace.observe_staging()?;
-                    if stat_fd(held.as_raw_fd())?.st_nlink != 1 {
+                    if namespace.observe_staging()?.stat.st_nlink != 1 {
                         return Err(RootedFsError::StagingEntryChanged(
                             relative.as_path().to_path_buf(),
                         ));
                     }
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
-                    apply_fd_metadata(held.as_raw_fd(), None, Some(modified))?;
+                    {
+                        let held = &namespace.staged.as_ref().expect("owned symlink pin").file;
+                        apply_fd_metadata(held.as_raw_fd(), None, Some(modified))?;
+                    }
                     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                     set_symlink_mtime_at(
                         namespace.staging_dir_fd.as_raw_fd(),

@@ -145,26 +145,48 @@ fn make_directory_private(parent: RawFd, fd: RawFd, _retained: bool) -> Result<(
     // Linux's inherited access-ACL mask is bounded by the 0700 mkdir mode, but
     // a copied default ACL would be inherited by the staged file and could be
     // widened later by its final chmod. Clear it before creating file content.
-    // mkdirat applies the requested owner-only mode while inheriting the
-    // filesystem's setgid/group policy. Avoid chmod: nonmembers can lose the
-    // setgid bit even when they are allowed to create entries in that parent.
     let expected_mode = 0o700 | (initial.st_mode & libc::S_ISGID);
-    if initial.st_mode & 0o7777 != expected_mode
-        || (parent_metadata.st_mode & libc::S_ISGID != 0
-            && initial.st_gid != parent_metadata.st_gid)
-    {
-        return Err(std::io::Error::new(
+    let mode = initial.st_mode & 0o7777;
+    let private_permissions_error = || {
+        std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "staging directory did not retain private permissions and inherited group ownership",
         )
-        .into());
+    };
+    if mode & !expected_mode != 0
+        || (!cfg!(target_os = "linux") && mode != expected_mode)
+        || (parent_metadata.st_mode & libc::S_ISGID != 0
+            && initial.st_gid != parent_metadata.st_gid)
+    {
+        return Err(private_permissions_error().into());
     }
 
     #[cfg(target_os = "linux")]
     {
-        clear_linux_acl(fd, c"system.posix_acl_default")?;
-        if _retained {
+        let inherited_default = clear_linux_acl(fd, c"system.posix_acl_default")?;
+        let repair_owner = mode != expected_mode;
+        if repair_owner && !inherited_default {
+            return Err(private_permissions_error().into());
+        }
+        if _retained || repair_owner {
             clear_linux_acl(fd, c"system.posix_acl_access")?;
+        }
+        // An inherited default ACL may mask owner bits even on mkdir(0700).
+        // Restore only those bits, after ACL removal and only on this new inode.
+        // Otherwise avoid chmod: nonmembers can lose inherited setgid.
+        if repair_owner {
+            let before = stat_fd(fd)?;
+            if before.st_mode != initial.st_mode
+                || before.st_uid != initial.st_uid
+                || before.st_gid != initial.st_gid
+            {
+                return Err(RootedFsError::StagingDirectoryChanged);
+            }
+            // SAFETY: fd pins the new directory; expected_mode grants no
+            // group/other access and preserves the observed setgid bit.
+            if unsafe { libc::fchmod(fd, expected_mode) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
         }
     }
     #[cfg(target_os = "macos")]
@@ -234,21 +256,21 @@ pub(super) fn remove_owned_staging_dir_at(
 }
 
 #[cfg(target_os = "linux")]
-fn clear_linux_acl(fd: RawFd, name: &std::ffi::CStr) -> Result<()> {
+fn clear_linux_acl(fd: RawFd, name: &std::ffi::CStr) -> Result<bool> {
     let result = unsafe {
         // SAFETY: `fd` is the live staging-directory descriptor and `name` is
         // a NUL-terminated xattr name valid for the duration of this syscall.
         libc::fremovexattr(fd, name.as_ptr())
     };
     if result == 0 {
-        return Ok(());
+        return Ok(true);
     }
 
     let error = std::io::Error::last_os_error();
     let code = error.raw_os_error();
     if code == Some(libc::ENODATA) || code == Some(libc::ENOTSUP) || code == Some(libc::EOPNOTSUPP)
     {
-        Ok(())
+        Ok(false)
     } else {
         Err(error.into())
     }

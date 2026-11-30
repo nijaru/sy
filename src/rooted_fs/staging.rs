@@ -594,15 +594,24 @@ impl RootedNamespaceTransaction {
     ) -> Result<()> {
         // Cached inode numbers authorize cleanup only while a descriptor pins
         // that inode against reuse, including descriptor-exhaustion failures.
-        let retained = file.try_clone()?;
-        self.staged = Some(OwnedStagingEntry {
-            file: Arc::new(retained),
-            created,
-            origin: StagingObjectOrigin::Borrowed,
-        });
-        self.cleanup_owned = Some(created);
+        self.take_staging_pin(file.try_clone()?, created, StagingObjectOrigin::Borrowed);
         self.observe_staging()?;
         Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(super) fn take_staging_pin(
+        &mut self,
+        file: File,
+        created: libc::stat,
+        origin: StagingObjectOrigin,
+    ) {
+        self.staged = Some(OwnedStagingEntry {
+            file: Arc::new(file),
+            created,
+            origin,
+        });
+        self.cleanup_owned = Some(created);
     }
 
     /// Retain the genuine O_EXCL creator FD before fallible writer-FD duplication.
@@ -613,12 +622,7 @@ impl RootedNamespaceTransaction {
         self.rooted
             .pause_mutation(PublicationPausePoint::AfterPrivateFileCreation);
         let created = stat_fd(file.as_raw_fd())?;
-        self.staged = Some(OwnedStagingEntry {
-            file: Arc::new(file),
-            created,
-            origin: StagingObjectOrigin::Allocated,
-        });
-        self.cleanup_owned = Some(created);
+        self.take_staging_pin(file, created, StagingObjectOrigin::Allocated);
         let named = stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?;
         if created.st_nlink != 1 || !named.is_some_and(|named| same_observation(&created, &named)) {
             return Err(self.staging_changed());
