@@ -198,8 +198,11 @@ sy /source /dest --verify=only
 ```
 
 An in-tree backup can replace an existing backup slot, but not a destination
-name that another source entry maps to. If the names overlap, use a different
-suffix or a separate backup directory.
+name that another source entry maps to or a nonempty directory. If the names
+overlap, use a different suffix or a separate backup directory. In-tree
+rotation can retain older suffix chains such as `file.bak.bak` even with
+`--delete`. Use a backup directory outside the destination tree if those names
+should be eligible for deletion.
 
 SSH transfers are always BLAKE3-verified before the destination commit;
 `--verify=after` enables the same staged verification for local copies.

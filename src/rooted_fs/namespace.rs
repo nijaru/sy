@@ -454,7 +454,17 @@ impl Catalogue {
         let name = path.file_name().ok_or(RootedFsError::InvalidRelativePath)?;
         let (_, parent) = self.walk_from_checked(base, held, parent_path, false, true)?;
         if let Some(parent) = parent {
-            verify_literal_name(parent.as_raw_fd(), name, &base.join(path))?;
+            let address = base.join(path);
+            let parent = parent.as_raw_fd();
+            let observed = verify_literal_name(parent, name, &address)?;
+            if observed.is_some_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR) {
+                let directory = open_dir_at(parent, name)?;
+                if !scan::directory_is_empty(directory.as_raw_fd())
+                    .map_err(std::io::Error::other)?
+                {
+                    return Err(RootedFsError::NonEmptyDirectoryReplacement(address));
+                }
+            }
         }
         Ok(())
     }
@@ -599,10 +609,10 @@ fn namespace_error(e: RootedFsError) -> NamespacePreflightError {
 
 /// Always drain the bounded stream: an I/O error after the matching name
 /// remains a failed mandatory native read, not a successful spelling proof.
-fn verify_literal_name(parent: RawFd, name: &OsStr, path: &Path) -> Result<()> {
-    if stat_at_optional(parent, name)?.is_none() {
-        return Ok(());
-    }
+fn verify_literal_name(parent: RawFd, name: &OsStr, path: &Path) -> Result<Option<libc::stat>> {
+    let Some(observed) = stat_at_optional(parent, name)? else {
+        return Ok(None);
+    };
     let mut exact = false;
     for entry in crate::fs_util::directory_stream::DirectoryStream::open(parent)? {
         exact |= entry?.as_bytes() == name.as_bytes();
@@ -610,7 +620,7 @@ fn verify_literal_name(parent: RawFd, name: &OsStr, path: &Path) -> Result<()> {
     if !exact {
         return Err(RootedFsError::BackupAddressAlias(path.to_path_buf()));
     }
-    Ok(())
+    Ok(Some(observed))
 }
 
 fn walk_sealed_chain(

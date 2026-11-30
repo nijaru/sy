@@ -800,6 +800,49 @@ fn test_replace_nonempty_directory_with_symlink_is_refused_even_with_delete() {
 }
 
 #[test]
+fn nonempty_backup_directory_is_refused_in_preview_and_apply() {
+    for external in [false, true] {
+        let (source, dest) = setup_test_dir();
+        let separate = tempfile::tempdir().unwrap();
+        let root = if external {
+            separate.path()
+        } else {
+            dest.path()
+        };
+        let slot = root.join("notes.bak");
+        fs::create_dir(&slot).unwrap();
+        fs::write(slot.join("keep"), b"KEEP").unwrap();
+        fs::write(source.path().join("notes"), b"NEWER").unwrap();
+        fs::write(dest.path().join("notes"), b"OLD").unwrap();
+        // Ensure the conflict is found before unrelated work can publish.
+        fs::write(source.path().join("a-first"), b"new file").unwrap();
+        for preview in [true, false] {
+            let mut command = Command::new(sy_bin());
+            command.args(sync_args(
+                &source,
+                &dest,
+                &["--backup", "--suffix=.bak", "--checksum"],
+            ));
+            if external {
+                command.arg("--backup-dir").arg(root);
+            }
+            if preview {
+                command.arg("--dry-run");
+            }
+            let output = command.output().unwrap();
+            assert!(!output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("nonempty directory replacement"),
+                "{output:?}"
+            );
+            assert_eq!(fs::read(dest.path().join("notes")).unwrap(), b"OLD");
+            assert_eq!(fs::read(slot.join("keep")).unwrap(), b"KEEP");
+            assert!(!dest.path().join("a-first").exists());
+        }
+    }
+}
+
+#[test]
 fn retained_backup_slot_does_not_qualify_a_hypothetical_backup() {
     let (source, dest) = setup_test_dir();
     fs::write(source.path().join("report"), b"NEW").unwrap();
