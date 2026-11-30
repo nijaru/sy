@@ -40,7 +40,7 @@ pub enum HardlinkPreflightError {
 
 type Result<T> = std::result::Result<T, HardlinkPreflightError>;
 
-fn selected_member(operation: &SyncOp) -> bool {
+pub(super) fn selected_member(operation: &SyncOp) -> bool {
     let source = operation.source();
     // Selection/comparison-policy skips are not members to coalesce.
     source.is_file() && source.hardlink_group.is_some() && !matches!(operation, SyncOp::Skip { .. })

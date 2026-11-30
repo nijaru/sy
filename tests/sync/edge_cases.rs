@@ -843,6 +843,39 @@ fn nonempty_backup_directory_is_refused_in_preview_and_apply() {
 }
 
 #[test]
+fn hardlink_flag_does_not_claim_backup_for_an_unchanged_single_link() {
+    let (source, dest) = setup_test_dir();
+    fs::write(source.path().join("notes"), b"SAME").unwrap();
+    fs::write(dest.path().join("notes"), b"SAME").unwrap();
+    fs::write(source.path().join("new"), b"FRESH").unwrap();
+    fs::create_dir(dest.path().join("notes.bak")).unwrap();
+    fs::write(dest.path().join("notes.bak/keep"), b"KEEP").unwrap();
+    for preview in [true, false] {
+        let mut command = Command::new(sy_bin());
+        command.args(sync_args(
+            &source,
+            &dest,
+            &["-H", "--size-only", "--backup", "--suffix=.bak"],
+        ));
+        if preview {
+            command.arg("--dry-run");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fs::read(dest.path().join("notes")).unwrap(), b"SAME");
+        assert_eq!(
+            fs::read(dest.path().join("notes.bak/keep")).unwrap(),
+            b"KEEP"
+        );
+        if preview {
+            assert!(!dest.path().join("new").exists());
+        } else {
+            assert_eq!(fs::read(dest.path().join("new")).unwrap(), b"FRESH");
+        }
+    }
+}
+
+#[test]
 fn retained_backup_slot_does_not_qualify_a_hypothetical_backup() {
     let (source, dest) = setup_test_dir();
     fs::write(source.path().join("report"), b"NEW").unwrap();

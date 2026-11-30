@@ -202,7 +202,9 @@ name that another source entry maps to or a nonempty directory. If the names
 overlap, use a different suffix or a separate backup directory. In-tree
 rotation can retain older suffix chains such as `file.bak.bak` even with
 `--delete`. Use a backup directory outside the destination tree if those names
-should be eligible for deletion.
+should be eligible for deletion. With `-H`, selected hardlink groups reserve
+backup slots for possible topology repairs, even if a group later needs no
+repair.
 
 SSH transfers are always BLAKE3-verified before the destination commit;
 `--verify=after` enables the same staged verification for local copies.

@@ -138,21 +138,17 @@ pub(super) async fn complete(
     };
     while let Some(operation) = plan.reader.next().await? {
         stop.check()?;
+        let possible_repair = backup.potential_hardlinks
+            && crate::engine::hardlink_preflight::selected_member(&operation);
         let candidate = match operation {
             SyncOp::Update { destination, .. } | SyncOp::Replace { destination, .. }
                 if destination.is_file() =>
             {
                 Some(destination.path)
             }
-            SyncOp::Metadata {
-                source,
-                destination,
-            }
-            | SyncOp::Unchanged {
-                source,
-                destination,
-                ..
-            } if backup.potential_hardlinks && source.is_file() && destination.is_file() => {
+            SyncOp::Metadata { destination, .. } | SyncOp::Unchanged { destination, .. }
+                if possible_repair && destination.is_file() =>
+            {
                 Some(destination.path)
             }
             _ => None,
@@ -391,15 +387,21 @@ mod tests {
         let qualification =
             FixedNamespaceQualification(NamespaceSemantics::CASE_AND_NORMALIZATION_FOLDED);
         let policy = crate::engine::backup::BackupPolicy::in_root(None, "~".into());
-        // Ordinary unchanged work does not reserve a backup; -H may publish
-        // that same member for topology repair and must reserve its old bytes.
-        for (changed, hardlinks, planned_alias, fails) in [
-            (true, false, false, true),
-            (true, false, true, true),
-            (false, false, false, false),
-            (false, true, false, true),
+        // -H can publish an unchanged group member for topology repair, but
+        // enabling the flag alone cannot turn a single-link file into a member.
+        for (changed, hardlinks, grouped, planned_alias, fails) in [
+            (true, false, false, false, true),
+            (true, false, false, true, true),
+            (false, false, true, false, false),
+            (false, true, false, false, false),
+            (false, true, true, false, true),
         ] {
             let mut source = vec![file("a", if changed { 2 } else { 1 })];
+            if grouped {
+                let id = crate::engine::domain::EntryIdentity::from_bytes([7; 32]);
+                source[0].identity = Some(id);
+                source[0].hardlink_group = Some(id);
+            }
             let mut destination = vec![file("a", 1)];
             if planned_alias {
                 source.push(file("A~", 1));
@@ -424,7 +426,7 @@ mod tests {
             assert_eq!(
                 result.is_err(),
                 fails,
-                "changed={changed} H={hardlinks} planned={planned_alias}"
+                "changed={changed} H={hardlinks} grouped={grouped} planned={planned_alias}"
             );
             if fails {
                 assert!(matches!(result, Err(ControllerError::Namespace(_))));
