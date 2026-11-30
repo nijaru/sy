@@ -1804,6 +1804,41 @@ fn trailing_slash_source_link_is_refused_in_every_local_mode() {
 }
 
 #[test]
+fn copy_links_does_not_discard_a_directory_required_target_suffix() {
+    for target in ["file", "file/", "file/."] {
+        let fixture = tempfile::tempdir().unwrap();
+        let (source, destination) = directories(fixture.path());
+        std::fs::write(source.join("file"), b"SOURCE").unwrap();
+        std::os::unix::fs::symlink(target, source.join("link")).unwrap();
+        let output = sync(&source, &destination, &["--copy-links"]);
+        if target == "file" {
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(std::fs::read(destination.join("link")).unwrap(), b"SOURCE");
+        } else {
+            assert_eq!(
+                std::fs::metadata(source.join("link"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ENOTDIR)
+            );
+            assert!(
+                !output.status.success(),
+                "copied invalid target {target}: {output:?}"
+            );
+            assert!(std::fs::symlink_metadata(destination.join("link")).is_err());
+            let output = sync(&source, &destination, &["--links=preserve"]);
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                std::fs::read_link(destination.join("link"))
+                    .unwrap()
+                    .as_os_str(),
+                target
+            );
+        }
+    }
+}
+
+#[test]
 fn selected_siblings_under_an_ancestor_alias_remain_disjoint() {
     let fixture = tempfile::tempdir().unwrap();
     let physical = fixture.path().join("physical");

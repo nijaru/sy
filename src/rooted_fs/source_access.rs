@@ -289,6 +289,12 @@ impl RootedFs {
 
     fn confined_link_path(&self, source: &Path, target: &Path) -> Result<PathBuf> {
         let unsupported = || RootedFsError::SourceFollowUnsupported(source.to_path_buf());
+        // These suffixes require a directory, but tree links may only follow
+        // regular files. Path operations below can erase the suffix.
+        let bytes = target.as_os_str().as_bytes();
+        if bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes == b"." {
+            return Err(unsupported());
+        }
         let (base, target) = if target.is_absolute() {
             // Absolute links are accepted only under the current held-root
             // address. Every remaining directory component opens no-follow.
