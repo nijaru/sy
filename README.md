@@ -138,8 +138,10 @@ By default, local sync allows up to 10 concurrent file operations. SSH uses a
 wider automatic window to hide network latency. Set `--parallel` or a profile
 value to limit concurrency further. When Linux cgroup v2 reports a tight memory
 or task limit, both the CLI and the SSH agent reduce concurrent work and use
-smaller transport queues automatically. This is not a hard RAM guarantee: staging,
-temporary files and the OS page cache also use resources.
+smaller transport queues automatically. Low open-file limits on Unix also
+trigger this behavior and keep nested copies from holding full directory
+chains open. These measures do not guarantee a minimum RAM requirement:
+staging, temporary files and the OS page cache also use resources.
 
 Changed SSH files are eligible for delta transfer when the existing destination
 is at least 10 MiB.

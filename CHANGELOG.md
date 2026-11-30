@@ -34,7 +34,7 @@ Planned for `0.5.0`.
 - Parallel local directory-batched transfers and bounded parallel stat prefetching during scans
 - Faster ASCII path normalization and collision checks
 - Coalesced SSH frame writes, single-round-trip small-file transfers, and a wider automatic SSH pipeline. Explicit parallel limits are not widened.
-- Both the CLI and SSH agent automatically reduce concurrent work and transport buffering under tight Linux cgroup v2 memory or task limits.
+- Both the CLI and SSH agent automatically reduce concurrent work and transport buffering under tight Linux cgroup v2 or Unix descriptor limits. Nested copies avoid pinning ancestor chains in constrained processes.
 - SSH delta transfers combine contiguous matches into fewer copy frames. With `--bwlimit` at or below 4 MiB/s, existing files as small as 4 MiB can use delta.
 
 ### Fixed

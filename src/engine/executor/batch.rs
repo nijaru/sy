@@ -39,8 +39,14 @@ impl SyncExecutor {
         }
         let source_parent = source.path.as_path().parent()?;
         let destination_parent = destination_path.as_path().parent()?;
-        if source_parent.components().count() > crate::rooted_fs::batch::MAX_PINNED_DEPTH
-            || destination_parent.components().count() > crate::rooted_fs::batch::MAX_PINNED_DEPTH
+        // Root siblings need no extra pins. For nested files, keep the
+        // ordinary constant-descriptor path in a constrained process.
+        let depth_limit = match crate::resource::ProcessProfile::current() {
+            crate::resource::ProcessProfile::Normal => crate::rooted_fs::batch::MAX_PINNED_DEPTH,
+            crate::resource::ProcessProfile::Constrained => 0,
+        };
+        if source_parent.components().count() > depth_limit
+            || destination_parent.components().count() > depth_limit
         {
             return None;
         }

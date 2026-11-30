@@ -49,6 +49,22 @@ Use `cargo bench` for microbenchmarks. Release comparisons also need real CLI
 and SSH workloads, verified output, and recorded CPU/memory/I/O conditions.
 A microbenchmark alone does not establish that sy is faster than rsync.
 
+### Linux resource check
+
+On a Linux host with cgroup v2, a running systemd user manager (systemd 254 or
+later), Python 3.9+, and disk-backed scratch space, run this opt-in gate as an
+ordinary user before release:
+
+```sh
+cargo build --locked --release --bin sy
+TMPDIR=/var/tmp python3 scripts/check_resources.py --sy-binary target/release/sy
+```
+
+It checks wide and deep local copies under a 32-descriptor limit and changed
+blocks over real peer process pipes with shared memory and task caps. It
+verifies the applied limits, copied files, and absence of OOM kills. It
+does not require OpenSSH or establish a minimum RAM requirement.
+
 ## Changes
 
 Add observable-contract tests for behavior changes. Keep old destinations intact

@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Opt-in Linux release check with real cgroup v2 limits (no sudo or network)."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+
+MIB = 1024 * 1024
+FILE_SIZE = 16 * MIB
+EDIT_SIZE = 64 * 1024
+DELTA_FILES = 8
+MTIME = 1_700_000_000_000_000_000
+
+# Run inside the transient service. Refuse to execute unless the kernel reports
+# the requested caps. Use shell builtins so diagnostics also work at low pids.max.
+RUNNER = r'''set -eu
+memory=$1 tasks=$2 fds=$3 metrics=$4
+shift 4
+cgroup=
+while IFS=: read -r id controllers path; do
+    if [ "$id" = 0 ]; then cgroup=/sys/fs/cgroup$path; break; fi
+done < /proc/self/cgroup
+[ -n "$cgroup" ] || { echo "no cgroup v2 membership" >&2; exit 90; }
+read -r applied_memory < "$cgroup/memory.max"
+read -r applied_swap < "$cgroup/memory.swap.max"
+read -r applied_tasks < "$cgroup/pids.max"
+if [ "$applied_memory" != "$memory" ] || [ "$applied_swap" != 0 ] ||
+   [ "$applied_tasks" != "$tasks" ] || [ "$(ulimit -n)" != "$fds" ]; then
+    echo "requested resource limits were not applied" >&2
+    exit 90
+fi
+status=0
+"$@" || status=$?
+{
+    read -r bytes < "$cgroup/memory.peak"
+    printf 'peak_bytes %s\n' "$bytes"
+    while read -r event count; do printf 'memory_%s %s\n' "$event" "$count"; done < "$cgroup/memory.events"
+    while read -r event count; do printf 'pids_%s %s\n' "$event" "$count"; done < "$cgroup/pids.events"
+} > "$metrics"
+exit "$status"
+'''
+
+SSH = r'''#!/bin/sh
+# Only this fixture alias is allowed; never fall through to real ssh.
+[ "$#" = 5 ] && [ "$1" = -T ] && [ "$2" = -- ] && [ "$3" = resource-peer ] &&
+    [ "$4" = sy ] && [ "$5" = __serve ] || exit 91
+exec "$SY_RESOURCE_BINARY" __serve
+'''
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def digest(path):
+    fingerprint = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(MIB), b''):
+            fingerprint.update(block)
+    return fingerprint.hexdigest()
+
+
+def manifest(root):
+    entries = {}
+    for path in root.rglob('*'):
+        stat = path.lstat()
+        name = str(path.relative_to(root))
+        require(not path.is_symlink(), f'unexpected symlink: {name}')
+        if path.is_dir():
+            entries[name] = (stat.st_mode,)
+        else:
+            require(path.is_file(), f'unexpected filesystem entry: {name}')
+            entries[name] = (stat.st_mode, stat.st_mtime_ns, stat.st_size, digest(path))
+    return entries
+
+
+def stamp(path, when=MTIME):
+    path.chmod(0o640)
+    os.utime(path, ns=(when, when))
+
+
+def local_fixture(source):
+    for index in range(15_000):
+        path = source / f'file-{index:05d}'
+        path.write_bytes(index.to_bytes(2, 'little'))
+        stamp(path)
+    parent = source
+    for _ in range(132):
+        parent /= 'dir'
+        parent.mkdir(mode=0o750)
+        path = parent / 'file'
+        path.write_bytes(b'nested')
+        stamp(path)
+
+
+def delta_fixture(source, destination):
+    rng = random.Random(65_536)
+    for index in range(DELTA_FILES):
+        path = source / f'{index:02d}.bin'
+        with path.open('wb') as stream:
+            for _ in range(FILE_SIZE // MIB):
+                stream.write(rng.randbytes(MIB))
+        stamp(path)
+        shutil.copy2(path, destination / path.name)
+        with path.open('r+b') as stream:
+            stream.seek(3 * MIB)
+            stream.write(rng.randbytes(EDIT_SIZE))
+        stamp(path, MTIME + 3_000_000_000)
+
+
+def check_case(root, binary, case, memory, tasks, fds):
+    source, destination, scratch, bin_dir = (
+        root / name for name in ('source', 'destination', 'scratch', 'bin')
+    )
+    for directory in (source, destination, scratch, bin_dir):
+        directory.mkdir(parents=True)
+    launcher = bin_dir / 'ssh'
+    launcher.write_text(SSH)
+    launcher.chmod(0o700)
+    args = [str(binary), '-a', '--json']
+    source_arg, dest_arg = f'{source}/', str(destination)
+    if case == 'local':
+        local_fixture(source)
+    else:
+        delta_fixture(source, destination)
+        # Exercise changed-block delta with compressed transport, without a
+        # manual concurrency limit. The actual peer shares this cgroup.
+        args.extend(('--bwlimit=4194304', '--compress=always'))
+        if case == 'push':
+            dest_arg = f'resource-peer:{dest_arg}'
+        else:
+            source_arg = f'resource-peer:{source_arg}'
+    expected = manifest(source)
+    metrics = root / 'metrics'
+    unit = f'{root.parent.name}-{case}'
+    command = [
+        'systemd-run', '--user', '--wait', '--pipe', '--collect', '--quiet',
+        f'--unit={unit}', '--expand-environment=no',
+        '-p', f'MemoryMax={memory}', '-p', 'MemorySwapMax=0',
+        '-p', f'TasksMax={tasks}', '-p', f'LimitNOFILE={fds}',
+        '-p', 'OOMPolicy=continue', '-p', 'TimeoutStartSec=10s',
+        '-p', 'RuntimeMaxSec=45s', '-p', 'TimeoutStopSec=3s',
+        '/usr/bin/env', '-i', 'LC_ALL=C', f'PATH={bin_dir}:/usr/bin:/bin',
+        f'HOME={root}', f'XDG_CONFIG_HOME={root / "config"}', f'TMPDIR={scratch}',
+        f'SY_RESOURCE_BINARY={binary}', '/bin/sh', '-c', RUNNER, 'resource-check',
+        str(memory), str(tasks), str(fds), str(metrics), *args, source_arg, dest_arg,
+    ]
+    print(f'{case}: {memory // MIB} MiB, no swap, {tasks} tasks, {fds} FDs', flush=True)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=65)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        subprocess.run(['systemctl', '--user', 'stop', unit], check=False, timeout=10)
+        raise
+    observed = metrics.read_text() if metrics.exists() else 'no cgroup metrics'
+    print(observed, end='\n' if not observed.endswith('\n') else '', flush=True)
+    if result.returncode != 0:
+        tail = '\n'.join(result.stdout.splitlines()[-4:])
+        raise RuntimeError(f'{case}: exit {result.returncode}\n{result.stderr.strip()}\nLast JSON events:\n{tail}')
+    counters = {key: int(value) for key, value in map(str.split, observed.splitlines())}
+    require(counters['memory_oom_kill'] == 0, f'{case}: a process was OOM-killed')
+    require(counters['pids_max'] == 0, f'{case}: process creation was refused')
+    require(manifest(source) == expected, f'{case}: source was modified')
+    require(manifest(destination) == expected, f'{case}: destination differs from source')
+    require(not any(scratch.iterdir()), f'{case}: scratch was not cleaned up')
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    summaries = [event for event in events if event.get('type') == 'summary']
+    require(len(summaries) == 1, f'{case}: expected exactly one success summary')
+    if case != 'local':
+        require(sum(event.get('delta_used') is True for event in events) == DELTA_FILES,
+                f'{case}: not all files used delta')
+        require(summaries[0]['bytes_transferred'] == DELTA_FILES * EDIT_SIZE,
+                f'{case}: transferred bytes did not match the fixture edits')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--sy-binary', required=True, type=Path, help='candidate release binary')
+    args = parser.parse_args()
+    try:
+        binary = args.sy_binary.resolve(strict=True)
+        require(
+            sys.platform == 'linux' and Path('/sys/fs/cgroup/cgroup.controllers').is_file(),
+            'this check needs Linux with cgroup v2 mounted at /sys/fs/cgroup',
+        )
+        require(os.geteuid() != 0, 'run this check as an ordinary user')
+        require(binary.is_file() and os.access(binary, os.X_OK), f'not an executable: {binary}')
+        for name in ('systemd-run', 'systemctl', 'findmnt'):
+            require(shutil.which(name), f'{name} is required')
+        with tempfile.TemporaryDirectory(prefix='sy-resource-check-') as directory:
+            root = Path(directory).resolve()
+            filesystem = subprocess.check_output(
+                ['findmnt', '-n', '-o', 'FSTYPE', '--target', str(root)], text=True, timeout=5
+            ).strip()
+            require(filesystem not in ('tmpfs', 'ramfs'), 'set TMPDIR to a disk-backed directory')
+            print(f'{binary} (SHA-256 {digest(binary)}); fixture filesystem: {filesystem}', flush=True)
+            check_case(root / 'local', binary, 'local', 64 * MIB, 24, 32)
+            for direction in ('push', 'pull'):
+                check_case(root / direction, binary, direction, 32 * MIB, 24, 64)
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        parser.exit(1, f'resource check failed: {error}\n')
+    print('All default-concurrency resource checks passed.')
+
+
+if __name__ == '__main__':
+    main()

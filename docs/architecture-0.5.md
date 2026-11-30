@@ -174,9 +174,11 @@ performing destructive work. Filters and incomplete/unreadable source scope
 must never become evidence that the destination should be empty.
 
 Choose process admission before runtime startup. A detected small Linux cgroup
-v2 limit narrows the file window, async workers, stat prefetch, and transport
-queues without changing the synchronization contract. Explicit worker limits
-are ceilings, not requests to widen the SSH pipeline. Internal reservations do
+v2 limit or small Unix descriptor limit narrows the file window, async workers,
+stat prefetch, and transport queues without changing the synchronization
+contract. Constrained nested copies use constant-descriptor traversal rather
+than pinning both ancestor chains. Explicit worker limits are ceilings, not
+requests to widen the SSH pipeline. Internal reservations do
 not account for every allocator or kernel charge; they are not a process RAM
 quota. Verify the real client and agent under separate caps, including failure
 after partial publication.
@@ -455,6 +457,8 @@ and implementation agree, and:
   finish without detached workers, deadlocks or false success.
 - Wide/deep trees, signature indexes, queues and prepared working sets respect
   measured memory/descriptor limits; corrupt/truncated protocol/spool data fail.
+  Run the [Linux resource check](../CONTRIBUTING.md#linux-resource-check) on the
+  exact candidate binary with default concurrency.
 - Repository format, warning-free Clippy, default/all-feature tests, dependency
   security/license checks, generated artifacts and static-musl checks pass.
 - Comparable release benchmarks against current rsync cover small/unchanged

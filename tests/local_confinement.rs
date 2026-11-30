@@ -72,6 +72,43 @@ fn direct_tree_copy_creates_a_disjoint_destination_but_not_a_nested_one() {
     assert_eq!(preservation(&unrelated_source), original);
 }
 
+#[test]
+fn nested_file_copies_do_not_exhaust_low_descriptor_limit() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    let mut names = Vec::new();
+    let mut relative = std::path::PathBuf::new();
+    // Cross the local batching depth boundary. A shallower batch can keep
+    // two complete chains of pinned ancestors open at once.
+    for index in 1..=20_u8 {
+        relative.push("dir");
+        std::fs::create_dir(source.join(&relative)).unwrap();
+        let file = relative.join("file");
+        std::fs::write(source.join(&file), [index]).unwrap();
+        names.push((file, index));
+    }
+    let output = Command::new("/bin/sh")
+        .args(["-c", "ulimit -n 32 || exit 92; exec \"$@\"", "low-fd-copy"])
+        .arg(env!("CARGO_BIN_EXE_sy"))
+        .args(["-a", "--json"])
+        .arg(format!("{}/", source.display()))
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for (file, index) in names {
+        assert_eq!(std::fs::read(source.join(&file)).unwrap(), [index]);
+        assert_eq!(std::fs::read(destination.join(&file)).unwrap(), [index]);
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn native_name_aliases_cannot_replace_source_or_a_followed_target() {

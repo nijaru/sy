@@ -8,6 +8,7 @@ struct Limits {
     memory: Option<u64>,
     memory_high: Option<u64>,
     tasks: Option<u64>,
+    descriptor_limited: bool,
 }
 
 /// Select an admission profile once, before starting the CLI or SSH agent.
@@ -27,7 +28,10 @@ impl ProcessProfile {
             let limits = linux::limits();
             #[cfg(not(target_os = "linux"))]
             let limits = Limits::default();
-            Self::from_limits(limits)
+            Self::from_limits(Limits {
+                descriptor_limited: descriptors_are_limited(),
+                ..limits
+            })
         })
     }
 
@@ -37,6 +41,7 @@ impl ProcessProfile {
             .flatten()
             .any(|limit| limit <= 64 * MB)
             || limits.tasks.is_some_and(|limit| limit <= 32)
+            || limits.descriptor_limited
         {
             Self::Constrained
         } else {
@@ -57,6 +62,24 @@ impl ProcessProfile {
             Self::Constrained => requested.min(1),
         }
     }
+}
+
+fn descriptors_are_limited() -> bool {
+    #[cfg(unix)]
+    {
+        // Four native copy workers can hold 32 ancestor pins each, before
+        // counting roots, scratch journals and open source/destination files.
+        // Use constant-descriptor traversal under small soft limits.
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: getrlimit writes a complete rlimit into this live output
+        // buffer on success; failure leaves it unread.
+        unsafe {
+            libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) == 0
+                && limit.assume_init().rlim_cur < 256
+        }
+    }
+    #[cfg(not(unix))]
+    false
 }
 
 const KB: u64 = 1024;
@@ -96,6 +119,10 @@ mod tests {
             },
             Limits {
                 tasks: Some(24),
+                ..Limits::default()
+            },
+            Limits {
+                descriptor_limited: true,
                 ..Limits::default()
             },
         ] {
