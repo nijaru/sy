@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An unreadable or malformed `.syignore` stops the run before any changes. Explicit CLI excludes and parallelism take precedence over configured values.
 - Selected-file sync never schedules mirror deletion, including when an SSH push filters a source copied under a different name.
 - Refuse backups whose output would overwrite a source-backed destination or replace a nonempty directory, including in dry runs.
-- Local Ctrl-C stops and joins discovery, including scans of an external backup directory.
+- Ctrl-C stops and joins discovery, including scans of an external backup directory.
 - Preserve the copied operand directory's mode and mtime, without following a destination symlink at its derived basename. New roots stay private while copying with `-p` or `-a`.
 - Refuse source-file removal with link following in directory copies.
 - Make verification respect source depth and ignore scope without using the destination's ignore rules.

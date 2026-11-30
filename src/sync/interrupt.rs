@@ -6,7 +6,7 @@ use std::future::Future;
 use {
     super::{policy::sync_reporter, SyncConfig},
     std::sync::Arc,
-    sy::remote::{runtime::ClientRemoteHandle, ssh::SshCompletionError},
+    sy::remote::ssh::SshCompletionError,
     sy::sync::output::SyncReporter,
 };
 
@@ -91,7 +91,7 @@ impl Interrupt {
     #[cfg(feature = "ssh")]
     pub(super) async fn during_preflight<T>(
         &mut self,
-        remote: &ClientRemoteHandle,
+        stop_work: impl FnOnce(),
         preflight: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         tokio::pin!(preflight);
@@ -100,7 +100,7 @@ impl Interrupt {
             () = self.wait() => {
                 // Stop new requests and wake any in-flight ones, but keep
                 // polling the owner so native work and scanners can drain.
-                remote.cancel_requests();
+                stop_work();
                 match preflight.await {
                     Ok(_) => Err(map_io(SshCompletionError::Interrupted)),
                     Err(error) => Err(map_io(anyhow::Error::new(error)

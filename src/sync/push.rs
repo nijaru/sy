@@ -7,7 +7,7 @@ use crate::sync::{SyncConfig, SyncStats};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
-use sy::engine::controller::{preflight_sync_scoped_with_content, SyncController};
+use sy::engine::controller::{preflight_with_options, PlanOptions, PreflightStop, SyncController};
 use sy::engine::executor::SyncExecutor;
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
 use sy::remote::hash::{hash_rooted_file, RemoteHashError};
@@ -216,9 +216,14 @@ async fn execute_bound(
     let backup_policy = backup_plan
         .as_ref()
         .map(sy::engine::backup::FileBackup::policy);
+    let (stop_scan, stop) = PreflightStop::channel();
+    let stop_work = || {
+        stop_scan.send_replace(true);
+        remote.cancel_requests();
+    };
     let plan = ssh_run
         .interrupt
-        .during_preflight(&remote, async {
+        .during_preflight(stop_work, async {
             let namespace = remote
                 .begin_namespace_qualification()
                 .await
@@ -275,11 +280,19 @@ async fn execute_bound(
                 ),
             ));
             let hash_remote = remote.clone();
-            let mut plan = preflight_sync_scoped_with_content(
-                sy::engine::reconcile::OrderedReconciler::with_scope(source, destination, scope)
-                    .with_progress(reporter.planning_observer()),
-                comparison_policy(config),
-                delete_policy(&config.delete),
+            let mut plan = preflight_with_options(
+                sy::engine::reconcile::OrderedReconciler::with_scope(
+                    stop.watch(source),
+                    stop.watch(destination),
+                    scope,
+                )
+                .with_progress(reporter.planning_observer()),
+                PlanOptions {
+                    comparison: comparison_policy(config),
+                    delete: delete_policy(&config.delete),
+                    retain_unchanged_leaves: true,
+                    stop,
+                },
                 preflight,
                 move |entry| {
                     entry_in_size_scope(entry, min_size, max_size)

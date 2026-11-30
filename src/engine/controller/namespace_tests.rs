@@ -1,6 +1,8 @@
 use super::*;
 use crate::engine::domain::Timestamp;
-use crate::engine::namespace::{NamespaceParent, NamespacePreflightError, NamespaceSemantics};
+use crate::engine::namespace::{
+    NamespaceParent, NamespacePreflightError, NamespaceQualification, NamespaceSemantics,
+};
 use crate::engine::reconcile::BoxError;
 use futures::future::BoxFuture;
 use futures::stream;

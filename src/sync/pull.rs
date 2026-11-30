@@ -16,7 +16,8 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
 use sy::engine::controller::{
-    preflight_sync_scoped_with_content, ControllerError, SyncController, SyncSummary,
+    preflight_with_options, ControllerError, PlanOptions, PreflightStop, SyncController,
+    SyncSummary,
 };
 use sy::engine::executor::SyncExecutor;
 use sy::engine::reconcile::OrderedReconciler;
@@ -261,9 +262,14 @@ async fn execute_bound(
     .with_bsd_flags(config.preserve.flags)
     .with_delta_bandwidth_hint(config.bwlimit)
     .with_rate_limiter(rate_limiter);
+    let (stop_scan, stop) = PreflightStop::channel();
+    let stop_work = || {
+        stop_scan.send_replace(true);
+        remote.cancel_requests();
+    };
     let plan = ssh_run
         .interrupt
-        .during_preflight(&remote, async {
+        .during_preflight(stop_work, async {
             reporter.start(source_root, destination_root, &scope, config.diff_mode);
             // Pin local destination authority before admitting the remote producer.
             // Its complete scan never inherits source selection rules.
@@ -327,11 +333,15 @@ async fn execute_bound(
             // Source ignore rules are evaluated by the same held remote root as its
             // scan, not by the local filesystem at a similarly spelled pathname.
             // Every reply belongs to no-mutation preflight; errors prevent all effects.
-            let mut plan = preflight_sync_scoped_with_content(
-                OrderedReconciler::with_scope(source, destination, scope)
+            let mut plan = preflight_with_options(
+                OrderedReconciler::with_scope(stop.watch(source), stop.watch(destination), scope)
                     .with_progress(reporter.planning_observer()),
-                comparison_policy(config),
-                delete_policy(&config.delete),
+                PlanOptions {
+                    comparison: comparison_policy(config),
+                    delete: delete_policy(&config.delete),
+                    retain_unchanged_leaves: true,
+                    stop,
+                },
                 preflight,
                 move |entry| {
                     entry_in_size_scope(entry, min_size, max_size)

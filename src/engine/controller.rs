@@ -6,7 +6,6 @@ use crate::engine::domain::{
 use crate::engine::finalize_journal::{
     DirectoryTarget, FinalizeJournal, FinalizeJournalError, FinalizeJournalReader, FinalizeMetadata,
 };
-use crate::engine::namespace::NamespaceQualification;
 use crate::engine::plan_journal::{PlanJournal, PlanJournalError, PlanJournalReader};
 use crate::engine::planner::{
     finish_content_comparison, plan_entry, ComparisonPolicy, PlanDecision,
@@ -430,7 +429,7 @@ pub struct PlanOptions {
     pub stop: PreflightStop,
 }
 
-/// One stop signal for every producer owned by a local preflight.
+/// One stop signal for the discovery producers owned by preflight.
 #[derive(Clone, Default)]
 pub struct PreflightStop(Option<tokio::sync::watch::Receiver<bool>>);
 
