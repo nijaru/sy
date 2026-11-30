@@ -12,34 +12,31 @@ without attempting rsync wire compatibility.
 
 ## Install
 
-This README describes the unreleased 0.5 development branch. The latest
-published version is [0.4.0](https://github.com/nijaru/sy/tree/v0.4.0).
+This README covers `sy` 0.5. Download the 0.5.0 archive for your platform from
+[GitHub Releases](https://github.com/nijaru/sy/releases), or install it from
+crates.io with stable Rust:
+
+```bash
+cargo install sy --version 0.5.0 --locked
+```
+
+If 0.5.0 isn't available yet, build this checkout on Linux or macOS. Windows
+is compile-checked only and does not support synchronization. For SSH, use
+matching 0.5 binaries on both ends: 0.5 is not wire-compatible with 0.4, and
+development builds can differ even when their package versions match.
+
+```bash
+cargo build --locked --release
+./target/release/sy /source /destination --dry-run
+```
 
 > [!WARNING]
 > **Do not rely on `--dry-run` to protect data in 0.4.0.** In a local test
 > with the published macOS ARM64 binary, a single-file dry run overwrote an
 > existing destination file while reporting “no changes made.” Directory dry
 > runs also created missing destination directories. Use only disposable
-> copies with 0.4.0. The 0.5 development build did not modify the destination
-> in the same tests.
-
-Download 0.4.0 from [GitHub Releases](https://github.com/nijaru/sy/releases) or
-install it from crates.io with stable Rust:
-
-```bash
-cargo install sy --version 0.4.0 --locked
-```
-
-To try 0.5 on Linux or macOS, build this checkout from source. Windows is
-compile-checked only and does not support synchronization. For SSH, use
-binaries built from the same 0.5 revision on both ends; development builds can
-use different wire protocols even when their package version matches. 0.5 is
-not wire-compatible with 0.4.
-
-```bash
-cargo build --locked --release
-./target/release/sy /source /destination --dry-run
-```
+> copies with 0.4.0. The tested 0.5 build left the destination unchanged in
+> those same cases.
 
 For ACL preservation (`-A`), build with `cargo build --locked --release --features acl`
 (requires `libacl` development headers on Linux). Static Linux/musl builds omit
@@ -274,7 +271,7 @@ outside timing):
 | `deep_dirs` (100 files, depth 10) | — | 101.1 / 39.1 / 16.3 ms (1.9× slower / **1.3× / 3.0× faster**) |
 
 These figures are from earlier development builds (Linux: `b42ab10`), not
-measurements of the current release candidate. Initial copies of
+measurements of the released binaries. Initial copies of
 directory-heavy trees were slower than `rsync` on Btrfs. Over a simulated
 20 ms round-trip link capped at 4 MiB/s, SSH delta tuning cut the time to sync
 a 64 KiB edit to an 8 MiB file from 2.22 s to 0.31 s on push and from 2.16 s
