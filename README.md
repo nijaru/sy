@@ -14,12 +14,20 @@ without attempting rsync wire compatibility.
 
 This README describes the unreleased 0.5 development branch. The latest
 published version is [0.4.0](https://github.com/nijaru/sy/tree/v0.4.0).
-Download it from [GitHub Releases](https://github.com/nijaru/sy/releases) or
+
+> [!WARNING]
+> **Do not rely on `--dry-run` to protect data in 0.4.0.** In a local test
+> with the published macOS ARM64 binary, a single-file dry run overwrote an
+> existing destination file while reporting “no changes made.” Directory dry
+> runs also created missing destination directories. Use only disposable
+> copies with 0.4.0. The 0.5 development build did not modify the destination
+> in the same tests.
+
+Download 0.4.0 from [GitHub Releases](https://github.com/nijaru/sy/releases) or
 install it from crates.io with stable Rust:
 
 ```bash
 cargo install sy --version 0.4.0 --locked
-sy /source /destination --dry-run
 ```
 
 To try 0.5 on Linux or macOS, build this checkout from source. Windows is
