@@ -148,7 +148,8 @@ def check_case(root, binary, case, memory, tasks, fds):
         '-p', f'TasksMax={tasks}', '-p', f'LimitNOFILE={fds}',
         '-p', 'OOMPolicy=continue', '-p', 'TimeoutStartSec=10s',
         '-p', 'RuntimeMaxSec=45s', '-p', 'TimeoutStopSec=3s',
-        '/usr/bin/env', '-i', 'LC_ALL=C', f'PATH={bin_dir}:/usr/bin:/bin',
+        # No real ssh on PATH, even if the fixture shim cannot be executed.
+        '/usr/bin/env', '-i', 'LC_ALL=C', f'PATH={bin_dir}',
         f'HOME={root}', f'XDG_CONFIG_HOME={root / "config"}', f'TMPDIR={scratch}',
         f'SY_RESOURCE_BINARY={binary}', '/bin/sh', '-c', RUNNER, 'resource-check',
         str(memory), str(tasks), str(fds), str(metrics), *args, source_arg, dest_arg,
