@@ -87,11 +87,13 @@ def stamp(path, when=MTIME):
     os.utime(path, ns=(when, when))
 
 
-def local_fixture(source):
-    for index in range(15_000):
-        path = source / f'file-{index:05d}'
-        path.write_bytes(index.to_bytes(2, 'little'))
-        stamp(path)
+def local_fixture(source, destination):
+    # More than sixteen scan runs on each side; the two sorts may overlap.
+    for index in range(70_000):
+        for root in (source, destination):
+            path = root / f'file-{index:05d}'
+            path.write_bytes(index.to_bytes(4, 'little'))
+            stamp(path)
     parent = source
     for _ in range(132):
         parent /= 'dir'
@@ -128,7 +130,7 @@ def check_case(root, binary, case, memory, tasks, fds):
     args = [str(binary), '-a', '--json']
     source_arg, dest_arg = f'{source}/', str(destination)
     if case == 'local':
-        local_fixture(source)
+        local_fixture(source, destination)
     else:
         delta_fixture(source, destination)
         # Exercise changed-block delta with compressed transport, without a

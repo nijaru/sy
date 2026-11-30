@@ -176,9 +176,10 @@ must never become evidence that the destination should be empty.
 Choose process admission before runtime startup. A detected small Linux cgroup
 v2 limit or small Unix descriptor limit narrows the file window, async workers,
 stat prefetch, and transport queues without changing the synchronization
-contract. Constrained nested copies use constant-descriptor traversal rather
-than pinning both ancestor chains. Explicit worker limits are ceilings, not
-requests to widen the SSH pipeline. Internal reservations do
+contract. Constrained sorts limit merge fan-in so concurrent scans can both
+open scratch runs; constrained nested copies use constant-descriptor traversal
+rather than pinning both ancestor chains. Explicit worker limits are ceilings,
+not requests to widen the SSH pipeline. Internal reservations do
 not account for every allocator or kernel charge; they are not a process RAM
 quota. Verify the real client and agent under separate caps, including failure
 after partial publication.

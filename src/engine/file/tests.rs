@@ -146,6 +146,9 @@ enum Completion {
 
 #[tokio::test]
 async fn common_preparation_is_private_readless_and_abortable_with_real_delta() {
+    // This matrix checks preparation, not the production delta cutoff. Use
+    // multiple real signature blocks without transferring 10 MiB per case.
+    const DELTA_MIN: u64 = 128 * 1024;
     for placement in [
         Placement::Native,
         Placement::ConnectedSource,
@@ -155,11 +158,7 @@ async fn common_preparation_is_private_readless_and_abortable_with_real_delta() 
             for completion in [Completion::Publish, Completion::Abort, Completion::Cancel] {
                 let source_directory = tempfile::tempdir().unwrap();
                 let destination_directory = tempfile::tempdir().unwrap();
-                let size = if delta {
-                    crate::engine::file::DEFAULT_DELTA_MIN_SIZE as usize + 1
-                } else {
-                    64
-                };
+                let size = if delta { DELTA_MIN as usize + 1 } else { 64 };
                 let bytes = vec![b'n'; size];
                 let mut old_bytes = bytes.clone();
                 old_bytes[0] = b'o';
@@ -271,7 +270,7 @@ async fn common_preparation_is_private_readless_and_abortable_with_real_delta() 
                             remove_source_files: false,
                             follow_symlinks: false,
                             hardlinks: false,
-                            delta_min_size: crate::engine::file::DEFAULT_DELTA_MIN_SIZE,
+                            delta_min_size: DELTA_MIN,
                             delta_limits: Default::default(),
                             compression: None,
                             rate_limiter: None,
@@ -280,7 +279,9 @@ async fn common_preparation_is_private_readless_and_abortable_with_real_delta() 
                     ),
                 )
                 .await
-                .unwrap()
+                .unwrap_or_else(|_| {
+                    panic!("preparation stalled: {placement:?}/{delta}/{completion:?}")
+                })
                 .unwrap();
                 assert_eq!(
                     std::fs::read(&destination_path).unwrap(),

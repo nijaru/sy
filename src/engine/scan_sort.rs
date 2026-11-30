@@ -203,12 +203,20 @@ impl NameSpool {
     pub fn new(budget: SortBudget) -> io::Result<Self> {
         Self::new_in(budget, &tempfile::env::temp_dir())
     }
-    pub fn new_in(budget: SortBudget, parent: &Path) -> io::Result<Self> {
+    pub fn new_in(mut budget: SortBudget, parent: &Path) -> io::Result<Self> {
         if budget.bytes == 0 || budget.records == 0 || budget.fan_in < 2 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid scan sort budget",
             ));
+        }
+        // Local reconciliation can sort both endpoints at once. Two default
+        // 16-input merges exhaust a 32-FD process before counting output runs,
+        // open directories, or the enclosing plan.
+        if crate::resource::ProcessProfile::current()
+            == crate::resource::ProcessProfile::Constrained
+        {
+            budget.fan_in = budget.fan_in.min(4);
         }
         let secret = scan_secret()?;
         Ok(Self {

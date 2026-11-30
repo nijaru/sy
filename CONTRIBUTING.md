@@ -60,8 +60,9 @@ cargo build --locked --release --bin sy
 TMPDIR=/var/tmp python3 scripts/check_resources.py --sy-binary target/release/sy
 ```
 
-It checks wide and deep local copies under a 32-descriptor limit and changed
-blocks over real peer process pipes with shared memory and task caps. It
+It checks a local sync with two wide trees and nested copies under a
+32-descriptor limit, then changed blocks over real peer process pipes with
+shared memory and task caps. It
 verifies the applied limits, copied files, and absence of OOM kills. It
 does not require OpenSSH or establish a minimum RAM requirement.
 
