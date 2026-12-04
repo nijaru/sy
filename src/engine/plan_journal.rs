@@ -2,6 +2,7 @@ use super::domain::{
     ContentComparison, Entry, EntryIdentity, EntryKind, InvalidRelativePath, InvalidTimestamp,
     RelativePath, SkipReason, SyncOp, Timestamp,
 };
+use crate::resource::ProcessProfile;
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
@@ -47,19 +48,46 @@ pub enum PlanJournalError {
 
 pub type Result<T> = std::result::Result<T, PlanJournalError>;
 
-const MAX_RESIDENT_BYTES: usize = 256 * 1024;
+const NORMAL_PLAN_BYTES: usize = 2 * 1024 * 1024;
+const CONSTRAINED_JOURNAL_BYTES: usize = 256 * 1024;
+const DIRECTORY_BYTES: usize = 16 * 1024;
+const PLAN_WRITE_BYTES: usize = 16 * 1024;
+const DIRECTORY_WRITE_BYTES: usize = 8 * 1024;
+const CHUNK_BYTES: usize = 64 * 1024;
+const CONSTRAINED_PLAN_BYTES: usize = CONSTRAINED_JOURNAL_BYTES
+    - DIRECTORY_BYTES
+    - 2 * (PLAN_WRITE_BYTES + DIRECTORY_WRITE_BYTES)
+    - CHUNK_BYTES;
 
-/// Bounded spool for semantic planner output.
-///
-/// Delete-enabled synchronization requires a complete no-mutation merge before
-/// execution. This journal lets that barrier remain bounded in RAM without
-/// teaching the planner about a concrete endpoint or transfer strategy.
+const _: () = {
+    assert!(CONSTRAINED_PLAN_BYTES + 2 * CHUNK_BYTES <= CONSTRAINED_JOURNAL_BYTES);
+    assert!(DIRECTORY_BYTES + 2 * CHUNK_BYTES <= CONSTRAINED_JOURNAL_BYTES);
+};
+
+// The constrained journal uses at most 256 KiB of ordinary scratch capacity:
+// 128 KiB plan + 16 KiB preparation + 2 * (16 + 8) KiB buffered writes
+// (including Tokio's file buffers) + 64 KiB encoding scratch. Replay has
+// one shared 64 KiB chunk and one record workspace, which also fits this
+// budget: replay needs a chunk only when at least one stream has spilled.
+// A legal larger record can temporarily expand the record workspace up to
+// MAX_RECORD_PAYLOAD. The same allowances apply to the 2 MiB normal plan.
+
+/// Bounded spool for semantic planner output. The main and directory-prep
+/// streams are both sealed before execution can observe any record.
 pub struct PlanJournal {
+    plan: PlanSpool,
+    directory_prep: PlanSpool,
+    payload: Payload,
+    saw_create: bool,
+    healthy: bool,
+}
+
+struct PlanSpool {
     storage: PlanWriter,
-    payload: Vec<u8>,
+    resident_limit: usize,
+    write_bytes: usize,
     records: u64,
     end: u64,
-    healthy: bool,
 }
 
 enum PlanWriter {
@@ -69,31 +97,25 @@ enum PlanWriter {
 
 impl PlanJournal {
     pub async fn new() -> Result<Self> {
-        Ok(Self::with_storage(PlanWriter::Disk(
-            Self::open_spill().await?,
-        )))
+        let mut journal = Self::buffered();
+        journal.plan.spill().await?;
+        Ok(journal)
     }
 
     pub(super) fn buffered() -> Self {
-        Self::with_storage(PlanWriter::Memory(Vec::new()))
+        Self::for_profile(ProcessProfile::current())
     }
 
-    async fn open_spill() -> Result<BufWriter<tokio::fs::File>> {
-        let file = tokio::task::spawn_blocking(tempfile::tempfile)
-            .await
-            .map_err(|error| PlanJournalError::Worker(error.to_string()))??;
-        Ok(BufWriter::with_capacity(
-            64 * 1024,
-            tokio::fs::File::from_std(file),
-        ))
-    }
-
-    fn with_storage(storage: PlanWriter) -> Self {
+    fn for_profile(profile: ProcessProfile) -> Self {
+        let resident_limit = match profile {
+            ProcessProfile::Normal => NORMAL_PLAN_BYTES,
+            ProcessProfile::Constrained => CONSTRAINED_PLAN_BYTES,
+        };
         Self {
-            storage,
-            payload: Vec::new(),
-            records: 0,
-            end: 0,
+            plan: PlanSpool::new(resident_limit, PLAN_WRITE_BYTES),
+            directory_prep: PlanSpool::new(DIRECTORY_BYTES, DIRECTORY_WRITE_BYTES),
+            payload: Payload::default(),
+            saw_create: false,
             healthy: true,
         }
     }
@@ -114,25 +136,60 @@ impl PlanJournal {
         self.healthy = false;
         self.payload.clear();
         encode_operation_into(operation, &mut self.payload)?;
-        let payload = self.payload.as_slice();
-        if payload.is_empty() {
-            return Err(PlanJournalError::EmptyRecord);
+        let payload = self.payload.as_slice()?;
+        let position = self.plan.append(payload).await?;
+        let create = matches!(operation, SyncOp::Create { .. });
+        // Include the first create even if it is a leaf. Root acquisition must
+        // happen at its original place among the directory actions.
+        if operation.source().is_directory() || (create && !self.saw_create) {
+            self.directory_prep.append(payload).await?;
         }
-        if payload.len() > MAX_RECORD_PAYLOAD {
-            return Err(PlanJournalError::RecordTooLarge {
-                actual: payload.len(),
-                maximum: MAX_RECORD_PAYLOAD,
-            });
+        self.saw_create |= create;
+        if self.payload.bytes.capacity() > CHUNK_BYTES {
+            self.payload = Payload::default();
         }
-        let payload_bytes =
-            u32::try_from(payload.len()).map_err(|_| PlanJournalError::RecordTooLarge {
-                actual: payload.len(),
-                maximum: MAX_RECORD_PAYLOAD,
-            })?;
+        self.healthy = true;
+        Ok(position)
+    }
+
+    pub async fn seal(self) -> Result<PlanJournalReader> {
+        self.ensure_healthy()?;
+        let plan = self.plan.seal().await?;
+        let directory_prep = self.directory_prep.seal().await?;
+        Ok(PlanJournalReader::new(plan, directory_prep))
+    }
+}
+
+impl PlanSpool {
+    fn new(resident_limit: usize, write_bytes: usize) -> Self {
+        Self {
+            storage: PlanWriter::Memory(Vec::new()),
+            resident_limit,
+            write_bytes,
+            records: 0,
+            end: 0,
+        }
+    }
+
+    async fn spill(&mut self) -> Result<()> {
+        if let PlanWriter::Memory(bytes) = &self.storage {
+            let file = tokio::task::spawn_blocking(tempfile::tempfile)
+                .await
+                .map_err(|error| PlanJournalError::Worker(error.to_string()))??;
+            let mut file = tokio::fs::File::from_std(file);
+            file.set_max_buf_size(self.write_bytes);
+            let mut writer = BufWriter::with_capacity(self.write_bytes, file);
+            writer.write_all(bytes).await?;
+            self.storage = PlanWriter::Disk(writer);
+        }
+        Ok(())
+    }
+
+    async fn append(&mut self, payload: &[u8]) -> Result<PlanRecordPosition> {
+        let payload_bytes = payload.len() as u32;
         let next_end = self
             .end
-            .checked_add(reader::HEADER_BYTES)
-            .and_then(|start| start.checked_add(u64::from(payload_bytes)))
+            .checked_add(reader::HEADER_BYTES + u64::from(payload_bytes))
             .ok_or_else(|| io::Error::other("plan journal length overflow"))?;
         let next_records = self
             .records
@@ -144,22 +201,13 @@ impl PlanJournal {
             payload_bytes,
             digest: reader::record_digest(self.end, self.records, payload_bytes, payload),
         };
-        if next_end > MAX_RESIDENT_BYTES as u64 {
-            if let PlanWriter::Memory(bytes) = &self.storage {
-                let mut file = Self::open_spill().await?;
-                file.write_all(bytes).await?;
-                self.storage = PlanWriter::Disk(file);
-            }
+        if next_end > self.resident_limit as u64 {
+            self.spill().await?;
         }
         let header = position.header();
         match &mut self.storage {
             PlanWriter::Memory(bytes) => {
-                let end = next_end as usize;
-                if end > bytes.capacity() {
-                    let capacity =
-                        end.max(bytes.capacity().saturating_mul(2).min(MAX_RESIDENT_BYTES));
-                    bytes.reserve_exact(capacity - bytes.len());
-                }
+                reserve_bounded(bytes, next_end as usize, self.resident_limit);
                 bytes.extend_from_slice(&header);
                 bytes.extend_from_slice(payload);
             }
@@ -168,50 +216,90 @@ impl PlanJournal {
                 file.write_all(payload).await?;
             }
         }
-        // Positions are logical until seal flushes and checks the complete
-        // extent. No reader or executable plan exists before that barrier.
+        // Positions are logical until seal checks the complete extent.
         self.records = next_records;
         self.end = next_end;
-        self.healthy = true;
         Ok(position)
     }
 
-    pub async fn seal(self) -> Result<PlanJournalReader> {
-        self.ensure_healthy()?;
-        match self.storage {
+    async fn seal(self) -> Result<reader::PlanStream> {
+        let (storage, len) = match self.storage {
             PlanWriter::Memory(bytes) => {
-                if bytes.len() as u64 != self.end {
-                    return Err(PlanJournalError::InvalidRecord(
-                        "plan extent differs from completed writes",
-                    ));
-                }
-                Ok(PlanJournalReader::resident(bytes, self.records, self.end))
+                let len = bytes.len() as u64;
+                (reader::PlanStorage::Memory(bytes), len)
             }
             PlanWriter::Disk(mut writer) => {
                 writer.flush().await?;
                 let file = writer.into_inner();
-                if file.metadata().await?.len() != self.end {
-                    return Err(PlanJournalError::InvalidRecord(
-                        "plan extent differs from completed writes",
-                    ));
-                }
-                Ok(PlanJournalReader::new(
-                    file.into_std().await,
-                    self.records,
-                    self.end,
-                ))
+                let len = file.metadata().await?.len();
+                (reader::PlanStorage::File(file.into_std().await.into()), len)
             }
+        };
+        if len != self.end {
+            return Err(PlanJournalError::InvalidRecord(
+                "plan extent differs from completed writes",
+            ));
+        }
+        Ok(reader::PlanStream::new(storage, self.records, self.end))
+    }
+}
+
+fn reserve_bounded(bytes: &mut Vec<u8>, needed: usize, limit: usize) {
+    if needed > bytes.capacity() {
+        let capacity = needed.max(bytes.capacity().saturating_mul(2).min(limit));
+        bytes.reserve_exact(capacity - bytes.len());
+    }
+}
+
+#[derive(Default)]
+struct Payload {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl Payload {
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.len = 0;
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.len = self.len.saturating_add(bytes.len());
+        if self.len <= MAX_RECORD_PAYLOAD {
+            let limit = if self.len <= CHUNK_BYTES {
+                CHUNK_BYTES
+            } else {
+                MAX_RECORD_PAYLOAD
+            };
+            reserve_bounded(&mut self.bytes, self.len, limit);
+            self.bytes.extend_from_slice(bytes);
+        }
+    }
+
+    fn as_slice(&self) -> Result<&[u8]> {
+        match self.len {
+            0 => Err(PlanJournalError::EmptyRecord),
+            len if len > MAX_RECORD_PAYLOAD => Err(PlanJournalError::RecordTooLarge {
+                actual: len,
+                maximum: MAX_RECORD_PAYLOAD,
+            }),
+            _ => Ok(&self.bytes),
         }
     }
 }
 
 pub(crate) fn encode_operation(operation: &SyncOp) -> Result<Vec<u8>> {
-    let mut payload = Vec::new();
+    let mut payload = Payload::default();
     encode_operation_into(operation, &mut payload)?;
-    Ok(payload)
+    payload.as_slice()?;
+    Ok(payload.bytes)
 }
 
-fn encode_operation_into(operation: &SyncOp, payload: &mut Vec<u8>) -> Result<()> {
+fn encode_operation_into(operation: &SyncOp, payload: &mut Payload) -> Result<()> {
     match operation {
         SyncOp::Create {
             source,
@@ -334,7 +422,7 @@ pub(crate) fn decode_operation(payload: &[u8]) -> Result<SyncOp> {
     Ok(operation)
 }
 
-fn encode_entry(payload: &mut Vec<u8>, entry: &Entry) -> Result<()> {
+fn encode_entry(payload: &mut Payload, entry: &Entry) -> Result<()> {
     encode_relative_path(payload, &entry.path)?;
     payload.push(match entry.kind {
         EntryKind::File => 0,
@@ -428,7 +516,7 @@ fn decode_entry(reader: &mut SliceReader<'_>) -> Result<Entry> {
     })
 }
 
-fn encode_timestamp(payload: &mut Vec<u8>, timestamp: Timestamp) {
+fn encode_timestamp(payload: &mut Payload, timestamp: Timestamp) {
     payload.extend_from_slice(&timestamp.seconds().to_be_bytes());
     payload.extend_from_slice(&timestamp.nanoseconds().to_be_bytes());
 }
@@ -437,7 +525,7 @@ fn decode_timestamp(reader: &mut SliceReader<'_>) -> Result<Timestamp> {
     Ok(Timestamp::new(reader.i64()?, reader.u32()?)?)
 }
 
-fn encode_relative_path(payload: &mut Vec<u8>, path: &RelativePath) -> Result<()> {
+fn encode_relative_path(payload: &mut Payload, path: &RelativePath) -> Result<()> {
     encode_path(payload, path.as_path().as_os_str())
 }
 
@@ -445,14 +533,39 @@ fn decode_relative_path(reader: &mut SliceReader<'_>) -> Result<RelativePath> {
     Ok(RelativePath::new(decode_path(reader)?)?)
 }
 
-fn encode_path(payload: &mut Vec<u8>, path: &OsStr) -> Result<()> {
-    let bytes = super::native_path::encode(path);
-    let len = u32::try_from(bytes.len()).map_err(|_| PlanJournalError::RecordTooLarge {
-        actual: bytes.len(),
+#[cfg(not(windows))]
+fn encode_path(payload: &mut Payload, path: &OsStr) -> Result<()> {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_bytes()
+    };
+    #[cfg(not(unix))]
+    let encoded = super::native_path::encode(path);
+    #[cfg(not(unix))]
+    let bytes = encoded.as_slice();
+    encode_path_len(payload, bytes.len())?;
+    payload.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn encode_path(payload: &mut Payload, path: &OsStr) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let len = path.encode_wide().count().saturating_mul(2);
+    encode_path_len(payload, len)?;
+    for unit in path.encode_wide() {
+        payload.extend_from_slice(&unit.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn encode_path_len(payload: &mut Payload, len: usize) -> Result<()> {
+    let len = u32::try_from(len).map_err(|_| PlanJournalError::RecordTooLarge {
+        actual: len,
         maximum: MAX_RECORD_PAYLOAD,
     })?;
     payload.extend_from_slice(&len.to_be_bytes());
-    payload.extend_from_slice(&bytes);
     Ok(())
 }
 
@@ -692,7 +805,6 @@ mod tests {
                 // A preceding validation pass must not cache later payload reads.
                 reader.read_at(first).await.unwrap();
                 reader.read_at(second).await.unwrap();
-                assert_eq!(reader.next().await.unwrap(), Some(operations[0].clone()));
             }
             let target = if after_gate { second } else { first };
             let replacement = SyncOp::Skip {
@@ -704,7 +816,10 @@ mod tests {
                 .unwrap();
             data.write_all(&encode_operation(&replacement).unwrap())
                 .unwrap();
-            // Validate the stored checksum again, rather than silently replacing it.
+            // Positioned preflight must never populate the sequential chunk.
+            if after_gate {
+                assert_eq!(reader.next().await.unwrap(), Some(operations[0].clone()));
+            }
             assert!(reader.next_record().await.is_err());
             assert!(reader.rewind().is_err());
         }
@@ -894,12 +1009,18 @@ mod tests {
 
     #[tokio::test]
     async fn execution_replays_small_sealed_plans_in_memory_and_keeps_large_plans_on_disk() {
-        for (count, resident) in [(2, true), (8192, false)] {
+        for (profile, count, resident) in [
+            (ProcessProfile::Normal, 2, true),
+            (ProcessProfile::Normal, 10_000, true),
+            (ProcessProfile::Normal, 35_000, false),
+            (ProcessProfile::Constrained, 2, true),
+            (ProcessProfile::Constrained, 8192, false),
+        ] {
             let operation = SyncOp::Skip {
                 source: file("a", 1, 0xAA),
                 reason: SkipReason::Filtered,
             };
-            let mut writer = PlanJournal::buffered();
+            let mut writer = PlanJournal::for_profile(profile);
             let first = writer.append(&operation).await.unwrap();
             let mut last = first;
             for _ in 1..count {
@@ -916,11 +1037,227 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn symlink_record(wire_bytes: usize) -> SyncOp {
+        let mut entry = Entry::symlink(path("link"), PathBuf::new(), Timestamp::UNIX_EPOCH);
+        let empty = SyncOp::Skip {
+            source: entry.clone(),
+            reason: SkipReason::Filtered,
+        };
+        let overhead = reader::HEADER_BYTES as usize + encode_operation(&empty).unwrap().len();
+        entry.symlink_target = Some(PathBuf::from("x".repeat(wire_bytes - overhead)));
+        SyncOp::Skip {
+            source: entry,
+            reason: SkipReason::Filtered,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spilled_records_straddle_headers_and_payloads_and_span_multiple_chunks() {
+        for distance in [1, reader::HEADER_BYTES as usize + 3] {
+            let mut journal = PlanJournal::new().await.unwrap();
+            let operations = [
+                symlink_record(CHUNK_BYTES - distance),
+                symlink_record(128),
+                symlink_record(2 * CHUNK_BYTES + 7),
+                symlink_record(128),
+            ];
+            for operation in &operations {
+                journal.append(operation).await.unwrap();
+            }
+            let mut reader = journal.seal().await.unwrap();
+            for operation in operations {
+                assert_eq!(reader.next().await.unwrap(), Some(operation));
+            }
+            assert_eq!(reader.next().await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_preparation_reads_only_its_spilled_stream_and_leaves_main_cursor_alone() {
+        let mut journal = PlanJournal::for_profile(ProcessProfile::Constrained);
+        let leaf = SyncOp::Skip {
+            source: file("leaf", 1, 1),
+            reason: SkipReason::Filtered,
+        };
+        let mut directories = Vec::new();
+        for index in 0..1500 {
+            journal.append(&leaf).await.unwrap();
+            let directory = path(&format!("dir-{index}"));
+            let operation = SyncOp::Create {
+                source: Entry::directory(directory.clone(), Timestamp::UNIX_EPOCH),
+                destination_path: directory,
+            };
+            journal.append(&operation).await.unwrap();
+            directories.push(operation);
+        }
+        let mut reader = journal.seal().await.unwrap();
+        assert!(!reader.is_resident());
+        assert!(reader.directory_file().is_some());
+
+        // A bad leaf in the main stream can only be observed by main replay.
+        use std::io::{Seek, Write};
+        let mut main = reader.file().try_clone().unwrap();
+        main.rewind().unwrap();
+        main.write_all(&[0; 4]).unwrap();
+        for directory in directories {
+            assert_eq!(reader.next_directory_prep().await.unwrap(), Some(directory));
+        }
+        assert_eq!(reader.next_directory_prep().await.unwrap(), None);
+        assert!(matches!(
+            reader.next().await,
+            Err(PlanJournalError::EmptyRecord)
+        ));
+        assert!(reader.next_directory_prep().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn spilled_directory_corruption_poison_stops_main_replay() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let mut journal = PlanJournal::buffered();
+        let directory = path("dir");
+        let operation = SyncOp::Create {
+            source: Entry::directory(directory.clone(), Timestamp::UNIX_EPOCH),
+            destination_path: directory,
+        };
+        let first = journal.append(&operation).await.unwrap();
+        for _ in 0..500 {
+            journal.append(&operation).await.unwrap();
+        }
+
+        let mut reader = journal.seal().await.unwrap();
+        let mut file = reader.directory_file().unwrap().try_clone().unwrap();
+        file.seek(SeekFrom::Start(reader::HEADER_BYTES)).unwrap();
+        file.write_all(&[0xff]).unwrap();
+
+        assert!(reader.next_directory_prep().await.is_err());
+        assert!(reader.next().await.is_err());
+        assert!(reader.read_at(first).await.is_err());
+        assert!(reader.rewind().is_err());
+    }
+
+    #[tokio::test]
+    async fn directory_preparation_keeps_first_leaf_create_in_order() {
+        let mut journal = PlanJournal::buffered();
+        let directory = path("dir");
+        let operations = [
+            SyncOp::Skip {
+                source: Entry::directory(directory.clone(), Timestamp::UNIX_EPOCH),
+                reason: SkipReason::Filtered,
+            },
+            SyncOp::Create {
+                source: file("leaf", 1, 1),
+                destination_path: path("leaf"),
+            },
+            SyncOp::Create {
+                source: file("leaf-2", 1, 1),
+                destination_path: path("leaf-2"),
+            },
+            SyncOp::Create {
+                source: Entry::directory(directory.clone(), Timestamp::UNIX_EPOCH),
+                destination_path: directory,
+            },
+        ];
+        for operation in &operations {
+            journal.append(operation).await.unwrap();
+        }
+        let mut reader = journal.seal().await.unwrap();
+        for index in [0, 1, 3] {
+            assert_eq!(
+                reader.next_directory_prep().await.unwrap(),
+                Some(operations[index].clone())
+            );
+        }
+        assert_eq!(reader.next_directory_prep().await.unwrap(), None);
+        for operation in operations {
+            assert_eq!(reader.next().await.unwrap(), Some(operation));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn corruption_mid_chunk_and_truncation_on_refill_are_terminal() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        for truncate in [false, true] {
+            let mut journal = PlanJournal::new().await.unwrap();
+            let chunk = symlink_record(CHUNK_BYTES);
+            let small = symlink_record(128);
+            let first = journal.append(&chunk).await.unwrap();
+            journal.append(&small).await.unwrap();
+            let target = journal.append(&small).await.unwrap();
+            let mut reader = journal.seal().await.unwrap();
+            assert_eq!(reader.next().await.unwrap(), Some(chunk));
+
+            let mut file = reader.file().try_clone().unwrap();
+            if truncate {
+                file.set_len(target.offset + reader::HEADER_BYTES + 1)
+                    .unwrap();
+            } else {
+                file.seek(SeekFrom::Start(target.offset + reader::HEADER_BYTES))
+                    .unwrap();
+                file.write_all(&[0xff]).unwrap();
+                assert_eq!(reader.next().await.unwrap(), Some(small));
+            }
+            assert!(reader.next().await.is_err());
+            assert!(reader.next().await.is_err());
+            assert!(reader.read_at(first).await.is_err());
+            assert!(reader.rewind().is_err());
+        }
+    }
+
+    #[test]
+    fn cancelled_read_poison_survives_successful_blocking_work() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let operation = SyncOp::Skip {
+                source: file("a", 1, 1),
+                reason: SkipReason::Filtered,
+            };
+            for positioned in [false, true] {
+                let mut journal = PlanJournal::new().await.unwrap();
+                let position = journal.append(&operation).await.unwrap();
+                let mut reader = journal.seal().await.unwrap();
+                let (ready, started) = tokio::sync::oneshot::channel();
+                let (release, wait) = std::sync::mpsc::channel();
+                let worker = tokio::task::spawn_blocking(move || {
+                    ready.send(()).unwrap();
+                    wait.recv().unwrap();
+                });
+                started.await.unwrap();
+                {
+                    let read = async {
+                        if positioned {
+                            reader.read_at(position).await.map(Some)
+                        } else {
+                            reader.next().await
+                        }
+                    };
+                    tokio::pin!(read);
+                    assert!(futures::poll!(&mut read).is_pending());
+                }
+                release.send(()).unwrap();
+                worker.await.unwrap();
+                // Wait for the queued native read to finish before checking.
+                tokio::task::spawn_blocking(|| {}).await.unwrap();
+                assert!(reader.rewind().is_err());
+                assert!(reader.read_at(position).await.is_err());
+                assert!(reader.next_directory_prep().await.is_err());
+            }
+        });
+    }
+
     #[tokio::test]
     async fn native_write_failure_leaves_the_plan_unsealable() {
         let fixture = tempfile::NamedTempFile::new().unwrap();
         let mut writer = PlanJournal::new().await.unwrap();
-        writer.storage = PlanWriter::Disk(BufWriter::new(tokio::fs::File::from_std(
+        writer.plan.storage = PlanWriter::Disk(BufWriter::new(tokio::fs::File::from_std(
             std::fs::File::open(fixture.path()).unwrap(),
         )));
         let operation = SyncOp::Skip {
@@ -941,10 +1278,11 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let scratch = tempfile::tempfile().unwrap();
-            let mut writer = PlanJournal::with_storage(PlanWriter::Disk(BufWriter::with_capacity(
+            let mut writer = PlanJournal::buffered();
+            writer.plan.storage = PlanWriter::Disk(BufWriter::with_capacity(
                 1,
                 tokio::fs::File::from_std(scratch),
-            )));
+            ));
             let operation = SyncOp::Skip {
                 source: file("a", 1, 0xAA),
                 reason: SkipReason::Filtered,

@@ -66,6 +66,7 @@ fn fresh_native_copy_preserves_requested_metadata_without_leaking_xattrs() {
                         destination.root_fd.as_raw_fd(),
                     )
                     .unwrap()
+                    .is_some()
                 {
                     let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
                     // SAFETY: root FD is live and fs is a valid output buffer.
@@ -124,45 +125,88 @@ fn fresh_native_copy_preserves_requested_metadata_without_leaking_xattrs() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn disabled_fresh_clone_falls_back_and_tiny_files_do_not_probe() {
+fn below_threshold_fresh_copy_uses_bytes_without_a_clone_hint() {
     let source_dir = tempfile::tempdir().unwrap();
     let destination_dir = tempfile::tempdir().unwrap();
     let source = RootedFs::open_local_source_blocking(source_dir.path().into()).unwrap();
     let destination = RootedFs::open_blocking(destination_dir.path().into()).unwrap();
-    for size in [1024, 256 * 1024] {
-        let content = vec![23; size];
-        std::fs::write(source_dir.path().join("file"), &content).unwrap();
-        let path = RelativePath::new("file").unwrap();
-        let input = source.open_source_input_blocking(&path).unwrap();
-        destination
-            .fresh_clone_disabled
-            .store(size > 4096, Ordering::Relaxed);
-        let mut fresh = destination
-            .begin_fresh_local_file_blocking(
-                &path,
-                ExpectedDestination::Absent,
-                &source,
-                &path,
-                &input,
-                size as u64,
-            )
-            .unwrap();
-        assert!(matches!(fresh, FreshLocalFile::Bytes(_)));
-        assert_eq!(fresh.copy_bytes(&input, size as u64).unwrap(), size as u64);
-        assert_eq!(
-            destination.fresh_clone_disabled.load(Ordering::Relaxed),
-            size > 4096
-        );
-        drop(input);
-        let staged = fresh.into_staged().unwrap();
-        assert_eq!(staged.file.metadata().unwrap().len(), size as u64);
-        staged.abort().unwrap();
-        assert_eq!(
-            std::fs::read_dir(destination_dir.path()).unwrap().count(),
-            0
-        );
+    let size = MIN_CLONE_SIZE - 1;
+    let content = vec![23; size as usize];
+    std::fs::write(source_dir.path().join("file"), &content).unwrap();
+    let path = RelativePath::new("file").unwrap();
+    let input = source.open_source_input_blocking(&path).unwrap();
+    let mut fresh = destination
+        .begin_fresh_local_file_blocking(
+            &path,
+            ExpectedDestination::Absent,
+            &source,
+            &path,
+            &input,
+            size,
+        )
+        .unwrap();
+    assert!(matches!(fresh, FreshLocalFile::Bytes(_)));
+    assert_eq!(fresh.copy_bytes(&input, size).unwrap(), size);
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Seek;
+        assert_eq!((&input).stream_position().unwrap(), size);
     }
+    assert!(!destination.fresh_clone_disabled.load(Ordering::Relaxed));
+    drop(input);
+    let staged = fresh.into_staged().unwrap();
+    assert_eq!(staged.file.metadata().unwrap().len(), size);
+    staged.abort().unwrap();
+    assert_eq!(
+        std::fs::read_dir(destination_dir.path()).unwrap().count(),
+        0
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn threshold_fresh_copy_clones_when_supported_and_copies_fallback_bytes() {
+    use std::io::{Read, Seek};
+    let source_dir = tempfile::tempdir().unwrap();
+    let destination_dir = tempfile::tempdir().unwrap();
+    let source = RootedFs::open_local_source_blocking(source_dir.path().into()).unwrap();
+    let destination = RootedFs::open_blocking(destination_dir.path().into()).unwrap();
+    let size = MIN_CLONE_SIZE;
+    let content = vec![23; size as usize];
+    std::fs::write(source_dir.path().join("file"), &content).unwrap();
+    let path = RelativePath::new("file").unwrap();
+    let input = source.open_source_input_blocking(&path).unwrap();
+    let probe = tempfile::tempfile_in(destination_dir.path()).unwrap();
+    let probe = crate::endpoint::local::try_clone_native_file(&input, &probe);
+    let mut fresh = destination
+        .begin_fresh_local_file_blocking(
+            &path,
+            ExpectedDestination::Absent,
+            &source,
+            &path,
+            &input,
+            size,
+        )
+        .unwrap();
+    assert_eq!(fresh.copy_bytes(&input, size).unwrap(), size);
+    assert_eq!(
+        (&input).stream_position().unwrap(),
+        if probe.is_ok() { 0 } else { size }
+    );
+    assert_eq!(
+        destination.fresh_clone_disabled.load(Ordering::Relaxed),
+        probe.as_ref().is_err_and(clone_mount_unsupported),
+    );
+    drop(input);
+
+    let mut staged = fresh.into_staged().unwrap();
+    staged.file.rewind().unwrap();
+    let mut actual = Vec::new();
+    staged.file.read_to_end(&mut actual).unwrap();
+    assert_eq!(actual, content);
+    staged.abort().unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -172,9 +216,9 @@ fn cross_device_fresh_clone_disables_probe_and_copies_bytes() {
         return;
     };
     let destination_dir = tempfile::tempdir().unwrap();
-    if std::fs::metadata(source_dir.path()).unwrap().dev()
-        == std::fs::metadata(destination_dir.path()).unwrap().dev()
-    {
+    let src_dev = std::fs::metadata(source_dir.path()).unwrap().dev();
+    let dst_dev = std::fs::metadata(destination_dir.path()).unwrap().dev();
+    if src_dev == dst_dev {
         return;
     }
     let content = vec![37; 128 * 1024];
@@ -198,7 +242,8 @@ fn cross_device_fresh_clone_disables_probe_and_copies_bytes() {
             fresh.copy_bytes(&input, content.len() as u64).unwrap(),
             content.len() as u64
         );
-        assert!(destination.fresh_clone_disabled.load(Ordering::Relaxed));
+        assert!(destination.clone_pair_unsupported((src_dev, dst_dev)));
+        assert!(!destination.clone_pair_unsupported((dst_dev, dst_dev)));
         drop(input);
         let staged = fresh.into_staged().unwrap();
         let mut bytes = Vec::new();
@@ -233,11 +278,18 @@ fn native_apfs_clone_stage_closes_source_before_open_and_aborts_source_races() {
         // Test the actual native allocation/adoption even when macOS injects
         // com.apple.provenance into the fixture. The ordinary strategy tests
         // separately assert that metadata-bearing SOURCE uses byte copying.
+        let pair = (
+            stat_fd(input.file.as_raw_fd()).unwrap().st_dev,
+            stat_fd(namespace.staging_dir_fd.as_raw_fd())
+                .unwrap()
+                .st_dev,
+        );
         let mut cloned = match PendingClone::clone_into(
             namespace,
             parent.directory.as_raw_fd(),
             OsStr::new("file"),
             content.len() as u64,
+            pair,
         )
         .unwrap()
         {

@@ -1,5 +1,7 @@
 //! Fresh byte strategies retain the ordinary namespace/publication owner.
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::endpoint::local::{clone_can_fallback, clone_mount_unsupported};
 
 pub(crate) enum FreshLocalFile {
     Bytes(RootedStagedFile),
@@ -19,7 +21,7 @@ impl RootedFs {
     ) -> Result<FreshLocalFile> {
         #[cfg(target_os = "macos")]
         {
-            if size < MIN_CLONE_SIZE || self.fresh_clone_disabled.load(Ordering::Relaxed) {
+            if size < MIN_CLONE_SIZE {
                 return self
                     .begin_local_staged_file_blocking(relative, expected)
                     .map(FreshLocalFile::Bytes);
@@ -62,17 +64,7 @@ impl FreshLocalFile {
 
     pub(crate) fn copy_bytes(&mut self, source: &File, size: u64) -> Result<u64> {
         let result = match self {
-            Self::Bytes(staged) => {
-                let rooted = &staged.namespace.rooted;
-                crate::endpoint::local::copy_fresh_native_file_blocking(
-                    source,
-                    &mut staged.file,
-                    size,
-                    &rooted.fresh_clone_disabled,
-                    &rooted.fresh_clone_probe,
-                )
-                .map_err(Into::into)
-            }
+            Self::Bytes(staged) => copy_fresh_bytes(source, staged, size),
             #[cfg(target_os = "macos")]
             Self::Clone(_) => Ok(size),
         };
@@ -111,21 +103,85 @@ impl FreshLocalFile {
     }
 }
 
-#[cfg(target_os = "macos")]
+// Keep the same minimum for Linux descriptor cloning and macOS name cloning.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MIN_CLONE_SIZE: u64 = 64 * 1024;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type MountPair = (libc::dev_t, libc::dev_t);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static UNSUPPORTED_CLONE_PAIRS: [std::sync::OnceLock<MountPair>; 8] =
+    [const { std::sync::OnceLock::new() }; 8];
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl RootedFs {
+    fn clone_pair_unsupported(&self, pair: MountPair) -> bool {
+        // This root's flag indicates that it has encountered an unsupported
+        // pair before. The exact pair, never the flag alone, decides fallback.
+        self.fresh_clone_disabled.load(Ordering::Relaxed)
+            && UNSUPPORTED_CLONE_PAIRS
+                .iter()
+                .any(|slot| slot.get() == Some(&pair))
+    }
+
+    fn remember_unsupported_clone_pair(&self, pair: MountPair) {
+        // Use the existing per-root gate only for best-effort cold updates.
+        // The hints carry no file custody or synchronization guarantees.
+        if let Ok(_guard) = self.fresh_clone_probe.try_lock() {
+            for slot in &UNSUPPORTED_CLONE_PAIRS {
+                if slot.get_or_init(|| pair) == &pair {
+                    self.fresh_clone_disabled.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn copy_fresh_bytes(source: &File, staged: &mut RootedStagedFile, size: u64) -> Result<u64> {
+    #[cfg(target_os = "linux")]
+    if size >= MIN_CLONE_SIZE {
+        use crate::endpoint::local::try_clone_native_file;
+        use std::io::Seek;
+        let rooted = &staged.namespace.rooted;
+        let stage = staged
+            .namespace
+            .staged
+            .as_ref()
+            .expect("fresh stage is registered");
+        let pair = (stat_fd(source.as_raw_fd())?.st_dev, stage.created.st_dev);
+        if !rooted.clone_pair_unsupported(pair) {
+            match try_clone_native_file(source, &staged.file) {
+                Ok(()) => return Ok(staged.file.metadata()?.len()),
+                Err(error) if clone_can_fallback(&error) => {
+                    if clone_mount_unsupported(&error) {
+                        rooted.remember_unsupported_clone_pair(pair);
+                    }
+                    staged.file.set_len(0)?;
+                    staged.file.rewind()?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    crate::endpoint::local::copy_fresh_native_file_blocking(source, &mut staged.file, size)
+        .map_err(Into::into)
+}
+
 #[cfg(target_os = "macos")]
-fn clean_clone_source(file: &File, size: u64, stage: RawFd) -> Result<bool> {
+fn clean_clone_source(file: &File, size: u64, stage: RawFd) -> Result<Option<MountPair>> {
     if size < MIN_CLONE_SIZE {
-        return Ok(false);
+        return Ok(None);
     }
     let stat = stat_fd(file.as_raw_fd())?;
-    if stat.st_flags != 0 || stat.st_dev != stat_fd(stage)?.st_dev {
-        return Ok(false);
+    let pair = (stat.st_dev, stat_fd(stage)?.st_dev);
+    if stat.st_flags != 0 || pair.0 != pair.1 {
+        return Ok(None);
     }
     // SAFETY: file is held, and a null buffer with zero length queries size.
     if unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0, 0) } != 0 {
-        return Ok(false);
+        return Ok(None);
     }
     // ACLs are separate from listxattr on macOS. Failure to prove absence also
     // selects the byte-only strategy, independently of the optional ACL feature.
@@ -136,7 +192,9 @@ fn clean_clone_source(file: &File, size: u64, stage: RawFd) -> Result<bool> {
     // SAFETY: file owns a live descriptor; the returned ACL is owned below.
     let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
     if acl.is_null() {
-        return Ok(std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT));
+        return Ok(
+            (std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)).then_some(pair),
+        );
     }
     extern "C" {
         fn acl_get_entry(
@@ -154,7 +212,7 @@ fn clean_clone_source(file: &File, size: u64, stage: RawFd) -> Result<bool> {
     unsafe { acl_free(acl) };
     // macOS uses -1/EINVAL for exhaustion, including the first entry of an
     // empty ACL (acl_get_entry(3)); an ACE or other failure selects byte copy.
-    Ok(result == -1 && error == libc::EINVAL)
+    Ok((result == -1 && error == libc::EINVAL).then_some(pair))
 }
 
 /// clonefileat allocates a name exclusively, but provides no descriptor. This
@@ -176,71 +234,59 @@ impl PendingClone {
         source: &File,
         size: u64,
     ) -> Result<std::result::Result<Self, RootedNamespaceTransaction>> {
-        use std::sync::atomic::Ordering::Relaxed;
-        if size < MIN_CLONE_SIZE || namespace.rooted.fresh_clone_disabled.load(Relaxed) {
+        if namespace.parent_is_setgid {
             return Ok(Err(namespace));
         }
         let eligible = clean_clone_source(source, size, namespace.staging_dir_fd.as_raw_fd());
-        let eligible = match eligible {
-            Ok(value) => value,
+        let pair = match eligible {
+            Ok(Some(pair)) if !namespace.rooted.clone_pair_unsupported(pair) => pair,
+            Ok(_) => return Ok(Err(namespace)),
             Err(error) => return Err(namespace.abort_after(error)),
         };
-        if !eligible || namespace.parent_is_setgid {
-            return Ok(Err(namespace));
-        }
-        let probe = Arc::clone(&namespace.rooted.fresh_clone_probe);
-        let _guard = match probe.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                return Err(namespace
-                    .abort_after(std::io::Error::other("fresh clone probe lock poisoned").into()))
-            }
-        };
-        if namespace.rooted.fresh_clone_disabled.load(Relaxed) {
-            return Ok(Err(namespace));
-        }
-        Self::clone_into(namespace, parent, leaf, size)
+        Self::clone_into(namespace, parent, leaf, size, pair)
     }
 
-    // The production caller has proved metadata eligibility and acquired the
-    // per-root probe gate. Keep the native allocation independently testable on
-    // macOS hosts which attach provenance xattrs to every newly created fixture.
+    // Keep the native allocation independently testable on macOS hosts which
+    // attach provenance xattrs to every newly created fixture.
     fn clone_into(
         mut namespace: RootedNamespaceTransaction,
         parent: RawFd,
         leaf: &OsStr,
         size: u64,
+        pair: MountPair,
     ) -> Result<std::result::Result<Self, RootedNamespaceTransaction>> {
-        use std::sync::atomic::Ordering::Relaxed;
         // libc exposes clonefileat but not the flags in the pinned version.
         // Values from the macOS SDK's <sys/clonefile.h>.
         const CLONE_NOFOLLOW: u32 = 0x0001;
         const CLONE_NOOWNERCOPY: u32 = 0x0002;
-        let src = component_cstring(leaf)?;
-        let dst = component_cstring(&namespace.temp_name)?;
-        // SAFETY: both parent descriptors and NUL-terminated single components
-        // are held for this call. The OS exclusively creates the private leaf.
-        let result = unsafe {
-            libc::clonefileat(
-                parent,
-                src.as_ptr(),
-                namespace.staging_dir_fd.as_raw_fd(),
-                dst.as_ptr(),
-                CLONE_NOFOLLOW | CLONE_NOOWNERCOPY,
-            )
-        };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            if matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV)) {
-                namespace.rooted.fresh_clone_disabled.store(true, Relaxed);
-            }
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::ENOTSUP | libc::EXDEV | libc::EINVAL | libc::EACCES | libc::EPERM)
-            ) {
+        let result = with_component(leaf, |src| {
+            with_component(&namespace.temp_name, |dst| {
+                // SAFETY: both parent descriptors and NUL-terminated single
+                // components are held. The OS exclusively creates the private leaf.
+                let result = unsafe {
+                    libc::clonefileat(
+                        parent,
+                        src.as_ptr(),
+                        namespace.staging_dir_fd.as_raw_fd(),
+                        dst.as_ptr(),
+                        CLONE_NOFOLLOW | CLONE_NOOWNERCOPY,
+                    )
+                };
+                Ok((result != 0).then(std::io::Error::last_os_error))
+            })
+        });
+        match result {
+            Ok(None) => {}
+            Ok(Some(error)) if clone_can_fallback(&error) => {
+                if clone_mount_unsupported(&error) {
+                    namespace.rooted.remember_unsupported_clone_pair(pair);
+                }
+                // The next strategy creates its own O_EXCL inode. An unexpected
+                // existing leaf cannot be opened or written as a byte fallback.
                 return Ok(Err(namespace));
             }
-            return Err(namespace.abort_after(error.into()));
+            Ok(Some(error)) => return Err(namespace.abort_after(error.into())),
+            Err(error) => return Err(namespace.abort_after(error)),
         }
         Ok(Ok(Self {
             namespace: Some(namespace),
@@ -256,14 +302,11 @@ impl PendingClone {
                 .as_ref()
                 .expect("pending clone owns namespace");
             namespace.verify_private_cleanup_directory_blocking()?;
-            let name = component_cstring(&namespace.temp_name)?;
-            // SAFETY: this owner created the exclusive name in the held private
-            // directory. Same-user manipulation of private staging is excluded.
-            if unsafe { libc::unlinkat(namespace.staging_dir_fd.as_raw_fd(), name.as_ptr(), 0) }
-                != 0
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
+            unlink_at(
+                namespace.staging_dir_fd.as_raw_fd(),
+                &namespace.temp_name,
+                false,
+            )?;
             self.owns_name = false;
         }
         Ok(())

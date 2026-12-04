@@ -670,53 +670,7 @@ pub(crate) fn copy_fresh_native_file_blocking(
     source: &std::fs::File,
     destination: &mut std::fs::File,
     expected_size: u64,
-    clone_disabled: &std::sync::atomic::AtomicBool,
-    clone_probe: &std::sync::Mutex<()>,
 ) -> std::io::Result<u64> {
-    #[cfg(target_os = "linux")]
-    if expected_size >= 4096 && !clone_disabled.load(std::sync::atomic::Ordering::Relaxed) {
-        // Serialize native attempts so an unsupported pair pays exactly one
-        // failed ioctl even with concurrent copy workers. Supported copies all
-        // get a clone attempt, rather than racing the probe into byte fallback.
-        let _probe = clone_probe
-            .lock()
-            .map_err(|_| std::io::Error::other("fresh clone probe lock poisoned"))?;
-        if clone_disabled.load(std::sync::atomic::Ordering::Relaxed) {
-            drop(_probe);
-            let mut source = source;
-            return std::io::copy(&mut source, destination);
-        }
-        use std::os::fd::AsRawFd;
-        const FICLONE: libc::Ioctl = 0x4004_9409_u32 as libc::Ioctl;
-        // SAFETY: the caller holds a read-only SOURCE and a distinct, empty,
-        // writable O_EXCL stage. FICLONE copies data, never source metadata.
-        if unsafe { libc::ioctl(destination.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
-            return destination.metadata().map(|metadata| metadata.len());
-        }
-        let error = std::io::Error::last_os_error();
-        if matches!(
-            error.raw_os_error(),
-            Some(
-                libc::EXDEV
-                    | libc::EOPNOTSUPP
-                    | libc::ENOTTY
-                    | libc::EINVAL
-                    | libc::EBADF
-                    | libc::EACCES
-                    | libc::EPERM
-            )
-        ) {
-            // A negative capability hint only: no publication or state is
-            // synchronized through this flag. Root clones share it for the run.
-            clone_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            return Err(error);
-        }
-        // Failed native operations must not leave bytes in a fresh fallback.
-        destination.set_len(0)?;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (clone_disabled, clone_probe);
     #[cfg(target_os = "macos")]
     {
         use std::io::{Read, Write};
@@ -991,6 +945,41 @@ fn reflink_patch_native_files_blocking(
     patch_native_reflink_ranges_blocking(source, destination_basis, staged, source_size).map(Some)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn clone_mount_unsupported(error: &std::io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        code == libc::ENOTSUP || matches!(code, libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS)
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn clone_can_fallback(error: &std::io::Error) -> bool {
+    clone_mount_unsupported(error)
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTTY | libc::EINVAL | libc::EACCES | libc::EPERM)
+        )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn try_clone_native_file(
+    source: &std::fs::File,
+    staged: &std::fs::File,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // FICLONE is a fixed 32-bit request code; libc::Ioctl differs between
+    // glibc and musl, while the kernel compares the low 32 bits.
+    const FICLONE: libc::Ioctl = 0x4004_9409_u32 as libc::Ioctl;
+    // SAFETY: both descriptors are held regular files. SOURCE is open for
+    // reading and staging is a distinct writable private inode.
+    if unsafe { libc::ioctl(staged.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Clone a held OLD inode into an independent, writable private file. A failed
 /// native clone resets staging before a bounded sparse/whole-copy fallback.
 #[cfg(target_os = "linux")]
@@ -999,26 +988,17 @@ pub(crate) fn clone_native_file_blocking(
     staged: &mut std::fs::File,
 ) -> std::io::Result<bool> {
     use std::io::{Seek, SeekFrom};
-    use std::os::fd::AsRawFd;
-
-    // FICLONE is a fixed 32-bit request code; libc::Ioctl differs between
-    // glibc and musl, while the kernel compares the low 32 bits.
-    const FICLONE: libc::Ioctl = 0x4004_9409_u32 as libc::Ioctl;
 
     staged.set_len(0)?;
-    let result = unsafe {
-        // SAFETY: both descriptors are held regular files. `source` is open
-        // for reading and `staged` is a distinct writable private inode, as
-        // required by FICLONE.
-        libc::ioctl(staged.as_raw_fd(), FICLONE, source.as_raw_fd())
-    };
-    if result < 0 {
-        // A failed clone must leave staging ready for a different strategy.
-        staged.set_len(0)?;
-        staged.seek(SeekFrom::Start(0))?;
-        return Ok(false);
+    match try_clone_native_file(source, staged) {
+        Ok(()) => Ok(true),
+        Err(error) if clone_can_fallback(&error) => {
+            staged.set_len(0)?;
+            staged.seek(SeekFrom::Start(0))?;
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
-    Ok(true)
 }
 
 #[cfg(target_os = "linux")]

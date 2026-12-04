@@ -1366,11 +1366,8 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             ..semantic_summary
         };
         let runtime_finalize = if has_directory_operations {
-            let runtime = self
-                .prepare_directories(&mut reader, &mut finalize, execution_policy, &mut summary)
-                .await?;
-            reader.rewind()?;
-            runtime
+            self.prepare_directories(&mut reader, &mut finalize, execution_policy, &mut summary)
+                .await?
         } else {
             // A flat plan needs at most root acquisition before file work.
             // Use the first create recorded by preflight rather than replaying
@@ -1735,7 +1732,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         // finish out of order. Reverse replay therefore stays postorder.
         let mut pending = std::collections::VecDeque::<PendingDirectory<E::Error>>::new();
         let result: Result<()> = async {
-            while let Some(operation) = reader.next().await? {
+            while let Some(operation) = reader.next_directory_prep().await? {
                 self.check_active()?;
                 if !destination_prepared && matches!(operation, SyncOp::Create { .. }) {
                     self.executor

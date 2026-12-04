@@ -1,8 +1,9 @@
 //! Descriptor-relative Unix syscall wrappers and native metadata setters.
 use super::{Result, RootedFsError};
 use crate::engine::domain::{EntryKind, Timestamp};
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
+use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -13,54 +14,81 @@ pub(super) fn component_cstring(component: &OsStr) -> Result<CString> {
     CString::new(component.as_bytes()).map_err(|_| RootedFsError::PathContainsNul)
 }
 
+fn with_cstr<T>(bytes: &[u8], f: impl FnOnce(&CStr) -> io::Result<T>) -> io::Result<T> {
+    const STACK_BYTES: usize = 256;
+    if bytes.len() >= STACK_BYTES {
+        return f(&CString::new(bytes)?);
+    }
+    let mut buf = [0; STACK_BYTES];
+    buf[..bytes.len()].copy_from_slice(bytes);
+    let name = CStr::from_bytes_with_nul(&buf[..=bytes.len()]).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "data provided contains a nul byte",
+        )
+    })?;
+    f(name)
+}
+
+pub(super) fn with_component<T>(
+    component: &OsStr,
+    f: impl FnOnce(&CStr) -> Result<T>,
+) -> Result<T> {
+    // Keep the rooted path error for invalid names and propagate syscall errors.
+    with_cstr(component.as_bytes(), |name| Ok(f(name)))
+        .map_err(|_| RootedFsError::PathContainsNul)?
+}
+
 #[cfg(unix)]
 pub(super) fn open_dir_at(parent: RawFd, component: &OsStr) -> Result<OwnedFd> {
-    let component = component_cstring(component)?;
-    let fd = unsafe {
-        // SAFETY: `parent` remains open for this call and `component` is a live
-        // NUL-terminated single component. O_NOFOLLOW prevents a raced parent
-        // symlink from redirecting traversal.
-        libc::openat(
-            parent,
-            component.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(unsafe {
-        // SAFETY: successful `openat` returned a fresh owned descriptor.
-        OwnedFd::from_raw_fd(fd)
+    with_component(component, |component| {
+        let fd = unsafe {
+            // SAFETY: `parent` remains open for this call and `component` is a live
+            // NUL-terminated single component. O_NOFOLLOW prevents a raced parent
+            // symlink from redirecting traversal.
+            libc::openat(
+                parent,
+                component.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(unsafe {
+            // SAFETY: successful `openat` returned a fresh owned descriptor.
+            OwnedFd::from_raw_fd(fd)
+        })
     })
 }
 
 #[cfg(unix)]
 pub(super) fn stat_at_optional(parent: RawFd, component: &OsStr) -> Result<Option<libc::stat>> {
-    let component = component_cstring(component)?;
-    // Native stat calls need not write reserved integer fields.
-    let mut metadata = MaybeUninit::<libc::stat>::zeroed();
-    let result = unsafe {
-        // SAFETY: `parent` is held, `component` is a live single component,
-        // and AT_SYMLINK_NOFOLLOW inspects the entry without following it.
-        libc::fstatat(
-            parent,
-            component.as_ptr(),
-            metadata.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if result != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(None);
+    with_component(component, |component| {
+        // Native stat calls need not write reserved integer fields.
+        let mut metadata = MaybeUninit::<libc::stat>::zeroed();
+        let result = unsafe {
+            // SAFETY: `parent` is held, `component` is a live single component,
+            // and AT_SYMLINK_NOFOLLOW inspects the entry without following it.
+            libc::fstatat(
+                parent,
+                component.as_ptr(),
+                metadata.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(error.into());
         }
-        return Err(error.into());
-    }
-    Ok(Some(unsafe {
-        // SAFETY: reserved fields were zeroed; fstatat initialized the result fields.
-        metadata.assume_init()
-    }))
+        Ok(Some(unsafe {
+            // SAFETY: reserved fields were zeroed; fstatat initialized the result fields.
+            metadata.assume_init()
+        }))
+    })
 }
 
 #[cfg(unix)]
@@ -70,20 +98,21 @@ pub(super) fn stat_at_no_follow(parent: RawFd, component: &OsStr) -> Result<libc
 
 #[cfg(unix)]
 fn stat_at(parent: RawFd, component: &OsStr, flags: libc::c_int) -> Result<libc::stat> {
-    let component = component_cstring(component)?;
-    let mut metadata = MaybeUninit::<libc::stat>::zeroed();
-    let result = unsafe {
-        // SAFETY: `parent` is held, `component` is a live single component,
-        // and metadata is writable for one stat structure. Callers select
-        // no-follow inspection or read-only local alias observation explicitly.
-        libc::fstatat(parent, component.as_ptr(), metadata.as_mut_ptr(), flags)
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(unsafe {
-        // SAFETY: reserved fields were zeroed; fstatat initialized the result fields.
-        metadata.assume_init()
+    with_component(component, |component| {
+        let mut metadata = MaybeUninit::<libc::stat>::zeroed();
+        let result = unsafe {
+            // SAFETY: `parent` is held, `component` is a live single component,
+            // and metadata is writable for one stat structure. Callers select
+            // no-follow inspection or read-only local alias observation explicitly.
+            libc::fstatat(parent, component.as_ptr(), metadata.as_mut_ptr(), flags)
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(unsafe {
+            // SAFETY: reserved fields were zeroed; fstatat initialized the result fields.
+            metadata.assume_init()
+        })
     })
 }
 
@@ -105,49 +134,51 @@ pub(super) fn stat_fd(fd: RawFd) -> Result<libc::stat> {
 
 #[cfg(unix)]
 pub(super) fn open_file_at(parent: RawFd, component: &OsStr) -> Result<File> {
-    let component = component_cstring(component)?;
-    let fd = unsafe {
-        // SAFETY: parent/name remain live; no-follow prevents leaf escapes.
-        // Nonblocking open prevents a raced FIFO from pinning this worker.
-        // Regular files ignore O_NONBLOCK; callers validate descriptor type.
-        libc::openat(
-            parent,
-            component.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let owned = unsafe {
-        // SAFETY: successful openat returned a fresh owned descriptor.
-        OwnedFd::from_raw_fd(fd)
-    };
-    Ok(File::from(owned))
+    with_component(component, |component| {
+        let fd = unsafe {
+            // SAFETY: parent/name remain live; no-follow prevents leaf escapes.
+            // Nonblocking open prevents a raced FIFO from pinning this worker.
+            // Regular files ignore O_NONBLOCK; callers validate descriptor type.
+            libc::openat(
+                parent,
+                component.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let owned = unsafe {
+            // SAFETY: successful openat returned a fresh owned descriptor.
+            OwnedFd::from_raw_fd(fd)
+        };
+        Ok(File::from(owned))
+    })
 }
 
 #[cfg(unix)]
 pub(super) fn create_staging_file_at(parent: RawFd, component: &OsStr) -> Result<File> {
-    let component = component_cstring(component)?;
-    let fd = unsafe {
-        // SAFETY: `parent` remains open for this call and `component` is a live
-        // NUL-terminated single component. O_EXCL prevents reuse of an attacker-
-        // supplied leaf, while O_NOFOLLOW is defense in depth for that invariant.
-        libc::openat(
-            parent,
-            component.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let owned = unsafe {
-        // SAFETY: successful `openat` returned a fresh owned descriptor.
-        OwnedFd::from_raw_fd(fd)
-    };
-    Ok(File::from(owned))
+    with_component(component, |component| {
+        let fd = unsafe {
+            // SAFETY: `parent` remains open for this call and `component` is a live
+            // NUL-terminated single component. O_EXCL prevents reuse of an attacker-
+            // supplied leaf, while O_NOFOLLOW is defense in depth for that invariant.
+            libc::openat(
+                parent,
+                component.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let owned = unsafe {
+            // SAFETY: successful `openat` returned a fresh owned descriptor.
+            OwnedFd::from_raw_fd(fd)
+        };
+        Ok(File::from(owned))
+    })
 }
 
 #[cfg(unix)]
@@ -232,25 +263,7 @@ pub(super) fn apply_fd_metadata(
 
 #[cfg(unix)]
 pub(super) fn ensure_symlink_at(parent: RawFd, component: &OsStr, relative: &Path) -> Result<()> {
-    let component = component_cstring(component)?;
-    let mut stat = MaybeUninit::<libc::stat>::zeroed();
-    let result = unsafe {
-        // SAFETY: `parent` is live, `component` is a live single component, and
-        // `stat` points to writable storage for one libc::stat value.
-        libc::fstatat(
-            parent,
-            component.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if result < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let stat = unsafe {
-        // SAFETY: successful fstatat initialized the stat buffer.
-        stat.assume_init()
-    };
+    let stat = stat_at_no_follow(parent, component)?;
     if stat.st_mode & libc::S_IFMT != libc::S_IFLNK {
         return Err(RootedFsError::EntryKindMismatch {
             path: relative.to_path_buf(),
@@ -266,22 +279,23 @@ pub(super) fn set_symlink_mtime_at(
     component: &OsStr,
     modified: Timestamp,
 ) -> Result<()> {
-    let component = component_cstring(component)?;
-    let times = modified_timespecs(modified)?;
-    let result = unsafe {
-        // SAFETY: `parent` is live, `component` is one live relative leaf, and
-        // AT_SYMLINK_NOFOLLOW applies the timestamp to the link itself.
-        libc::utimensat(
-            parent,
-            component.as_ptr(),
-            times.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if result < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
+    with_component(component, |component| {
+        let times = modified_timespecs(modified)?;
+        let result = unsafe {
+            // SAFETY: `parent` is live, `component` is one live relative leaf, and
+            // AT_SYMLINK_NOFOLLOW applies the timestamp to the link itself.
+            libc::utimensat(
+                parent,
+                component.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    })
 }
 
 #[cfg(unix)]
@@ -311,24 +325,26 @@ pub(super) fn link_at(
     dest_parent: RawFd,
     dest_leaf: &OsStr,
 ) -> Result<()> {
-    let source = component_cstring(source_leaf)?;
-    let dest = component_cstring(dest_leaf)?;
-    let result = unsafe {
-        // SAFETY: both descriptors remain open and both names are live
-        // NUL-terminated single components. Flags are zero so a symlink
-        // source is linked itself rather than followed.
-        libc::linkat(
-            source_parent,
-            source.as_ptr(),
-            dest_parent,
-            dest.as_ptr(),
-            0,
-        )
-    };
-    if result < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
+    with_component(source_leaf, |source| {
+        with_component(dest_leaf, |dest| {
+            let result = unsafe {
+                // SAFETY: both descriptors remain open and both names are live
+                // NUL-terminated single components. Flags are zero so a symlink
+                // source is linked itself rather than followed.
+                libc::linkat(
+                    source_parent,
+                    source.as_ptr(),
+                    dest_parent,
+                    dest.as_ptr(),
+                    0,
+                )
+            };
+            if result < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(())
+        })
+    })
 }
 
 #[cfg(unix)]
@@ -338,23 +354,25 @@ pub(super) fn rename_between_at(
     destination_parent: RawFd,
     destination: &OsStr,
 ) -> Result<()> {
-    let source = component_cstring(source)?;
-    let destination = component_cstring(destination)?;
-    let result = unsafe {
-        // SAFETY: both directory descriptors remain open and both names are
-        // live NUL-terminated single components. renameat moves only the leaf
-        // between these held parents and cannot follow a symlink component.
-        libc::renameat(
-            source_parent,
-            source.as_ptr(),
-            destination_parent,
-            destination.as_ptr(),
-        )
-    };
-    if result < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
+    with_component(source, |source| {
+        with_component(destination, |destination| {
+            let result = unsafe {
+                // SAFETY: both directory descriptors remain open and both names are
+                // live NUL-terminated single components. renameat moves only the leaf
+                // between these held parents and cannot follow a symlink component.
+                libc::renameat(
+                    source_parent,
+                    source.as_ptr(),
+                    destination_parent,
+                    destination.as_ptr(),
+                )
+            };
+            if result < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(())
+        })
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -364,34 +382,36 @@ pub(super) fn rename_noreplace_at(
     destination_parent: RawFd,
     destination: &OsStr,
 ) -> Result<bool> {
-    let source = component_cstring(source)?;
-    let destination = component_cstring(destination)?;
-    const RENAME_NOREPLACE: libc::c_uint = 1;
-    let result = unsafe {
-        // SAFETY: both directory descriptors remain open and both names are
-        // live NUL-terminated single components. RENAME_NOREPLACE atomically
-        // moves the leaf without following symlinks or replacing an existing name.
-        libc::syscall(
-            libc::SYS_renameat2,
-            source_parent,
-            source.as_ptr(),
-            destination_parent,
-            destination.as_ptr(),
-            RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        return Ok(true);
-    }
-    let error = std::io::Error::last_os_error();
-    if matches!(
-        error.raw_os_error(),
-        // Linux defines ENOTSUP as EOPNOTSUPP.
-        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
-    ) {
-        return Ok(false);
-    }
-    Err(error.into())
+    with_component(source, |source| {
+        with_component(destination, |destination| {
+            const RENAME_NOREPLACE: libc::c_uint = 1;
+            let result = unsafe {
+                // SAFETY: both directory descriptors remain open and both names are
+                // live NUL-terminated single components. RENAME_NOREPLACE atomically
+                // moves the leaf without following symlinks or replacing an existing name.
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    source_parent,
+                    source.as_ptr(),
+                    destination_parent,
+                    destination.as_ptr(),
+                    RENAME_NOREPLACE,
+                )
+            };
+            if result == 0 {
+                return Ok(true);
+            }
+            let error = std::io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                // Linux defines ENOTSUP as EOPNOTSUPP.
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            ) {
+                return Ok(false);
+            }
+            Err(error.into())
+        })
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -401,41 +421,43 @@ pub(super) fn rename_noreplace_at(
     destination_parent: RawFd,
     destination: &OsStr,
 ) -> Result<bool> {
-    let source = component_cstring(source)?;
-    let destination = component_cstring(destination)?;
-    const RENAME_EXCL: libc::c_uint = 4;
-    extern "C" {
-        fn renameatx_np(
-            fromfd: libc::c_int,
-            from: *const libc::c_char,
-            tofd: libc::c_int,
-            to: *const libc::c_char,
-            flags: libc::c_uint,
-        ) -> libc::c_int;
-    }
-    let result = unsafe {
-        // SAFETY: both directory descriptors remain open and both names are
-        // live NUL-terminated single components. RENAME_EXCL atomically moves
-        // the leaf without following symlinks or replacing an existing name.
-        renameatx_np(
-            source_parent,
-            source.as_ptr(),
-            destination_parent,
-            destination.as_ptr(),
-            RENAME_EXCL,
-        )
-    };
-    if result == 0 {
-        return Ok(true);
-    }
-    let error = std::io::Error::last_os_error();
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOTSUP)
-    ) {
-        return Ok(false);
-    }
-    Err(error.into())
+    with_component(source, |source| {
+        with_component(destination, |destination| {
+            const RENAME_EXCL: libc::c_uint = 4;
+            extern "C" {
+                fn renameatx_np(
+                    fromfd: libc::c_int,
+                    from: *const libc::c_char,
+                    tofd: libc::c_int,
+                    to: *const libc::c_char,
+                    flags: libc::c_uint,
+                ) -> libc::c_int;
+            }
+            let result = unsafe {
+                // SAFETY: both directory descriptors remain open and both names are
+                // live NUL-terminated single components. RENAME_EXCL atomically moves
+                // the leaf without following symlinks or replacing an existing name.
+                renameatx_np(
+                    source_parent,
+                    source.as_ptr(),
+                    destination_parent,
+                    destination.as_ptr(),
+                    RENAME_EXCL,
+                )
+            };
+            if result == 0 {
+                return Ok(true);
+            }
+            let error = std::io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOTSUP)
+            ) {
+                return Ok(false);
+            }
+            Err(error.into())
+        })
+    })
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -455,26 +477,28 @@ pub(super) fn rename_exchange_at(
     destination_parent: RawFd,
     destination: &OsStr,
 ) -> Result<()> {
-    let source = component_cstring(source)?;
-    let destination = component_cstring(destination)?;
-    const RENAME_EXCHANGE: libc::c_uint = 2;
-    let result = unsafe {
-        // SAFETY: both directory descriptors remain open and both names are
-        // live NUL-terminated single components. The Linux renameat2 syscall with
-        // RENAME_EXCHANGE atomically swaps the two entries without following symlinks.
-        libc::syscall(
-            libc::SYS_renameat2,
-            source_parent,
-            source.as_ptr(),
-            destination_parent,
-            destination.as_ptr(),
-            RENAME_EXCHANGE,
-        )
-    };
-    if result < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
+    with_component(source, |source| {
+        with_component(destination, |destination| {
+            const RENAME_EXCHANGE: libc::c_uint = 2;
+            let result = unsafe {
+                // SAFETY: both directory descriptors remain open and both names are
+                // live NUL-terminated single components. The Linux renameat2 syscall with
+                // RENAME_EXCHANGE atomically swaps the two entries without following symlinks.
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    source_parent,
+                    source.as_ptr(),
+                    destination_parent,
+                    destination.as_ptr(),
+                    RENAME_EXCHANGE,
+                )
+            };
+            if result < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(())
+        })
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -484,34 +508,36 @@ pub(super) fn rename_exchange_at(
     destination_parent: RawFd,
     destination: &OsStr,
 ) -> Result<()> {
-    let source = component_cstring(source)?;
-    let destination = component_cstring(destination)?;
-    const RENAME_SWAP: libc::c_uint = 2;
-    extern "C" {
-        fn renameatx_np(
-            fromfd: libc::c_int,
-            from: *const libc::c_char,
-            tofd: libc::c_int,
-            to: *const libc::c_char,
-            flags: libc::c_uint,
-        ) -> libc::c_int;
-    }
-    let result = unsafe {
-        // SAFETY: both directory descriptors remain open and both names are
-        // live NUL-terminated single components. renameatx_np with RENAME_SWAP
-        // atomically swaps the two filesystem entries without following symlinks.
-        renameatx_np(
-            source_parent,
-            source.as_ptr(),
-            destination_parent,
-            destination.as_ptr(),
-            RENAME_SWAP,
-        )
-    };
-    if result < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
+    with_component(source, |source| {
+        with_component(destination, |destination| {
+            const RENAME_SWAP: libc::c_uint = 2;
+            extern "C" {
+                fn renameatx_np(
+                    fromfd: libc::c_int,
+                    from: *const libc::c_char,
+                    tofd: libc::c_int,
+                    to: *const libc::c_char,
+                    flags: libc::c_uint,
+                ) -> libc::c_int;
+            }
+            let result = unsafe {
+                // SAFETY: both directory descriptors remain open and both names are
+                // live NUL-terminated single components. renameatx_np with RENAME_SWAP
+                // atomically swaps the two filesystem entries without following symlinks.
+                renameatx_np(
+                    source_parent,
+                    source.as_ptr(),
+                    destination_parent,
+                    destination.as_ptr(),
+                    RENAME_SWAP,
+                )
+            };
+            if result < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(())
+        })
+    })
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -526,16 +552,56 @@ pub(super) fn rename_exchange_at(
 
 #[cfg(unix)]
 pub(super) fn unlink_at(parent: RawFd, component: &OsStr, is_directory: bool) -> Result<()> {
-    let component = component_cstring(component)?;
-    let flags = if is_directory { libc::AT_REMOVEDIR } else { 0 };
-    let result = unsafe {
-        // SAFETY: `parent` remains open and `component` is one live
-        // NUL-terminated leaf. unlinkat removes the directory entry itself and
-        // does not follow a symlink leaf.
-        libc::unlinkat(parent, component.as_ptr(), flags)
-    };
-    if result < 0 {
-        return Err(std::io::Error::last_os_error().into());
+    with_component(component, |component| {
+        let flags = if is_directory { libc::AT_REMOVEDIR } else { 0 };
+        let result = unsafe {
+            // SAFETY: `parent` remains open and `component` is one live
+            // NUL-terminated leaf. unlinkat removes the directory entry itself and
+            // does not follow a symlink leaf.
+            libc::unlinkat(parent, component.as_ptr(), flags)
+        };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_cstr_preserves_exact_native_bytes() {
+        for bytes in [
+            b"".as_slice(),
+            b"file.txt",
+            b"raw\xff",
+            &[b'a'; 255],
+            &[b'b'; 256],
+            &[b'c'; 300],
+        ] {
+            with_cstr(bytes, |name| {
+                assert_eq!(name.to_bytes(), bytes);
+                assert_eq!(name.to_bytes_with_nul().last(), Some(&0));
+                Ok(())
+            })
+            .unwrap();
+        }
     }
-    Ok(())
+
+    #[test]
+    fn scoped_cstr_rejects_nul_like_cstring() {
+        for len in [3, 255, 256, 300] {
+            for index in [0, len / 2, len - 1] {
+                let mut bytes = vec![b'x'; len];
+                bytes[index] = 0;
+                let expected = io::Error::from(CString::new(bytes.as_slice()).unwrap_err());
+                let actual =
+                    with_cstr::<()>(&bytes, |_| panic!("NUL reached callback")).unwrap_err();
+                assert_eq!(actual.kind(), expected.kind());
+                assert_eq!(actual.to_string(), expected.to_string());
+            }
+        }
+    }
 }
