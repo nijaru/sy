@@ -186,6 +186,7 @@ pub(super) fn apply_fd_metadata(
     fd: RawFd,
     unix_mode: Option<u32>,
     modified: Option<Timestamp>,
+    assume_exclusive: bool,
 ) -> Result<()> {
     if unix_mode.is_none() && modified.is_none() {
         return Ok(());
@@ -255,10 +256,31 @@ pub(super) fn apply_fd_metadata(
         // SAFETY: fd is held and times owns two initialized timespecs.
         let result = unsafe { libc::futimens(fd, times.as_ptr()) };
         if result < 0 {
-            return Err(std::io::Error::last_os_error().into());
+            let error = io::Error::last_os_error();
+            return Err(explicit_mtime_error(error, || {
+                assume_exclusive
+                    && super::RootedFs::mount_for_fd(fd)
+                        .is_ok_and(|mount| !mount.enforces_private_permissions)
+            })
+            .into());
         }
     }
     Ok(())
+}
+
+fn explicit_mtime_error(
+    error: io::Error,
+    exclusive_permissionless: impl FnOnce() -> bool,
+) -> io::Error {
+    if error.raw_os_error() == Some(libc::EPERM) && exclusive_permissionless() {
+        return io::Error::new(
+            error.kind(),
+            format!(
+                "cannot set an explicit modification time on the destination mount: {error}. Use --no-times or mount it with your user ID (uid=...)"
+            ),
+        );
+    }
+    error
 }
 
 #[cfg(unix)]
@@ -602,6 +624,25 @@ mod tests {
                 assert_eq!(actual.kind(), expected.kind());
                 assert_eq!(actual.to_string(), expected.to_string());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod mtime_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_mtime_eperm_on_exclusive_permissionless_mount_has_hint() {
+        let error = explicit_mtime_error(io::Error::from_raw_os_error(libc::EPERM), || true);
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("--no-times"));
+        assert!(error.to_string().contains("uid=..."));
+
+        for (errno, permissionless) in [(libc::EPERM, false), (libc::EACCES, true)] {
+            let error =
+                explicit_mtime_error(io::Error::from_raw_os_error(errno), || permissionless);
+            assert_eq!(error.raw_os_error(), Some(errno));
         }
     }
 }

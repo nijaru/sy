@@ -167,6 +167,11 @@ pub trait NamespaceQualification: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Check whether the destination parent permits creating or removing names.
+    fn qualify_namespace_write<'a>(&'a self, _path: &'a RelativePath) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn qualify_directory_replacement<'a>(
         &'a self,
         _path: &'a RelativePath,

@@ -49,6 +49,7 @@ impl RootedStagedFile {
                     )
                     .map_err(|_| RootedFsError::TimestampOutOfRange)?,
                 ),
+                self.namespace.rooted.mount_policy.assume_exclusive,
             )?;
             if let Some(attrs) = attrs {
                 for (name, value) in attrs {

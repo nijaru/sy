@@ -169,8 +169,7 @@ fn sync_path(path: PathBuf) -> Result<SyncPath, PathError> {
         }
         if let Some(colon) = bytes.iter().position(|&byte| byte == b':') {
             let prefix = &bytes[..colon];
-            let is_drive = matches!(prefix, [b'a'..=b'z' | b'A'..=b'Z']);
-            if !is_drive && !prefix.is_empty() && !prefix.contains(&b'/') {
+            if !prefix.is_empty() && !prefix.contains(&b'/') {
                 if let Ok(prefix) = std::str::from_utf8(prefix) {
                     let (user, host) = match prefix.split_once('@') {
                         Some((user, host)) => (Some(user.to_owned()), host.to_owned()),
@@ -252,4 +251,25 @@ fn split_bracketed_ipv6_remote(bytes: &[u8]) -> Result<Option<BracketedRemote<'_
         host,
         path: &rest[close_pos + 2..],
     }))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn one_letter_ssh_alias_preserves_native_remote_path_bytes() {
+        let path = |bytes: &[u8]| PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()));
+        let parsed = sync_path(path(b"b:back\xffup/")).unwrap();
+        assert_eq!(
+            parsed,
+            SyncPath::Remote {
+                host: "b".to_owned(),
+                user: None,
+                path: path(b"back\xffup/"),
+                has_trailing_slash: true,
+            }
+        );
+    }
 }

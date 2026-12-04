@@ -10,6 +10,27 @@ pub struct BackupRoot {
 #[cfg(all(test, unix))]
 mod tests;
 
+#[cfg(unix)]
+pub(super) fn appledouble_conflict(
+    path: &Path,
+    error: RootedFsError,
+    mount: impl FnOnce() -> Result<crate::fs_util::namespace::MountCapabilities>,
+) -> RootedFsError {
+    if matches!(
+        error,
+        RootedFsError::DestinationChanged(_) | RootedFsError::CopySourceChanged(_)
+    ) && path
+        .file_name()
+        .is_some_and(|name| name.as_bytes().starts_with(b"._"))
+        && mount().is_ok_and(|mount| mount.provisional_inode_on_write || mount.is_fat())
+    {
+        return RootedFsError::AppleDoubleChanged {
+            source: Box::new(error),
+        };
+    }
+    error
+}
+
 struct BackupState {
     original: std::result::Result<DestinationRoot, Arc<RootedFsError>>,
     prepared: bool,

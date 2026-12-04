@@ -47,3 +47,35 @@ async fn captured_backup_parent_and_absence_never_adopt_foreign_roots() {
         );
     }
 }
+
+#[test]
+fn changed_appledouble_sidecars_keep_the_identity_error_and_suggest_exclusion() {
+    use crate::fs_util::namespace::{MountCapabilities, MountClass};
+
+    let path = Path::new("sub/._document");
+    for make_error in [
+        RootedFsError::DestinationChanged,
+        RootedFsError::CopySourceChanged,
+    ] {
+        let error = make_error(path.to_path_buf());
+        let original_message = error.to_string();
+        let error = appledouble_conflict(path, error, || {
+            Ok(MountCapabilities::new(MountClass::MacExfat, false, None))
+        });
+        assert!(matches!(error, RootedFsError::AppleDoubleChanged { .. }));
+        assert!(error.to_string().contains(&original_message));
+        assert!(error.to_string().contains("--exclude='._*'"));
+    }
+
+    for (path, class) in [
+        (path, MountClass::Native),
+        (Path::new("sub/document"), MountClass::MacFat32),
+    ] {
+        let error = appledouble_conflict(
+            path,
+            RootedFsError::DestinationChanged(path.to_path_buf()),
+            || Ok(MountCapabilities::new(class, false, None)),
+        );
+        assert!(matches!(error, RootedFsError::DestinationChanged(_)));
+    }
+}

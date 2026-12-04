@@ -55,13 +55,13 @@ Preserve permissions
 Preserve modification times
 .TP
 \fB\-\-links\fR \fI<LINKS>\fR
-Symlink handling mode (preserve, follow, skip)
+Symlink handling mode (preserve, follow, skip). Within a source tree, follow accepts only regular\-file targets and rejects directory symlinks.
 .RS
 \fIDefault: \fRpreserve
 .RE
 .TP
 \fB\-L, \-\-copy\-links\fR
-Follow symlinks and copy targets (shortcut for \-\-links follow)
+Follow symlinks to regular files within the source tree (shortcut for \-\-links=follow). Directory symlinks inside the tree are rejected.
 .TP
 \fB\-X, \-\-preserve\-xattrs\fR
 Preserve extended attributes (xattrs)
@@ -151,7 +151,7 @@ Read include patterns from file (one pattern per line)
 Apply exclude template from config templates dir (repeatable; e.g., "rust", "node", "python")
 .TP
 \fB\-\-gitignore\fR
-Filter files using .gitignore rules (opt\-in; copies all files by default)
+Filter files using .gitignore and .ignore rules (opt\-in)
 .TP
 \fB\-\-exclude\-vcs\fR
 Exclude version control directories (.git, .svn, .hg, .bzr)
@@ -180,7 +180,7 @@ Suffix for simple backups
 \fB\-z, \-\-compress\fR \fI<COMPRESS>\fR
 Compression mode for transfers
 \- auto: Content\-based detection with sampling (default when enabled)
-\- extension: Extension\-only detection (legacy)
+\- extension: Legacy alias for auto (content sampling)
 \- always: Always compress (override detection)
 \- never: Never compress (override detection)
 

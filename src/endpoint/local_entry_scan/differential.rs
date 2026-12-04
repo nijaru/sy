@@ -6,6 +6,7 @@ fn original(root: &Path, request: ScanRequest) -> Result<Vec<Entry>, BoxError> {
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
+        .ignore(request.respect_gitignore)
         .git_ignore(request.respect_gitignore)
         .git_global(request.respect_gitignore)
         .git_exclude(request.respect_gitignore)
@@ -247,6 +248,7 @@ async fn dangling_links_and_cycles_are_scan_errors_not_silent_pruning() {
         file(root.path(), ".ignore", b"z-link\n");
         let request = ScanRequest {
             follow_symlinks: true,
+            respect_gitignore: true,
             ..Default::default()
         };
         let expected = original(root.path(), request);

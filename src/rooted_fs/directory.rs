@@ -17,6 +17,19 @@ pub(super) fn mode_bits(stat: &libc::stat) -> u32 {
     (stat.st_mode as u32) & 0o7777
 }
 
+#[cfg(unix)]
+pub(super) fn require_namespace_write_access(fd: RawFd, path: &Path) -> Result<()> {
+    // SAFETY: the held descriptor is a directory and "." is a live C string.
+    if unsafe { libc::faccessat(fd, c".".as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } != 0
+    {
+        return Err(RootedFsError::DestinationDirectoryUnwritable {
+            path: path.to_path_buf(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DirectoryPreservation {
     pub xattrs: Option<Vec<(OsString, Vec<u8>)>>,
@@ -77,7 +90,7 @@ impl RootedFs {
         verify()?;
         let before = stat_fd(fd)?;
         let restricted = mode_bits(&before) & !(0o077 & !access.source_mode);
-        apply_fd_metadata(fd, Some(restricted), None)?;
+        apply_fd_metadata(fd, Some(restricted), None, false)?;
         verify()?;
         check_acl()?;
         let after = stat_fd(fd)?;
@@ -225,9 +238,19 @@ impl RootedFs {
                 // The native footprint is deliberately limited to the FD's
                 // mtime/ctime; UTIME_OMIT preserves atime. Do not route this
                 // admission through a broader preservation setter.
-                apply_fd_metadata(file.as_raw_fd(), None, modified)?;
+                apply_fd_metadata(
+                    file.as_raw_fd(),
+                    None,
+                    modified,
+                    self.mount_policy.assume_exclusive,
+                )?;
             } else {
-                preservation.apply(&file, unix_mode, modified)?;
+                preservation.apply(
+                    &file,
+                    unix_mode,
+                    modified,
+                    self.mount_policy.assume_exclusive,
+                )?;
             }
             // chmod/ACL may change the mode included in directory tokens.
             // Revalidate the visible name against this held inode's new token,

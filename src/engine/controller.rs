@@ -780,6 +780,14 @@ where
                 .qualify_output(operation.path(), source.kind, source.size)
                 .await?;
         }
+        if matches!(
+            operation,
+            SyncOp::Create { .. } | SyncOp::Update { .. } | SyncOp::Replace { .. }
+        ) {
+            qualification
+                .qualify_namespace_write(operation.path())
+                .await?;
+        }
         if let SyncOp::Replace {
             source,
             destination,

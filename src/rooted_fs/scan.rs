@@ -476,8 +476,9 @@ pub(super) fn walk_tree_with(
             libc::S_IFLNK => EntryKind::Symlink,
             _ => EntryKind::File,
         };
+        let excluded_vcs = !request.include_git_dir && name.as_bytes() == b".git";
         if protected.is_some_and(|filter| {
-            filter.should_exclude(relative.as_path(), kind == EntryKind::Directory)
+            excluded_vcs || filter.should_exclude(relative.as_path(), kind == EntryKind::Directory)
         }) {
             if !consume(Entry::protected(relative, kind)).map_err(RootedScanError::Consumer)? {
                 return Ok(());
@@ -489,7 +490,7 @@ pub(super) fn walk_tree_with(
                 .validate_source_path_blocking(&relative)
                 .map_err(|error| RootedScanError::SourceIgnore(io::Error::other(error)))?;
         }
-        if !request.include_git_dir && name.as_bytes() == b".git" {
+        if excluded_vcs {
             continue;
         }
         if let Some(scope) = &mut scope {

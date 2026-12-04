@@ -96,7 +96,7 @@ pub enum SymlinkMode {
     #[default]
     Preserve,
 
-    /// Follow symlinks and copy targets
+    /// Follow symlinks to regular files within the source tree
     Follow,
 
     /// Skip all symlinks
@@ -169,11 +169,13 @@ pub struct Cli {
     #[usage(display_order = 100, short = 't', long)]
     pub preserve_times: bool,
 
-    /// Symlink handling mode (preserve, follow, skip)
+    /// Symlink handling mode (preserve, follow, skip). Within a source tree,
+    /// follow accepts only regular-file targets and rejects directory symlinks.
     #[usage(display_order = 110, long, value_enum, default = "preserve")]
     pub links: SymlinkMode,
 
-    /// Follow symlinks and copy targets (shortcut for --links follow)
+    /// Follow symlinks to regular files within the source tree (shortcut for --links=follow).
+    /// Directory symlinks inside the tree are rejected.
     #[usage(display_order = 120, short = 'L', long)]
     pub copy_links: bool,
 
@@ -290,7 +292,7 @@ pub struct Cli {
     #[usage(display_order = 290, long)]
     pub exclude_template: Vec<String>,
 
-    /// Filter files using .gitignore rules (opt-in; copies all files by default)
+    /// Filter files using .gitignore and .ignore rules (opt-in)
     #[usage(display_order = 300, long)]
     pub gitignore: bool,
 
@@ -326,7 +328,7 @@ pub struct Cli {
     // Remote and transfer
     /// Compression mode for transfers
     /// - auto: Content-based detection with sampling (default when enabled)
-    /// - extension: Extension-only detection (legacy)
+    /// - extension: Legacy alias for auto (content sampling)
     /// - always: Always compress (override detection)
     /// - never: Never compress (override detection)
     ///

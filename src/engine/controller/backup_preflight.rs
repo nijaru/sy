@@ -147,6 +147,18 @@ pub(super) async fn complete(
 ) -> Result<SyncPlan> {
     stop.check()?;
     let Some(backup) = &preflight.backup else {
+        if let Some(delete) = &mut plan.delete {
+            delete
+                .validate_actions(|action| async move {
+                    stop.check()?;
+                    preflight
+                        .destination
+                        .qualify_namespace_write(&action.path)
+                        .await?;
+                    Ok::<_, ControllerError>(())
+                })
+                .await?;
+        }
         detector.finish().await?;
         preflight.destination.seal().await?;
         return Ok(plan);
@@ -203,6 +215,10 @@ pub(super) async fn complete(
         // native spellings and claim outputs of actions that can execute.
         while let Some(action) = delete.next_action().await? {
             stop.check()?;
+            preflight
+                .destination
+                .qualify_namespace_write(&action.path)
+                .await?;
             if action.kind == crate::engine::domain::EntryKind::File {
                 let address = declarations.address(&action.path)?;
                 declarations

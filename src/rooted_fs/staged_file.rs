@@ -115,6 +115,7 @@ impl RootedStagedFile {
                 self.file.as_raw_fd(),
                 self.namespace.staged_mode(unix_mode),
                 modified,
+                self.namespace.rooted.mount_policy.assume_exclusive,
             )
         }
         #[cfg(not(unix))]
@@ -144,7 +145,12 @@ impl RootedStagedFile {
             };
             preservation.validate()?;
             self.validate_private_staging_blocking()?;
-            preservation.apply(&self.file, self.namespace.staged_mode(unix_mode), modified)
+            preservation.apply(
+                &self.file,
+                self.namespace.staged_mode(unix_mode),
+                modified,
+                self.namespace.rooted.mount_policy.assume_exclusive,
+            )
         }
         #[cfg(not(unix))]
         {

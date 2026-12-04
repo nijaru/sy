@@ -995,10 +995,8 @@ fn ignored_source_directory_protects_a_destination_file_in_preview_and_apply() {
                 "--delete",
                 "--max-delete=unlimited",
                 "--itemize-changes",
+                "--gitignore",
             ]);
-            if ignore == ".gitignore" {
-                command.arg("--gitignore");
-            }
             if preview {
                 command.arg("--dry-run");
             }
@@ -1013,5 +1011,65 @@ fn ignored_source_directory_protects_a_destination_file_in_preview_and_apply() {
         assert!(dest.path().join("obsolete").exists());
         run(false);
         assert!(!dest.path().join("obsolete").exists());
+    }
+}
+
+#[test]
+fn archive_respects_dot_ignore_only_with_gitignore() {
+    let source = TempDir::new().unwrap();
+    fs::write(source.path().join(".ignore"), "notes\n").unwrap();
+    fs::write(source.path().join("notes"), "copy me").unwrap();
+    for respect_ignore in [false, true] {
+        let dest = TempDir::new().unwrap();
+        let mut command = Command::new(sy_bin());
+        command
+            .arg("-a")
+            .arg(source.path().join(""))
+            .arg(dest.path());
+        if respect_ignore {
+            command.arg("--gitignore");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(dest.path().join("notes").exists(), !respect_ignore);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn excluded_destination_git_directory_protects_fifo_from_scan_and_delete() {
+    use std::os::unix::fs::FileTypeExt;
+
+    let source = TempDir::new().unwrap();
+    fs::write(source.path().join("file"), "new data").unwrap();
+    for exclude in ["--exclude-vcs", "--exclude=.git"] {
+        let dest = TempDir::new().unwrap();
+        fs::create_dir(dest.path().join(".git")).unwrap();
+        let fifo = dest.path().join(".git/watch");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(dest.path().join("obsolete"), "delete me").unwrap();
+
+        let output = Command::new(sy_bin())
+            .args(["-a", exclude, "--delete", "--max-delete=unlimited"])
+            .arg(source.path().join(""))
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{exclude}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(dest.path().join("file")).unwrap(), b"new data");
+        assert!(!dest.path().join("obsolete").exists());
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
     }
 }

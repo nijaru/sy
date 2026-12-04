@@ -125,7 +125,8 @@ impl MountCapabilities {
             && (bytes
                 .iter()
                 .any(|&byte| byte < 0x20 || b":*?<>|\"\\".contains(&byte))
-                || bytes.last().is_some_and(|byte| matches!(byte, b'.' | b' ')))
+                || bytes.last().is_some_and(|byte| matches!(byte, b'.' | b' '))
+                || reserved_windows_device(bytes))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -168,6 +169,18 @@ impl MountCapabilities {
 }
 
 /// The operator assertion only affects mounts that cannot enforce privacy.
+fn reserved_windows_device(name: &[u8]) -> bool {
+    let mut stem = name.split(|&byte| byte == b'.').next().unwrap_or_default();
+    while let Some(trimmed) = stem.strip_suffix(b" ") {
+        stem = trimmed;
+    }
+    [b"CON", b"PRN", b"AUX", b"NUL"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(*device))
+        || matches!(stem.split_last(), Some((b'1'..=b'9', prefix))
+            if prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DestinationMountPolicy {
     pub assume_exclusive: bool,
@@ -458,8 +471,16 @@ fn linux_mount(fd: BorrowedFd<'_>, magic: u32) -> io::Result<MountCapabilities> 
     }
     if permissions && class == MountClass::Ntfs3g {
         // Fixed uid/gid/masks can also set FUSE's default_permissions bit.
-        // NTFS-3G exposes the POSIX ACL view only when it has a user
-        // mapping. Query it on the held directory without a write probe.
+        // An ACL reply alone cannot distinguish synthesized ownership and
+        // modes from real POSIX permissions. Reject fixed-mode evidence
+        // before relying on the later staging chmod probe.
+        // SAFETY: the FD is live and successful fstat initializes the output.
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fstat succeeded and geteuid takes no pointer arguments.
+        let (stat, euid) = unsafe { (stat.assume_init(), libc::geteuid()) };
         // SAFETY: live descriptor/name; a zero-sized query writes no buffer.
         let queried = unsafe {
             libc::fgetxattr(
@@ -469,10 +490,26 @@ fn linux_mount(fd: BorrowedFd<'_>, magic: u32) -> io::Result<MountCapabilities> 
                 0,
             )
         };
-        permissions =
-            queried >= 0 || io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA);
+        let acl = if queried >= 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        };
+        permissions = ntfs3g_private_permissions(stat.st_uid, stat.st_mode, euid, acl);
     }
     Ok(MountCapabilities::new(class, permissions, id))
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn ntfs3g_private_permissions(
+    owner: libc::uid_t,
+    mode: libc::mode_t,
+    euid: libc::uid_t,
+    acl: io::Result<()>,
+) -> bool {
+    (euid == 0 || owner == euid)
+        && mode & 0o777 != 0o777
+        && !acl.is_err_and(|error| error.raw_os_error() != Some(libc::ENODATA))
 }
 
 #[cfg(target_os = "macos")]
@@ -703,6 +740,62 @@ mod mounted_tests {
             MountCapabilities::new(MountClass::macos(b"apfs"), true, None)
                 .supports_old_preserving_exchange
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn fuseblk_fixed_modes_do_not_prove_private_permissions() {
+        let class = MountClass::linux(0x6573_5546, "fuseblk");
+        for (owner, mode, euid, expected) in [
+            (0, 0o777, 501, false),
+            (0, 0o755, 501, false),
+            (501, 0o777, 501, false),
+            (0, 0o777, 0, false),
+            (501, 0o755, 501, true),
+        ] {
+            for acl in [Ok(()), Err(io::Error::from_raw_os_error(libc::ENODATA))] {
+                let private = ntfs3g_private_permissions(owner, mode, euid, acl);
+                assert_eq!(
+                    MountCapabilities::new(class, private, None).enforces_private_permissions,
+                    expected
+                );
+            }
+        }
+        assert!(!ntfs3g_private_permissions(
+            501,
+            0o755,
+            501,
+            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+        ));
+    }
+
+    #[test]
+    fn windows_device_names_are_reserved_even_with_extensions() {
+        for class in [MountClass::Fat32, MountClass::Exfat, MountClass::Ntfs3g] {
+            let mount = MountCapabilities::new(class, false, None);
+            for name in [
+                "con",
+                "pRn",
+                "AUX",
+                "NUL.txt",
+                "nul  .txt",
+                "COM1.log",
+                "com9.a.b",
+                "LpT1",
+                "LPT9.txt",
+            ] {
+                assert!(
+                    mount.validate_component(OsStr::new(name)).is_err(),
+                    "{name}"
+                );
+                assert!(MountCapabilities::NATIVE
+                    .validate_component(OsStr::new(name))
+                    .is_ok());
+            }
+            for name in ["NULs.txt", "COM0", "COM10", "LPT10.log", ".NUL", "data.CON"] {
+                assert!(mount.validate_component(OsStr::new(name)).is_ok(), "{name}");
+            }
+        }
     }
 
     #[test]

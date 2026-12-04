@@ -162,8 +162,8 @@ impl RootedFs {
                 let fd = self.root_fd.as_raw_fd();
                 // Complete the potentially failing timestamp step before
                 // granting broader access to the copied directory.
-                apply_fd_metadata(fd, None, modified)?;
-                apply_fd_metadata(fd, mode, None)?;
+                apply_fd_metadata(fd, None, modified, self.mount_policy.assume_exclusive)?;
+                apply_fd_metadata(fd, mode, None, false)?;
                 if let Some(mode) = mode {
                     if mode_bits(&stat_fd(fd)?) != mode {
                         return Err(std::io::Error::new(

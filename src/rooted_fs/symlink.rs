@@ -150,7 +150,12 @@ impl RootedFs {
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     {
                         let held = &namespace.staged.as_ref().expect("owned symlink pin").file;
-                        apply_fd_metadata(held.as_raw_fd(), None, Some(modified))?;
+                        apply_fd_metadata(
+                            held.as_raw_fd(),
+                            None,
+                            Some(modified),
+                            self.mount_policy.assume_exclusive,
+                        )?;
                     }
                     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                     set_symlink_mtime_at(

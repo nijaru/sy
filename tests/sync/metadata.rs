@@ -710,3 +710,97 @@ fn archive_preservation_overrides_leave_mode_time_and_skipped_links_alone() {
     assert_eq!(FileTime::from_last_modification_time(&metadata), old_time);
     assert_eq!(fs::read(destination.join("link")).unwrap(), b"protected");
 }
+
+#[test]
+fn read_only_destination_directory_refuses_planned_child_mutations() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: geteuid takes no arguments. Root can write to a 0555 directory.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    for change in ["create", "update", "delete"] {
+        let source = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+        let source_sub = source.path().join("sub");
+        let dest_sub = dest.path().join("sub");
+        let source_file = source_sub.join("file");
+        let dest_file = dest_sub.join("file");
+        fs::create_dir(&source_sub).unwrap();
+        fs::write(&source_file, b"old").unwrap();
+        fs::set_permissions(&source_sub, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let run = |flags: &[&str]| {
+            Command::new(sy_bin())
+                .args(["-a", "--delete", "--max-delete=unlimited"])
+                .args(flags)
+                .arg(source.path().join(""))
+                .arg(dest.path())
+                .output()
+                .unwrap()
+        };
+        for flag in [&[][..], &["--dry-run"], &[]] {
+            let output = run(flag);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fs::set_permissions(&source_sub, fs::Permissions::from_mode(0o755)).unwrap();
+        match change {
+            "create" => fs::write(source_sub.join("new"), b"new").unwrap(),
+            "update" => fs::write(&source_file, b"updated data").unwrap(),
+            "delete" => fs::remove_file(&source_file).unwrap(),
+            _ => unreachable!(),
+        }
+        fs::set_permissions(&source_sub, fs::Permissions::from_mode(0o555)).unwrap();
+        let previews = [run(&["--dry-run"]), run(&[])];
+        let final_mode = fs::metadata(&dest_sub).unwrap().permissions().mode() & 0o777;
+        // Restore access for fixture cleanup even if a diagnostic assertion fails.
+        fs::set_permissions(&source_sub, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dest_sub, fs::Permissions::from_mode(0o755)).unwrap();
+        for output in previews {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{change} unexpectedly succeeded");
+            assert!(
+                stderr.contains(
+                    "destination directory sub is not writable for planned child changes"
+                ),
+                "{change}: {stderr}"
+            );
+        }
+        assert_eq!(final_mode, 0o555);
+        assert_eq!(fs::read(&dest_file).unwrap(), b"old");
+        assert!(!dest_sub.join("new").exists());
+    }
+}
+
+#[test]
+fn follow_mode_identifies_directory_symlinks_inside_source_tree() {
+    let source = TempDir::new().unwrap();
+    let dest = TempDir::new().unwrap();
+    fs::create_dir(source.path().join("real")).unwrap();
+    std::os::unix::fs::symlink("real", source.path().join("alias")).unwrap();
+    for follow in ["-L", "--links=follow"] {
+        let output = Command::new(sy_bin())
+            .args(["-a", follow])
+            .arg(source.path().join(""))
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot follow directory symlink alias"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("only regular-file targets are supported"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+    }
+}

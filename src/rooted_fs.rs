@@ -122,6 +122,19 @@ pub enum RootedFsError {
     #[error("destination entry changed between observation and mutation for {0}")]
     DestinationChanged(PathBuf),
 
+    #[error("destination directory {path} is not writable for planned child changes: {source}")]
+    DestinationDirectoryUnwritable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("{source}. Use --exclude='._*' to skip macOS AppleDouble sidecars")]
+    AppleDoubleChanged {
+        #[source]
+        source: Box<RootedFsError>,
+    },
+
     #[error("backup source changed between observation and copy for {0}")]
     CopySourceChanged(PathBuf),
 
@@ -164,6 +177,9 @@ pub enum RootedFsError {
 
     #[error("source link following has no confined resolution authority: {0}")]
     SourceFollowUnsupported(PathBuf),
+
+    #[error("cannot follow directory symlink {0} inside the source tree; only regular-file targets are supported")]
+    SourceFollowDirectory(PathBuf),
 
     #[error("source work cut off by an already detected native source race")]
     SourceRaceCutoff,
@@ -511,8 +527,15 @@ impl RootedOldFile {
 
 #[cfg(unix)]
 impl RootedCopySource<'_> {
+    fn changed(&self) -> RootedFsError {
+        backup::appledouble_conflict(
+            self.path,
+            RootedFsError::CopySourceChanged(self.path.to_path_buf()),
+            || RootedFs::destination_mount(&self.parent),
+        )
+    }
+
     fn verify(&self) -> Result<()> {
-        let changed = || RootedFsError::CopySourceChanged(self.path.to_path_buf());
         let actual = crate::endpoint::local_identity::identity_for_metadata(&self.file.metadata()?);
         let named = stat_at_optional(self.parent.as_raw_fd(), &self.leaf)?
             .and_then(|stat| identity_from_stat(&stat));
@@ -520,16 +543,16 @@ impl RootedCopySource<'_> {
             .rooted
             .retired_destination_identity_blocking(self.expected)?;
         if actual != Some(expected) || named != Some(expected) {
-            return Err(changed());
+            return Err(self.changed());
         }
         let (parent, _) = self
             .rooted
             .open_parent_blocking(self.path)
-            .map_err(|_| changed())?;
+            .map_err(|_| self.changed())?;
         let current = stat_fd(parent.as_raw_fd())?;
         let held = stat_fd(self.parent.as_raw_fd())?;
         if current.st_dev != held.st_dev || current.st_ino != held.st_ino {
-            return Err(changed());
+            return Err(self.changed());
         }
         Ok(())
     }
@@ -569,7 +592,7 @@ impl RootedCopySource<'_> {
                         .retired_destination_identity_blocking(self.expected)?,
                 )
             {
-                return Err(RootedFsError::CopySourceChanged(self.path.to_path_buf()));
+                return Err(self.changed());
             }
             staged
                 .namespace
@@ -583,7 +606,7 @@ impl RootedCopySource<'_> {
             use std::io::Read;
             let copied = std::io::copy(&mut (&self.file).take(metadata.len()), staged.file_mut())?;
             if copied != metadata.len() {
-                return Err(RootedFsError::CopySourceChanged(self.path.to_path_buf()));
+                return Err(self.changed());
             }
             staged.apply_metadata_blocking(Some(mode), Some(modified))?;
             staged.prepare_publication_blocking()?;
@@ -2677,6 +2700,15 @@ impl RootedFs {
                 .transpose()?,
         };
         let (parent, leaf) = self.open_parent_blocking(relative)?;
+        let hint = |error| {
+            if matches!(authority, RemovalAuthority::Destination(_)) {
+                backup::appledouble_conflict(relative, error, || Self::destination_mount(&parent))
+            } else {
+                error
+            }
+        };
+        let changed_destination =
+            || hint(RootedFsError::DestinationChanged(relative.to_path_buf()));
         let leaf_c = component_cstring(&leaf)?;
         let mut stat = MaybeUninit::<libc::stat>::zeroed();
         let stat_res = unsafe {
@@ -2710,7 +2742,7 @@ impl RootedFs {
         let file_type = stat.st_mode & libc::S_IFMT;
         let actual_is_dir = file_type == libc::S_IFDIR;
         if is_directory != actual_is_dir {
-            return Err(RootedFsError::DestinationChanged(relative.to_path_buf()));
+            return Err(changed_destination());
         }
 
         if let Some(expected) = expected_identity {
@@ -2727,9 +2759,9 @@ impl RootedFs {
                 }
                 _ => crate::endpoint::local_identity::stat_identity(&stat, kind),
             }
-            .ok_or_else(|| RootedFsError::DestinationChanged(relative.to_path_buf()))?;
+            .ok_or_else(changed_destination)?;
             if actual_identity != expected {
-                return Err(RootedFsError::DestinationChanged(relative.to_path_buf()));
+                return Err(changed_destination());
             }
         }
 
@@ -2747,15 +2779,16 @@ impl RootedFs {
                 ),
                 lineage,
                 RetirementStep::Unlink,
-            )?,
+            )
+            .map_err(hint)?,
         };
 
         let _permit = admit()?;
         if let Some(old) = &retired {
             self.verify_parent_binding_blocking(relative, &parent)?;
-            let named = stat_at_optional(parent.as_raw_fd(), &leaf)?
-                .ok_or_else(|| RootedFsError::DestinationChanged(relative.to_path_buf()))?;
-            old.verify(&named, relative)?;
+            let named =
+                stat_at_optional(parent.as_raw_fd(), &leaf)?.ok_or_else(changed_destination)?;
+            old.verify(&named, relative).map_err(hint)?;
         }
         if matches!(authority, RemovalAuthority::Source(_)) {
             self.verify_source_root_path_blocking()?;

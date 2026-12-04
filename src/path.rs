@@ -153,6 +153,7 @@ impl SyncPath {
             let before_colon = &s[..colon_pos];
 
             // Check if this is a Windows drive letter (single ASCII letter followed by :)
+            #[cfg(windows)]
             if matches!(before_colon.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z']) {
                 // Windows drive letter, treat as local
                 return SyncPath::Local {
@@ -394,6 +395,23 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn one_letter_ssh_alias_is_remote_on_unix() {
+        for remote_path in ["backup/", "Pictures/"] {
+            assert_eq!(
+                SyncPath::parse(&format!("b:{remote_path}")),
+                SyncPath::Remote {
+                    host: "b".to_owned(),
+                    user: None,
+                    path: PathBuf::from(remote_path),
+                    has_trailing_slash: true,
+                }
+            );
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn test_parse_windows_drive_letter() {
         // C:/path should be treated as local, not remote
@@ -402,6 +420,7 @@ mod tests {
         assert_eq!(path.path(), Path::new("C:/Users/nick"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_parse_windows_drive_letter_backslash() {
         // C:\path with backslashes
@@ -410,6 +429,7 @@ mod tests {
         assert_eq!(path.path(), Path::new("C:\\Users\\nick"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_parse_windows_lowercase_drive() {
         // Lowercase drive letter
@@ -426,6 +446,7 @@ mod tests {
         // UNC paths should be treated as local Windows paths
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_windows_reserved_names() {
         // Windows reserved names should still parse as local

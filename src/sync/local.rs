@@ -231,10 +231,8 @@ async fn run_with_authorities(
         });
     }
 
-    // Both scans are local. The source walk honors the ignore rules where
-    // the files live; the destination scan stays COMPLETE (gitignore never
-    // narrows what reconciliation sees) — the same boundary as every other
-    // direction.
+    // Prune explicit destination exclusions as protected entries. Ignore files
+    // are source policy and are evaluated separately for deletion.
     let (source, destination) = match &scope {
         SyncScope::Tree => (
             source_authority.filtered_entries(
@@ -245,8 +243,11 @@ async fn run_with_authorities(
                 || sy::engine::reconcile::EntryStream::new(futures::stream::empty()),
                 |rooted| {
                     rooted.protected_entry_stream(
-                        destination_scan_request(config),
-                        Default::default(),
+                        sy::engine::scan::ScanRequest {
+                            include_git_dir: scan_options.include_git_dir,
+                            ..destination_scan_request(config)
+                        },
+                        config.filter_engine.clone(),
                     )
                 },
             ),

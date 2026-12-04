@@ -442,6 +442,7 @@ fn help_orders_common_flags_and_formats_defaults_and_filter_examples() {
     let output = binary(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("extension: Legacy alias for auto"));
     let flags = help.split("Flags:\n").nth(1).unwrap();
     let ordered = [
         "--archive",

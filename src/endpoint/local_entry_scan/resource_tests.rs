@@ -232,7 +232,11 @@ async fn unsupported_special_files_and_oversized_ignore_are_loud_errors() {
     std::fs::remove_file(root.path().join("fifo")).unwrap();
     std::fs::write(root.path().join("file"), b"x").unwrap();
     std::fs::write(root.path().join(".ignore"), vec![b'x'; 256 * 1024 + 1]).unwrap();
-    let result = local_entry_stream(root.path().to_path_buf(), ScanRequest::default())
+    let request = ScanRequest {
+        respect_gitignore: true,
+        ..Default::default()
+    };
+    let result = local_entry_stream(root.path().to_path_buf(), request)
         .try_collect::<Vec<_>>()
         .await;
     assert!(result.unwrap_err().to_string().contains("exceeds"));

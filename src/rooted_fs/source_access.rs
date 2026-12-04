@@ -289,6 +289,11 @@ impl RootedFs {
                         ));
                     }
                 }
+                if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                    return Err(RootedFsError::SourceFollowDirectory(
+                        path.as_path().to_path_buf(),
+                    ));
+                }
                 if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
                     return Err(RootedFsError::SourceFollowUnsupported(
                         path.as_path().to_path_buf(),

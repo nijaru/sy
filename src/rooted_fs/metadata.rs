@@ -123,11 +123,12 @@ impl MetadataPreservation<'_> {
         file: &File,
         unix_mode: Option<u32>,
         modified: Option<Timestamp>,
+        assume_exclusive: bool,
     ) -> Result<()> {
         if let Some(xattrs) = self.xattrs {
             mirror_xattrs_fd(file, xattrs)?;
         }
-        apply_fd_metadata(file.as_raw_fd(), unix_mode, modified)?;
+        apply_fd_metadata(file.as_raw_fd(), unix_mode, modified, assume_exclusive)?;
         apply_acl_and_verify_mode(file, self.acl, unix_mode)?;
         // Immutable flags are last: they can prevent preceding required fields.
         if let Some(flags) = self.bsd_flags {
@@ -460,7 +461,12 @@ impl RootedFs {
                                 relative.as_path().to_path_buf(),
                             ));
                         }
-                        apply_fd_metadata(file.as_raw_fd(), None, Some(modified))?;
+                        apply_fd_metadata(
+                            file.as_raw_fd(),
+                            None,
+                            Some(modified),
+                            self.mount_policy.assume_exclusive,
+                        )?;
                         identity_from_stat(&stat_fd(file.as_raw_fd())?).ok_or_else(|| {
                             RootedFsError::DestinationChanged(relative.as_path().to_path_buf())
                         })?
@@ -533,7 +539,12 @@ impl RootedFs {
                     ));
                 }
             } else {
-                preservation.apply(&file, unix_mode, modified)?;
+                preservation.apply(
+                    &file,
+                    unix_mode,
+                    modified,
+                    self.mount_policy.assume_exclusive,
+                )?;
             }
             let current = identity_from_stat(&stat_fd(file.as_raw_fd())?).ok_or_else(|| {
                 RootedFsError::DestinationChanged(relative.as_path().to_path_buf())

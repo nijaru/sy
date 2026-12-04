@@ -28,6 +28,7 @@ pub struct SourceIgnoreScope {
     authority: Option<crate::rooted_fs::RootedFs>,
     confined_ancestry: bool,
     respect_gitignore: bool,
+    respect_dot_ignore: bool,
     canonical_root: Option<PathBuf>,
     initialized: bool,
     source_initialized: bool,
@@ -46,6 +47,7 @@ impl SourceIgnoreScope {
             authority: None,
             confined_ancestry: false,
             respect_gitignore,
+            respect_dot_ignore: respect_gitignore,
             canonical_root: None,
             initialized: false,
             source_initialized: false,
@@ -77,6 +79,8 @@ impl SourceIgnoreScope {
     ) -> Self {
         let mut scope = Self::with_rooted_authority(rooted, respect_gitignore);
         scope.confined_ancestry = true;
+        // Remote scan and query peers share the legacy .ignore policy.
+        scope.respect_dot_ignore = true;
         scope
     }
 
@@ -209,13 +213,16 @@ impl SourceIgnoreScope {
     /// attaches malformed internal rules to otherwise usable directory entries.
     pub(crate) fn prepare_source(&mut self) -> io::Result<()> {
         self.initialize()?;
-        if self.source_initialized {
+        if self.source_initialized || !self.respect_dot_ignore && !self.respect_gitignore {
             return Ok(());
         }
         if let Some(root) = self.canonical_root.clone() {
             for directory in root.ancestors().skip(1) {
-                for name in [".ignore", ".gitignore"] {
-                    if name == ".gitignore" && !self.respect_gitignore {
+                for (name, enabled) in [
+                    (".ignore", self.respect_dot_ignore),
+                    (".gitignore", self.respect_gitignore),
+                ] {
+                    if !enabled {
                         continue;
                     }
                     let file = directory.join(name);
@@ -260,7 +267,9 @@ impl SourceIgnoreScope {
             }
         }
         let root = self.root.clone();
-        self.load_file(&root, &root.join(".ignore"))?;
+        if self.respect_dot_ignore {
+            self.load_file(&root, &root.join(".ignore"))?;
+        }
         if self.respect_gitignore {
             self.load_file(&root, &root.join(".gitignore"))?;
             if let Some(git) = resolve_git_dir(&root, self)? {
@@ -276,6 +285,9 @@ impl SourceIgnoreScope {
     /// `relative_dir` can match, so callers can skip per-entry rule matching.
     pub(crate) fn directory_has_rules(&mut self, relative_dir: &Path) -> io::Result<bool> {
         self.prepare_source()?;
+        if !self.respect_dot_ignore && !self.respect_gitignore {
+            return Ok(false);
+        }
         if self.external_ignore_rules {
             return Ok(true);
         }
@@ -301,10 +313,11 @@ impl SourceIgnoreScope {
             if !directory.starts_with(&self.root) {
                 break;
             }
-            if !self
-                .load_file(directory, &directory.join(".ignore"))?
-                .matcher
-                .is_empty()
+            if self.respect_dot_ignore
+                && !self
+                    .load_file(directory, &directory.join(".ignore"))?
+                    .matcher
+                    .is_empty()
             {
                 return Ok(true);
             }
@@ -351,6 +364,9 @@ impl SourceIgnoreScope {
     /// used to decide whether to visit that directory.
     pub(crate) fn source_match(&mut self, relative: &Path, is_dir: bool) -> io::Result<bool> {
         self.prepare_source()?;
+        if !self.respect_dot_ignore && !self.respect_gitignore {
+            return Ok(false);
+        }
         let lexical = self.root.join(relative);
         let canonical = self.canonical_root.as_ref().map(|root| root.join(relative));
         let mut any_git = false;
@@ -427,7 +443,7 @@ impl SourceIgnoreScope {
         git_active: bool,
         decisions: &mut [Option<bool>; 3],
     ) -> io::Result<()> {
-        if decisions[0].is_none() {
+        if self.respect_dot_ignore && decisions[0].is_none() {
             decisions[0] =
                 self.match_file(directory, &directory.join(".ignore"), candidate, is_dir)?;
         }
@@ -496,14 +512,20 @@ impl SourceIgnoreScope {
     }
 
     fn legacy_match(&mut self, relative: &Path, is_dir: bool) -> io::Result<bool> {
+        if !self.respect_dot_ignore && !self.respect_gitignore {
+            return Ok(false);
+        }
         let absolute = self.root.join(relative);
         let mut chain = None;
         for directory in absolute.ancestors().skip(1) {
             if !directory.starts_with(&self.root) {
                 break;
             }
-            for name in [".ignore", ".gitignore"] {
-                if name == ".gitignore" && !self.respect_gitignore {
+            for (name, enabled) in [
+                (".ignore", self.respect_dot_ignore),
+                (".gitignore", self.respect_gitignore),
+            ] {
+                if !enabled {
                     continue;
                 }
                 chain = self.match_file(directory, &directory.join(name), &absolute, is_dir)?;
@@ -1013,13 +1035,16 @@ mod tests {
     }
 
     #[test]
-    fn dot_ignore_honored_without_gitignore_flag() {
+    fn dot_ignore_requires_gitignore_flag() {
         let root = repo_root();
         std::fs::write(root.path().join(".ignore"), b"secret\n").unwrap();
 
         let mut scope = SourceIgnoreScope::new(root.path(), false);
-        assert!(scope.is_ignored(Path::new("secret"), false));
-        assert!(scope.is_ignored(Path::new("dir/secret"), false));
+        assert!(!scope.is_ignored(Path::new("secret"), false));
+        assert!(!scope.is_ignored(Path::new("dir/secret"), false));
+        let mut enabled = SourceIgnoreScope::new(root.path(), true);
+        assert!(enabled.is_ignored(Path::new("secret"), false));
+        assert!(enabled.is_ignored(Path::new("dir/secret"), false));
         // With the gitignore flag off, .gitignore files are not consulted.
         std::fs::write(root.path().join(".gitignore"), b"other\n").unwrap();
         assert!(!scope.is_ignored(Path::new("other"), false));

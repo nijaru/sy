@@ -249,6 +249,7 @@ pub(super) struct Catalogue {
     count: u64,
     healthy: bool,
     sealed: bool,
+    writable_parent: Option<PathBuf>,
     uniform: Option<DirectoryNamespace>,
 }
 impl Catalogue {
@@ -275,6 +276,7 @@ impl Catalogue {
             count: 0,
             healthy: true,
             sealed: false,
+            writable_parent: None,
             uniform: Some(root.profile).filter(|p| {
                 p.inherits
                     && p.semantics.case != Folding::Unspecified
@@ -644,6 +646,47 @@ impl NamespaceQualification for DestinationNamespace {
         })
     }
 
+    fn qualify_namespace_write<'a>(
+        &'a self,
+        path: &'a RelativePath,
+    ) -> BoxFuture<'a, NamespaceResult<()>> {
+        Box::pin(async move {
+            let parent = match path.parent() {
+                Some(parent) => self.prefix.join(parent.as_path()),
+                None => self.prefix.clone(),
+            };
+            let owner = Arc::clone(&self.owner);
+            if owner
+                .lock()
+                .map_err(|_| namespace_error(invalid()))?
+                .writable_parent
+                .as_ref()
+                == Some(&parent)
+            {
+                return Ok(());
+            }
+            tokio::task::spawn_blocking(move || {
+                let mut catalogue = owner.lock().map_err(|_| invalid())?;
+                catalogue.operation(|catalogue| {
+                    let label = if parent.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        &parent
+                    };
+                    if let Some(directory) = catalogue.walk(&parent, true)?.1 {
+                        directory::require_namespace_write_access(directory.as_raw_fd(), label)?;
+                    }
+                    // This is a planning observation, not mutation authority.
+                    catalogue.writable_parent = Some(parent);
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
+            .map_err(namespace_error)
+        })
+    }
+
     fn qualify_directory_replacement<'a>(
         &'a self,
         path: &'a RelativePath,
@@ -716,14 +759,18 @@ impl NamespaceQualification for DestinationNamespace {
                 c.operation(|c| {
                     let parent = path.parent().ok_or_else(invalid)?;
                     let name = path.file_name().ok_or_else(invalid)?;
-                    let (_, fd) = c.walk(parent, false)?;
+                    let (record, fd) = c.walk(parent, false)?;
                     let fd = fd.ok_or_else(invalid)?;
                     let stat = stat_at_no_follow(fd.as_raw_fd(), name)?;
                     if stat.st_mode & libc::S_IFMT != libc::S_IFREG
                         || identity.is_none()
                         || identity_from_stat(&stat) != identity
                     {
-                        return Err(RootedFsError::DestinationChanged(path.clone()));
+                        return Err(backup::appledouble_conflict(
+                            &path,
+                            RootedFsError::DestinationChanged(path.clone()),
+                            || Ok(record.profile.mount),
+                        ));
                     }
                     u64::try_from(stat.st_size).map_err(|error| std::io::Error::other(error).into())
                 })
