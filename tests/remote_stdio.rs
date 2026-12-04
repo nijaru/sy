@@ -50,6 +50,7 @@ async fn stdio_scan_completes_over_line_buffered_pipe() {
         child_stdout,
         child_stdin,
         sy::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: false,
             path: root.path(),
             source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
             preview: false,
@@ -259,6 +260,7 @@ async fn stdio_agent_exits_zero_on_clean_eof() {
         child_stdout,
         child_stdin,
         sy::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: false,
             path: root.path(),
             source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
             preview: false,
@@ -307,6 +309,7 @@ async fn constrained_agent_refuses_over_window_push_and_accepts_a_retry() {
             child.stdout.take().unwrap(),
             child.stdin.take().unwrap(),
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,

@@ -250,6 +250,7 @@ async fn selected_address_matrix(push: bool) {
                     intent: Default::default(),
                 },
                 operation => sy::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: if push {
                         destination.path()
                     } else {
@@ -508,6 +509,7 @@ async fn selected_hardlink_member_uses_physical_source_and_renamed_destination()
                     intent: Default::default(),
                 },
                 operation => sy::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: if push {
                         destination.path()
                     } else {

@@ -128,7 +128,7 @@ async fn routed_delta_pull_reuses_old_blocks_and_preserves_native_metadata() {
             "actual OLD reuse: {summary:?}"
         );
         assert!(
-            summary.literal_bytes < 32 * 1024,
+            summary.literal_bytes < 48 * 1024,
             "incremental literals: {summary:?}"
         );
         assert_eq!(

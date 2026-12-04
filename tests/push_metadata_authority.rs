@@ -63,6 +63,7 @@ async fn quick_unchanged_push_preserves_destination_bytes_and_removes_source_onl
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,

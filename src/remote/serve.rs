@@ -419,7 +419,7 @@ fn spawn_request(
         IncomingRequest::FileFetch(incoming) => {
             let handler = handlers.native()?.fetch.clone();
             tasks.spawn(async move {
-                let (decoded, mut inbox) = decode_incoming_file_fetch(incoming, handler.peer);
+                let (decoded, inbox) = decode_incoming_file_fetch(incoming, handler.peer);
                 let request = match decoded {
                     Ok(request) => request,
                     Err(error) => {
@@ -436,7 +436,6 @@ fn spawn_request(
                         .map_err(|error| error.to_string());
                     }
                 };
-                let is_delta = request.is_delta();
                 let resources = crate::engine::scheduler::ResourceRequest {
                     active_files: 1,
                     buffered_bytes: request.working_set(),
@@ -447,15 +446,6 @@ fn spawn_request(
                 let _permit = tokio::select! {
                     biased;
                     error = handler.sender.closed() => return Err(error.to_string()),
-                    early = inbox.recv(), if is_delta => {
-                        let error = match early {
-                            Ok(Some(frame)) => format!("delta PULL frame {:?} before readiness", frame.frame().kind()),
-                            Ok(None) => "delta PULL ended before readiness".into(),
-                            Err(error) => error.to_string(),
-                        };
-                        handler.sender.flush_stream_error(inbox.stream_id(), &error).await;
-                        return Err(error);
-                    }
                     permit = handler.scheduler.acquire(resources) => match permit {
                         Ok(permit) => permit,
                         Err(error) => {
@@ -651,6 +641,7 @@ mod tests {
             cr,
             cw,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: root.path(),
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -899,6 +890,7 @@ mod tests {
                 cr,
                 cw,
                 crate::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: root.path(),
                     source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                     preview: false,
@@ -1004,7 +996,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                // The v4.3 sender may pipeline Publish behind FileEnd.
+                // The v5.0 sender may pipeline Publish behind FileEnd.
                 send(
                     id,
                     FrameKind::FilePublish,
@@ -1060,6 +1052,7 @@ mod tests {
                 cr,
                 cw,
                 crate::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: &selected,
                     source: crate::rooted_fs::operand::SourceShape::Leaf {
                         name: crate::engine::domain::RelativePath::new("chosen").unwrap(),
@@ -1138,8 +1131,8 @@ mod tests {
     #[tokio::test]
     async fn valid_queued_fetch_openers_release_inbound_admission_before_budget_wait() {
         use crate::protocol::{
-            SignatureBlockSize, WireDeltaFetchRequest, WireFetchCompression, WireFileEnd,
-            WireFileFetchRequest, WireSignature, WireSignatureEnd,
+            SignatureBatch, SignatureBlockSize, WireDeltaFetchRequest, WireFetchCompression,
+            WireFileEnd, WireFileFetchRequest, WireSignatureEnd,
         };
         use futures::TryStreamExt;
 
@@ -1195,8 +1188,8 @@ mod tests {
         let handlers = RequestHandlers::new(&server).unwrap();
         let mut tasks = JoinSet::new();
         let mut streams = Vec::new();
-        for index in 0..config.max_inbound_frames as usize + 2 {
-            let mut inbox = client.sender().open_stream().unwrap();
+        for _ in 0..config.signature_builder_window() {
+            let inbox = client.sender().open_stream().unwrap();
             client
                 .sender()
                 .send(
@@ -1210,56 +1203,37 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // Observing every opener through next_request makes saturation
-            // deterministic: no sleep or assumed transport/task progress.
             let incoming = server.next_request().await.unwrap().unwrap();
             spawn_request(&mut tasks, &handlers, incoming).unwrap();
-            if index < 2 {
-                let ready = tokio::time::timeout(Duration::from_secs(5), inbox.recv())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(ready.frame().kind(), FrameKind::DeltaFetchReady);
-                assert!(ready.frame().flags().is_empty() && ready.frame().payload().is_empty());
-            }
-            streams.push((inbox, index < 2));
+            streams.push(inbox);
         }
         let mut clients = JoinSet::new();
-        for (mut inbox, ready) in streams {
+        for mut inbox in streams {
             let sender = client.sender();
             clients.spawn(async move {
                 let id = inbox.stream_id();
-                if !ready {
-                    let ready = inbox
-                        .recv()
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .ok_or_else(|| "fetch ended before Ready".to_string())?;
-                    assert_eq!(ready.frame().kind(), FrameKind::DeltaFetchReady);
-                    assert!(ready.frame().flags().is_empty() && ready.frame().payload().is_empty());
-                }
-                for (kind, payload) in [
-                    (
-                        FrameKind::Signature,
-                        WireSignature::new(0, 4096, 0, [0; 16])
-                            .unwrap()
-                            .encode()
-                            .unwrap(),
-                    ),
-                    (
-                        FrameKind::SignatureEnd,
-                        WireSignatureEnd::new(4096, 1, [9; 32])
-                            .unwrap()
-                            .encode()
-                            .unwrap(),
-                    ),
-                ] {
-                    sender
-                        .send(Frame::new(kind, FrameFlags::empty(), id, payload).unwrap())
-                        .await
-                        .map_err(|error| error.to_string())?;
-                }
+                sender
+                    .send_signature_batch(
+                        id,
+                        SignatureBatch::decode(bytes::Bytes::from_static(&[0; 20])).unwrap(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                sender
+                    .send(
+                        Frame::new(
+                            FrameKind::SignatureEnd,
+                            FrameFlags::empty(),
+                            id,
+                            WireSignatureEnd::new(4096, 1, [9; 32])
+                                .unwrap()
+                                .encode()
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
                 let (metadata, flags) =
                     crate::remote::fetch::receive_metadata(&mut inbox, data.len() as u64, false)
                         .await
@@ -1500,6 +1474,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn terminal_paths_drain_admitted_handlers_and_blocking_work() {
         for cause in ["request", "task", "router", "eof"] {
@@ -1512,6 +1487,7 @@ mod tests {
                     client_reader,
                     client_writer,
                     crate::remote::operand::SessionQuery::Destination {
+                        assume_exclusive_destination: false,
                         path: root.path(),
                         source: crate::rooted_fs::operand::SourceShape::Directory {
                             basename: None

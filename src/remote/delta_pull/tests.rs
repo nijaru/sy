@@ -38,29 +38,19 @@ async fn upload(
     let opener = read_frame(reader).await.unwrap();
     assert_eq!(opener.kind(), FrameKind::DeltaFetchRequest);
     let request = WireDeltaFetchRequest::decode(opener.payload()).unwrap();
-    write_frame(
-        writer,
-        &Frame::new(
-            FrameKind::DeltaFetchReady,
-            FrameFlags::empty(),
-            opener.stream_id(),
-            Bytes::new(),
-        )
-        .unwrap(),
-    )
-    .await
-    .unwrap();
     let mut count = 0;
     loop {
         let frame = read_frame(reader).await.unwrap();
         assert!(frame.flags().is_empty());
         match frame.kind() {
-            FrameKind::Signature => {
-                assert_eq!(
-                    WireSignature::decode(frame.payload()).unwrap().index(),
-                    count
-                );
-                count += 1;
+            FrameKind::SignatureBatch => {
+                count += SignatureBatch::record_count(frame.payload().len()).unwrap() as u64;
+                write_frame(
+                    writer,
+                    &Frame::control(FrameKind::SignatureCredit, Bytes::new()).unwrap(),
+                )
+                .await
+                .unwrap();
             }
             FrameKind::SignatureEnd => {
                 let end = WireSignatureEnd::decode(frame.payload()).unwrap();
@@ -428,21 +418,9 @@ async fn interrupted_upload_and_reconstruction_join_workers_and_abort_staging() 
             }
             let opener = read_frame(&mut sr).await.unwrap();
             assert_eq!(opener.kind(), FrameKind::DeltaFetchRequest);
-            write_frame(
-                &mut sw,
-                &Frame::new(
-                    FrameKind::DeltaFetchReady,
-                    FrameFlags::empty(),
-                    opener.stream_id(),
-                    Bytes::new(),
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
             assert_eq!(
                 read_frame(&mut sr).await.unwrap().kind(),
-                FrameKind::Signature
+                FrameKind::SignatureBatch
             );
             // The remaining 3,071 signatures cannot fit in this pipe. Stop
             // consuming here to exercise a backpressured native producer.

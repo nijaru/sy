@@ -206,6 +206,7 @@ async fn common_preparation_is_private_readless_and_abortable_with_real_delta() 
                                 }
                             }
                             operation => crate::remote::operand::SessionQuery::Destination {
+                                assume_exclusive_destination: false,
                                 path,
                                 source: crate::rooted_fs::operand::SourceShape::Directory {
                                     basename: None,

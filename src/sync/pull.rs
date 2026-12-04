@@ -332,7 +332,32 @@ async fn execute_bound(
             let max_size = config.max_size;
             let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
 
+            let mut special_filter = SourceFilterSelection::new(config.filter_engine.clone());
             let mut source_filter = SourceFilterSelection::new(config.filter_engine.clone());
+            let source = source.filter_map(move |entry| {
+                use sy::engine::domain::{Entry, EntryKind};
+                let selected = match entry {
+                    Ok(entry) => {
+                        special_filter.includes(&entry);
+                        Ok(entry)
+                    }
+                    Err(error) => match error.downcast::<sy::engine::scan::SpecialFile>() {
+                        Ok(special) => {
+                            if special_filter.prunes_descendant(&special.path) {
+                                return std::future::ready(None);
+                            }
+                            let leaf = Entry::protected(special.path.clone(), EntryKind::File);
+                            if special_filter.includes(&leaf) {
+                                Err(special as sy::engine::reconcile::BoxError)
+                            } else {
+                                Ok(leaf)
+                            }
+                        }
+                        Err(error) => Err(error),
+                    },
+                };
+                std::future::ready(Some(selected))
+            });
             let delete_filter = config.filter_engine.clone();
             let retain_numbered_backups =
                 config.backup == Some(sy::engine::backup::BackupMode::Numbered);

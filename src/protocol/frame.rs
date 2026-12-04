@@ -32,7 +32,7 @@ pub enum FrameKind {
     Entry = 5,
     EntryEnd = 6,
     SignatureRequest = 7,
-    Signature = 8,
+    SignatureBatch = 8,
     SignatureEnd = 9,
     FileBegin = 10,
     Data = 11,
@@ -75,8 +75,8 @@ pub enum FrameKind {
     SourceIgnoreResult = 40,
     /// Read-only PULL; uploaded signatures never grant mutation authority.
     DeltaFetchRequest = 41,
-    /// Server admission for delta PULL signature upload; empty flags/payload.
-    DeltaFetchReady = 42,
+    /// Return one consumed PULL signature batch reservation on stream zero.
+    SignatureCredit = 42,
     /// Read-only per-parent destination qualification, including pending roots.
     NamespaceRequest = 43,
     NamespaceResult = 44,
@@ -94,6 +94,7 @@ pub enum FrameKind {
     FileGroup = 50,
     /// Pathless SOURCE metadata or copied destination root lifecycle operation.
     CopiedRoot = 51,
+    SpecialEntry = 52,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -107,7 +108,7 @@ impl TryFrom<u8> for FrameKind {
             5 => Ok(Self::Entry),
             6 => Ok(Self::EntryEnd),
             7 => Ok(Self::SignatureRequest),
-            8 => Ok(Self::Signature),
+            8 => Ok(Self::SignatureBatch),
             9 => Ok(Self::SignatureEnd),
             10 => Ok(Self::FileBegin),
             11 => Ok(Self::Data),
@@ -141,7 +142,7 @@ impl TryFrom<u8> for FrameKind {
             39 => Ok(Self::SourceIgnoreRequest),
             40 => Ok(Self::SourceIgnoreResult),
             41 => Ok(Self::DeltaFetchRequest),
-            42 => Ok(Self::DeltaFetchReady),
+            42 => Ok(Self::SignatureCredit),
             43 => Ok(Self::NamespaceRequest),
             44 => Ok(Self::NamespaceResult),
             45 => Ok(Self::FileReady),
@@ -151,6 +152,7 @@ impl TryFrom<u8> for FrameKind {
             49 => Ok(Self::FileAborted),
             50 => Ok(Self::FileGroup),
             51 => Ok(Self::CopiedRoot),
+            52 => Ok(Self::SpecialEntry),
             other => Err(ProtocolError::UnknownFrameKind(other)),
         }
     }
@@ -355,12 +357,21 @@ impl FrameHeader {
                 "flags are invalid for frame kind or stream",
             ));
         }
+        if self.kind == SignatureCredit && !self.stream_id.is_control() {
+            return Err(ProtocolError::InvalidMessage(
+                "signature credit requires the control stream",
+            ));
+        }
+        if self.kind == SignatureBatch {
+            super::SignatureBatch::record_count(self.payload_len)?;
+        }
         let max = match self.kind {
             ClientHello | ServerHello => super::handshake::MAX_HELLO_BYTES,
             SessionOpen | SessionReady => super::session::MAX_SESSION_BYTES,
             Entry => super::entry::MAX_ENTRY_CONTROL_BYTES,
+            SpecialEntry => super::scan::MAX_SPECIAL_ENTRY_BYTES,
             SignatureRequest => super::signature::MAX_SIGNATURE_REQUEST_BYTES,
-            Signature => super::signature::MAX_SIGNATURE_BYTES,
+            SignatureBatch => super::signature::MAX_SIGNATURE_BATCH_BYTES,
             SignatureEnd => super::signature::MAX_SIGNATURE_END_BYTES,
             FileBegin => super::transfer::MAX_FILE_BEGIN_BYTES,
             Data => super::MAX_TRANSFER_DATA_SIZE,
@@ -390,7 +401,7 @@ impl FrameHeader {
             NamespaceResult => super::namespace::MAX_NAMESPACE_RESULT_BYTES,
             FileMetadata => super::file_metadata::MAX_FILE_METADATA_BYTES,
             CopiedRoot => super::copied_root::MAX_COPIED_ROOT_BYTES,
-            EntryEnd | Cancel | DeltaFetchReady | FileReady | FilePublish | FileAbort
+            EntryEnd | Cancel | SignatureCredit | FileReady | FilePublish | FileAbort
             | FileAborted | FileGroup => 0,
             // Metadata and Ack also carry the directory and metadata-capture
             // messages. Control ping/pong has historically echoed arbitrary bytes.

@@ -14,7 +14,6 @@ use crate::engine::work::TransferSummary;
 use crate::protocol::{CapabilitySet, FrameKind, Operation, PlatformOs, ProtocolVersion};
 use crate::remote::hash::{request_content_hash, require_blake3};
 use crate::remote::router::RouterSender;
-use crate::remote::scan::{request_entry_scan, request_scan};
 use crate::remote::signature::{
     choose_signature_block_size, request_signatures, RemoteSignatureError, SignatureEvent,
     SignatureStream,
@@ -52,6 +51,8 @@ pub struct ClientRemoteHandle {
 /// rather than retrying against a possibly acquired but unacknowledged root.
 pub(super) struct ClientRootBinding {
     intent: crate::protocol::SessionIntent,
+    #[cfg(unix)]
+    assume_exclusive_destination: bool,
     initial: crate::protocol::SessionReady,
     acquired: tokio::sync::OnceCell<crate::protocol::SessionReady>,
 }
@@ -60,9 +61,12 @@ impl ClientRootBinding {
     pub(super) fn new(
         initial: crate::protocol::SessionReady,
         intent: crate::protocol::SessionIntent,
+        #[cfg(unix)] assume_exclusive_destination: bool,
     ) -> Self {
         Self {
             intent,
+            #[cfg(unix)]
+            assume_exclusive_destination,
             initial,
             acquired: tokio::sync::OnceCell::new(),
         }
@@ -148,6 +152,12 @@ impl ClientRemoteHandle {
             ),
         )
         .await?;
+        #[cfg(unix)]
+        let qualification =
+            qualification.with_mount_policy(crate::remote::destination_mount_policy(
+                self.binding.intent,
+                self.binding.assume_exclusive_destination,
+            ));
         Ok(std::sync::Arc::new(qualification))
     }
 
@@ -162,10 +172,14 @@ impl ClientRemoteHandle {
                 kind: FrameKind::NamespaceRequest,
             });
         }
-        Ok(std::sync::Arc::new(crate::remote::namespace::backup(
-            self.sender.clone(),
-            self.peer,
-        )))
+        let qualification = crate::remote::namespace::backup(self.sender.clone(), self.peer);
+        #[cfg(unix)]
+        let qualification =
+            qualification.with_mount_policy(crate::remote::destination_mount_policy(
+                self.binding.intent,
+                self.binding.assume_exclusive_destination,
+            ));
+        Ok(std::sync::Arc::new(qualification))
     }
 
     pub async fn source_ignored(
@@ -386,7 +400,7 @@ impl ClientRemoteHandle {
     }
 
     pub async fn scan(&self, request: ScanRequest) -> crate::remote::scan::Result<EntryStream> {
-        request_scan(&self.sender, request, self.peer).await
+        self.scan_observed(request, None, |_| {}).await
     }
 
     /// Observe entries as the remote discovery spool accepts them, not on replay.
@@ -401,6 +415,7 @@ impl ClientRemoteHandle {
             request,
             selected,
             self.peer,
+            self.operation == Operation::Pull,
             observe,
         )
         .await
@@ -412,7 +427,7 @@ impl ClientRemoteHandle {
         request: ScanRequest,
         path: RelativePath,
     ) -> crate::remote::scan::Result<EntryStream> {
-        request_entry_scan(&self.sender, request, path, self.peer).await
+        self.scan_observed(request, Some(path), |_| {}).await
     }
 
     pub(crate) async fn existing_fingerprint(

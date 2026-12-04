@@ -264,22 +264,26 @@ impl PreparedReconstruction {
     pub(in crate::remote) fn produce_pull_signatures_blocking(
         mut self,
         block_size: crate::protocol::SignatureBlockSize,
-        sender: mpsc::Sender<crate::protocol::WireSignature>,
+        sender: mpsc::Sender<crate::protocol::SignatureBatch>,
     ) -> Result<(Self, crate::protocol::WireSignatureEnd)> {
         let produced = (|| {
             self.validate_blocking()?;
+            let expected = self
+                .copy_basis
+                .ok_or(RemoteTransferError::CopyWithoutBasis)?;
             let basis = self
                 .basis
                 .as_mut()
                 .ok_or(RemoteTransferError::CopyWithoutBasis)?;
             basis.rewind()?;
-            let (size, count) =
-                crate::remote::signature::produce_reader_signatures(basis, block_size, sender)
-                    .map_err(std::io::Error::other)?;
+            let (size, count) = crate::remote::signature::produce_reader_signatures(
+                basis,
+                block_size,
+                expected.file_size(),
+                sender,
+            )
+            .map_err(std::io::Error::other)?;
             self.validate_blocking()?;
-            let expected = self
-                .copy_basis
-                .ok_or(RemoteTransferError::CopyWithoutBasis)?;
             if size != expected.file_size() {
                 return Err(RemoteTransferError::BasisChanged {
                     expected_size: expected.file_size(),

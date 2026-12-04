@@ -2,7 +2,7 @@ use super::*;
 use crate::endpoint::source_identity::metadata_identity;
 use crate::engine::domain::SyncScope;
 use crate::engine::reconcile::{EngineError, OrderedReconciler};
-use crate::protocol::Operation;
+use crate::protocol::{Operation, SpecialKind};
 use crate::remote::router::RouterConfig;
 use crate::remote::runtime::{ClientRemoteSession, IncomingRequest, ServerRemoteSession};
 use std::os::unix::ffi::OsStringExt;
@@ -65,6 +65,7 @@ async fn sessions(root: &Path, operation: Operation) -> (ClientRemoteSession, Se
                             intent: Default::default()
                         },
                     operation => crate::remote::operand::SessionQuery::Destination {
+                        assume_exclusive_destination: false,
                         path: root,
                         source: crate::rooted_fs::operand::SourceShape::Directory {
                             basename: None
@@ -420,47 +421,55 @@ async fn selected_scan_rejects_native_paths_before_absent_or_present_producers()
 }
 
 #[tokio::test]
-async fn selected_scan_retains_typed_policy_and_native_failures() {
+async fn selected_scan_retains_typed_policy_and_special_observations() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("leaf"), b"leaf").unwrap();
     assert!(std::process::Command::new("mkfifo")
-        .arg(root.path().join("socket"))
+        .arg(root.path().join("pipe"))
         .status()
         .unwrap()
         .success());
     let (client, mut server) = sessions(root.path(), Operation::Pull).await;
-    for (name, request) in [
-        (
-            "leaf",
-            ScanRequest {
-                follow_symlinks: true,
-                ..Default::default()
-            },
-        ),
-        ("socket", ScanRequest::default()),
-    ] {
-        let payload = scan_request_to_wire(
-            request,
-            WireScanScope::Entry(encode_native_path(Path::new(name)).unwrap()),
-        )
-        .unwrap()
-        .encode()
-        .unwrap();
-        let result = tokio::time::timeout(DEADLINE, raw_request(&client, &mut server, payload))
+    let request = ScanRequest {
+        follow_symlinks: true,
+        ..Default::default()
+    };
+    let payload = scan_request_to_wire(
+        request,
+        WireScanScope::Entry(encode_native_path(Path::new("leaf")).unwrap()),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, raw_request(&client, &mut server, payload))
             .await
+            .unwrap(),
+        Err(RemoteScanError::RemoteFollowUnsupported)
+    ));
+    tokio::time::timeout(DEADLINE, async {
+        let remote = client.request_handle();
+        let capture = remote.scan_entry(Default::default(), RelativePath::new("pipe").unwrap());
+        let serving = async {
+            let Some(IncomingRequest::Scan(incoming)) = server.next_request().await.unwrap() else {
+                panic!("expected routed scan");
+            };
+            server.scan_handler().serve(incoming).await
+        };
+        let (mut entries, ()) = tokio::try_join!(capture, serving).unwrap();
+        let special = entries
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .downcast::<SpecialFile>()
             .unwrap();
-        if request.follow_symlinks {
-            assert!(matches!(
-                result,
-                Err(RemoteScanError::RemoteFollowUnsupported)
-            ));
-        } else {
-            assert!(
-                matches!(result, Err(RemoteScanError::LocalScan(_))),
-                "expected typed native refusal, got {result:?}"
-            );
-        }
-    }
+        assert_eq!(special.kind, SpecialKind::Fifo);
+        assert_eq!(special.path.as_path(), Path::new("pipe"));
+        assert!(entries.next().await.is_none());
+    })
+    .await
+    .unwrap();
     shutdown(client, server).await;
 }
 

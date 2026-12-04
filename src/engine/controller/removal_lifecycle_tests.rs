@@ -126,6 +126,7 @@ async fn routed_push_source_failure_cuts_off_and_joins_waiting_operation() {
         reader,
         writer,
         crate::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: false,
             path: destination_dir.path(),
             source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
             preview: false,
@@ -269,6 +270,7 @@ async fn routed_push_inline_failure_closes_session_but_success_keeps_it_reusable
             reader,
             writer,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_dir.path(),
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -424,6 +426,7 @@ async fn local_and_push_source_cutoff_joins_and_reports_confirmed_unlinks() {
                     reader,
                     writer,
                     crate::remote::operand::SessionQuery::Destination {
+                        assume_exclusive_destination: false,
                         path: destination_dir.path(),
                         source: crate::rooted_fs::operand::SourceShape::Directory {
                             basename: None,
@@ -586,6 +589,7 @@ async fn local_and_push_late_destination_races_preserve_candidates_and_run_count
                     reader,
                     writer,
                     crate::remote::operand::SessionQuery::Destination {
+                        assume_exclusive_destination: false,
                         path: destination_dir.path(),
                         source: crate::rooted_fs::operand::SourceShape::Directory {
                             basename: None,

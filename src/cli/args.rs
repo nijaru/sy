@@ -12,6 +12,7 @@ use std::str::FromStr;
     bin = "sy",
     version,
     about = "Fast file synchronization in Rust",
+    long_about = "Fast file synchronization in Rust. SSH requires private protocol v5.0 on both peers.",
     completion,
     unknown_flags = "error",
     args_override_self = false
@@ -66,11 +67,6 @@ pub(super) struct ParsedArguments {
 impl ParsedArguments {
     pub(super) fn into_cli(self) -> Result<Cli, PathError> {
         let destination = self.destination.map(sync_path).transpose()?;
-        if self.options.assume_exclusive_destination
-            && destination.as_ref().is_some_and(SyncPath::is_remote)
-        {
-            return Err(PathError::ExclusiveSshPush);
-        }
         Ok(Cli {
             source: self.source.map(sync_path).transpose()?,
             destination,
@@ -134,8 +130,6 @@ impl usage::spec::ValueEnum for BackupMode {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PathError {
-    #[error("--assume-exclusive-destination requires a local destination (local copy or SSH pull); SSH push does not negotiate it")]
-    ExclusiveSshPush,
     #[error("object-store URLs require UTF-8: {0:?}")]
     ObjectUrl(PathBuf),
     #[error("remote host/user must be UTF-8 (use ./ for a local path): {0:?}")]

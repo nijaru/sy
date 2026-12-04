@@ -78,6 +78,7 @@ async fn link_metadata_custody_is_readless_mapped_and_cancellable_without_copyin
                             }
                         }
                         operation => crate::remote::operand::SessionQuery::Destination {
+                            assume_exclusive_destination: false,
                             path,
                             source: crate::rooted_fs::operand::SourceShape::Directory {
                                 basename: None,

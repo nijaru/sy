@@ -69,6 +69,19 @@ pub struct RouterConfig {
 }
 
 impl RouterConfig {
+    pub(super) fn signature_upload_credit(self) -> u8 {
+        self.max_inbound_frames
+            .clamp(1, u32::from(crate::protocol::MAX_SIGNATURE_UPLOAD_CREDIT)) as u8
+    }
+
+    pub(super) fn signature_builder_window(self) -> u8 {
+        let budget = crate::engine::scheduler::ResourceBudget::default().buffered_bytes;
+        let builders = (budget / super::delta_pull::SERVER_WORKING_SET) as usize;
+        crate::resource::ProcessProfile::current()
+            .file_window(builders)
+            .min(self.max_active_streams as usize) as u8
+    }
+
     pub fn for_process() -> Self {
         match crate::resource::ProcessProfile::current() {
             crate::resource::ProcessProfile::Normal => Self::default(),
@@ -266,7 +279,11 @@ impl fmt::Debug for RoutedFrame {
 }
 
 enum StreamRoute {
-    Deliver(mpsc::UnboundedSender<RoutedFrame>),
+    Deliver {
+        sender: mpsc::UnboundedSender<RoutedFrame>,
+        signature_remaining: Option<u64>,
+        source_scan: bool,
+    },
     // The local owner failed before its fetch footer. Bytes already sent by
     // the peer can cross Cancel on the pipe while the session shuts down.
     AbandonedFetch,
@@ -302,6 +319,10 @@ impl RefusedStream {
     }
 }
 
+fn signature_credit_byte_units() -> u32 {
+    (crate::protocol::MAX_SIGNATURE_BATCH_BYTES as u64).div_ceil(COMPLETION_QUANTUM) as u32
+}
+
 type FramePermits = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
 
 impl Capacity {
@@ -313,10 +334,11 @@ impl Capacity {
         }
     }
 
-    fn completion(config: RouterConfig) -> Self {
+    fn completion(config: RouterConfig, reserved_signatures: usize) -> Self {
         Self::new(
-            (config.max_active_streams as usize).max(MIN_COMPLETION_FRAMES),
-            (COMPLETION_BYTES / COMPLETION_QUANTUM) as u32,
+            (config.max_active_streams as usize).max(MIN_COMPLETION_FRAMES) - reserved_signatures,
+            (COMPLETION_BYTES / COMPLETION_QUANTUM) as u32
+                - reserved_signatures as u32 * signature_credit_byte_units(),
             COMPLETION_QUANTUM,
         )
     }
@@ -376,6 +398,12 @@ struct RouterInner {
     incoming_tx: mpsc::UnboundedSender<IncomingStream>,
     inbound: Capacity,
     inbound_completion: Capacity,
+    signature_inbound: Capacity,
+    signature_credit_limit: u8,
+    signature_outbound: Semaphore,
+    signature_batches_in_flight: AtomicU32,
+    signature_builders: Arc<Semaphore>,
+    signature_builder_window: u8,
     outbound: Capacity,
     outbound_completion: Capacity,
     control: Capacity,
@@ -407,7 +435,7 @@ pub struct RouterSender {
 impl RouterSender {
     /// Allocate and register a locally initiated non-zero stream.
     ///
-    /// The wire assigns odd IDs to clients and even IDs to servers. v4.3 only
+    /// The wire assigns odd IDs to clients and even IDs to servers. v5.0 only
     /// admits client request openers. Registration precedes the opening frame
     /// so a fast peer response cannot race ahead of the inbox.
     #[allow(deprecated)]
@@ -424,6 +452,83 @@ impl RouterSender {
             })
             .map_err(|_| Arc::new(RouterError::StreamIdExhausted))?;
         register_stream(&self.inner, StreamId::new(raw))
+    }
+
+    pub(super) async fn reserve_signature_builder(
+        &self,
+    ) -> Result<OwnedSemaphorePermit, SharedRouterError> {
+        if self.inner.signature_builder_window == 0 || self.inner.role != RouterRole::Client {
+            return Err(Arc::new(RouterError::SessionFailed(
+                "PULL signature upload was not negotiated".into(),
+            )));
+        }
+        let mut terminal = self.inner.terminal.subscribe();
+        tokio::select! {
+            biased;
+            state = terminated(&mut terminal) => Err(state.error()),
+            permit = Arc::clone(&self.inner.signature_builders).acquire_owned() => {
+                permit.map_err(|_| Arc::new(RouterError::ShuttingDown))
+            }
+        }
+    }
+
+    pub(super) async fn send_signature_batch(
+        &self,
+        stream: StreamId,
+        batch: crate::protocol::SignatureBatch,
+    ) -> Result<(), SharedRouterError> {
+        self.check_active()?;
+        if self.inner.signature_credit_limit == 0 || self.inner.role != RouterRole::Client {
+            return Err(Arc::new(RouterError::SessionFailed(
+                "PULL signature upload was not negotiated".into(),
+            )));
+        }
+        let mut terminal = self.inner.terminal.subscribe();
+        let credit = tokio::select! {
+            biased;
+            state = terminated(&mut terminal) => return Err(state.error()),
+            permit = self.inner.signature_outbound.acquire() => permit.map_err(|_| Arc::new(RouterError::ShuttingDown))?,
+        };
+        let frame = Frame::new(
+            FrameKind::SignatureBatch,
+            FrameFlags::empty(),
+            stream,
+            batch.into_payload(),
+        )
+        .map_err(RouterError::from)
+        .map_err(Arc::new)?;
+        // Commit the charge together with enqueue. Waiting for ordinary
+        // writer capacity can be cancelled without leaking a credit.
+        let (frames, bytes) = tokio::select! {
+            biased;
+            state = terminated(&mut terminal) => return Err(state.error()),
+            permits = self.inner.outbound.acquire(frame.payload().len(), "outbound") => permits.map_err(Arc::new)?,
+        };
+        let queued = OutboundFrame {
+            frame,
+            written: None,
+            _frame_permit: frames,
+            _byte_permit: bytes,
+        };
+        self.inner
+            .signature_batches_in_flight
+            .fetch_add(1, Ordering::Relaxed);
+        if let Err(error) = self.enqueue(&self.outbound_tx, queued) {
+            // A closed writer can no longer complete any upload.
+            self.fail(Arc::clone(&error));
+            return Err(error);
+        }
+        credit.forget();
+        Ok(())
+    }
+
+    pub(super) async fn return_signature_credit(&self) -> Result<(), SharedRouterError> {
+        self.send(
+            Frame::control(FrameKind::SignatureCredit, bytes::Bytes::new())
+                .map_err(RouterError::from)
+                .map_err(Arc::new)?,
+        )
+        .await
     }
 
     /// Queue a frame for the single serialized transport writer.
@@ -494,7 +599,7 @@ impl RouterSender {
             .map_err(|_| Arc::new(RouterError::WriterClosed))
     }
 
-    /// Send the v4.3 stream error before the caller tears down the session.
+    /// Send the v5.0 stream error before the caller tears down the session.
     pub(super) async fn flush_stream_error(&self, stream: StreamId, detail: &str) {
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -590,6 +695,38 @@ pub struct StreamInbox {
 impl StreamInbox {
     pub const fn stream_id(&self) -> StreamId {
         self.stream_id
+    }
+
+    pub(super) fn expect_signatures(&self, blocks: u64) -> Result<(), SharedRouterError> {
+        self.configure_response(|remaining, _| *remaining = Some(blocks))
+    }
+
+    pub(super) fn expect_source_scan(&self) -> Result<(), SharedRouterError> {
+        self.configure_response(|_, source_scan| *source_scan = true)
+    }
+
+    fn configure_response(
+        &self,
+        configure: impl FnOnce(&mut Option<u64>, &mut bool),
+    ) -> Result<(), SharedRouterError> {
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| Arc::new(RouterError::ShuttingDown))?;
+        let mut routes = inner
+            .streams
+            .lock()
+            .map_err(|_| Arc::new(RouterError::StatePoisoned))?;
+        let Some(StreamRoute::Deliver {
+            signature_remaining,
+            source_scan,
+            ..
+        }) = routes.get_mut(&self.stream_id)
+        else {
+            return Err(Arc::new(RouterError::StreamClosed(self.stream_id.get())));
+        };
+        configure(signature_remaining, source_scan);
+        Ok(())
     }
 
     pub(super) fn set_admission(&mut self, permit: OwnedSemaphorePermit) {
@@ -693,7 +830,10 @@ impl Drop for StreamInbox {
             return;
         };
         if let Ok(mut streams) = inner.streams.lock() {
-            if matches!(streams.get(&self.stream_id), Some(StreamRoute::Deliver(_))) {
+            if matches!(
+                streams.get(&self.stream_id),
+                Some(StreamRoute::Deliver { .. })
+            ) {
                 streams.remove(&self.stream_id);
                 inner.update_boundary_expectation(&streams);
             }
@@ -836,7 +976,34 @@ impl FrameRouter {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        Self::start_with_signature_credit(
+            reader,
+            writer,
+            role,
+            config,
+            config.signature_upload_credit(),
+            config.signature_builder_window(),
+        )
+    }
+
+    pub(super) fn start_with_signature_credit<R, W>(
+        reader: R,
+        writer: W,
+        role: RouterRole,
+        config: RouterConfig,
+        signature_credit: u8,
+        signature_builder_window: u8,
+    ) -> Result<Self, RouterError>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let inbound_byte_units = validate_config(config)?;
+        let server_credit = if role == RouterRole::Server {
+            usize::from(signature_credit)
+        } else {
+            0
+        };
         let outbound_byte_units = byte_units(config.max_outbound_bytes, "outbound")?;
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
@@ -854,13 +1021,25 @@ impl FrameRouter {
                 inbound_byte_units,
                 BYTE_QUANTUM,
             ),
-            inbound_completion: Capacity::completion(config),
+            // Carve full batch slots out of the existing secondary inbound
+            // budget. Even a one-frame bulk budget stays available to openers.
+            inbound_completion: Capacity::completion(config, server_credit),
+            signature_inbound: Capacity::new(
+                server_credit,
+                server_credit as u32 * signature_credit_byte_units(),
+                COMPLETION_QUANTUM,
+            ),
+            signature_credit_limit: signature_credit,
+            signature_batches_in_flight: AtomicU32::new(0),
+            signature_builder_window,
+            signature_builders: Arc::new(Semaphore::new(usize::from(signature_builder_window))),
+            signature_outbound: Semaphore::new(usize::from(signature_credit) - server_credit),
             outbound: Capacity::new(
                 config.max_outbound_frames as usize,
                 outbound_byte_units,
                 BYTE_QUANTUM,
             ),
-            outbound_completion: Capacity::completion(config),
+            outbound_completion: Capacity::completion(config, 0),
             control: Capacity::new(
                 CONTROL_FRAMES,
                 CONTROL_FRAMES as u32 * (MAX_FRAME_PAYLOAD as u64 / BYTE_QUANTUM) as u32,
@@ -1039,6 +1218,15 @@ where
                 .frame
                 .as_ref()
                 .is_some_and(|frame| frame.stream_id() == header.stream_id);
+            if follows_parked
+                && inner.role == RouterRole::Server
+                && matches!(
+                    header.kind,
+                    FrameKind::SignatureBatch | FrameKind::SignatureEnd
+                )
+            {
+                pending.drain(inner).await?;
+            }
             let refused =
                 validate_inbound_header(inner, header, follows_parked).map_err(Arc::new)?;
             if header.stream_id.is_control() {
@@ -1068,6 +1256,21 @@ where
                     streams.remove(&header.stream_id);
                     inner.update_boundary_expectation(&streams);
                 }
+                continue;
+            }
+            if inner.role == RouterRole::Server && header.kind == FrameKind::SignatureBatch {
+                let permits = inner
+                    .signature_inbound
+                    .try_acquire(crate::protocol::MAX_SIGNATURE_BATCH_BYTES)
+                    .ok_or_else(|| {
+                        Arc::new(RouterError::CapacityExhausted(
+                            "PULL signature upload credit",
+                        ))
+                    })?;
+                let frame = pending
+                    .read_while_draining(inner, header.read_body(&mut reader))
+                    .await?;
+                route_inbound(inner, routed_frame(inner, frame, permits)).map_err(Arc::new)?;
                 continue;
             }
             if uses_completion_reserve(header.kind, header.payload_len) {
@@ -1229,7 +1432,6 @@ fn uses_completion_reserve(kind: FrameKind, payload_len: usize) -> bool {
             | FrameKind::GroupMembersEnd
             | FrameKind::GroupResult
             | FrameKind::GroupStep
-            | FrameKind::DeltaFetchReady
             | FrameKind::HashResult
             | FrameKind::NamespaceResult
             | FrameKind::SourceIgnoreResult
@@ -1242,6 +1444,20 @@ fn handle_control(sender: &RouterSender, frame: Frame) -> Result<(), SharedRoute
         FrameKind::Ping => sender.pong(frame.into_payload()),
         FrameKind::Pong => Ok(()),
         FrameKind::Error => Err(Arc::new(RouterError::PeerError)),
+        FrameKind::SignatureCredit
+            if sender.inner.role == RouterRole::Client
+                && frame.payload().is_empty()
+                && sender
+                    .inner
+                    .signature_batches_in_flight
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                        count.checked_sub(1)
+                    })
+                    .is_ok() =>
+        {
+            sender.inner.signature_outbound.add_permits(1);
+            Ok(())
+        }
         kind => Err(Arc::new(RouterError::UnexpectedControl(kind))),
     }
 }
@@ -1427,18 +1643,90 @@ fn validate_inbound_header(
     let stream_id = header.stream_id;
     let kind = header.kind;
     if stream_id.is_control() {
-        return if matches!(kind, FrameKind::Ping | FrameKind::Pong | FrameKind::Error) {
+        return if matches!(
+            kind,
+            FrameKind::Ping | FrameKind::Pong | FrameKind::Error | FrameKind::SignatureCredit
+        ) {
             Ok(None)
         } else {
             Err(RouterError::UnexpectedControl(kind))
         };
     }
-    let streams = inner
+    let mut streams = inner
         .streams
         .lock()
         .map_err(|_| RouterError::StatePoisoned)?;
     if inner.terminal.borrow().is_some() {
         return Err(RouterError::ShuttingDown);
+    }
+    if inner.role == RouterRole::Server
+        && matches!(
+            streams.get(&stream_id),
+            Some(StreamRoute::Deliver {
+                signature_remaining: Some(_),
+                ..
+            })
+        )
+        && !matches!(
+            kind,
+            FrameKind::SignatureBatch | FrameKind::SignatureEnd | FrameKind::Cancel
+        )
+    {
+        return Err(crate::protocol::ProtocolError::InvalidMessage(
+            "wrong frame during PULL signature upload",
+        )
+        .into());
+    }
+    if kind == FrameKind::SpecialEntry
+        && !matches!(
+            streams.get(&stream_id),
+            Some(StreamRoute::Deliver {
+                source_scan: true,
+                ..
+            })
+        )
+    {
+        return Err(crate::protocol::ProtocolError::InvalidMessage(
+            "special entry outside a source scan",
+        )
+        .into());
+    }
+    if matches!(kind, FrameKind::SignatureBatch | FrameKind::SignatureEnd) {
+        let invalid = || {
+            RouterError::from(crate::protocol::ProtocolError::InvalidMessage(
+                "unexpected, excess, or incomplete signature stream",
+            ))
+        };
+        let Some(StreamRoute::Deliver {
+            signature_remaining: Some(remaining),
+            ..
+        }) = streams.get_mut(&stream_id)
+        else {
+            return Err(invalid());
+        };
+        let end_flags = if inner.role == RouterRole::Client && kind == FrameKind::SignatureEnd {
+            FrameFlags::ACK_REQUIRED
+        } else {
+            FrameFlags::empty()
+        };
+        if header.flags != end_flags {
+            return Err(invalid());
+        }
+        if kind == FrameKind::SignatureBatch {
+            let count = crate::protocol::SignatureBatch::record_count(header.payload_len)? as u64;
+            *remaining = remaining.checked_sub(count).ok_or_else(invalid)?;
+        } else {
+            if *remaining != 0 {
+                return Err(invalid());
+            }
+            if let Some(StreamRoute::Deliver {
+                signature_remaining,
+                ..
+            }) = streams.get_mut(&stream_id)
+            {
+                *signature_remaining = None;
+            }
+        }
     }
     if follows_parked || streams.contains_key(&stream_id) {
         return Ok(refused_route(&streams, stream_id));
@@ -1456,6 +1744,26 @@ fn validate_inbound_header(
         });
     }
     ensure_stream_capacity(inner, &streams)?;
+    if kind == FrameKind::DeltaFetchRequest
+        && inner.signature_builder_window != 0
+        && streams
+            .values()
+            .filter(|route| {
+                matches!(
+                    route,
+                    StreamRoute::Deliver {
+                        signature_remaining: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count()
+            >= usize::from(inner.signature_builder_window)
+    {
+        return Err(RouterError::CapacityExhausted(
+            "PULL signature builder window",
+        ));
+    }
     Ok(None)
 }
 
@@ -1470,7 +1778,7 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
     }
     if let Some(route) = streams.get(&stream_id) {
         match route {
-            StreamRoute::Deliver(sender) => sender
+            StreamRoute::Deliver { sender, .. } => sender
                 .send(routed)
                 .map_err(|_| RouterError::StreamClosed(stream_id.get())),
             StreamRoute::DiscardRefused(kind) => {
@@ -1481,8 +1789,8 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
                 Ok(())
             }
             StreamRoute::AbandonedFetch => match routed.frame.kind() {
-                FrameKind::DeltaFetchReady
-                | FrameKind::FileMetadata
+                FrameKind::FileMetadata
+                | FrameKind::Error
                 | FrameKind::FileXattrs
                 | FrameKind::FileAcls
                 | FrameKind::Data
@@ -1509,7 +1817,27 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
         }
         ensure_stream_capacity(inner, &streams)?;
         let (sender, receiver) = mpsc::unbounded_channel();
-        streams.insert(stream_id, StreamRoute::Deliver(sender));
+        let signature_remaining = if routed.frame.kind() == FrameKind::DeltaFetchRequest
+            && inner.signature_credit_limit != 0
+        {
+            crate::protocol::WireDeltaFetchRequest::decode(routed.frame.payload())
+                .ok()
+                .map(|request| {
+                    request
+                        .basis_size
+                        .div_ceil(u64::from(request.block_size.get()))
+                })
+        } else {
+            None
+        };
+        streams.insert(
+            stream_id,
+            StreamRoute::Deliver {
+                sender,
+                signature_remaining,
+                source_scan: false,
+            },
+        );
         inner.update_boundary_expectation(&streams);
         let inbox = StreamInbox {
             stream_id,
@@ -1572,7 +1900,14 @@ fn register_stream(
     }
     ensure_stream_capacity(inner, &streams).map_err(Arc::new)?;
     let (sender, receiver) = mpsc::unbounded_channel();
-    streams.insert(stream_id, StreamRoute::Deliver(sender));
+    streams.insert(
+        stream_id,
+        StreamRoute::Deliver {
+            sender,
+            signature_remaining: None,
+            source_scan: false,
+        },
+    );
     inner.update_boundary_expectation(&streams);
     Ok(StreamInbox {
         stream_id,
@@ -1608,6 +1943,9 @@ fn publish_terminal(inner: &Arc<RouterInner>, state: Terminal) {
         });
         inner.inbound.close();
         inner.inbound_completion.close();
+        inner.signature_inbound.close();
+        inner.signature_outbound.close();
+        inner.signature_builders.close();
         inner.outbound.close();
         inner.outbound_completion.close();
         inner.control.close();
@@ -1625,6 +1963,9 @@ fn publish_terminal(inner: &Arc<RouterInner>, state: Terminal) {
     if changed {
         inner.inbound.close();
         inner.inbound_completion.close();
+        inner.signature_inbound.close();
+        inner.signature_outbound.close();
+        inner.signature_builders.close();
         inner.outbound.close();
         inner.outbound_completion.close();
         inner.control.close();

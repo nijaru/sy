@@ -581,28 +581,13 @@ pub(crate) async fn serve_decoded_file_fetch(
 
     let uploaded = async {
         match &delta {
-            Some(delta) => {
-                // The serving handler already owns scheduler admission. Do not
-                // solicit signatures until the original SOURCE is captured too.
-                let ready = Frame::new(
-                    FrameKind::DeltaFetchReady,
-                    FrameFlags::empty(),
-                    stream_id,
-                    bytes::Bytes::new(),
-                )?;
-                tokio::select! {
-                    biased;
-                    early = inbox.recv() => {
-                        let early = early?.ok_or(RemoteTransferError::UnexpectedStreamEnd { stream_id: stream_id.get() })?;
-                        return Err(RemoteTransferError::PrematureFetchFrame(early.frame().kind()));
-                    }
-                    sent = sender.send(ready) => sent?,
-                }
-                crate::remote::delta_pull::receive_basis(&mut inbox, delta).await.map(Some)
-            }
+            Some(delta) => crate::remote::delta_pull::receive_basis(&mut inbox, sender, delta)
+                .await
+                .map(Some),
             None => Ok(None),
         }
-    }.await;
+    }
+    .await;
     // Signature upload is read-only. Revalidate the same original SOURCE after
     // the peer-controlled phase, never recapture it as a fresh observation.
     let (source, basis) = match source {

@@ -2,6 +2,7 @@ use super::*;
 use crate::protocol::{read_frame, write_frame, StreamId};
 use crate::remote::fetch::serve_incoming_file_fetch;
 use crate::remote::router::{FrameRouter, RouterRole};
+use crate::remote::transfer::PRODUCER_QUEUE_DEPTH;
 use crate::rooted_fs::RootedFs;
 use bytes::Bytes;
 use std::os::unix::fs::PermissionsExt;
@@ -29,13 +30,10 @@ fn request(root: &std::path::Path, name: &str) -> WireDeltaFetchRequest {
 
 fn signature(id: StreamId) -> Frame {
     Frame::new(
-        FrameKind::Signature,
+        FrameKind::SignatureBatch,
         FrameFlags::empty(),
         id,
-        WireSignature::new(0, 4096, 0, [0; 16])
-            .unwrap()
-            .encode()
-            .unwrap(),
+        Bytes::from_static(&[0; 20]),
     )
     .unwrap()
 }
@@ -64,7 +62,11 @@ async fn server(
     rooted.bind_session_mutations(router.sender().publication_admission(), true);
     tokio::spawn(async move {
         let mut router = router;
-        let incoming = router.incoming().recv().await.unwrap().unwrap();
+        let incoming = router
+            .incoming()
+            .recv()
+            .await?
+            .ok_or(RemoteTransferError::MissingFileEnd)?;
         serve_incoming_file_fetch(
             rooted,
             incoming,
@@ -80,13 +82,13 @@ async fn signature_upload_rejects_invalid_membership_truncation_and_phase() {
     for case in [
         "missing",
         "duplicate",
-        "index",
-        "short",
+        "excess records",
+        "oversized",
         "truncated",
         "flags",
         "wrong footer",
         "mutation",
-        "readiness",
+        "credit frame",
         "ack",
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -108,47 +110,38 @@ async fn signature_upload_rejects_invalid_membership_truncation_and_phase() {
         )
         .await
         .unwrap();
-        let ready = read_frame(&mut client).await.unwrap();
-        assert_eq!(ready.kind(), FrameKind::DeltaFetchReady);
-        assert!(ready.flags().is_empty() && ready.payload().is_empty());
         let invalid = match case {
             "missing" => footer(id),
-            "index" => Frame::new(
-                FrameKind::Signature,
+            "excess records" => Frame::new(
+                FrameKind::SignatureBatch,
                 FrameFlags::empty(),
                 id,
-                WireSignature::new(1, 4096, 0, [0; 16])
-                    .unwrap()
-                    .encode()
-                    .unwrap(),
+                Bytes::from_static(&[0; 40]),
             )
             .unwrap(),
-            "short" => Frame::new(
-                FrameKind::Signature,
+            "oversized" => Frame::new(
+                FrameKind::SignatureBatch,
                 FrameFlags::empty(),
                 id,
-                WireSignature::new(0, 1, 0, [0; 16])
-                    .unwrap()
-                    .encode()
-                    .unwrap(),
+                Bytes::from(vec![0; 513 * 20]),
             )
             .unwrap(),
-            "truncated" => Frame::new(FrameKind::Signature, FrameFlags::empty(), id, {
+            "truncated" => Frame::new(FrameKind::SignatureBatch, FrameFlags::empty(), id, {
                 let payload = signature(id).payload().clone();
                 payload.slice(..payload.len() - 1)
             })
             .unwrap(),
             "flags" => Frame::new(
-                FrameKind::Signature,
+                FrameKind::SignatureBatch,
                 FrameFlags::COMPRESSED,
                 id,
                 signature(id).payload().clone(),
             )
             .unwrap(),
-            "mutation" | "readiness" | "ack" => Frame::new(
+            "mutation" | "credit frame" | "ack" => Frame::new(
                 match case {
                     "mutation" => FrameKind::Mutation,
-                    "readiness" => FrameKind::DeltaFetchReady,
+                    "credit frame" => FrameKind::SignatureCredit,
                     _ => FrameKind::Ack,
                 },
                 FrameFlags::empty(),
@@ -175,7 +168,16 @@ async fn signature_upload_rejects_invalid_membership_truncation_and_phase() {
             }
             _ => unreachable!(),
         };
-        write_frame(&mut client, &invalid).await.unwrap();
+        if case == "wrong footer" {
+            write_frame(&mut client, &invalid).await.unwrap();
+        } else {
+            // These failures must be decided from the header. Withhold the
+            // body so an allocating reader would hang instead of rejecting it.
+            use tokio::io::AsyncWriteExt;
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &invalid).await.unwrap();
+            client.write_all(&wire[..12]).await.unwrap();
+        }
         let result = tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .unwrap()
@@ -233,11 +235,8 @@ async fn runtime_refuses_delta_without_negotiated_capability_or_source_role() {
         )
         .await
         .unwrap();
-        assert_eq!(
-            read_frame(&mut client).await.unwrap().kind(),
-            FrameKind::ServerHello
-        );
         let open = SessionOpen {
+            assume_exclusive_destination: false,
             operation,
             path: crate::remote::encode_target_root(root.path(), Platform::current().os).unwrap(),
             operand: match operation {
@@ -256,6 +255,10 @@ async fn runtime_refuses_delta_without_negotiated_capability_or_source_role() {
         )
         .await
         .unwrap();
+        assert_eq!(
+            read_frame(&mut client).await.unwrap().kind(),
+            FrameKind::ServerHello
+        );
         assert_eq!(
             read_frame(&mut client).await.unwrap().kind(),
             FrameKind::SessionReady
@@ -336,15 +339,12 @@ async fn source_races_during_delta_generation_never_authorize_file_end() {
             signature(id),
             footer(id),
         ] {
-            let opener = frame.kind() == FrameKind::DeltaFetchRequest;
             write_frame(&mut client, &frame).await.unwrap();
-            if opener {
-                assert_eq!(
-                    read_frame(&mut client).await.unwrap().kind(),
-                    FrameKind::DeltaFetchReady
-                );
-            }
         }
+        assert_eq!(
+            read_frame(&mut client).await.unwrap().kind(),
+            FrameKind::SignatureCredit
+        );
         let metadata = read_frame(&mut client).await.unwrap();
         assert_eq!(metadata.kind(), FrameKind::FileMetadata);
         assert_eq!(
@@ -386,11 +386,11 @@ async fn source_races_during_delta_generation_never_authorize_file_end() {
 #[tokio::test]
 async fn late_signature_and_early_ack_are_refused_before_footer() {
     for early_kind in [
-        FrameKind::Signature,
+        FrameKind::SignatureBatch,
         FrameKind::Ack,
         FrameKind::Mutation,
         FrameKind::Cancel,
-        FrameKind::DeltaFetchReady,
+        FrameKind::SignatureCredit,
     ] {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -414,15 +414,12 @@ async fn late_signature_and_early_ack_are_refused_before_footer() {
             signature(id),
             footer(id),
         ] {
-            let opener = frame.kind() == FrameKind::DeltaFetchRequest;
             write_frame(&mut client, &frame).await.unwrap();
-            if opener {
-                assert_eq!(
-                    read_frame(&mut client).await.unwrap().kind(),
-                    FrameKind::DeltaFetchReady
-                );
-            }
         }
+        assert_eq!(
+            read_frame(&mut client).await.unwrap().kind(),
+            FrameKind::SignatureCredit
+        );
         let metadata = read_frame(&mut client).await.unwrap();
         assert_eq!(metadata.kind(), FrameKind::FileMetadata);
         assert_eq!(
@@ -471,7 +468,12 @@ async fn late_signature_and_early_ack_are_refused_before_footer() {
             operation => operation,
         };
         assert!(
-            matches!(operation, RemoteTransferError::PrematureFetchFrame(actual) if actual == early_kind),
+            matches!(operation, RemoteTransferError::PrematureFetchFrame(actual) if actual == early_kind)
+                || matches!(operation, RemoteTransferError::Router(_))
+                    && matches!(
+                        early_kind,
+                        FrameKind::SignatureBatch | FrameKind::SignatureCredit
+                    ),
             "{operation:?}"
         );
         assert_eq!(request_source_identity(root.path()), before);
@@ -636,4 +638,107 @@ async fn changed_candidate_or_symlink_parent_is_refused_before_delta_reads_and_o
         );
         assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 1);
     }
+}
+
+#[tokio::test]
+async fn a_second_stream_cannot_exceed_the_shared_signature_credit() {
+    use crate::remote::router::{RouterConfig, RouterError};
+    use tokio::io::AsyncWriteExt;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("file"), b"SOURCE").unwrap();
+    let request = request(root.path(), "file");
+    let (mut peer, io) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(io);
+    let config = RouterConfig {
+        max_inbound_frames: 1,
+        ..Default::default()
+    };
+    let mut router = FrameRouter::start(reader, writer, RouterRole::Server, config).unwrap();
+    let mut incoming = Vec::new();
+    for id in [StreamId::new(1), StreamId::new(3)] {
+        let opener = Frame::new(
+            FrameKind::DeltaFetchRequest,
+            FrameFlags::empty(),
+            id,
+            request.encode().unwrap(),
+        )
+        .unwrap();
+        write_frame(&mut peer, &opener).await.unwrap();
+        let mut stream = router.incoming().recv().await.unwrap().unwrap();
+        stream.first.release_capacity();
+        incoming.push(stream);
+    }
+    write_frame(&mut peer, &signature(StreamId::new(1)))
+        .await
+        .unwrap();
+    // Keep both inboxes alive and leave the first batch queued, then send
+    // only the second header. It cannot borrow the ordinary inbound budget.
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &signature(StreamId::new(3)))
+        .await
+        .unwrap();
+    peer.write_all(&wire[..12]).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), router.sender().closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &*error,
+            RouterError::CapacityExhausted("PULL signature upload credit")
+        ),
+        "{error}"
+    );
+    drop(incoming);
+}
+
+#[tokio::test]
+async fn empty_basis_upload_needs_no_batch_or_credit_round_trip() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("file"), b"SOURCE").unwrap();
+    let request = WireDeltaFetchRequest {
+        basis_size: 0,
+        ..request(root.path(), "file")
+    };
+    let (mut client, io) = tokio::io::duplex(4096);
+    let server = server(root.path(), io).await;
+    let id = StreamId::new(1);
+    for (kind, payload) in [
+        (FrameKind::DeltaFetchRequest, request.encode().unwrap()),
+        (
+            FrameKind::SignatureEnd,
+            WireSignatureEnd::new(0, 0, request.basis_identity)
+                .unwrap()
+                .encode()
+                .unwrap(),
+        ),
+    ] {
+        write_frame(
+            &mut client,
+            &Frame::new(kind, FrameFlags::empty(), id, payload).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(
+            read_frame(&mut client).await.unwrap().kind(),
+            FrameKind::FileMetadata
+        );
+        let frame = read_frame(&mut client).await.unwrap();
+        assert_eq!(frame.kind(), FrameKind::Data);
+        assert_eq!(frame.payload().as_ref(), b"SOURCE");
+        let frame = read_frame(&mut client).await.unwrap();
+        assert_eq!(frame.kind(), FrameKind::FileEnd);
+        let end = crate::protocol::WireFileEnd::decode(frame.payload()).unwrap();
+        assert_eq!(end.digest(), *blake3::hash(b"SOURCE").as_bytes());
+        write_frame(
+            &mut client,
+            &Frame::new(FrameKind::Ack, FrameFlags::empty(), id, Bytes::new()).unwrap(),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
 }

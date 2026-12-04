@@ -28,6 +28,7 @@ async fn connect(
             intent: Default::default(),
         },
         _ => crate::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: false,
             path: root,
             preview: operation == Operation::PreviewPush,
             intent: Default::default(),

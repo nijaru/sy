@@ -238,7 +238,7 @@ and any partial group failure. A failed group prevents source removal.
 
 Keep stages on the destination filesystem, in an owned private namespace by
 default. Refuse a write scope that cannot establish private owner-only staging,
-including in preview. For a local destination, including SSH pull,
+including in preview. For local copies, SSH push, and SSH pull,
 `--assume-exclusive-destination` asserts that the operator controls all access
 to the mount for the full run. That assertion permits staging on
 permissionless mounts with compatible preservation options. Only qualified
@@ -375,9 +375,11 @@ not architectural truths or unverified performance claims.
 
 ## Protocol and future connectors
 
-Use one exact **v4.3** schema. The package and private wire version are
-independent. Reject every earlier version before operand access; do not
-negotiate a legacy schema or launch a legacy agent.
+Use one exact **v5.0** schema. The package and private wire version are
+independent. Send `ClientHello` and `SessionOpen` in one flush, followed by
+`ServerHello` and `SessionReady` in one server flush. The separately decodable
+hello carries the version and native path encoding. Validate the version,
+encoding, operand role, intent, and field bounds before operand access.
 
 Use one bounded length-prefixed frame format over generic asynchronous byte
 I/O, compact typed Postcard/Serde control messages, and raw byte chunks for bulk
@@ -388,8 +390,11 @@ Bound fields, collections, nesting, decompressed bytes and aggregate in-flight
 work before allocation; frame length alone is insufficient. Reject trailing,
 unknown-invalid, wrong-role and wrong-phase messages.
 
-Negotiate operand roles, preservation/following intent and actual capabilities.
-Paths are protocol data, never SSH shell arguments. A SOURCE session rejects
+Negotiate operand roles, preservation and following intent, and actual capabilities.
+PUSH also carries the destination exclusivity assertion and permission intent.
+Parent qualification reports the complete mount profile. Preflight uses it for
+name, size, symlink, exchange, and timestamp rules and asks the agent to check
+actual parent write access. Paths are protocol data, never SSH shell arguments. A SOURCE session rejects
 ordinary destination mutations; optional source removal needs explicit intent
 and its terminal phase. Copied-root controls are pathless and role-checked:
 PULL reads metadata from its held SOURCE, and PUSH prepares and finalizes its
@@ -407,7 +412,15 @@ Multiplex independent files with bounded fairness. A constrained agent declares
 a one-file window in ServerHello, which the client applies before opening
 requests. Reserve/advertise receive capacity before producers send; metadata/control operations must not wait for
 buffers held by the work they resolve. Discovery capture releases network
-permits continuously. Delta signature upload requires receiver readiness.
+permits continuously. A PULL source reports special files in scan order so the
+client can apply exclusions and protect excluded slots before planning writes.
+
+Each signature batch carries up to 512 packed 20-byte records (a little-endian
+32-bit rolling checksum and a BLAKE3-128 digest). Request geometry and stream
+order supply lengths and indices. A session-wide PULL upload window reserves
+both bytes and frames, leaves independent control capacity, and returns credit
+after consumption. A separate limit bounds basis builders. An 8 MiB basis uses
+8 KiB blocks and sends 1,024 signatures in two batches with 20 KiB of payload.
 Prepared work resolves on its existing admitted operation/stream rather than
 acquiring another saturated stream slot. Test actual pipes, not just in-memory
 streams; completed protocol frames must flush.
@@ -440,7 +453,7 @@ tests, notes and dependencies as their replacements become usable.
 ## Remaining work, in order
 
 1. **Qualify the shared path.** The common controller, spill-backed discovery,
-   prepared regular files, and v4 adapter are in the tree. Run the CLI and real
+   prepared regular files, and v5 adapter are in the tree. Run the CLI and real
    agent contract suite in both feature modes on Linux and macOS. Fix failures
    without weakening the assertions for binding, capture, or cleanup.
 2. **Local fast paths and simplified rooted filesystem.** All local modes now

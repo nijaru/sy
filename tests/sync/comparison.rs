@@ -2,6 +2,8 @@
 //!
 //! Consolidates: comparison_modes_test.rs.
 
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::process::Command;

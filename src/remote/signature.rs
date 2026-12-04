@@ -1,8 +1,8 @@
 use crate::engine::domain::{EntryIdentity, EntryKind, RelativePath};
 use crate::protocol::{
-    Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, SignatureBlockSize, StreamId,
-    WireSignature, WireSignatureEnd, WireSignatureRequest, MAX_SIGNATURE_BLOCK_SIZE,
-    MIN_SIGNATURE_BLOCK_SIZE, STRONG_SIGNATURE_LEN,
+    Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, SignatureBatch, SignatureBlockSize,
+    StreamId, WireSignatureEnd, WireSignatureRequest, MAX_SIGNATURE_BATCH_BYTES,
+    MAX_SIGNATURE_BLOCK_SIZE, MIN_SIGNATURE_BLOCK_SIZE, STRONG_SIGNATURE_LEN,
 };
 use crate::remote::path::{
     decode_relative_path, encode_relative_path, ensure_compatible_path_encoding, RemotePathError,
@@ -18,7 +18,7 @@ use std::pin::Pin;
 use tokio::sync::mpsc;
 
 const TARGET_SIGNATURE_BLOCKS: u64 = 4096;
-const PRODUCER_QUEUE_DEPTH: usize = 16;
+const PRODUCER_QUEUE_DEPTH: usize = 2;
 
 pub type BoxSignatureError = Box<dyn StdError + Send + Sync + 'static>;
 pub type SignatureStream =
@@ -112,21 +112,6 @@ pub enum RemoteSignatureError {
     #[error("signature stream {stream_id} ended before {expected:?}")]
     UnexpectedStreamEnd { stream_id: u32, expected: FrameKind },
 
-    #[error("signature index mismatch: expected {expected}, got {actual}")]
-    SignatureIndex { expected: u64, actual: u64 },
-
-    #[error("signature block {index} followed a short final block")]
-    SignatureAfterShortBlock { index: u64 },
-
-    #[error("signature block is too large: {size} bytes (requested {requested})")]
-    SignatureBlockTooLarge { size: u32, requested: u32 },
-
-    #[error("signature byte count overflow")]
-    ByteCountOverflow,
-
-    #[error("signature block count overflow")]
-    BlockCountOverflow,
-
     #[error("peer did not advertise rolling-signature support")]
     UnsupportedByPeer,
 
@@ -166,10 +151,12 @@ pub type Result<T> = std::result::Result<T, RemoteSignatureError>;
 pub fn choose_signature_block_size(file_size: u64) -> u32 {
     let ideal = file_size.div_ceil(TARGET_SIGNATURE_BLOCKS).max(1);
     let rounded = ideal.checked_next_power_of_two().unwrap_or(u64::MAX);
-    rounded.clamp(
-        u64::from(MIN_SIGNATURE_BLOCK_SIZE),
-        u64::from(MAX_SIGNATURE_BLOCK_SIZE),
-    ) as u32
+    let minimum = if file_size >= 8 * 1024 * 1024 {
+        8 * 1024
+    } else {
+        MIN_SIGNATURE_BLOCK_SIZE
+    };
+    rounded.clamp(u64::from(minimum), u64::from(MAX_SIGNATURE_BLOCK_SIZE)) as u32
 }
 
 pub async fn request_signatures(
@@ -185,10 +172,12 @@ pub async fn request_signatures(
     let request = WireSignatureRequest {
         path: encode_relative_path(path.as_path())?,
         block_size: block_size_wire,
+        basis_size: file_size,
         expected_identity: *expected_identity.as_bytes(),
     };
     let payload = request.encode()?;
     let inbox = sender.open_stream()?;
+    inbox.expect_signatures(file_size.div_ceil(u64::from(block_size)))?;
     let stream_id = inbox.stream_id();
     sender
         .send(Frame::new(
@@ -232,7 +221,14 @@ pub async fn serve_incoming_signatures_rooted(
 
     let (producer_tx, producer_rx) = mpsc::channel(PRODUCER_QUEUE_DEPTH);
     let producer = tokio::task::spawn_blocking(move || {
-        produce_signatures(rooted, relative, block_size, expected_identity, producer_tx)
+        produce_signatures(
+            rooted,
+            relative,
+            block_size,
+            expected_identity,
+            request.basis_size,
+            producer_tx,
+        )
     });
 
     let summary = send_produced_signatures(sender, stream_id, producer_rx, producer).await?;
@@ -255,7 +251,7 @@ pub async fn serve_incoming_signatures_rooted(
 async fn send_produced_signatures(
     sender: &RouterSender,
     stream_id: StreamId,
-    mut producer_rx: mpsc::Receiver<WireSignature>,
+    mut producer_rx: mpsc::Receiver<SignatureBatch>,
     producer: tokio::task::JoinHandle<
         std::result::Result<SignatureSummary, SignatureProducerError>,
     >,
@@ -267,10 +263,10 @@ async fn send_produced_signatures(
             while let Some(signature) = producer_rx.recv().await {
                 sender
                     .send(Frame::new(
-                        FrameKind::Signature,
+                        FrameKind::SignatureBatch,
                         FrameFlags::empty(),
                         stream_id,
-                        signature.encode()?,
+                        signature.into_payload(),
                     )?)
                     .await?;
             }
@@ -303,19 +299,22 @@ fn produce_signatures(
     relative: RelativePath,
     block_size: SignatureBlockSize,
     expected_identity: EntryIdentity,
-    sender: mpsc::Sender<WireSignature>,
+    expected_size: u64,
+    sender: mpsc::Sender<SignatureBatch>,
 ) -> std::result::Result<SignatureSummary, SignatureProducerError> {
     let mut file = rooted.open_regular_blocking(&relative)?;
     let initial = file.metadata()?;
     let initial_identity =
         crate::endpoint::local_identity::metadata_identity(&initial, EntryKind::File)
             .ok_or(SignatureProducerError::MissingBasisIdentity)?;
-    if rooted.retired_destination_identity_blocking(expected_identity)? != initial_identity
+    if initial.len() != expected_size
+        || rooted.retired_destination_identity_blocking(expected_identity)? != initial_identity
         || rooted.path_identity_blocking(&relative)? != Some((EntryKind::File, initial_identity))
     {
         return Err(RootedFsError::DestinationChanged(relative.as_path().to_path_buf()).into());
     }
-    let (file_size, block_count) = produce_reader_signatures(&mut file, block_size, sender)?;
+    let (file_size, block_count) =
+        produce_reader_signatures(&mut file, block_size, expected_size, sender)?;
     let metadata = file.metadata()?;
     let final_identity =
         crate::endpoint::local_identity::metadata_identity(&metadata, EntryKind::File)
@@ -339,12 +338,15 @@ fn produce_signatures(
 pub(crate) fn produce_reader_signatures(
     file: &mut std::fs::File,
     block_size: SignatureBlockSize,
-    sender: mpsc::Sender<WireSignature>,
+    expected_size: u64,
+    sender: mpsc::Sender<SignatureBatch>,
 ) -> std::result::Result<(u64, u64), SignatureProducerError> {
+    let mut file = file.take(expected_size);
     let block_size = block_size.get() as usize;
     let mut buffer = vec![0_u8; block_size];
     let mut file_size = 0_u64;
     let mut block_count = 0_u64;
+    let mut batch = bytes::BytesMut::with_capacity(MAX_SIGNATURE_BATCH_BYTES);
 
     loop {
         let mut read = 0_usize;
@@ -371,10 +373,13 @@ pub(crate) fn produce_reader_signatures(
                 "signature block size exceeds u32",
             )
         })?;
-        let signature = WireSignature::new(block_count, size, weak, strong)?;
-        sender
-            .blocking_send(signature)
-            .map_err(|_| SignatureProducerError::ConsumerClosed)?;
+        batch.extend_from_slice(&weak.to_le_bytes());
+        batch.extend_from_slice(&strong);
+        if batch.len() == MAX_SIGNATURE_BATCH_BYTES {
+            sender
+                .blocking_send(SignatureBatch::decode(batch.split().freeze())?)
+                .map_err(|_| SignatureProducerError::ConsumerClosed)?;
+        }
 
         file_size = file_size
             .checked_add(u64::from(size))
@@ -388,6 +393,11 @@ pub(crate) fn produce_reader_signatures(
         }
     }
 
+    if !batch.is_empty() {
+        sender
+            .blocking_send(SignatureBatch::decode(batch.freeze())?)
+            .map_err(|_| SignatureProducerError::ConsumerClosed)?;
+    }
     Ok((file_size, block_count))
 }
 
@@ -433,8 +443,7 @@ struct SignatureReceiveState {
     expected_file_size: u64,
     expected_identity: EntryIdentity,
     next_index: u64,
-    byte_count: u64,
-    short_block_seen: bool,
+    batch: bytes::Bytes,
     done: bool,
 }
 
@@ -454,8 +463,7 @@ fn remote_signature_stream(
         expected_file_size,
         expected_identity,
         next_index: 0,
-        byte_count: 0,
-        short_block_seen: false,
+        batch: bytes::Bytes::new(),
         done: false,
     };
 
@@ -464,6 +472,24 @@ fn remote_signature_stream(
             return Ok(None);
         }
 
+        let count = state
+            .expected_file_size
+            .div_ceil(u64::from(state.block_size));
+        if !state.batch.is_empty() {
+            let record = state
+                .batch
+                .split_to(crate::protocol::SIGNATURE_RECORD_BYTES);
+            let block = batch_blocks(
+                record,
+                state.next_index,
+                state.expected_file_size,
+                state.block_size,
+            )?
+            .next()
+            .expect("one record");
+            state.next_index += 1;
+            return Ok(Some((SignatureEvent::Block(block), state)));
+        }
         let routed =
             state
                 .inbox
@@ -477,52 +503,52 @@ fn remote_signature_stream(
         require_stream(frame, state.stream_id)?;
 
         let event = match frame.kind() {
-            FrameKind::Signature => {
+            FrameKind::SignatureBatch => {
                 require_empty_flags(frame)?;
-                let signature = WireSignature::decode(frame.payload())?;
-                if signature.index() != state.next_index {
-                    return Err(RemoteSignatureError::SignatureIndex {
-                        expected: state.next_index,
-                        actual: signature.index(),
-                    });
+                let payload = frame.payload().clone();
+                let blocks = SignatureBatch::record_count(payload.len())? as u64;
+                if blocks > count - state.next_index {
+                    return Err(ProtocolError::InvalidMessage(
+                        "signature batch exceeds remaining basis",
+                    )
+                    .into());
                 }
-                if state.short_block_seen {
-                    return Err(RemoteSignatureError::SignatureAfterShortBlock {
-                        index: signature.index(),
-                    });
-                }
-                if signature.size() > state.block_size {
-                    return Err(RemoteSignatureError::SignatureBlockTooLarge {
-                        size: signature.size(),
-                        requested: state.block_size,
-                    });
-                }
-
-                state.short_block_seen = signature.size() < state.block_size;
-                state.byte_count = state
-                    .byte_count
-                    .checked_add(u64::from(signature.size()))
-                    .ok_or(RemoteSignatureError::ByteCountOverflow)?;
-                state.next_index = state
-                    .next_index
-                    .checked_add(1)
-                    .ok_or(RemoteSignatureError::BlockCountOverflow)?;
-
-                SignatureEvent::Block(BlockSignature {
-                    index: signature.index(),
-                    size: signature.size(),
-                    weak: signature.weak(),
-                    strong: signature.strong(),
-                })
+                state.batch = payload;
+                let record = state
+                    .batch
+                    .split_to(crate::protocol::SIGNATURE_RECORD_BYTES);
+                let block = batch_blocks(
+                    record,
+                    state.next_index,
+                    state.expected_file_size,
+                    state.block_size,
+                )?
+                .next()
+                .expect("one record");
+                state.next_index += 1;
+                SignatureEvent::Block(block)
             }
             FrameKind::SignatureEnd => {
                 require_signature_end_flags(frame)?;
                 let end = WireSignatureEnd::decode(frame.payload())?;
-                if end.block_count() != state.next_index || end.file_size() != state.byte_count {
+                if end.block_count() != count
+                    || state.next_index != count
+                    || end.file_size() != state.expected_file_size
+                {
                     return Err(RemoteSignatureError::SummaryMismatch {
-                        expected_count: state.next_index,
+                        expected_count: count,
                         actual_count: end.block_count(),
-                        expected_size: state.byte_count,
+                        expected_size: state.expected_file_size,
+                        actual_size: end.file_size(),
+                    });
+                }
+
+                let basis_identity = EntryIdentity::from_bytes(end.basis_identity());
+                if end.file_size() != state.expected_file_size
+                    || basis_identity != state.expected_identity
+                {
+                    return Err(RemoteSignatureError::BasisChanged {
+                        expected_size: state.expected_file_size,
                         actual_size: end.file_size(),
                     });
                 }
@@ -536,16 +562,6 @@ fn remote_signature_stream(
                         bytes::Bytes::new(),
                     )?)
                     .await?;
-                let basis_identity = EntryIdentity::from_bytes(end.basis_identity());
-                if end.file_size() != state.expected_file_size
-                    || basis_identity != state.expected_identity
-                {
-                    return Err(RemoteSignatureError::BasisChanged {
-                        expected_size: state.expected_file_size,
-                        actual_size: end.file_size(),
-                    });
-                }
-
                 state.done = true;
                 SignatureEvent::End(SignatureSummary {
                     file_size: end.file_size(),
@@ -555,7 +571,7 @@ fn remote_signature_stream(
             }
             actual => {
                 return Err(RemoteSignatureError::UnexpectedFrame {
-                    expected: FrameKind::Signature,
+                    expected: FrameKind::SignatureBatch,
                     actual,
                 });
             }
@@ -566,6 +582,36 @@ fn remote_signature_stream(
     .map(|result| result.map_err(|error| Box::new(error) as BoxSignatureError));
 
     Ok(Box::pin(stream))
+}
+
+pub(super) fn batch_blocks(
+    payload: bytes::Bytes,
+    start: u64,
+    basis_size: u64,
+    block_size: u32,
+) -> crate::protocol::Result<impl Iterator<Item = BlockSignature>> {
+    let batch = SignatureBatch::decode(payload)?;
+    let block_size = u64::from(block_size);
+    let total = basis_size.div_ceil(block_size);
+    let count = batch.records().len() as u64;
+    if start > total || count > total - start {
+        return Err(ProtocolError::InvalidMessage(
+            "signature batch exceeds remaining basis",
+        ));
+    }
+    Ok((0..count).map(move |offset| {
+        let index = start + offset;
+        let (weak, strong) = batch
+            .records()
+            .nth(offset as usize)
+            .expect("validated batch count");
+        BlockSignature {
+            index,
+            size: (basis_size - index * block_size).min(block_size) as u32,
+            weak,
+            strong,
+        }
+    }))
 }
 
 fn require_stream(frame: &Frame, stream_id: StreamId) -> Result<()> {
@@ -632,12 +678,13 @@ mod tests {
             let queue_observer = producer_tx.clone();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let producer = tokio::task::spawn_blocking(move || {
-                let signature = WireSignature::new(0, 1, 0, [0; STRONG_SIGNATURE_LEN]).unwrap();
+                let signature =
+                    SignatureBatch::decode(bytes::Bytes::from_static(&[0; 20])).unwrap();
                 if before_first_item {
                     // Model a basis read that has not produced any output yet.
                     release_rx.recv().unwrap();
                 }
-                while producer_tx.blocking_send(signature).is_ok() {}
+                while producer_tx.blocking_send(signature.clone()).is_ok() {}
                 if !before_first_item {
                     // Model cleanup after a backpressured producer is woken.
                     release_rx.recv().unwrap();
@@ -668,11 +715,65 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn signature_producer_has_exact_v5_wire_size_for_full_short_and_empty_bases() {
+        for (size, expected_lengths) in [
+            (0, vec![]),
+            (4097, vec![40]),
+            (8 * 1024 * 1024, vec![10_240, 10_240]),
+        ] {
+            let block_size = SignatureBlockSize::new(choose_signature_block_size(size)).unwrap();
+            let mut file = tempfile::tempfile().unwrap();
+            file.set_len(size).unwrap();
+            let (sender, mut receiver) = mpsc::channel(1);
+            let producer = tokio::task::spawn_blocking(move || {
+                produce_reader_signatures(&mut file, block_size, size, sender)
+            });
+            let mut lengths = Vec::new();
+            let mut blocks = 0;
+            let mut last_size = None;
+            let mut wire = Vec::new();
+            while let Some(batch) = receiver.recv().await {
+                let payload = batch.into_payload();
+                lengths.push(payload.len());
+                for block in batch_blocks(payload.clone(), blocks, size, block_size.get()).unwrap()
+                {
+                    assert_eq!(block.index, blocks);
+                    blocks += 1;
+                    last_size = Some(block.size);
+                }
+                crate::protocol::write_frame(
+                    &mut wire,
+                    &Frame::new(
+                        FrameKind::SignatureBatch,
+                        FrameFlags::empty(),
+                        StreamId::new(1),
+                        payload,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(lengths, expected_lengths);
+            assert_eq!(
+                wire.len(),
+                expected_lengths.iter().sum::<usize>() + 12 * expected_lengths.len()
+            );
+            assert_eq!(producer.await.unwrap().unwrap(), (size, blocks));
+            let expected_tail =
+                (size != 0).then(|| ((size - 1) % u64::from(block_size.get()) + 1) as u32);
+            assert_eq!(last_size, expected_tail);
+        }
+    }
+
     #[test]
     fn adaptive_block_size_targets_bounded_power_of_two_blocks() {
         assert_eq!(choose_signature_block_size(0), 4 * 1024);
-        assert_eq!(choose_signature_block_size(16 * 1024 * 1024), 4 * 1024);
-        assert_eq!(choose_signature_block_size(16 * 1024 * 1024 + 1), 8 * 1024);
+        assert_eq!(choose_signature_block_size(8 * 1024 * 1024 - 1), 4 * 1024);
+        assert_eq!(choose_signature_block_size(8 * 1024 * 1024), 8 * 1024);
+        assert_eq!(choose_signature_block_size(32 * 1024 * 1024), 8 * 1024);
+        assert_eq!(choose_signature_block_size(32 * 1024 * 1024 + 1), 16 * 1024);
         assert_eq!(choose_signature_block_size(100 * 1024 * 1024), 32 * 1024);
         assert_eq!(
             choose_signature_block_size(4 * 1024 * 1024 * 1024),
@@ -715,6 +816,7 @@ mod tests {
             &mut client_reader,
             &mut client_writer,
             &crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: root.path(),
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -793,6 +895,7 @@ mod tests {
                 relative,
                 SignatureBlockSize::new(4096).unwrap(),
                 expected_identity,
+                8,
                 sender,
             )
         })
@@ -835,6 +938,7 @@ mod tests {
                     RelativePath::new("b").unwrap(),
                     SignatureBlockSize::new(4096).unwrap(),
                     requested,
+                    9,
                     sender,
                 )
                 .unwrap();
@@ -843,7 +947,7 @@ mod tests {
                 assert_eq!(summary.block_count, 1);
                 let block = receiver.blocking_recv().unwrap();
                 assert_eq!(
-                    block.strong(),
+                    block.records().next().unwrap().1,
                     blake3::hash(b"old bytes").as_bytes()[..STRONG_SIGNATURE_LEN]
                 );
             }
@@ -870,6 +974,7 @@ mod tests {
                 relative,
                 block_size,
                 EntryIdentity::from_bytes([0; 32]),
+                7,
                 sender,
             )
         })

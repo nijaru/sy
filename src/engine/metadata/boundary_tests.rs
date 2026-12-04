@@ -118,6 +118,7 @@ async fn connected_metadata_roles_are_checked_before_source_capture() {
                     intent: Default::default(),
                 },
                 operation => crate::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: peer_dir.path(),
                     source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                     preview: operation == crate::protocol::Operation::PreviewPush,

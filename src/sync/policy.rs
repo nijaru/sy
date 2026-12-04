@@ -30,6 +30,7 @@ use sy::engine::scan::{EntryMetadataRequest, ScanRequest};
 pub(super) fn session_intent(config: &SyncConfig) -> sy::protocol::SessionIntent {
     sy::protocol::SessionIntent {
         preservation: sy::protocol::PreservationRequest {
+            permissions: config.preserve.permissions,
             xattrs: config.preserve.xattrs,
             acls: config.preserve.acls,
             hardlinks: config.preserve.hardlinks,
@@ -82,6 +83,13 @@ impl SourceFilterSelection {
             filter,
             excluded_subtree: None,
         }
+    }
+
+    #[cfg(feature = "ssh")]
+    pub(crate) fn prunes_descendant(&self, path: &RelativePath) -> bool {
+        self.excluded_subtree
+            .as_ref()
+            .is_some_and(|parent| path.as_path().starts_with(parent.as_path()))
     }
 
     pub(crate) fn includes(&mut self, entry: &Entry) -> bool {

@@ -406,7 +406,7 @@ pub async fn request_file_transfer_with_stream_policy(
     .map(|(summary, proof, _)| (summary, proof))
 }
 
-// These are textual details in the existing v4.3 stream Error frame.
+// These are textual details in the existing v5.0 stream Error frame.
 const FILE_REFUSED: &str = "file publication refused: ";
 const FILE_COMMITTED: &str = "file publication committed: ";
 

@@ -49,6 +49,7 @@ async fn link_capture_refuses_wrong_role_and_selected_source_sibling_before_nati
                     intent: Default::default(),
                 },
                 operation => crate::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: operand,
                     source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                     preview: operation == crate::protocol::Operation::PreviewPush,

@@ -2,6 +2,8 @@
 //!
 //! Covers: basic sync, dry run, delete mode, nested dirs, quiet mode, error handling.
 
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;

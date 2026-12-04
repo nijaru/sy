@@ -236,6 +236,7 @@ async fn file_preparation_resolves_source_metadata_from_capture_not_scan_values(
                                 }
                             }
                             operation => sy::remote::operand::SessionQuery::Destination {
+                                assume_exclusive_destination: false,
                                 path: root,
                                 source: sy::rooted_fs::operand::SourceShape::Directory {
                                     basename: None,
@@ -436,6 +437,7 @@ async fn symlink_capture_case(metadata_only: bool) {
                             }
                         }
                         operation => sy::remote::operand::SessionQuery::Destination {
+                            assume_exclusive_destination: false,
                             path: root,
                             source: sy::rooted_fs::operand::SourceShape::Directory {
                                 basename: None,
@@ -639,6 +641,7 @@ async fn metadata_only_mutations_require_both_scanned_observations_in_all_direct
                                 }
                             }
                             operation => sy::remote::operand::SessionQuery::Destination {
+                                assume_exclusive_destination: false,
                                 path: root,
                                 source: sy::rooted_fs::operand::SourceShape::Directory {
                                     basename: None,

@@ -97,6 +97,7 @@ async fn directory_setup_and_finalization_are_mapped_readless_and_cancellable_in
                                 }
                             }
                             operation => crate::remote::operand::SessionQuery::Destination {
+                                assume_exclusive_destination: false,
                                 path,
                                 source: crate::rooted_fs::operand::SourceShape::Directory {
                                     basename: None,

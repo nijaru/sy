@@ -69,11 +69,10 @@ async fn refused_open(
     let hello =
         ClientHello::new(SUPPORTED_VERSIONS, capabilities, platform, "intent-peer").unwrap();
     send(&mut peer, FrameKind::ClientHello, hello.encode().unwrap()).await;
-    let response = read_frame(&mut peer).await.unwrap();
-    let response = ServerHello::decode(response.payload()).unwrap();
     let open = SessionOpen {
+        assume_exclusive_destination: false,
         operation,
-        path: encode_target_root(&root, response.platform.os).unwrap(),
+        path: encode_target_root(&root, platform.os).unwrap(),
         operand: match operation {
             Operation::Pull => OperandRequest::Source { contents: true },
             Operation::Push | Operation::PreviewPush => OperandRequest::Destination {
@@ -213,6 +212,7 @@ async fn client_rejects_ready_that_drops_an_admitted_minimum() {
             reader,
             writer,
             SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: &root,
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -239,7 +239,7 @@ async fn client_rejects_ready_that_drops_an_admitted_minimum() {
 
 #[cfg(feature = "acl")]
 #[tokio::test]
-async fn client_rejects_known_cross_platform_acl_minimum_without_disclosing_operand() {
+async fn client_rejects_known_cross_platform_acl_minimum() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("not-disclosed");
     let (client_io, server_io) = tokio::io::duplex(4096);
@@ -269,6 +269,10 @@ async fn client_rejects_known_cross_platform_acl_minimum_without_disclosing_oper
             response.encode().unwrap(),
         )
         .await;
+        assert_eq!(
+            read_frame(&mut peer_reader).await.unwrap().kind(),
+            FrameKind::SessionOpen
+        );
         let mut byte = [0];
         assert_eq!(peer_reader.read(&mut byte).await.unwrap(), 0);
     });

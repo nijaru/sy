@@ -451,6 +451,7 @@ mod tests {
                 cr,
                 cw,
                 crate::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: root.path(),
                     source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                     preview: false,

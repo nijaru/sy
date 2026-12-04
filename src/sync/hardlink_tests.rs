@@ -318,6 +318,7 @@ pub(super) async fn remote_session(
                 intent: Default::default(),
             },
             operation => sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: root,
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: operation == sy::protocol::Operation::PreviewPush,

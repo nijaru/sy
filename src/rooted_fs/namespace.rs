@@ -1,5 +1,6 @@
 //! Run-owned destination directory bindings. Two scratch FDs, one held anchor,
 //! bounded paths, and shared authenticated ancestor references (not one FD/name).
+mod wire_profile;
 use super::*;
 use crate::engine::namespace::{
     Folding, NamespaceParent, NamespacePreflightError, NamespaceQualification, NamespaceSemantics,
@@ -618,6 +619,22 @@ fn output_parent(path: &RelativePath) -> NamespaceParent {
 }
 
 impl NamespaceQualification for DestinationNamespace {
+    fn uniform_wire_mount(&self) -> Option<crate::protocol::WireMountCapabilities> {
+        let catalogue = self.owner.lock().ok()?;
+        catalogue
+            .healthy
+            .then_some(catalogue.uniform)
+            .flatten()
+            .map(|p| p.mount.into())
+    }
+
+    fn wire_mount(
+        &self,
+        parent: NamespaceParent,
+    ) -> BoxFuture<'_, NamespaceResult<crate::protocol::WireMountCapabilities>> {
+        Box::pin(async move { Ok(self.profile(parent).await?.mount.into()) })
+    }
+
     fn uniform_semantics(&self) -> Option<NamespaceSemantics> {
         let c = self.owner.lock().ok()?;
         c.healthy
@@ -640,7 +657,7 @@ impl NamespaceQualification for DestinationNamespace {
         Box::pin(async move {
             let mount = self.profile(output_parent(path)).await?.mount;
             Ok(crate::engine::planner::DestinationMtime {
-                seconds: mount.mtime_granularity_secs,
+                seconds: u64::from(mount.mtime_granularity_secs),
                 nanoseconds: mount.mtime_granularity_nanos(),
             })
         })
@@ -713,18 +730,8 @@ impl NamespaceQualification for DestinationNamespace {
         size: u64,
     ) -> BoxFuture<'a, NamespaceResult<()>> {
         Box::pin(async move {
-            let name = path
-                .as_path()
-                .file_name()
-                .ok_or_else(|| namespace_error(invalid()))?;
             let mount = self.profile(output_parent(path)).await?.mount;
-            self.mount_policy.validate_name(mount, name)?;
-            if kind == EntryKind::File {
-                mount.validate_size(path.as_path(), size)?;
-            } else if kind == EntryKind::Symlink && mount.is_fat() {
-                return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
-                    format!("destination mount cannot represent symlink {path}; use --no-links to skip symlinks")).into());
-            }
+            self.mount_policy.validate_output(mount, path, kind, size)?;
             Ok(())
         })
     }

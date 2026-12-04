@@ -48,7 +48,15 @@ async fn limited_peer(
             server_writer.shutdown().await.unwrap();
         };
         let responses = async {
-            let hello = read_frame(&mut server_reader).await.unwrap();
+            let hello = match read_frame(&mut server_reader).await {
+                Ok(hello) => hello,
+                // A locally unsupported requirement can fail before startup.
+                Err(ProtocolError::CleanEof) => {
+                    client_writer.shutdown().await.unwrap();
+                    return;
+                }
+                Err(error) => panic!("unexpected relay failure: {error}"),
+            };
             assert_eq!(hello.kind(), FrameKind::ServerHello);
             write_frame(&mut client_writer, &hello).await.unwrap();
             match read_frame(&mut server_reader).await {
@@ -60,7 +68,6 @@ async fn limited_peer(
                         Frame::control(FrameKind::SessionReady, ready.encode().unwrap()).unwrap();
                     write_frame(&mut client_writer, &frame).await.unwrap();
                 }
-                // A known unsupported minimum can end the handshake before Open.
                 Err(ProtocolError::CleanEof) => {}
                 Err(error) => panic!("unexpected relay failure: {error}"),
             }
@@ -90,6 +97,7 @@ async fn pending_push_namespace_preflight_preserves_preview_and_admits_creation(
             config.dry_run = dry_run;
             let (client, server, relay) = limited_peer(
                 SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: &destination,
                     source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                     preview: dry_run,
@@ -181,6 +189,7 @@ async fn remote_preservation_admission_precedes_directory_root_and_backup_effect
                             }
                         } else {
                             SessionQuery::Destination {
+                                assume_exclusive_destination: false,
                                 path: &destination,
                                 source: crate::rooted_fs::operand::SourceShape::Directory {
                                     basename: None,

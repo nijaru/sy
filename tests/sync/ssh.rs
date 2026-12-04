@@ -5,6 +5,8 @@
 //! Run: cargo test --test sync_ssh test_ssh_ -- --ignored --test-threads=1
 //! No alias, installation, SSH configuration or existing remote directory is changed.
 
+#![cfg(unix)]
+
 use serde_json::Value;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;

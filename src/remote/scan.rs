@@ -2,10 +2,10 @@ use crate::engine::domain::{
     Entry, EntryIdentity, EntryKind, InvalidRelativePath, InvalidTimestamp, RelativePath, Timestamp,
 };
 use crate::engine::reconcile::{BoxError, EntryStream};
-use crate::engine::scan::{EntryMetadataRequest, ScanRequest};
+use crate::engine::scan::{EntryMetadataRequest, ScanRequest, SpecialFile};
 use crate::protocol::{
-    Frame, FrameFlags, FrameKind, Platform, PlatformOs, ProtocolError, RelativeWirePath, StreamId,
-    WireEntry, WireEntryKind, WirePath, WireScanRequest, WireScanScope,
+    Frame, FrameFlags, FrameKind, Platform, PlatformOs, ProtocolError, RelativeWirePath,
+    SpecialEntry, StreamId, WireEntry, WireEntryKind, WirePath, WireScanRequest, WireScanScope,
 };
 use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, StreamInbox};
 use crate::rooted_fs::RootedFs;
@@ -101,7 +101,7 @@ pub async fn request_scan(
     request: ScanRequest,
     peer: PlatformOs,
 ) -> Result<EntryStream> {
-    request_scoped_scan(sender, request, WireScanScope::Tree, peer, |_| {}).await
+    request_scoped_scan(sender, request, WireScanScope::Tree, peer, false, |_| {}).await
 }
 
 /// Inspect exactly one physical name under the negotiated root, without
@@ -112,7 +112,7 @@ pub async fn request_entry_scan(
     path: RelativePath,
     peer: PlatformOs,
 ) -> Result<EntryStream> {
-    request_observed_scan(sender, request, Some(path), peer, |_| {}).await
+    request_observed_scan(sender, request, Some(path), peer, false, |_| {}).await
 }
 
 pub(super) async fn request_observed_scan(
@@ -120,6 +120,7 @@ pub(super) async fn request_observed_scan(
     request: ScanRequest,
     selected: Option<RelativePath>,
     peer: PlatformOs,
+    source: bool,
     observe: impl FnMut(&Entry),
 ) -> Result<EntryStream> {
     let scope = match selected {
@@ -129,7 +130,7 @@ pub(super) async fn request_observed_scan(
         }
         None => WireScanScope::Tree,
     };
-    request_scoped_scan(sender, request, scope, peer, observe).await
+    request_scoped_scan(sender, request, scope, peer, source, observe).await
 }
 
 async fn request_scoped_scan(
@@ -137,11 +138,15 @@ async fn request_scoped_scan(
     request: ScanRequest,
     scope: WireScanScope,
     peer: PlatformOs,
+    source: bool,
     observe: impl FnMut(&Entry),
 ) -> Result<EntryStream> {
     ensure_compatible_path_encoding(peer)?;
     let wire = scan_request_to_wire(request, scope)?;
     let inbox = sender.open_stream()?;
+    if source {
+        inbox.expect_source_scan()?;
+    }
     let stream_id = inbox.stream_id();
     require_data_stream(stream_id)?;
 
@@ -153,7 +158,7 @@ async fn request_scoped_scan(
     )?;
     sender.send(frame).await?;
 
-    capture_entry_stream(inbox, sender, peer, observe).await
+    capture_entry_stream(inbox, sender, peer, source, observe).await
 }
 
 /// Serve one peer-opened scan stream.
@@ -252,14 +257,20 @@ async fn serve_scan(
         error = sender.closed() => Err(RemoteScanError::Router(error)),
         result = async {
             while let Some(entry) = entries.next().await {
-                let entry = entry.map_err(RemoteScanError::LocalScan)?;
-                let wire = entry_to_wire(&entry)?;
-                let frame = Frame::new(
-                    FrameKind::Entry,
-                    FrameFlags::empty(),
-                    stream_id,
-                    wire.encode()?,
-                )?;
+                let (kind, payload) = match entry {
+                    Ok(entry) => (FrameKind::Entry, entry_to_wire(&entry)?.encode()?),
+                    Err(error) if source => {
+                        let special = error.downcast::<SpecialFile>().map_err(RemoteScanError::LocalScan)?;
+                        let wire = SpecialEntry {
+                            relative_path: crate::remote::path::encode_relative_path(special.path.as_path())
+                                .map_err(|error| RemoteScanError::LocalScan(Box::new(error)))?,
+                            special_kind: special.kind,
+                        };
+                        (FrameKind::SpecialEntry, wire.encode()?)
+                    }
+                    Err(error) => return Err(RemoteScanError::LocalScan(error)),
+                };
+                let frame = Frame::new(kind, FrameFlags::empty(), stream_id, payload)?;
                 sender.send(frame).await?;
             }
             Ok(())
@@ -348,6 +359,7 @@ async fn capture_entry_stream(
     mut inbox: StreamInbox,
     sender: &RouterSender,
     peer: PlatformOs,
+    source: bool,
     mut observe: impl FnMut(&Entry),
 ) -> Result<EntryStream> {
     let stream_id = inbox.stream_id();
@@ -376,6 +388,20 @@ async fn capture_entry_stream(
                 drop(routed);
                 capture.append(&entry).await?;
                 observe(&entry);
+            }
+            FrameKind::SpecialEntry if source => {
+                require_empty_flags(frame)?;
+                reservation.grow(2 * frame.payload().len() as u64 + 128)?;
+                let special = SpecialEntry::decode(frame.payload())?;
+                drop(routed);
+                let path = crate::remote::path::decode_relative_path(special.relative_path, peer)
+                    .map_err(|error| RemoteScanError::LocalScan(Box::new(error)))?;
+                capture
+                    .append_special(&SpecialFile {
+                        path,
+                        kind: special.special_kind,
+                    })
+                    .await?;
             }
             FrameKind::EntryEnd => {
                 require_entry_end_flags(frame)?;
@@ -799,6 +825,7 @@ mod tests {
             &mut client_reader,
             &mut client_writer,
             &crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: root.path(),
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,

@@ -51,6 +51,7 @@ async fn captured_push_adopts_original_group_after_source_edit_and_joins_abort()
                 cr,
                 cw,
                 crate::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: destination_dir.path(),
                     source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                     preview: false,

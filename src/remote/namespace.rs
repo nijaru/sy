@@ -3,7 +3,7 @@
 use crate::engine::namespace::{NamespaceParent, NamespaceQualification, NamespaceSemantics};
 use crate::protocol::{
     Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, ResolvedOperand, StreamId,
-    WireNamespaceParent, WireNamespaceRequest, WireNamespaceResult,
+    WireMountCapabilities, WireNamespaceParent, WireNamespaceRequest, WireNamespaceResult,
 };
 use crate::remote::path::{
     decode_relative_path, encode_relative_path, ensure_compatible_path_encoding, RemotePathError,
@@ -67,11 +67,16 @@ impl NamespaceHandler {
                     }
                 };
                 let root = matches!(parent, NamespaceParent::Root);
-                let profile = self.authority.qualify(parent).await?;
-                if !backup && root && self.authority.uniform_semantics() == Some(profile) {
-                    WireNamespaceResult::QualifiedUniform(profile.into())
+                let semantics = self.authority.qualify(parent.clone()).await?;
+                let mount = self.authority.wire_mount(parent).await?;
+                if !backup
+                    && root
+                    && self.authority.uniform_semantics() == Some(semantics)
+                    && self.authority.uniform_wire_mount() == Some(mount)
+                {
+                    WireNamespaceResult::QualifiedUniform(semantics.into(), mount)
                 } else {
-                    WireNamespaceResult::Qualified(profile.into())
+                    WireNamespaceResult::Qualified(semantics.into(), mount)
                 }
             }
             WireNamespaceRequest::QualifyUniform(paths) => {
@@ -87,16 +92,26 @@ impl NamespaceHandler {
                         .ok_or(ProtocolError::InvalidMessage(
                             "namespace is no longer uniform",
                         ))?;
+                let mount =
+                    self.authority
+                        .uniform_wire_mount()
+                        .ok_or(ProtocolError::InvalidMessage(
+                            "namespace is no longer uniform",
+                        ))?;
                 for path in paths {
                     let parent = NamespaceParent::Directory(decode_relative_path(path, self.peer)?);
-                    if self.authority.qualify(parent).await? != profile {
+                    if self.authority.qualify(parent.clone()).await? != profile
+                        || self.authority.wire_mount(parent).await? != mount
+                    {
                         return Err(ProtocolError::InvalidMessage(
                             "namespace uniform profile changed",
                         )
                         .into());
                     }
                 }
-                if self.authority.uniform_semantics() != Some(profile) {
+                if self.authority.uniform_semantics() != Some(profile)
+                    || self.authority.uniform_wire_mount() != Some(mount)
+                {
                     return Err(ProtocolError::InvalidMessage(
                         "namespace uniform filesystem changed",
                     )
@@ -105,10 +120,37 @@ impl NamespaceHandler {
                 WireNamespaceResult::UniformRegistered
             }
             WireNamespaceRequest::ValidateBackupAddress(path) => {
-                self.authority
-                    .validate_backup_address(decode_relative_path(path, self.peer)?)
-                    .await?;
+                let path = decode_relative_path(path, self.peer)?;
+                self.authority.qualify_namespace_write(&path).await?;
+                self.authority.validate_backup_address(path).await?;
                 WireNamespaceResult::BackupAddressValidated
+            }
+            WireNamespaceRequest::CheckParentWrite(path) => {
+                let path = decode_relative_path(path, self.peer)?;
+                self.authority.qualify_namespace_write(&path).await?;
+                WireNamespaceResult::ParentWritable
+            }
+            WireNamespaceRequest::BackupInputSize(path, identity) => {
+                let path = decode_relative_path(path, self.peer)?;
+                if let ResolvedOperand::Entry { name } = &self.resolved {
+                    if super::operand::decode_name(name.clone()).map_err(std::io::Error::other)?
+                        != path
+                    {
+                        return Err(ProtocolError::InvalidMessage(
+                            "backup input escaped selected operand",
+                        )
+                        .into());
+                    }
+                }
+                let size = self
+                    .authority
+                    .backup_input_size(&crate::engine::delete_plan::DeleteAction {
+                        path,
+                        kind: crate::engine::domain::EntryKind::File,
+                        identity: Some(crate::engine::domain::EntryIdentity::from_bytes(identity)),
+                    })
+                    .await?;
+                WireNamespaceResult::BackupSize(size)
             }
             WireNamespaceRequest::Seal => {
                 self.authority.seal().await?;
@@ -174,6 +216,9 @@ pub(super) async fn begin(
         backup: false,
         selected_leaf,
         uniform: tokio::sync::Mutex::new(UniformCache::default()),
+        writable_parent: tokio::sync::Mutex::new(None),
+        #[cfg(unix)]
+        mount_policy: Default::default(),
     })
 }
 
@@ -185,11 +230,15 @@ pub(super) struct RemoteNamespaceQualification {
     backup: bool,
     selected_leaf: bool,
     uniform: tokio::sync::Mutex<UniformCache>,
+    writable_parent: tokio::sync::Mutex<Option<NamespaceParent>>,
+    #[cfg(unix)]
+    mount_policy: crate::rooted_fs::DestinationMountPolicy,
 }
 
 #[derive(Default)]
 struct UniformCache {
-    profile: Option<NamespaceSemantics>,
+    profile: Option<(NamespaceSemantics, WireMountCapabilities)>,
+    recent: Option<(NamespaceParent, (NamespaceSemantics, WireMountCapabilities))>,
     parents: Vec<crate::protocol::RelativeWirePath>,
     bytes: usize,
     spool: Option<tokio::fs::File>,
@@ -302,63 +351,229 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
         backup: true,
         selected_leaf: false,
         uniform: tokio::sync::Mutex::new(UniformCache::default()),
+        writable_parent: tokio::sync::Mutex::new(None),
+        #[cfg(unix)]
+        mount_policy: Default::default(),
     }
 }
 
-impl NamespaceQualification for RemoteNamespaceQualification {
-    fn qualify<'a>(
-        &'a self,
-        parent: NamespaceParent,
-    ) -> futures::future::BoxFuture<'a, crate::engine::namespace::Result<NamespaceSemantics>> {
-        Box::pin(async move {
-            let result = async {
-                ensure_compatible_path_encoding(self.peer)?;
-                if self.selected_leaf && matches!(parent, NamespaceParent::Directory(_)) {
-                    return Err(ProtocolError::InvalidMessage(
-                        "selected leaf namespace query escaped its containing root",
-                    )
-                    .into());
-                }
-                let root = matches!(parent, NamespaceParent::Root);
-                let parent = match parent {
-                    NamespaceParent::Root => WireNamespaceParent::Root,
-                    NamespaceParent::Directory(path) => {
-                        WireNamespaceParent::Directory(encode_relative_path(path.as_path())?)
-                    }
-                };
-                let mut cache = self.uniform.lock().await;
-                if let Some(profile) = cache.profile {
-                    if let WireNamespaceParent::Directory(path) = parent {
-                        let bytes = path.as_encoded().len() + 3;
-                        if cache.parents.len() == 64
-                            || cache.bytes + bytes > crate::protocol::MAX_WIRE_PATH_BYTES
-                        {
-                            cache.spill(&self.sender).await?;
-                        }
-                        cache.bytes += bytes;
-                        cache.parents.push(path);
-                    }
-                    return Ok(profile);
-                }
-                let message = if self.backup {
-                    WireNamespaceRequest::QualifyBackup(parent)
-                } else {
-                    WireNamespaceRequest::Qualify(parent)
-                };
-                match request(&self.sender, message).await? {
-                    WireNamespaceResult::Qualified(profile) => Ok(profile.into()),
-                    WireNamespaceResult::QualifiedUniform(profile) if root && !self.backup => {
-                        cache.profile = Some(profile.into());
-                        Ok(profile.into())
-                    }
-                    _ => Err(ProtocolError::InvalidMessage(
-                        "namespace qualify got wrong-phase reply",
-                    )
-                    .into()),
-                }
+impl RemoteNamespaceQualification {
+    #[cfg(unix)]
+    pub(super) fn with_mount_policy(
+        mut self,
+        policy: crate::rooted_fs::DestinationMountPolicy,
+    ) -> Self {
+        self.mount_policy = policy;
+        self
+    }
+
+    async fn profile(
+        &self,
+        native_parent: NamespaceParent,
+    ) -> Result<(NamespaceSemantics, WireMountCapabilities)> {
+        let parent = native_parent.clone();
+        ensure_compatible_path_encoding(self.peer)?;
+        if self.selected_leaf && matches!(parent, NamespaceParent::Directory(_)) {
+            return Err(ProtocolError::InvalidMessage(
+                "selected leaf namespace query escaped its containing root",
+            )
+            .into());
+        }
+        let root = matches!(parent, NamespaceParent::Root);
+        let parent = match parent {
+            NamespaceParent::Root => WireNamespaceParent::Root,
+            NamespaceParent::Directory(path) => {
+                WireNamespaceParent::Directory(encode_relative_path(path.as_path())?)
             }
-            .await;
-            result.map_err(qualification_error)
+        };
+        let mut cache = self.uniform.lock().await;
+        if let Some((previous, profile)) = &cache.recent {
+            if *previous == native_parent {
+                return Ok(*profile);
+            }
+        }
+        if let Some(profile) = cache.profile {
+            if let WireNamespaceParent::Directory(path) = parent {
+                let bytes = path.as_encoded().len() + 3;
+                if cache.parents.len() == 64
+                    || cache.bytes + bytes > crate::protocol::MAX_WIRE_PATH_BYTES
+                {
+                    cache.spill(&self.sender).await?;
+                }
+                cache.bytes += bytes;
+                cache.parents.push(path);
+            }
+            cache.recent = Some((native_parent, profile));
+            return Ok(profile);
+        }
+        let message = if self.backup {
+            WireNamespaceRequest::QualifyBackup(parent)
+        } else {
+            WireNamespaceRequest::Qualify(parent)
+        };
+        let profile = match request(&self.sender, message).await? {
+            WireNamespaceResult::Qualified(semantics, mount) => (semantics.into(), mount),
+            WireNamespaceResult::QualifiedUniform(semantics, mount) if root && !self.backup => {
+                let profile = (semantics.into(), mount);
+                cache.profile = Some(profile);
+                profile
+            }
+            _ => {
+                return Err(ProtocolError::InvalidMessage(
+                    "namespace qualify got wrong-phase reply",
+                )
+                .into())
+            }
+        };
+        cache.recent = Some((native_parent, profile));
+        Ok(profile)
+    }
+
+    async fn mount(
+        &self,
+        path: &RelativePath,
+    ) -> crate::engine::namespace::Result<WireMountCapabilities> {
+        self.profile(output_parent(path))
+            .await
+            .map(|(_, mount)| mount)
+            .map_err(qualification_error)
+    }
+}
+
+#[cfg(unix)]
+use crate::engine::domain::EntryKind;
+use crate::engine::domain::RelativePath;
+use crate::engine::namespace::Result as PreflightResult;
+use futures::future::BoxFuture;
+
+fn output_parent(path: &RelativePath) -> NamespaceParent {
+    path.parent()
+        .map_or(NamespaceParent::Root, NamespaceParent::Directory)
+}
+
+impl NamespaceQualification for RemoteNamespaceQualification {
+    fn qualify(
+        &self,
+        parent: NamespaceParent,
+    ) -> BoxFuture<'_, PreflightResult<NamespaceSemantics>> {
+        Box::pin(async move {
+            self.profile(parent)
+                .await
+                .map(|(semantics, _)| semantics)
+                .map_err(qualification_error)
+        })
+    }
+
+    #[cfg(unix)]
+    fn destination_mtime<'a>(
+        &'a self,
+        path: &'a RelativePath,
+    ) -> BoxFuture<'a, PreflightResult<crate::engine::planner::DestinationMtime>> {
+        Box::pin(async move {
+            let mount = crate::fs_util::namespace::MountCapabilities::from(self.mount(path).await?);
+            Ok(crate::engine::planner::DestinationMtime {
+                seconds: u64::from(mount.mtime_granularity_secs),
+                nanoseconds: mount.mtime_granularity_nanos(),
+            })
+        })
+    }
+
+    #[cfg(unix)]
+    fn qualify_output<'a>(
+        &'a self,
+        path: &'a RelativePath,
+        kind: EntryKind,
+        size: u64,
+    ) -> BoxFuture<'a, PreflightResult<()>> {
+        Box::pin(async move {
+            self.mount_policy
+                .validate_output(self.mount(path).await?.into(), path, kind, size)?;
+            Ok(())
+        })
+    }
+
+    fn qualify_directory_replacement<'a>(
+        &'a self,
+        path: &'a RelativePath,
+    ) -> BoxFuture<'a, PreflightResult<()>> {
+        Box::pin(async move {
+            if !self.mount(path).await?.supports_old_preserving_exchange {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "destination mount does not support old-preserving exchange for {path}"
+                    ),
+                )
+                .into());
+            }
+            Ok(())
+        })
+    }
+
+    fn qualify_namespace_write<'a>(
+        &'a self,
+        path: &'a RelativePath,
+    ) -> BoxFuture<'a, PreflightResult<()>> {
+        Box::pin(async move {
+            let parent = output_parent(path);
+            let mut previous = self.writable_parent.lock().await;
+            if previous.as_ref() != Some(&parent) {
+                let path = encode_relative_path(path.as_path())
+                    .map_err(|e| qualification_error(e.into()))?;
+                let reply = request(&self.sender, WireNamespaceRequest::CheckParentWrite(path))
+                    .await
+                    .map_err(qualification_error)?;
+                if reply != WireNamespaceResult::ParentWritable {
+                    return Err(qualification_error(
+                        ProtocolError::InvalidMessage("parent write check got wrong-phase reply")
+                            .into(),
+                    ));
+                }
+                *previous = Some(parent);
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    fn validate_delete_backup<'a>(
+        &'a self,
+        output: &'a RelativePath,
+        main: &'a dyn NamespaceQualification,
+        input: &'a crate::engine::delete_plan::DeleteAction,
+    ) -> BoxFuture<'a, PreflightResult<()>> {
+        Box::pin(async move {
+            let mount =
+                crate::fs_util::namespace::MountCapabilities::from(self.mount(output).await?);
+            if mount.max_file_size.is_some() {
+                mount.validate_size(output.as_path(), main.backup_input_size(input).await?)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn backup_input_size<'a>(
+        &'a self,
+        input: &'a crate::engine::delete_plan::DeleteAction,
+    ) -> BoxFuture<'a, PreflightResult<u64>> {
+        Box::pin(async move {
+            let path = encode_relative_path(input.path.as_path())
+                .map_err(|e| qualification_error(e.into()))?;
+            let identity = input
+                .identity
+                .ok_or_else(|| std::io::Error::other("backup input needs a scanned identity"))?;
+            match request(
+                &self.sender,
+                WireNamespaceRequest::BackupInputSize(path, *identity.as_bytes()),
+            )
+            .await
+            .map_err(qualification_error)?
+            {
+                WireNamespaceResult::BackupSize(size) => Ok(size),
+                _ => Err(qualification_error(
+                    ProtocolError::InvalidMessage("backup size check got wrong-phase reply").into(),
+                )),
+            }
         })
     }
 
@@ -482,6 +697,17 @@ mod tests {
         backups: AtomicUsize,
     }
     impl NamespaceQualification for Authority {
+        fn uniform_wire_mount(&self) -> Option<WireMountCapabilities> {
+            self.uniform.then(crate::protocol::test_mount)
+        }
+
+        fn wire_mount(
+            &self,
+            _parent: NamespaceParent,
+        ) -> BoxFuture<'_, PreflightResult<WireMountCapabilities>> {
+            Box::pin(async { Ok(crate::protocol::test_mount()) })
+        }
+
         fn uniform_semantics(&self) -> Option<NamespaceSemantics> {
             self.uniform.then_some(NamespaceSemantics::BYTE_EXACT)
         }
@@ -582,6 +808,32 @@ mod tests {
                     namespace.qualify(NamespaceParent::Root).await.unwrap(),
                     NamespaceSemantics::BYTE_EXACT
                 );
+                #[cfg(unix)]
+                {
+                    let path = RelativePath::new("file").unwrap();
+                    assert_eq!(namespace.destination_mtime(&path).await.unwrap().seconds, 2);
+                    assert!(namespace
+                        .qualify_output(&path, EntryKind::File, u64::from(u32::MAX))
+                        .await
+                        .is_ok());
+                    assert!(namespace
+                        .qualify_output(&path, EntryKind::File, u64::from(u32::MAX) + 1)
+                        .await
+                        .is_err());
+                    assert!(namespace
+                        .qualify_output(&path, EntryKind::Symlink, 0)
+                        .await
+                        .is_err());
+                    assert!(namespace
+                        .qualify_directory_replacement(&path)
+                        .await
+                        .is_err());
+                    let device = RelativePath::new("LPT1.txt").unwrap();
+                    assert!(namespace
+                        .qualify_output(&device, EntryKind::File, 0)
+                        .await
+                        .is_err());
+                }
                 for n in 0..96 {
                     let profile = namespace
                         .qualify(NamespaceParent::Directory(

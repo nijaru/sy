@@ -2,6 +2,8 @@
 //!
 //! Consolidates: archive_mode_test.rs, hardlink_test.rs, symlink_overwrite_test.rs.
 
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::process::Command;

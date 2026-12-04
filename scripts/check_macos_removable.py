@@ -134,9 +134,15 @@ def check_exclusive(sy, env, mount, scratch, local, format_name):
     check_refusal(sy, env, format_name, 'mode preservation',
                   ('--assume-exclusive-destination', '-a', *route), [mount],
                   '-a --no-perms')
-    check_refusal(sy, env, format_name, 'opted-in SSH PUSH',
-                  (*common, source / 'fresh', f'removable-peer:{destination / "push"}'),
-                  [mount], 'SSH push does not negotiate it')
+    push_target = destination / 'push'
+    push_route = (source / 'fresh', f'removable-peer:{push_target}')
+    check_refusal(sy, env, format_name, 'default SSH PUSH',
+                  ('-a', '--no-perms', *push_route), [mount], 'private 0700 staging')
+    applied(sy, env, '-n', *common, *push_route)
+    require(not push_target.exists(), f'{format_name}: SSH PUSH preview wrote the target')
+    applied(sy, env, '--verify=after', *common, *push_route)
+    require(push_target.read_bytes() == payloads['fresh'], f'{format_name}: SSH PUSH bytes differ')
+    push_target.unlink()
     (source / 'skipped-link').symlink_to('fresh')
     check_refusal(sy, env, format_name, 'unrepresentable symlink',
                   (*common, *route), [mount], '--no-links')

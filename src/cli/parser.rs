@@ -154,7 +154,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exclusive_destination_requires_a_local_receiver() {
+    fn exclusive_destination_accepts_all_receiver_locations() {
         let parse = |words: &[&str]| {
             let words: Vec<_> = words.iter().map(OsStr::new).collect();
             Arguments::parse_from(&words).unwrap().into_cli()
@@ -170,9 +170,10 @@ mod tests {
                 .unwrap()
                 .assume_exclusive_destination
         );
-        assert!(matches!(
-            parse(&["--assume-exclusive-destination", "src", "host:/dst"]),
-            Err(PathError::ExclusiveSshPush)
-        ));
+        assert!(
+            parse(&["--assume-exclusive-destination", "src", "host:/dst"])
+                .unwrap()
+                .assume_exclusive_destination
+        );
     }
 }

@@ -2501,3 +2501,49 @@ async fn overwriting_a_symlink_with_backups_refuses_in_every_direction() {
         }
     }
 }
+
+#[tokio::test]
+async fn pull_filters_fifo_before_mutation_and_protects_the_excluded_slot() {
+    use std::ffi::CString;
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let source = fixture.path().join("src");
+    let destination = fixture.path().join("dst");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    let fifo = CString::new(source.join("pipe").as_os_str().as_bytes()).unwrap();
+    // SAFETY: fifo is a NUL-terminated native pathname within the fixture.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    std::fs::write(source.join("new"), b"source bytes").unwrap();
+    std::fs::write(destination.join("pipe"), b"protected").unwrap();
+    std::fs::write(destination.join("old"), b"remove on success").unwrap();
+    let (mut from, to) = operands(&source, &destination, true);
+    from.push("/");
+    let mirror = ["--delete", "--max-delete=unlimited"];
+    let refusal = run_copy(&from, &to, &mirror, &search_path).await;
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("unsupported special file at pipe"));
+    assert!(!destination.join("new").exists());
+    assert!(destination.join("old").exists());
+    assert_eq!(
+        std::fs::read(destination.join("pipe")).unwrap(),
+        b"protected"
+    );
+
+    for rules in ["--exclude=pipe", "--gitignore"] {
+        if rules == "--gitignore" {
+            std::fs::write(source.join(".gitignore"), b"pipe\n").unwrap();
+        }
+        std::fs::write(destination.join("old"), b"remove on success").unwrap();
+        copy(&from, &to, &[mirror[0], mirror[1], rules], &search_path).await;
+        assert_eq!(
+            std::fs::read(destination.join("new")).unwrap(),
+            b"source bytes"
+        );
+        assert!(!destination.join("old").exists());
+        assert_eq!(
+            std::fs::read(destination.join("pipe")).unwrap(),
+            b"protected"
+        );
+    }
+}

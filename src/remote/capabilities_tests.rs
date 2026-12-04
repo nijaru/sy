@@ -40,13 +40,10 @@ async fn server_does_not_negotiate_incompatible_acl_principals() {
         )
         .unwrap();
         send_control(&mut client, FrameKind::ClientHello, hello.encode().unwrap()).await;
-        let response = read_handshake_frame(&mut client, FrameKind::ServerHello)
-            .await
-            .unwrap();
-        let response = ServerHello::decode(response.payload()).unwrap();
         let open = SessionOpen {
+            assume_exclusive_destination: false,
             operation,
-            path: encode_target_root(root.path(), response.platform.os).unwrap(),
+            path: encode_target_root(root.path(), Platform::current().os).unwrap(),
             operand: match operation {
                 crate::protocol::Operation::Pull => {
                     crate::protocol::OperandRequest::Source { contents: true }
@@ -58,6 +55,13 @@ async fn server_does_not_negotiate_incompatible_acl_principals() {
             intent: Default::default(),
         };
         send_control(&mut client, FrameKind::SessionOpen, open.encode().unwrap()).await;
+        let response = read_handshake_frame(&mut client, FrameKind::ServerHello)
+            .await
+            .unwrap();
+        assert_eq!(
+            ServerHello::decode(response.payload()).unwrap().version,
+            SUPPORTED_VERSIONS.max
+        );
         let ready = read_handshake_frame(&mut client, FrameKind::SessionReady)
             .await
             .unwrap();
@@ -217,6 +221,7 @@ async fn client_with_ready(operation: Operation, case: ReadyCase) -> Result<Clie
                 intent: Default::default(),
             },
             operation => crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: &root,
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: operation == crate::protocol::Operation::PreviewPush,

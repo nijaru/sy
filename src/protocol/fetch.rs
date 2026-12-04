@@ -102,10 +102,10 @@ impl WireFileFetchRequest {
     }
 }
 
-/// Read-only delta PULL opener (v4). The basis identity is an opaque
+/// Read-only delta PULL opener. The basis identity is an opaque
 /// client-owned OLD observation, never remote path or mutation authority.
-/// The client awaits empty unflagged DeltaFetchReady before generating/uploading
-/// signatures, then sends an unflagged SignatureEnd. Only after that exact phase
+/// The client uploads batches against session credit, then sends an
+/// unflagged SignatureEnd. Only after that exact phase
 /// completes may the server send preservation/operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WireDeltaFetchRequest {
@@ -116,7 +116,7 @@ pub struct WireDeltaFetchRequest {
 }
 
 impl WireDeltaFetchRequest {
-    fn validate_basis(block_size: SignatureBlockSize, basis_size: u64) -> Result<()> {
+    pub(super) fn validate_basis(block_size: SignatureBlockSize, basis_size: u64) -> Result<()> {
         if basis_size.div_ceil(u64::from(block_size.get()))
             > crate::transfer::delta::DEFAULT_MAX_BASIS_BLOCKS as u64
         {

@@ -62,7 +62,7 @@ async fn reject(selected: &Path, operation: Operation, kind: FrameKind, payload:
         let query = if operation == Operation::Pull {
             SessionQuery::Source { path: selected_path, contents: false, intent: Default::default() }
         } else {
-            SessionQuery::Destination { path: selected_path, preview: operation == Operation::PreviewPush, intent: Default::default(),
+            SessionQuery::Destination { assume_exclusive_destination: false, path: selected_path, preview: operation == Operation::PreviewPush, intent: Default::default(),
                 source: SourceShape::Leaf {
                     name: RelativePath::new("physical-source").unwrap(),
                 },
@@ -179,6 +179,7 @@ async fn entry_sessions_refuse_tree_sibling_and_descendant_read_openers() {
             (
                 FrameKind::SignatureRequest,
                 WireSignatureRequest {
+                    basis_size: 4096,
                     path: sibling_path.clone(),
                     block_size: SignatureBlockSize::new(4096).unwrap(),
                     expected_identity: sibling_identity,
@@ -397,6 +398,7 @@ async fn selected_entry_reads_and_backup_retain_original_parent_fd_after_relocat
                 }
             } else {
                 SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: selected_path,
                     preview: operation == Operation::PreviewPush,
                     intent: Default::default(),

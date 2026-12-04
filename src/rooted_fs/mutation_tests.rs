@@ -264,6 +264,7 @@ async fn session(root: &Path, operation: Operation) -> (ClientRemoteSession, Ser
                     intent: Default::default()
                 },
                 operation => crate::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: root,
                     source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                     preview: operation == crate::protocol::Operation::PreviewPush,

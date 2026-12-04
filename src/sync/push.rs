@@ -74,6 +74,7 @@ pub(super) async fn run_acquired(
     let session = SshRemoteSession::connect_until(
         &target,
         sy::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: config.assume_exclusive_destination,
             path: destination_root,
             source: bound.shape.clone(),
             preview: config.dry_run,
@@ -540,6 +541,7 @@ mod tests {
             reader,
             writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: &destination,
                 preview: false,
                 intent: Default::default(),
@@ -724,6 +726,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -810,6 +813,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -867,6 +871,7 @@ mod tests {
     /// through server-side copies beneath the destination root; the suffixed
     /// backup replaces nothing (an existing backup is overwritten) and
     /// directory structure is preserved under --backup-dir.
+    #[cfg(unix)]
     #[tokio::test]
     async fn backup_preserves_replaced_and_deleted_files_over_v3() {
         let source_root = TempDir::new().unwrap();
@@ -892,6 +897,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1028,6 +1034,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1108,6 +1115,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1207,6 +1215,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1295,6 +1304,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1343,6 +1353,7 @@ mod tests {
     /// -z/--compress transfers compressible file bytes as zstd-compressed
     /// Data chunks; the server decompresses, reconstructs, BLAKE3-verifies,
     /// and commits identical bytes.
+    #[cfg(unix)]
     #[tokio::test]
     async fn compressed_transfer_round_trips_over_v3() {
         let source_root = TempDir::new().unwrap();
@@ -1368,6 +1379,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1473,6 +1485,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1557,6 +1570,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1654,6 +1668,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1782,6 +1797,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1846,6 +1862,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1900,6 +1917,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1958,6 +1976,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -2015,6 +2034,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -2076,6 +2096,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -2146,6 +2167,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -2249,6 +2271,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -2331,6 +2354,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -2383,6 +2407,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -2452,6 +2477,7 @@ mod tests {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,

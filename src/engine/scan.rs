@@ -73,3 +73,12 @@ mod tests {
         assert_eq!(request.max_depth, None);
     }
 }
+
+/// A source scan observation that requires client-side selection before it can
+/// be treated as an error or a protected slot.
+#[derive(Debug, thiserror::Error)]
+#[error("unsupported special file at {path} ({kind:?})")]
+pub struct SpecialFile {
+    pub path: crate::engine::domain::RelativePath,
+    pub kind: crate::protocol::SpecialKind,
+}

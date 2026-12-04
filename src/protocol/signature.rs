@@ -4,8 +4,10 @@ use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize};
 
 // Valid block sizes need at most three Postcard varint bytes.
-pub(super) const MAX_SIGNATURE_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 3 + 32;
-pub(super) const MAX_SIGNATURE_BYTES: usize = 10 + 3 + 5 + STRONG_SIGNATURE_LEN;
+pub(super) const MAX_SIGNATURE_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 3 + 32 + 10;
+pub const MAX_SIGNATURE_BATCH_RECORDS: usize = 512;
+pub const SIGNATURE_RECORD_BYTES: usize = 4 + STRONG_SIGNATURE_LEN;
+pub const MAX_SIGNATURE_BATCH_BYTES: usize = MAX_SIGNATURE_BATCH_RECORDS * SIGNATURE_RECORD_BYTES;
 pub(super) const MAX_SIGNATURE_END_BYTES: usize = 10 + 10 + BASIS_IDENTITY_LEN;
 
 pub const MIN_SIGNATURE_BLOCK_SIZE: u32 = 4 * 1024;
@@ -67,77 +69,66 @@ impl TryFrom<usize> for SignatureBlockSize {
 pub struct WireSignatureRequest {
     pub path: RelativeWirePath,
     pub block_size: SignatureBlockSize,
+    pub basis_size: u64,
     pub expected_identity: [u8; BASIS_IDENTITY_LEN],
 }
 
 impl WireSignatureRequest {
     pub fn encode(&self) -> Result<Bytes> {
+        self.validate()?;
         encode_control(self, MAX_SIGNATURE_REQUEST_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        decode_control(payload, MAX_SIGNATURE_REQUEST_BYTES)
+        let request: Self = decode_control(payload, MAX_SIGNATURE_REQUEST_BYTES)?;
+        request.validate()?;
+        Ok(request)
+    }
+
+    fn validate(&self) -> Result<()> {
+        super::WireDeltaFetchRequest::validate_basis(self.block_size, self.basis_size)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct WireSignature {
-    index: u64,
-    size: u32,
-    weak: u32,
-    strong: [u8; STRONG_SIGNATURE_LEN],
-}
+/// Raw packed records. The request supplies the block geometry and stream
+/// order supplies the index, including the final partial block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureBatch(Bytes);
 
-impl WireSignature {
-    pub fn new(
-        index: u64,
-        size: u32,
-        weak: u32,
-        strong: [u8; STRONG_SIGNATURE_LEN],
-    ) -> Result<Self> {
-        if size == 0 || size > MAX_SIGNATURE_BLOCK_SIZE {
-            return Err(ProtocolError::InvalidField {
-                field: "signature_size",
-                reason: "signature block size must be within protocol bounds",
-            });
+impl SignatureBatch {
+    pub fn record_count(payload_len: usize) -> Result<usize> {
+        if payload_len == 0
+            || payload_len > MAX_SIGNATURE_BATCH_BYTES
+            || !payload_len.is_multiple_of(SIGNATURE_RECORD_BYTES)
+        {
+            return Err(ProtocolError::InvalidMessage(
+                "invalid signature batch length",
+            ));
         }
-        Ok(Self {
-            index,
-            size,
-            weak,
-            strong,
-        })
+        Ok(payload_len / SIGNATURE_RECORD_BYTES)
     }
 
-    pub const fn index(self) -> u64 {
-        self.index
+    pub fn decode(payload: Bytes) -> Result<Self> {
+        Self::record_count(payload.len())?;
+        Ok(Self(payload))
     }
 
-    pub const fn size(self) -> u32 {
-        self.size
+    pub fn into_payload(self) -> Bytes {
+        self.0
     }
 
-    pub const fn weak(self) -> u32 {
-        self.weak
-    }
-
-    pub const fn strong(self) -> [u8; STRONG_SIGNATURE_LEN] {
-        self.strong
-    }
-
-    pub fn encode(self) -> Result<Bytes> {
-        encode_control(&self, MAX_SIGNATURE_BYTES)
-    }
-
-    pub fn decode(payload: &[u8]) -> Result<Self> {
-        decode_control(payload, MAX_SIGNATURE_BYTES)
-    }
-}
-
-impl<'de> Deserialize<'de> for WireSignature {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let (index, size, weak, strong) = Deserialize::deserialize(deserializer)?;
-        Self::new(index, size, weak, strong).map_err(serde::de::Error::custom)
+    pub fn records(&self) -> impl ExactSizeIterator<Item = (u32, [u8; STRONG_SIGNATURE_LEN])> + '_ {
+        self.0
+            .as_chunks::<SIGNATURE_RECORD_BYTES>()
+            .0
+            .iter()
+            .map(|record| {
+                let (weak, strong) = record.split_at(4);
+                (
+                    u32::from_le_bytes(weak.try_into().expect("fixed weak checksum")),
+                    strong.try_into().expect("fixed strong checksum"),
+                )
+            })
     }
 }
 
@@ -198,163 +189,61 @@ impl<'de> Deserialize<'de> for WireSignatureEnd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
 
-    fn path() -> RelativeWirePath {
-        RelativeWirePath::from_components([b"dir".as_slice(), b"f\xff".as_slice()]).unwrap()
-    }
-
-    fn exact<T: std::fmt::Debug + PartialEq>(
-        payload: &[u8],
-        expected: &T,
-        decode: fn(&[u8]) -> Result<T>,
-    ) {
-        assert_eq!(&decode(payload).unwrap(), expected);
-        for length in 0..payload.len() {
-            assert!(decode(&payload[..length]).is_err(), "prefix {length}");
+    #[test]
+    fn batch_records_are_fixed_width_little_endian() {
+        let raw = [0x78, 0x56, 0x34, 0x12]
+            .into_iter()
+            .chain([9; 16])
+            .collect::<Vec<_>>();
+        let batch = SignatureBatch::decode(Bytes::copy_from_slice(&raw)).unwrap();
+        assert_eq!(
+            batch.records().collect::<Vec<_>>(),
+            vec![(0x1234_5678, [9; 16])]
+        );
+        assert_eq!(batch.into_payload().as_ref(), raw);
+        for size in [
+            0,
+            1,
+            19,
+            21,
+            MAX_SIGNATURE_BATCH_BYTES - 1,
+            MAX_SIGNATURE_BATCH_BYTES + 20,
+        ] {
+            assert!(SignatureBatch::decode(Bytes::from(vec![0; size])).is_err());
         }
-        let mut trailing = payload.to_vec();
-        trailing.push(0);
-        assert!(decode(&trailing).is_err());
+        assert_eq!(
+            SignatureBatch::record_count(MAX_SIGNATURE_BATCH_BYTES).unwrap(),
+            512
+        );
     }
 
     #[test]
-    fn signature_request_uses_typed_postcard_fields() {
-        let path = path();
-        let payload = postcard::to_allocvec(&(path.as_encoded(), 4096_u32, [7_u8; 32])).unwrap();
+    fn request_and_end_round_trip_with_bounded_basis_geometry() {
         let request = WireSignatureRequest {
-            path,
+            path: RelativeWirePath::from_components([b"basis"]).unwrap(),
+            basis_size: 4097,
             block_size: SignatureBlockSize::new(4096).unwrap(),
             expected_identity: [7; 32],
         };
-        assert_eq!(request.encode().unwrap().as_ref(), payload);
-        exact(&payload, &request, WireSignatureRequest::decode);
-    }
-
-    #[test]
-    fn signature_record_uses_typed_postcard_fields() {
-        let payload =
-            postcard::to_allocvec(&(7_u64, 4096_u32, 0x1234_5678_u32, [9_u8; 16])).unwrap();
-        let signature = WireSignature::new(7, 4096, 0x1234_5678, [9; 16]).unwrap();
-        assert_eq!(signature.encode().unwrap().as_ref(), payload);
-        exact(&payload, &signature, WireSignature::decode);
-    }
-
-    #[test]
-    fn signature_end_uses_typed_postcard_fields() {
-        for (size, count) in [(0_u64, 0_u64), (4097, 2)] {
-            let payload = postcard::to_allocvec(&(size, count, [9_u8; 32])).unwrap();
-            let end = WireSignatureEnd::new(size, count, [9; 32]).unwrap();
-            assert_eq!(end.encode().unwrap().as_ref(), payload);
-            exact(&payload, &end, WireSignatureEnd::decode);
-        }
-    }
-
-    #[test]
-    fn signature_private_invariants_hold_even_through_direct_serde() {
-        for invalid in [
-            0_u32,
-            1024,
-            4095,
-            4097,
-            MAX_SIGNATURE_BLOCK_SIZE + 1,
-            u32::MAX,
-        ] {
-            assert!(SignatureBlockSize::new(invalid).is_err());
-            assert!(postcard::from_bytes::<SignatureBlockSize>(
-                &postcard::to_allocvec(&invalid).unwrap()
-            )
-            .is_err());
-            let payload =
-                postcard::to_allocvec(&(path().as_encoded(), invalid, [7_u8; 32])).unwrap();
-            assert!(WireSignatureRequest::decode(&payload).is_err());
-        }
-        for power in 12..=20 {
-            let size = 1_u32 << power;
-            let block = SignatureBlockSize::new(size).unwrap();
-            assert_eq!(
-                postcard::from_bytes::<SignatureBlockSize>(&postcard::to_allocvec(&size).unwrap())
-                    .unwrap(),
-                block
-            );
-        }
-        for invalid in [0, MAX_SIGNATURE_BLOCK_SIZE + 1, u32::MAX] {
-            assert!(WireSignature::new(0, invalid, 0, [0; 16]).is_err());
-            let payload = postcard::to_allocvec(&(0_u64, invalid, 0_u32, [0_u8; 16])).unwrap();
-            assert!(WireSignature::decode(&payload).is_err());
-            assert!(postcard::from_bytes::<WireSignature>(&payload).is_err());
-        }
-        for (size, count) in [(0_u64, 1_u64), (1, 0), (u64::MAX, 0), (0, u64::MAX)] {
-            assert!(WireSignatureEnd::new(size, count, [0; 32]).is_err());
-            let payload = postcard::to_allocvec(&(size, count, [0_u8; 32])).unwrap();
-            assert!(WireSignatureEnd::decode(&payload).is_err());
-            assert!(postcard::from_bytes::<WireSignatureEnd>(&payload).is_err());
-        }
-    }
-
-    #[test]
-    fn signature_controls_bound_paths_and_aggregate_before_deserialization() {
-        let first = vec![b'a'; u16::MAX as usize];
-        let second = vec![b'b'; MAX_WIRE_PATH_BYTES - 6 - first.len()];
-        let path =
-            RelativeWirePath::from_components([first.as_slice(), second.as_slice()]).unwrap();
-        let request = WireSignatureRequest {
-            path,
-            block_size: SignatureBlockSize::new(MAX_SIGNATURE_BLOCK_SIZE).unwrap(),
-            expected_identity: [7; 32],
-        };
         let payload = request.encode().unwrap();
-        assert_eq!(payload.len(), MAX_SIGNATURE_REQUEST_BYTES);
         assert_eq!(WireSignatureRequest::decode(&payload).unwrap(), request);
-        let signature =
-            WireSignature::new(u64::MAX, MAX_SIGNATURE_BLOCK_SIZE, u32::MAX, [9; 16]).unwrap();
-        let payload = signature.encode().unwrap();
-        assert_eq!(payload.len(), MAX_SIGNATURE_BYTES);
-        assert_eq!(WireSignature::decode(&payload).unwrap(), signature);
-        let end = WireSignatureEnd::new(u64::MAX, u64::MAX, [9; 32]).unwrap();
-        let payload = end.encode().unwrap();
-        assert_eq!(payload.len(), MAX_SIGNATURE_END_BYTES);
-        assert_eq!(WireSignatureEnd::decode(&payload).unwrap(), end);
-
-        for invalid_path in [vec![0, 1, 0, 0], vec![b'a'; MAX_WIRE_PATH_BYTES + 1]] {
-            let payload = postcard::to_allocvec(&(
-                invalid_path.as_slice(),
-                MIN_SIGNATURE_BLOCK_SIZE,
-                [7_u8; 32],
-            ))
-            .unwrap();
-            assert!(payload.len() <= MAX_SIGNATURE_REQUEST_BYTES);
-            assert!(WireSignatureRequest::decode(&payload).is_err());
+        for length in 0..payload.len() {
+            assert!(WireSignatureRequest::decode(&payload[..length]).is_err());
         }
-        assert!(WireSignatureRequest::decode(&postcard::to_allocvec(&u64::MAX).unwrap()).is_err());
-        assert!(matches!(
-            WireSignatureRequest::decode(&vec![255; MAX_SIGNATURE_REQUEST_BYTES + 1]),
-            Err(ProtocolError::PayloadTooLarge { .. })
-        ));
-        assert!(matches!(
-            WireSignature::decode(&[255; MAX_SIGNATURE_BYTES + 1]),
-            Err(ProtocolError::PayloadTooLarge { .. })
-        ));
-        assert!(matches!(
-            WireSignatureEnd::decode(&[255; MAX_SIGNATURE_END_BYTES + 1]),
-            Err(ProtocolError::PayloadTooLarge { .. })
-        ));
-    }
-
-    proptest! {
-        #[test]
-        fn arbitrary_signature_payloads_never_panic(payload in prop::collection::vec(any::<u8>(), 0..4096)) {
-            let _ = WireSignatureRequest::decode(&payload);
-            let _ = WireSignature::decode(&payload);
-            let _ = WireSignatureEnd::decode(&payload);
+        assert!(WireSignatureRequest {
+            basis_size: u64::MAX,
+            ..request
         }
-
-        #[test]
-        fn signature_messages_preserve_all_scalars(index in any::<u64>(), size in 1..=MAX_SIGNATURE_BLOCK_SIZE, weak in any::<u32>(), strong in any::<[u8;16]>(), identity in any::<[u8;32]>()) {
-            let signature = WireSignature::new(index, size, weak, strong).unwrap();
-            prop_assert_eq!(WireSignature::decode(&signature.encode().unwrap()).unwrap(), signature);
-            let end = WireSignatureEnd::new(u64::from(size), index.max(1), identity).unwrap();
-            prop_assert_eq!(WireSignatureEnd::decode(&end.encode().unwrap()).unwrap(), end);
+        .encode()
+        .is_err());
+        for (bytes, blocks) in [(0, 0), (4097, 2)] {
+            let end = WireSignatureEnd::new(bytes, blocks, [7; 32]).unwrap();
+            let payload = end.encode().unwrap();
+            assert_eq!(WireSignatureEnd::decode(&payload).unwrap(), end);
+            for length in 0..payload.len() {
+                assert!(WireSignatureEnd::decode(&payload[..length]).is_err());
+            }
         }
     }
 }

@@ -73,7 +73,7 @@ pub(crate) struct MountCapabilities {
     pub requires_writeback_before_publish: bool,
     pub windows_name_rules: bool,
     pub max_file_size: Option<u64>,
-    pub mtime_granularity_secs: u64,
+    pub mtime_granularity_secs: u32,
     pub mount_id: Option<u64>,
 }
 
@@ -213,6 +213,28 @@ impl DestinationMountPolicy {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_output(
+        self,
+        mount: MountCapabilities,
+        path: &crate::engine::domain::RelativePath,
+        kind: crate::engine::domain::EntryKind,
+        size: u64,
+    ) -> io::Result<()> {
+        use crate::engine::domain::EntryKind;
+        let name = path.as_path().file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid destination name")
+        })?;
+        self.validate_name(mount, name)?;
+        match kind {
+            EntryKind::File => mount.validate_size(path.as_path(), size),
+            EntryKind::Symlink if mount.is_fat() => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("destination mount cannot represent symlink {path}; use --no-links to skip symlinks"),
+            )),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn validate(

@@ -36,7 +36,7 @@ use crate::remote::router::{
     FrameRouter, IncomingStream, RouterConfig, RouterError, RouterRole, RouterSender,
     SharedRouterError,
 };
-use crate::remote::scan::{request_scan, serve_incoming_scan_session};
+use crate::remote::scan::serve_incoming_scan_session;
 use crate::remote::signature::{
     choose_signature_block_size, request_signatures, serve_incoming_signatures_rooted,
     RemoteSignatureError, SignatureEvent, SignatureStream,
@@ -45,7 +45,7 @@ use crate::remote::transfer::{
     request_file_transfer, serve_incoming_file_rooted, RemoteTransferError,
 };
 use crate::remote::xattr::{request_read_xattrs, serve_incoming_xattr_rooted, RemoteXattrError};
-use crate::remote::{server_handshake, OpenedServerSession, SessionRoot};
+use crate::remote::{server_handshake_with, OpenedServerSession, SessionRoot};
 use crate::rooted_fs::RootedFs;
 use crate::transfer::delta::{
     BasisBlock, BasisIndex, BasisIndexBuilder, BasisIndexError, BasisIndexLimits,
@@ -177,7 +177,14 @@ impl ClientRemoteSession {
                 .map_err(|_| RemoteSessionError::HandshakeTimeout)??,
             None => handshake.await?,
         };
-        let router = FrameRouter::start(reader, writer, RouterRole::Client, config)?;
+        let router = FrameRouter::start_with_signature_credit(
+            reader,
+            writer,
+            RouterRole::Client,
+            config,
+            negotiated.ready.signature_upload_credit,
+            negotiated.ready.signature_builder_window,
+        )?;
         Ok(Self {
             operation: query.operation(),
             server: negotiated.server,
@@ -185,6 +192,8 @@ impl ClientRemoteSession {
             binding: std::sync::Arc::new(client::ClientRootBinding::new(
                 negotiated.ready,
                 query.intent(),
+                #[cfg(unix)]
+                query.assumes_exclusive_destination(),
             )),
             router,
         })
@@ -217,7 +226,7 @@ impl ClientRemoteSession {
     }
 
     pub async fn scan(&self, request: ScanRequest) -> crate::remote::scan::Result<EntryStream> {
-        request_scan(&self.router.sender(), request, self.server.platform.os).await
+        self.request_handle().scan(request).await
     }
 
     pub async fn content_hash(
@@ -639,9 +648,12 @@ impl ServerRemoteSession {
         let deadline = config
             .idle_timeout
             .map_or(maximum, |timeout| timeout.min(maximum));
-        let mut opened = tokio::time::timeout(deadline, server_handshake(&mut reader, &mut writer))
-            .await
-            .map_err(|_| RemoteSessionError::HandshakeTimeout)??;
+        let mut opened = tokio::time::timeout(
+            deadline,
+            server_handshake_with(&mut reader, &mut writer, config, || {}),
+        )
+        .await
+        .map_err(|_| RemoteSessionError::HandshakeTimeout)??;
         if opened.operation != Operation::Pull {
             let mut destination = match opened.rooted {
                 SessionRoot::Present(rooted) => {
@@ -661,7 +673,14 @@ impl ServerRemoteSession {
                 }
             };
         }
-        let router = FrameRouter::start(reader, writer, RouterRole::Server, config)?;
+        let router = FrameRouter::start_with_signature_credit(
+            reader,
+            writer,
+            RouterRole::Server,
+            config,
+            opened.ready.signature_upload_credit,
+            opened.ready.signature_builder_window,
+        )?;
         match &mut opened.rooted {
             SessionRoot::Present(rooted) => {
                 #[cfg(unix)]
@@ -1415,6 +1434,7 @@ async fn preview_requests_have_only_the_observed_read_authority() {
                 reader,
                 writer,
                 crate::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: &root,
                     source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                     preview: true,
@@ -1558,6 +1578,7 @@ mod tests {
             client_reader,
             client_writer,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: root.path(),
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1677,6 +1698,7 @@ mod tests {
             client_reader,
             client_writer,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: root.path(),
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1769,6 +1791,7 @@ mod tests {
             client_reader,
             client_writer,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1842,6 +1865,7 @@ mod tests {
             client_reader,
             client_writer,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -1907,6 +1931,7 @@ mod tests {
             client_reader,
             client_writer,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination_root.path(),
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -2018,6 +2043,7 @@ mod tests {
             client_reader,
             client_writer,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: &root_path,
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,

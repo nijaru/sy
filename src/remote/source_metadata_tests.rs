@@ -204,6 +204,7 @@ async fn followed_file_metadata_uses_closed_actual_capture_before_ack() {
             reader,
             writer,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination.path(),
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,

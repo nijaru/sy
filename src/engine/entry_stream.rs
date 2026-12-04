@@ -87,7 +87,8 @@ impl EntryStream {
     }
 
     /// Retain worker ownership when selection wraps the underlying queue.
-    pub(crate) fn filter_map<F, Fut>(mut self, filter: F) -> Self
+    #[doc(hidden)]
+    pub fn filter_map<F, Fut>(mut self, filter: F) -> Self
     where
         F: FnMut(Result<Entry, BoxError>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Option<Result<Entry, BoxError>>> + Send + 'static,

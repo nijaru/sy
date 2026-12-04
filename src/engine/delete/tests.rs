@@ -80,6 +80,7 @@ async fn common_deletion_preserves_observations_backups_and_late_arrivals() {
                     cr,
                     cw,
                     crate::remote::operand::SessionQuery::Destination {
+                        assume_exclusive_destination: false,
                         path: directory.path(),
                         source: crate::rooted_fs::operand::SourceShape::Directory {
                             basename: None,
@@ -337,6 +338,7 @@ async fn cutoff_after_backup_refuses_new_removal_and_joins_the_real_session() {
         cr,
         cw,
         crate::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: false,
             path: directory.path(),
             source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
             preview: false,

@@ -179,6 +179,7 @@ async fn closed_link_capture_is_private_readless_and_cancellable_in_all_placemen
                                 }
                             }
                             operation => crate::remote::operand::SessionQuery::Destination {
+                                assume_exclusive_destination: false,
                                 path,
                                 source: crate::rooted_fs::operand::SourceShape::Directory {
                                     basename: None,

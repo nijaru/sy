@@ -206,6 +206,7 @@ async fn remote_parity_rechecks_identity_and_selected_metadata() {
             client_reader,
             client_writer,
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: &root,
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,

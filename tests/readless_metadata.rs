@@ -255,6 +255,7 @@ async fn source_metadata_capture_is_readless_and_ignores_exported_scan_values() 
                             }
                         }
                         operation => sy::remote::operand::SessionQuery::Destination {
+                            assume_exclusive_destination: false,
                             path: if operation == Operation::Push {
                                 destination.path()
                             } else {

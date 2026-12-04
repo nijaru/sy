@@ -3,6 +3,20 @@ use crate::endpoint::local_identity::{metadata_identity, stat_identity, FileIden
 use crate::engine::domain::{Entry, EntryIdentity, EntryKind, RelativePath, Timestamp};
 use crate::engine::reconcile::{BoxError, EntryStream};
 use crate::engine::scan::ScanRequest;
+use crate::engine::scan::SpecialFile;
+use crate::protocol::SpecialKind;
+
+fn special_kind(stat: &libc::stat) -> Option<SpecialKind> {
+    Some(match stat.st_mode & libc::S_IFMT {
+        libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK => return None,
+        libc::S_IFIFO => SpecialKind::Fifo,
+        libc::S_IFSOCK => SpecialKind::Socket,
+        libc::S_IFBLK => SpecialKind::BlockDevice,
+        libc::S_IFCHR => SpecialKind::CharDevice,
+        _ => SpecialKind::Other,
+    })
+}
+
 use crate::engine::scan_sort::{NameSpool, SortBudget};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
@@ -171,6 +185,12 @@ impl RootedFs {
                             stat.st_mode & libc::S_IFMT == libc::S_IFDIR,
                         )?
                     {
+                        return Ok(());
+                    }
+                }
+                if source {
+                    if let Some(kind) = special_kind(&stat) {
+                        let _ = sender.blocking_send(Err(Box::new(SpecialFile { path, kind })));
                         return Ok(());
                     }
                 }
@@ -345,7 +365,7 @@ fn walk_tree(
         scope,
         protected,
         || sender.is_closed(),
-        |entry| Ok(sender.blocking_send(Ok(entry)).is_ok()),
+        |entry| Ok(sender.blocking_send(entry).is_ok()),
     )
 }
 
@@ -358,7 +378,7 @@ pub(super) fn walk_tree_with(
     mut scope: Option<&mut crate::engine::ignore_scope::SourceIgnoreScope>,
     protected: Option<&crate::filter::FilterEngine>,
     cancelled: impl Fn() -> bool,
-    mut consume: impl FnMut(Entry) -> Result<bool, BoxError>,
+    mut consume: impl FnMut(Result<Entry, BoxError>) -> Result<bool, BoxError>,
 ) -> Result<(), RootedScanError> {
     let scratch_parent = tempfile::env::temp_dir();
     let held_root = File::from(
@@ -457,7 +477,7 @@ pub(super) fn walk_tree_with(
         if protected_artifact {
             // Driver-retired names can disappear between enumeration and stat.
             // The protected name alone is enough to retain its ancestors.
-            if !consume(Entry::protected(relative, EntryKind::File))
+            if !consume(Ok(Entry::protected(relative, EntryKind::File)))
                 .map_err(RootedScanError::Consumer)?
             {
                 return Ok(());
@@ -480,7 +500,7 @@ pub(super) fn walk_tree_with(
         if protected.is_some_and(|filter| {
             excluded_vcs || filter.should_exclude(relative.as_path(), kind == EntryKind::Directory)
         }) {
-            if !consume(Entry::protected(relative, kind)).map_err(RootedScanError::Consumer)? {
+            if !consume(Ok(Entry::protected(relative, kind))).map_err(RootedScanError::Consumer)? {
                 return Ok(());
             }
             continue;
@@ -501,6 +521,19 @@ pub(super) fn walk_tree_with(
                 )
                 .map_err(RootedScanError::SourceIgnore)?
             {
+                continue;
+            }
+        }
+        if scope.is_some() {
+            if let Some(kind) = special_kind(&stat) {
+                if !consume(Err(Box::new(SpecialFile {
+                    path: relative,
+                    kind,
+                })))
+                .map_err(RootedScanError::Consumer)?
+                {
+                    return Ok(());
+                }
                 continue;
             }
         }
@@ -539,7 +572,7 @@ pub(super) fn walk_tree_with(
                     .map_err(|error| RootedScanError::Consumer(Box::new(error)))?;
             }
         }
-        if !consume(inspected.entry).map_err(RootedScanError::Consumer)? {
+        if !consume(Ok(inspected.entry)).map_err(RootedScanError::Consumer)? {
             return Ok(());
         }
         if request.max_depth.is_none_or(|limit| depth + 1 < limit) {
@@ -951,7 +984,7 @@ mod tests {
                         None,
                         || false,
                         |entry| {
-                            entries.push(entry);
+                            entries.push(entry.unwrap());
                             Ok(true)
                         },
                     )

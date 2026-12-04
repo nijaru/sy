@@ -1102,6 +1102,7 @@ async fn runtime_push_commits_delete_before_restoring_parent_metadata() {
         client_reader,
         client_writer,
         crate::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: false,
             path: destination_root.path(),
             source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
             preview: false,

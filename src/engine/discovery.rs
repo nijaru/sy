@@ -5,6 +5,8 @@
 use super::domain::{Entry, EntryIdentity, EntryKind, RelativePath, Timestamp};
 use super::native_path;
 use super::reconcile::{BoxError, EntryStream};
+use crate::engine::scan::SpecialFile;
+use crate::protocol::SpecialKind;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -16,6 +18,7 @@ const RESIDENT_BYTES: usize = 256 * 1024;
 const MAX_PATH_BYTES: usize = 128 * 1024;
 const MAX_RECORD_BYTES: usize = 2 * MAX_PATH_BYTES + 256;
 const HEADER_BYTES: u64 = 4 + 32;
+const SPECIAL_RECORD: u32 = 1 << 31;
 
 #[cfg(test)]
 mod tests;
@@ -158,10 +161,11 @@ fn decode(payload: &[u8]) -> io::Result<Entry> {
     })
 }
 
-fn checksum(ordinal: u64, payload: &[u8]) -> blake3::Hash {
+fn checksum(ordinal: u64, envelope: u32, payload: &[u8]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"sy/discovery/v1\0");
     hasher.update(&ordinal.to_le_bytes());
+    hasher.update(&envelope.to_be_bytes());
     hasher.update(payload);
     hasher.finalize()
 }
@@ -233,6 +237,26 @@ impl EntryCapture {
     }
 
     pub(crate) async fn append(&mut self, entry: &Entry) -> io::Result<()> {
+        self.append_record(&entry.path, false, || encode(entry))
+            .await
+    }
+
+    pub(crate) async fn append_special(&mut self, entry: &SpecialFile) -> io::Result<()> {
+        self.append_record(&entry.path, true, || {
+            let path = native_path::encode(entry.path.as_path().as_os_str());
+            check_path(entry.path.as_path(), &path)?;
+            postcard::to_allocvec(&(path.as_slice(), entry.kind))
+                .map_err(|_| invalid("cannot encode special discovery record"))
+        })
+        .await
+    }
+
+    async fn append_record(
+        &mut self,
+        path: &RelativePath,
+        special: bool,
+        encode: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> io::Result<()> {
         if !self.healthy {
             return Err(invalid("discovery capture is terminal"));
         }
@@ -241,11 +265,11 @@ impl EntryCapture {
         if self
             .previous
             .as_ref()
-            .is_some_and(|previous| entry.path <= *previous)
+            .is_some_and(|previous| path <= previous)
         {
             return Err(invalid("discovery entries are not strictly ordered"));
         }
-        let payload = encode(entry)?;
+        let payload = encode()?;
         if payload.len() > MAX_RECORD_BYTES {
             return Err(invalid("discovery record exceeds limit"));
         }
@@ -262,7 +286,8 @@ impl EntryCapture {
         if end > RESIDENT_BYTES as u64 {
             self.spill().await?;
         }
-        let tag = checksum(self.records, &payload);
+        let envelope = length | if special { SPECIAL_RECORD } else { 0 };
+        let tag = checksum(self.records, envelope, &payload);
         match &mut self.storage {
             CaptureStorage::Memory(bytes) => {
                 let end = end as usize; // The bounded in-memory extent fits usize.
@@ -270,19 +295,19 @@ impl EntryCapture {
                     let capacity = end.max((bytes.capacity() * 2).min(RESIDENT_BYTES));
                     bytes.reserve_exact(capacity - bytes.len());
                 }
-                bytes.extend_from_slice(&length.to_be_bytes());
+                bytes.extend_from_slice(&envelope.to_be_bytes());
                 bytes.extend_from_slice(tag.as_bytes());
                 bytes.extend_from_slice(&payload);
             }
             CaptureStorage::File(file) => {
-                file.write_u32(length).await?;
+                file.write_u32(envelope).await?;
                 file.write_all(tag.as_bytes()).await?;
                 file.write_all(&payload).await?;
             }
         }
         self.end = end;
         self.records = records;
-        self.previous = Some(entry.path.clone());
+        self.previous = Some(path.clone());
         self.healthy = true;
         Ok(())
     }
@@ -316,15 +341,27 @@ impl EntryCapture {
     pub(crate) async fn seal(self) -> io::Result<EntryStream> {
         let replay = self.replay().await?;
         let entries = futures::stream::try_unfold(replay, |mut replay| async move {
-            Ok::<_, io::Error>(replay.next().await?.map(|entry| (entry, replay)))
+            Ok::<_, io::Error>(replay.next_record().await?.map(|entry| (entry, replay)))
         })
-        .map(|result| result.map_err(|error| Box::new(error) as BoxError));
+        .map(|result| {
+            result
+                .map_err(|error| Box::new(error) as BoxError)
+                .and_then(|entry| entry)
+        });
         Ok(EntryStream::captured(entries))
     }
 }
 
 impl Replay {
+    #[cfg(test)]
     async fn next(&mut self) -> io::Result<Option<Entry>> {
+        self.next_record()
+            .await?
+            .map(|item| item.map_err(io::Error::other))
+            .transpose()
+    }
+
+    async fn next_record(&mut self) -> io::Result<Option<Result<Entry, BoxError>>> {
         if !self.healthy {
             return Err(invalid("discovery replay is terminal"));
         }
@@ -337,7 +374,8 @@ impl Replay {
             return Ok(None);
         }
         let reader = self.storage.reader();
-        let length = reader.read_u32().await?;
+        let envelope = reader.read_u32().await?;
+        let length = envelope & !SPECIAL_RECORD;
         if length == 0 || u64::from(length) > MAX_RECORD_BYTES as u64 {
             return Err(invalid("invalid discovery record length"));
         }
@@ -354,10 +392,26 @@ impl Replay {
                 .map_err(|_| invalid("discovery record exceeds target range"))?
         ];
         reader.read_exact(&mut payload).await?;
-        if checksum(self.ordinal, &payload) != blake3::Hash::from(tag) {
+        if checksum(self.ordinal, envelope, &payload) != blake3::Hash::from(tag) {
             return Err(invalid("damaged discovery record"));
         }
-        let entry = decode(&payload)?;
+        let entry = if envelope & SPECIAL_RECORD != 0 {
+            let (record, remaining) = postcard::take_from_bytes::<(&[u8], SpecialKind)>(&payload)
+                .map_err(|_| invalid("invalid special discovery record"))?;
+            if !remaining.is_empty() || record.0.len() > MAX_PATH_BYTES {
+                return Err(invalid("invalid special discovery path bounds"));
+            }
+            let path = native_path::decode(record.0)?;
+            check_path(&path, record.0)?;
+            let path =
+                RelativePath::new(path).map_err(|_| invalid("invalid special discovery path"))?;
+            Err(Box::new(SpecialFile {
+                path,
+                kind: record.1,
+            }) as BoxError)
+        } else {
+            Ok(decode(&payload)?)
+        };
         self.offset = end;
         self.ordinal += 1;
         self.healthy = true;

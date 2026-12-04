@@ -73,7 +73,7 @@ fn streaming_delta(c: &mut Criterion) {
             *byte ^= 0x5a;
         }
         let rewrite = corpus(size, 0x7654_3210);
-        for block_size in [4096, 64 * 1024, 1024 * 1024] {
+        for block_size in [4096, 8192, 64 * 1024, 1024 * 1024] {
             let index = basis(&old, block_size);
             for (case, source) in [
                 ("unchanged", old.as_slice()),

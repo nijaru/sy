@@ -211,10 +211,11 @@ pub struct Cli {
     #[usage(display_order = 164, long)]
     pub no_links: bool,
 
-    /// Assert exclusive control of all access to a local destination mount for the entire run.
+    /// Assert exclusive control of all access to the destination mount for the entire run.
     ///
     /// This operator assertion admits mounts that cannot enforce private POSIX staging, such as
-    /// removable FAT32/exFAT or fixed-mode NTFS-3G. Applies to local copies and SSH pulls.
+    /// removable FAT32/exFAT or fixed-mode NTFS-3G. Applies to local copies and SSH pushes and pulls.
+    /// The destination mount is qualified during both preview and apply.
     #[usage(display_order = 164, long)]
     pub assume_exclusive_destination: bool,
 
@@ -432,11 +433,6 @@ impl Cli {
             anyhow::bail!("--diff requires --dry-run (it details planned changes only)");
         }
 
-        if self.assume_exclusive_destination
-            && self.destination.as_ref().is_some_and(SyncPath::is_remote)
-        {
-            return Err(PathError::ExclusiveSshPush.into());
-        }
         if let (Some(source), Some(dest)) = (&self.source, &self.destination) {
             if source.is_remote() && dest.is_remote() {
                 anyhow::bail!("Remote-to-remote sync is not supported");

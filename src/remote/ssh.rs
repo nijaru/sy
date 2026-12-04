@@ -114,7 +114,7 @@ impl SshRemoteSession {
                 ClientRemoteSession::connect(reader, writer, query, router_config)
                     .await
                     .with_context(|| format!(
-                        "SSH handshake failed (local sy {}, protocol {}; ensure a matching sy binary is installed on the remote PATH)",
+                        "SSH handshake failed (local sy {}, protocol {}). SSH peers require matching sy protocol versions; update the remote sy binary on the remote PATH",
                         env!("CARGO_PKG_VERSION"),
                         crate::protocol::SUPPORTED_VERSIONS
                     ))

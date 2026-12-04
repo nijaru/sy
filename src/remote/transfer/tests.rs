@@ -544,6 +544,7 @@ async fn selected_followed_source_capture_is_independent_of_later_publication() 
             &mut client_reader,
             &mut client_writer,
             &crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination.path(),
                 source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -646,6 +647,7 @@ async fn whole_file_stream_commits_only_after_verified_file_end() {
         &mut client_reader,
         &mut client_writer,
         &crate::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: false,
             path: destination_root.path(),
             source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
             preview: false,
@@ -744,6 +746,7 @@ async fn delta_stream_reuses_pinned_destination_basis() {
         &mut client_reader,
         &mut client_writer,
         &crate::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: false,
             path: destination_root.path(),
             source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
             preview: false,

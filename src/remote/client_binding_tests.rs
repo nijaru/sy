@@ -28,6 +28,7 @@ async fn acquisition_is_one_shared_acknowledged_epoch_for_all_handles() {
             reader,
             writer,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: &root.join(selected.as_path()),
                 preview: false,
                 intent,
@@ -125,6 +126,7 @@ async fn interrupted_acquisition_fails_the_session_instead_of_retrying_an_unknow
             reader,
             writer,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: &root.join(selected.as_path()),
                 preview: false,
                 intent: Default::default(),
@@ -208,6 +210,7 @@ async fn acquisition_cannot_downgrade_or_expand_the_accepted_session_contract() 
             reader,
             writer,
             crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: &root,
                 source: SourceShape::Directory { basename: None },
                 preview: false,

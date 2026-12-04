@@ -82,6 +82,10 @@ pub(crate) fn authorize(
                 | crate::protocol::WireNamespaceRequest::Qualify(
                     crate::protocol::WireNamespaceParent::Root,
                 ) => Ok(()),
+                crate::protocol::WireNamespaceRequest::CheckParentWrite(path)
+                | crate::protocol::WireNamespaceRequest::BackupInputSize(path, _) => {
+                    require_selected(path)
+                }
                 crate::protocol::WireNamespaceRequest::Qualify(
                     crate::protocol::WireNamespaceParent::Directory(path),
                 ) => Err(mismatch(RequestedScope::Path(path))),

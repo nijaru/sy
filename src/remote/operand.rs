@@ -19,6 +19,7 @@ pub enum SessionQuery<'a> {
         path: &'a Path,
         source: SourceShape,
         preview: bool,
+        assume_exclusive_destination: bool,
         intent: SessionIntent,
     },
 }
@@ -38,6 +39,16 @@ impl SessionQuery<'_> {
         }
     }
 
+    pub(super) fn assumes_exclusive_destination(&self) -> bool {
+        matches!(
+            self,
+            Self::Destination {
+                assume_exclusive_destination: true,
+                ..
+            }
+        )
+    }
+
     pub(super) fn encode(&self, peer: PlatformOs) -> Result<SessionOpen> {
         let (path, operand) = match self {
             Self::Source { path, contents, .. } => (
@@ -54,6 +65,7 @@ impl SessionQuery<'_> {
             ),
         };
         Ok(SessionOpen {
+            assume_exclusive_destination: self.assumes_exclusive_destination(),
             operation: self.operation(),
             path: encode_target_root(path, peer)?,
             operand,
@@ -135,6 +147,7 @@ mod tests {
                 reader,
                 writer,
                 crate::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: &destination,
                     preview: false,
                     intent: Default::default(),

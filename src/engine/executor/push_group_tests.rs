@@ -35,6 +35,7 @@ async fn session_config(
         cr,
         cw,
         crate::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: false,
             path: root,
             source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
             preview: false,

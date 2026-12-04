@@ -1,5 +1,5 @@
 use super::codec::{decode_control, encode_control};
-use super::{Result, WirePath, MAX_WIRE_PATH_BYTES};
+use super::{RelativeWirePath, Result, WirePath, MAX_WIRE_PATH_BYTES};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -42,10 +42,65 @@ impl WireScanRequest {
     }
 }
 
+pub(super) const MAX_SPECIAL_ENTRY_BYTES: usize = MAX_WIRE_PATH_BYTES + 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpecialKind {
+    Fifo,
+    Socket,
+    BlockDevice,
+    CharDevice,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecialEntry {
+    pub relative_path: RelativeWirePath,
+    pub special_kind: SpecialKind,
+}
+
+impl SpecialEntry {
+    pub fn encode(&self) -> Result<Bytes> {
+        encode_control(self, MAX_SPECIAL_ENTRY_BYTES)
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self> {
+        decode_control(payload, MAX_SPECIAL_ENTRY_BYTES)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn source_special_entry_has_checked_kind_and_path_bounds() {
+        let path = RelativeWirePath::from_components([b"dir".as_slice(), b"pipe"]).unwrap();
+        for kind in [
+            SpecialKind::Fifo,
+            SpecialKind::Socket,
+            SpecialKind::BlockDevice,
+            SpecialKind::CharDevice,
+            SpecialKind::Other,
+        ] {
+            let entry = SpecialEntry {
+                relative_path: path.clone(),
+                special_kind: kind,
+            };
+            let encoded = entry.encode().unwrap();
+            assert_eq!(SpecialEntry::decode(&encoded).unwrap(), entry);
+            let mut invalid = encoded.to_vec();
+            *invalid.last_mut().unwrap() = 5;
+            assert!(SpecialEntry::decode(&invalid).is_err());
+            assert!(SpecialEntry::decode(&encoded[..encoded.len() - 1]).is_err());
+            invalid.push(0);
+            assert!(SpecialEntry::decode(&invalid).is_err());
+        }
+        let invalid = postcard::to_allocvec(&(b"".as_slice(), 0_u8)).unwrap();
+        assert!(SpecialEntry::decode(&invalid).is_err());
+        assert!(SpecialEntry::decode(&vec![0; MAX_SPECIAL_ENTRY_BYTES + 1]).is_err());
+    }
 
     #[test]
     fn scan_control_uses_typed_postcard_fields() {

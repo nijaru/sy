@@ -8,16 +8,16 @@ mod tests;
 use crate::endpoint::local::LocalEndpoint;
 use crate::engine::domain::{Entry, RelativePath};
 use crate::protocol::{
-    Frame, FrameFlags, FrameKind, PlatformOs, SignatureBlockSize, WireDeltaFetchRequest,
-    WireFetchCompression, WireFileBasis, WireFileBegin, WireFileFetchRequest, WireSignature,
-    WireSignatureEnd,
+    Frame, FrameFlags, FrameKind, PlatformOs, SignatureBatch, SignatureBlockSize,
+    WireDeltaFetchRequest, WireFetchCompression, WireFileBasis, WireFileBegin,
+    WireFileFetchRequest, WireSignatureEnd,
 };
 use crate::remote::fetch::FetchPolicy;
 use crate::remote::router::{RouterSender, StreamInbox};
 use crate::remote::transfer::population::{
     prepare_pull_reconstruction_blocking, ReconstructionReceiver,
 };
-use crate::remote::transfer::{RemoteTransferError, Result, PRODUCER_QUEUE_DEPTH};
+use crate::remote::transfer::{RemoteTransferError, Result};
 #[cfg(test)]
 use crate::rooted_fs::PublishedFileProof;
 use crate::transfer::delta::{
@@ -153,6 +153,7 @@ pub(crate) async fn prepare_delta(
     let destination_wire_path = crate::remote::path::encode_relative_path(target.path.as_path())?;
     let metadata_intent = target.metadata;
     let flags_requested = policy.preservation.flags;
+    let _builder_slot = sender.reserve_signature_builder().await?;
     let mut inbox = sender.open_stream()?;
     let stream_id = inbox.stream_id();
     let rooted = target.endpoint.rooted_fs(false).await?;
@@ -182,32 +183,6 @@ pub(crate) async fn prepare_delta(
                 payload,
             )?)
             .await?;
-        let ready = inbox
-            .recv()
-            .await?
-            .ok_or(RemoteTransferError::UnexpectedStreamEnd {
-                stream_id: stream_id.get(),
-            })?;
-        let frame = ready.frame();
-        if let Some(error) = crate::remote::router::stream_error(frame) {
-            return Err(RemoteTransferError::Peer(error));
-        }
-        if frame.kind() != FrameKind::DeltaFetchReady {
-            return Err(RemoteTransferError::PrematureFetchFrame(frame.kind()));
-        }
-        if !frame.flags().is_empty() {
-            return Err(RemoteTransferError::FrameFlags {
-                kind: frame.kind(),
-                flags: frame.flags().bits(),
-            });
-        }
-        if !frame.payload().is_empty() {
-            return Err(crate::protocol::ProtocolError::InvalidField {
-                field: "delta_fetch_ready",
-                reason: "payload must be empty",
-            }
-            .into());
-        }
         Ok(())
     }
     .await;
@@ -226,22 +201,13 @@ pub(crate) async fn prepare_delta(
             },
         });
     }
-    // Waiting requests carry no signature frames: otherwise router-global
-    // inbound permits can starve the ACKs that release server admission.
-    let (tx, mut rx) = mpsc::channel::<WireSignature>(PRODUCER_QUEUE_DEPTH);
+    let (tx, mut rx) = mpsc::channel::<SignatureBatch>(2);
     let producer = tokio::task::spawn_blocking(move || {
         prepared.produce_pull_signatures_blocking(block_size, tx)
     });
     let uploading = async {
         while let Some(signature) = rx.recv().await {
-            sender
-                .send(Frame::new(
-                    FrameKind::Signature,
-                    FrameFlags::empty(),
-                    stream_id,
-                    signature.encode()?,
-                )?)
-                .await?;
+            sender.send_signature_batch(stream_id, signature).await?;
         }
         Ok(())
     };
@@ -249,7 +215,10 @@ pub(crate) async fn prepare_delta(
         biased;
         error = sender.closed() => Err(RemoteTransferError::Router(error)),
         early = inbox.recv() => Err(match early {
-            Ok(Some(early)) => RemoteTransferError::PrematureFetchFrame(early.frame().kind()),
+            Ok(Some(early)) => match crate::remote::router::stream_error(early.frame()) {
+                Some(error) => RemoteTransferError::Peer(error),
+                None => RemoteTransferError::PrematureFetchFrame(early.frame().kind()),
+            },
             Ok(None) => RemoteTransferError::UnexpectedStreamEnd { stream_id: stream_id.get() },
             Err(error) => RemoteTransferError::Router(error),
         }),
@@ -361,6 +330,7 @@ pub(crate) async fn prepare_delta(
 /// from the opaque OLD identity; the uploaded index is bounded before ingestion.
 pub(crate) async fn receive_basis(
     inbox: &mut StreamInbox,
+    sender: &RouterSender,
     request: &WireDeltaFetchRequest,
 ) -> Result<BasisIndex> {
     let mut builder = BasisIndexBuilder::new(request.block_size.get(), BasisIndexLimits::default())
@@ -368,7 +338,6 @@ pub(crate) async fn receive_basis(
     let expected_count = request
         .basis_size
         .div_ceil(u64::from(request.block_size.get()));
-    let mut size = 0_u64;
     loop {
         let routed = inbox
             .recv()
@@ -382,35 +351,28 @@ pub(crate) async fn receive_basis(
             });
         }
         match frame.kind() {
-            FrameKind::Signature => {
-                let block = WireSignature::decode(frame.payload())?;
-                if block.index() >= expected_count {
-                    return Err(RemoteTransferError::InvalidDeltaSignatures("extra block"));
+            FrameKind::SignatureBatch => {
+                for block in crate::remote::signature::batch_blocks(
+                    frame.payload().clone(),
+                    builder.block_count() as u64,
+                    request.basis_size,
+                    request.block_size.get(),
+                )? {
+                    builder
+                        .push(BasisBlock {
+                            index: block.index,
+                            size: block.size,
+                            weak: block.weak,
+                            strong: block.strong,
+                        })
+                        .map_err(std::io::Error::other)?;
                 }
-                let expected_size = (request.basis_size
-                    - block.index() * u64::from(request.block_size.get()))
-                .min(u64::from(request.block_size.get()));
-                if u64::from(block.size()) != expected_size {
-                    return Err(RemoteTransferError::InvalidDeltaSignatures(
-                        "wrong block length",
-                    ));
-                }
-                size = size
-                    .checked_add(u64::from(block.size()))
-                    .ok_or(RemoteTransferError::ByteCountOverflow)?;
-                builder
-                    .push(BasisBlock {
-                        index: block.index(),
-                        size: block.size(),
-                        weak: block.weak(),
-                        strong: block.strong(),
-                    })
-                    .map_err(std::io::Error::other)?;
+                drop(routed);
+                sender.return_signature_credit().await?;
             }
             FrameKind::SignatureEnd => {
                 let end = WireSignatureEnd::decode(frame.payload())?;
                 if end.file_size() != request.basis_size
-                    || size != request.basis_size
                     || end.block_count() != expected_count
                     || builder.block_count() as u64 != expected_count
                     || end.basis_identity() != request.basis_identity

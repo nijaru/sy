@@ -4,9 +4,10 @@ use super::{RelativeWirePath, Result, MAX_WIRE_PATH_BYTES};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-// Request variant, directory-parent variant, and a three-byte path length.
-pub(super) const MAX_NAMESPACE_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 5;
-pub(super) const MAX_NAMESPACE_RESULT_BYTES: usize = 3;
+// The largest request adds a variant, a three-byte path length and an identity.
+pub(super) const MAX_NAMESPACE_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 36;
+// A full profile uses 38 bytes with maximal integer encodings.
+pub(super) const MAX_NAMESPACE_RESULT_BYTES: usize = 40;
 
 /// One name-comparison axis reported for a containing destination parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +25,37 @@ pub enum NameFolding {
 pub struct WireNamespaceSemantics {
     pub case: NameFolding,
     pub normalization: NameFolding,
+}
+
+/// Filesystem class and effective capabilities of a held destination parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireMountClass {
+    Native,
+    Fat32,
+    Exfat,
+    Ntfs3g,
+    Ntfs3,
+    Fuse,
+    Nfs,
+    Smb,
+    MacFat32,
+    MacExfat,
+    MacNtfs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireMountCapabilities {
+    pub class: WireMountClass,
+    pub enforces_private_permissions: bool,
+    pub provisional_inode_on_write: bool,
+    pub supports_old_preserving_exchange: bool,
+    pub supports_no_replace_or_link: bool,
+    pub deferred_unlink_semantics: bool,
+    pub requires_writeback_before_publish: bool,
+    pub windows_name_rules: bool,
+    pub max_file_size: Option<u64>,
+    pub mtime_granularity_secs: u32,
+    pub mount_id: Option<u64>,
 }
 
 /// Root is explicit: the relative path codec deliberately excludes empty paths.
@@ -44,6 +76,8 @@ pub enum WireNamespaceRequest {
     /// Bounded registration of parents whose collision rules came from a
     /// uniform hint. These still enter native custody before seal.
     QualifyUniform(#[serde(deserialize_with = "decode_parents")] Vec<RelativeWirePath>),
+    CheckParentWrite(RelativeWirePath),
+    BackupInputSize(RelativeWirePath, [u8; 32]),
 }
 
 impl WireNamespaceRequest {
@@ -72,11 +106,13 @@ impl WireNamespaceRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireNamespaceResult {
     Begun,
-    Qualified(WireNamespaceSemantics),
+    Qualified(WireNamespaceSemantics, WireMountCapabilities),
     Sealed,
     BackupAddressValidated,
-    QualifiedUniform(WireNamespaceSemantics),
+    QualifiedUniform(WireNamespaceSemantics, WireMountCapabilities),
     UniformRegistered,
+    ParentWritable,
+    BackupSize(u64),
 }
 
 impl WireNamespaceResult {
@@ -121,6 +157,23 @@ fn decode_parents<'de, D: serde::Deserializer<'de>>(
         }
     }
     deserializer.deserialize_seq(Parents)
+}
+
+#[cfg(test)]
+pub(crate) fn test_mount() -> WireMountCapabilities {
+    WireMountCapabilities {
+        class: WireMountClass::MacFat32,
+        enforces_private_permissions: false,
+        provisional_inode_on_write: true,
+        supports_old_preserving_exchange: false,
+        supports_no_replace_or_link: true,
+        deferred_unlink_semantics: false,
+        requires_writeback_before_publish: false,
+        windows_name_rules: true,
+        max_file_size: Some(u32::MAX.into()),
+        mtime_granularity_secs: 2,
+        mount_id: Some(17),
+    }
 }
 
 #[cfg(test)]
@@ -177,22 +230,38 @@ mod tests {
         ];
         for case in 0_usize..3 {
             for normalization in 0_usize..3 {
-                let fixture =
-                    postcard::to_allocvec(&(1_u32, case as u32, normalization as u32)).unwrap();
-                let reply = WireNamespaceResult::Qualified(WireNamespaceSemantics {
-                    case: axes[case],
-                    normalization: axes[normalization],
-                });
-                assert_eq!(WireNamespaceResult::decode(&fixture).unwrap(), reply);
-                assert_eq!(reply.encode().unwrap().as_ref(), fixture);
-                assert_eq!(fixture.len(), MAX_NAMESPACE_RESULT_BYTES);
-                assert_eq!(
-                    postcard::from_bytes::<WireNamespaceSemantics>(&fixture[1..]).unwrap(),
+                let fixture = postcard::to_allocvec(&(
+                    1_u32,
+                    case as u32,
+                    normalization as u32,
+                    8_u8,
+                    false,
+                    true,
+                    false,
+                    true,
+                    false,
+                    false,
+                    true,
+                    Some(u64::from(u32::MAX)),
+                    2_u64,
+                    Some(17_u64),
+                ))
+                .unwrap();
+                let reply = WireNamespaceResult::Qualified(
                     WireNamespaceSemantics {
                         case: axes[case],
-                        normalization: axes[normalization]
-                    }
+                        normalization: axes[normalization],
+                    },
+                    test_mount(),
                 );
+                assert_eq!(WireNamespaceResult::decode(&fixture).unwrap(), reply);
+                assert_eq!(reply.encode().unwrap().as_ref(), fixture);
+                assert!(fixture.len() <= MAX_NAMESPACE_RESULT_BYTES);
+                for field in 4..11 {
+                    let mut invalid = fixture.clone();
+                    invalid[field] = 2;
+                    assert!(WireNamespaceResult::decode(&invalid).is_err());
+                }
                 for end in 0..fixture.len() {
                     assert!(WireNamespaceResult::decode(&fixture[..end]).is_err());
                 }
@@ -225,7 +294,7 @@ mod tests {
             assert!(WireNamespaceRequest::decode(&trailing).is_err());
         }
         // Unknown request and parent variants, and an empty native component.
-        for payload in [&[6][..], &[3], &[1, 2], &[1, 1, 4, 0, 1, 0, 0]] {
+        for payload in [&[8][..], &[3], &[1, 2], &[1, 1, 4, 0, 1, 0, 0]] {
             assert!(WireNamespaceRequest::decode(payload).is_err());
         }
     }
@@ -239,15 +308,15 @@ mod tests {
         for (request, expected_len) in [
             (
                 WireNamespaceRequest::Qualify(WireNamespaceParent::Directory(path.clone())),
-                MAX_NAMESPACE_REQUEST_BYTES,
+                MAX_WIRE_PATH_BYTES + 5,
             ),
             (
                 WireNamespaceRequest::QualifyBackup(WireNamespaceParent::Directory(path.clone())),
-                MAX_NAMESPACE_REQUEST_BYTES,
+                MAX_WIRE_PATH_BYTES + 5,
             ),
             (
                 WireNamespaceRequest::ValidateBackupAddress(path),
-                MAX_NAMESPACE_REQUEST_BYTES - 1,
+                MAX_WIRE_PATH_BYTES + 4,
             ),
         ] {
             let encoded = request.encode().unwrap();
@@ -273,7 +342,7 @@ mod tests {
         oversized_path.extend_from_slice(&second);
         oversized_path.push(255);
         let oversized = postcard::to_allocvec(&(3_u32, oversized_path.as_slice())).unwrap();
-        assert_eq!(oversized.len(), MAX_NAMESPACE_REQUEST_BYTES);
+        assert_eq!(oversized.len(), MAX_WIRE_PATH_BYTES + 5);
         assert!(WireNamespaceRequest::decode(&oversized).is_err());
         assert_eq!(
             postcard::from_bytes::<WireNamespaceRequest>(&oversized),
@@ -319,12 +388,10 @@ mod tests {
                 assert!(postcard::from_bytes::<WireNamespaceResult>(&reply).is_err());
             }
         }
-        for tag in 6_u32..=255 {
+        for tag in 8_u32..=255 {
             let payload = postcard::to_allocvec(&tag).unwrap();
             assert!(WireNamespaceResult::decode(&payload).is_err());
-            if tag >= 6 {
-                assert!(WireNamespaceRequest::decode(&payload).is_err());
-            }
+            assert!(WireNamespaceRequest::decode(&payload).is_err());
         }
     }
 
@@ -387,14 +454,20 @@ mod tests {
         use super::super::NameFolding;
         for reply in [
             WireNamespaceResult::Begun,
-            WireNamespaceResult::Qualified(WireNamespaceSemantics {
-                case: NameFolding::Exact,
-                normalization: NameFolding::Unspecified,
-            }),
-            WireNamespaceResult::QualifiedUniform(WireNamespaceSemantics {
-                case: NameFolding::Exact,
-                normalization: NameFolding::Exact,
-            }),
+            WireNamespaceResult::Qualified(
+                WireNamespaceSemantics {
+                    case: NameFolding::Exact,
+                    normalization: NameFolding::Unspecified,
+                },
+                test_mount(),
+            ),
+            WireNamespaceResult::QualifiedUniform(
+                WireNamespaceSemantics {
+                    case: NameFolding::Exact,
+                    normalization: NameFolding::Exact,
+                },
+                test_mount(),
+            ),
             WireNamespaceResult::UniformRegistered,
             WireNamespaceResult::Sealed,
             WireNamespaceResult::BackupAddressValidated,

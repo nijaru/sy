@@ -32,16 +32,22 @@ pub struct ProtocolVersion {
     pub minor: u16,
 }
 
+impl ProtocolVersion {
+    pub const fn new(major: u16, minor: u16) -> Self {
+        Self { major, minor }
+    }
+}
+
 impl fmt::Display for ProtocolVersion {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(output, "{}.{}", self.major, self.minor)
     }
 }
 
-pub const PROTOCOL_V4: ProtocolVersion = ProtocolVersion { major: 4, minor: 3 };
+pub const PROTOCOL_V5: ProtocolVersion = ProtocolVersion::new(5, 0);
 
 /// Both handshake entrypoints reject other schemas before opening operands.
-pub const SUPPORTED_VERSIONS: VersionRange = VersionRange::exact(PROTOCOL_V4);
+pub const SUPPORTED_VERSIONS: VersionRange = VersionRange::exact(PROTOCOL_V5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VersionRange {
@@ -434,7 +440,7 @@ mod tests {
 
     #[test]
     fn version_negotiation_rejects_disjoint_ranges() {
-        let client = VersionRange::exact(PROTOCOL_V4);
+        let client = VersionRange::exact(PROTOCOL_V5);
         let server = VersionRange::exact(ProtocolVersion {
             major: 3,
             minor: 13,
@@ -443,21 +449,19 @@ mod tests {
         assert!(matches!(error, ProtocolError::NoCompatibleVersion { .. }));
         assert_eq!(
             error.to_string(),
-            format!("no compatible protocol version (client {PROTOCOL_V4}, server 3.13)")
+            format!("SSH peers require matching sy protocol versions; update the remote sy binary (client {PROTOCOL_V5}, server 3.13)")
         );
     }
 
     #[test]
     fn current_wire_contract_rejects_earlier_versions() {
-        assert_eq!(SUPPORTED_VERSIONS, VersionRange::exact(PROTOCOL_V4));
+        assert_eq!(SUPPORTED_VERSIONS, VersionRange::exact(PROTOCOL_V5));
         assert_eq!(
             negotiate_version(SUPPORTED_VERSIONS, SUPPORTED_VERSIONS).unwrap(),
-            PROTOCOL_V4
+            PROTOCOL_V5
         );
         let v3 = (0..=13).map(|minor| ProtocolVersion { major: 3, minor });
-        for previous in
-            v3.chain((0..PROTOCOL_V4.minor).map(|minor| ProtocolVersion { major: 4, minor }))
-        {
+        for previous in v3.chain((0..=3).map(|minor| ProtocolVersion { major: 4, minor })) {
             let previous = VersionRange::exact(previous);
             for (client, server) in [
                 (previous, SUPPORTED_VERSIONS),
@@ -474,7 +478,7 @@ mod tests {
     #[test]
     fn client_hello_round_trip_includes_client_platform() {
         let hello = ClientHello::new(
-            VersionRange::exact(PROTOCOL_V4),
+            VersionRange::exact(PROTOCOL_V5),
             capabilities(),
             Platform {
                 os: PlatformOs::Macos,
@@ -490,7 +494,7 @@ mod tests {
     #[test]
     fn server_hello_round_trip() {
         let hello = ServerHello::new(
-            PROTOCOL_V4,
+            PROTOCOL_V5,
             capabilities(),
             Platform {
                 os: PlatformOs::Linux,
@@ -506,14 +510,14 @@ mod tests {
     #[test]
     fn decode_rejects_truncation_and_trailing_data() {
         let hello = ClientHello::new(
-            VersionRange::exact(PROTOCOL_V4),
+            VersionRange::exact(PROTOCOL_V5),
             capabilities(),
             Platform::current(),
             "build",
         )
         .unwrap();
         let server =
-            ServerHello::new(PROTOCOL_V4, capabilities(), Platform::current(), "build").unwrap();
+            ServerHello::new(PROTOCOL_V5, capabilities(), Platform::current(), "build").unwrap();
         for (client, encoded) in [
             (true, hello.encode().unwrap()),
             (false, server.encode().unwrap()),
@@ -703,7 +707,7 @@ mod tests {
     fn unknown_capability_bits_are_forward_compatible() {
         let capabilities = CapabilitySet::from_bits_retain(1_u64 << 63);
         let hello =
-            ServerHello::new(PROTOCOL_V4, capabilities, Platform::current(), "future").unwrap();
+            ServerHello::new(PROTOCOL_V5, capabilities, Platform::current(), "future").unwrap();
         let decoded = ServerHello::decode(&hello.encode().unwrap()).unwrap();
         assert_eq!(decoded.capabilities.bits(), 1_u64 << 63);
     }

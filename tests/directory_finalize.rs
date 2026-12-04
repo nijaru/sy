@@ -384,6 +384,7 @@ async fn run_case(
                         intent: Default::default(),
                     },
                     operation => sy::remote::operand::SessionQuery::Destination {
+                        assume_exclusive_destination: false,
                         path: root,
                         source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                         preview: operation == sy::protocol::Operation::PreviewPush,
@@ -875,6 +876,7 @@ async fn failed_parent_finalization_retains_published_and_unchanged_sources() {
                         cr,
                         cw,
                         sy::remote::operand::SessionQuery::Destination {
+                            assume_exclusive_destination: false,
                             path: destination.path(),
                             source: sy::rooted_fs::operand::SourceShape::Directory {
                                 basename: None,

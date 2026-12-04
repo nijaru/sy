@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** SSH requires private wire v5.0 on both peers. Startup takes
+  one round trip and rejects older peers before remote operand access.
+
 - **Breaking:** Mirror deletion requires `--delete`. Use `--dirs` for
   nonrecursive directory copies. `--max-delete=0` forbids deletion and
   `--max-delete=unlimited` removes the ceiling.
@@ -18,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--no-perms`, `--no-times`, and `--no-links` to override archive
   defaults. `--no-links` also overrides `-L` on pulls.
 - Added `--assume-exclusive-destination` for compatible mounted local and
-  SSH pull destinations. FAT32, exFAT, fixed-mode NTFS-3G, NFS, and SMB are
+  SSH push and pull destinations. FAT32, exFAT, fixed-mode NTFS-3G, NFS, and SMB are
   qualified during preview and apply. Mount-specific filename, file-size,
   timestamp, staging, and preservation limits apply.
 
@@ -34,16 +37,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Apply explicit filters before inspecting excluded special files in local
   verification. Tightened filter handling and ordered shutdown on interrupt.
 - Propagate NDJSON output errors and retain graceful handling of closed pipes.
-- Hardened v4.3 frame validation, request routing, and receive budgets without
-  changing the wire version. Restored the Windows compile gate.
+- Apply client exclusions to special files reported by SSH pull. Preserve
+  excluded slots during mirror deletion and reject selected specials in preflight.
+- Hardened frame validation and request routing. Restored the Windows compile gate.
 
 ### Performance
 
 - Reduce local planning journal I/O, improve fresh-copy reflink fallback,
   reduce pathname allocation in native calls, and reuse qualified directory
   descriptors with bounded parallel preparation and finalization.
-- Reduce SSH frame and scratch I/O overhead and combine delta matches.
-  Bounded queues constrain resource use independently of requested concurrency.
+- Batch up to 512 rolling signatures per frame with 20 bytes per record.
+  A session-wide upload window lets delta pulls send signatures with the
+  fetch request. Separate limits bound inbound frames and basis indexes.
+- Reduce SSH scratch I/O and combine delta matches.
 
 ## [0.5.1]
 

@@ -44,28 +44,32 @@ pub use group::{
 };
 pub use handshake::{
     negotiate_version, CapabilitySet, ClientHello, Platform, PlatformArch, PlatformOs,
-    ProtocolVersion, ServerHello, VersionRange, PROTOCOL_V4, SUPPORTED_VERSIONS,
+    ProtocolVersion, ServerHello, VersionRange, PROTOCOL_V5, SUPPORTED_VERSIONS,
 };
 pub use hash::{WireHashRequest, WireHashResult, HASH_DIGEST_LEN, HASH_IDENTITY_LEN};
 pub use metadata::{WireMetadata, WireMetadataTarget};
 pub use mutation::WireMutation;
 pub(crate) use mutation::{WireMutationAction, WireMutationResult};
+#[cfg(test)]
+pub(crate) use namespace::test_mount;
 pub use namespace::{
-    NameFolding, WireNamespaceParent, WireNamespaceRequest, WireNamespaceResult,
-    WireNamespaceSemantics,
+    NameFolding, WireMountCapabilities, WireMountClass, WireNamespaceParent, WireNamespaceRequest,
+    WireNamespaceResult, WireNamespaceSemantics,
 };
 pub use path::{
     RelativeWirePath, WirePath, MAX_WIRE_COMPONENTS, MAX_WIRE_COMPONENT_BYTES, MAX_WIRE_PATH_BYTES,
 };
-pub use scan::{WireScanRequest, WireScanScope};
+pub use scan::{SpecialEntry, SpecialKind, WireScanRequest, WireScanScope};
 mod acquire;
 pub use acquire::AcquireRoot;
 mod operand;
 pub use operand::{OperandRequest, ResolvedOperand, SourceShape};
+pub(crate) use session::MAX_SIGNATURE_UPLOAD_CREDIT;
 pub use session::{Operation, PreservationRequest, SessionIntent, SessionOpen, SessionReady};
 pub use signature::{
-    SignatureBlockSize, WireSignature, WireSignatureEnd, WireSignatureRequest,
-    MAX_SIGNATURE_BLOCK_SIZE, MIN_SIGNATURE_BLOCK_SIZE, STRONG_SIGNATURE_LEN,
+    SignatureBatch, SignatureBlockSize, WireSignatureEnd, WireSignatureRequest,
+    MAX_SIGNATURE_BATCH_BYTES, MAX_SIGNATURE_BLOCK_SIZE, MIN_SIGNATURE_BLOCK_SIZE,
+    SIGNATURE_RECORD_BYTES, STRONG_SIGNATURE_LEN,
 };
 pub use source_ignore::{WireSourceIgnoreRequest, WireSourceIgnoreResult};
 pub use source_metadata::WireSourceMetadataRead;
@@ -118,7 +122,7 @@ pub enum ProtocolError {
     #[error("invalid relative wire path: {0}")]
     InvalidRelativePath(&'static str),
 
-    #[error("no compatible protocol version (client {client}, server {server})")]
+    #[error("SSH peers require matching sy protocol versions; update the remote sy binary (client {client}, server {server})")]
     NoCompatibleVersion {
         client: VersionRange,
         server: VersionRange,

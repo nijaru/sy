@@ -149,6 +149,25 @@ pub trait NamespaceQualification: Send + Sync {
     fn uniform_semantics(&self) -> Option<NamespaceSemantics> {
         None
     }
+    #[doc(hidden)]
+    fn uniform_wire_mount(&self) -> Option<crate::protocol::WireMountCapabilities> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn wire_mount(
+        &self,
+        _parent: NamespaceParent,
+    ) -> BoxFuture<'_, Result<crate::protocol::WireMountCapabilities>> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "destination mount profile unavailable",
+            )
+            .into())
+        })
+    }
+
     fn qualify<'a>(&'a self, parent: NamespaceParent) -> BoxFuture<'a, Result<NamespaceSemantics>>;
     fn destination_mtime<'a>(
         &'a self,
@@ -1870,6 +1889,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn unqualified_byte_collation_cannot_admit_xfs_latin1_aliases() {
         use std::os::unix::ffi::OsStringExt;

@@ -69,6 +69,7 @@ async fn controller_counts_confirmed_removals_not_already_absent_candidates() {
                 cr,
                 cw,
                 crate::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: directory.path(),
                     source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                     preview: false,
@@ -170,6 +171,7 @@ async fn unexpected_nonempty_directory_fails_after_partial_deletion_and_retains_
                 cr,
                 cw,
                 crate::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
                     path: directory.path(),
                     source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
                     preview: false,

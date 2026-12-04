@@ -95,7 +95,7 @@ Run `sy --help` or see [man/sy.1](man/sy.1) for the complete flag reference.
 | `--backup` / `--backup-mode <MODE>` | Enable backups with the operand-free flag and choose `simple` or `numbered` |
 | `--modify-window <SECS>` | Allow this timestamp difference in the quick comparison. Default `0` |
 | `--no-perms`, `--no-times`, `--no-links` | Override permission, time, and symlink handling enabled by other flags, including `-a` and `-L` |
-| `--assume-exclusive-destination` | Allow compatible local destinations where `sy` cannot prove owner-only staging. Requires exclusive access to the destination mount for the run |
+| `--assume-exclusive-destination` | Allow compatible destinations where `sy` cannot prove owner-only staging. Requires exclusive access to the destination mount for the run |
 | `-t, --preserve-times` | Preserve source modification times |
 | `-p, --preserve-permissions` | Preserve permission bits |
 | `-X, -A, -H, -F` | Preserve xattrs, ACLs (`acl` feature), hardlinks, BSD flags (macOS) |
@@ -136,8 +136,9 @@ they do not apply to `dest/src` itself.
 ### Remote sync (SSH)
 
 `sy` uses external OpenSSH to launch `sy __serve` on the remote host over a
-private multiplexed v4.3 protocol. Both peers must support v4.3; earlier
-wire versions are rejected before opening the remote operand.
+private multiplexed v5.0 protocol. Install a v5.0-capable `sy` on both peers.
+The agent rejects earlier wire versions before accessing the remote operand.
+Startup takes one round trip.
 
 ```bash
 sy -a /local user@host:/remote
@@ -204,9 +205,9 @@ Filter precedence: `--filter` rules (in CLI order), then `--include` /
 `--include-from`, then `--exclude` / `--exclude-from` / `--exclude-vcs`, then
 `--exclude-template`, then `.syignore` in a local source directory. With
 `--gitignore`, the source scan prunes ignored entries before applying these
-filters, so `--include` cannot re-include a pruned entry. Local verification
-prunes excluded special files before inspecting them. The v4.3 SSH source
-scan can still fail on a FIFO before the pull client applies an exclusion.
+filters, so `--include` cannot re-include a pruned entry. Local sync and SSH
+pull skip excluded special files such as FIFOs. A selected special file
+fails preflight before any destination changes.
 A local `.syignore`
 that cannot be read or parsed stops the run, including previews. See
 [templates/README.md](templates/README.md) for reusable ignore templates.
@@ -248,7 +249,7 @@ SSH transfers are always BLAKE3-verified before the destination commit;
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Local sync | Supported | Root-confined staged atomic replacement; APFS `clonefileat` (≥64 KiB) and Btrfs/XFS `FICLONE` |
-| SSH push & pull | Supported | Private v4.3 protocol over OpenSSH (`sy __serve`), delta sync (rolling + BLAKE3), zstd compression |
+| SSH push & pull | Supported | Private v5.0 protocol over OpenSSH (`sy __serve`), delta sync (rolling + BLAKE3), zstd compression |
 | Filters & ignore files | Supported | `--filter`, `--include`/`--exclude`, `*-from`, `--exclude-template`, `.syignore`, `--gitignore`, `--exclude-vcs` |
 | Mirror deletion (`--delete`) | Supported | Local, push, and pull; source-ignore protection and `--max-delete` threshold (default: 50%) |
 | Hard links (`-H`) | Supported | Whole-group topology and metadata for local, SSH push, and SSH pull |
@@ -307,9 +308,10 @@ private staging. Permission-enforcing NTFS mounts can qualify directly.
 These checks concern the destination. Read-only source copies can use
 supported mounts without this assertion.
 
-For local copies and SSH pulls, use `--assume-exclusive-destination` only
-while you control all access to the destination mount for the entire run.
-SSH push cannot convey this assertion to the destination. When using `-a`
+For local copies, SSH pushes, and SSH pulls, use
+`--assume-exclusive-destination` only while you control all access to the
+destination mount for the entire run. For an SSH push, the remote agent
+qualifies the destination during preview and apply. When using `-a`
 on a mount without proven private permissions, add `--no-perms` and omit
 explicit ACL (`-A`), xattr (`-X`), and BSD flag (`-F`) preservation.
 FAT32 and exFAT also require `--no-links` to skip symlinks and cannot
@@ -390,7 +392,7 @@ inspect profiles with `--list-profiles` and `--show-profile <NAME>`.
 
 | Feature | sy | rsync |
 |---------|-----|-------|
-| Wire protocol | Private v4.3 (`sy __serve`) | rsync protocol |
+| Wire protocol | Private v5.0 (`sy __serve`) | rsync protocol |
 | Delta sync | Rolling + BLAKE3 | Rolling + MD5/xxHash |
 | COW cloning | APFS (`clonefileat`), Btrfs/XFS (`FICLONE`) | No |
 | Compression | zstd | zlib / zstd / lz4 |

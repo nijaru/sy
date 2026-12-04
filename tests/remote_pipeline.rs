@@ -79,6 +79,7 @@ async fn copy_tree(source: &Path, destination: &Path, pull: bool, window: usize)
         }
     } else {
         sy::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: false,
             path: destination,
             source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
             preview: false,
@@ -215,6 +216,7 @@ async fn pipelined_invalid_digest_or_destination_never_publishes_over_process_pi
             child.stdout.take().unwrap(),
             child.stdin.take().unwrap(),
             sy::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
                 path: destination.path(),
                 source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
                 preview: false,
@@ -334,6 +336,7 @@ async fn changed_small_source_is_refused_before_publication_over_process_pipes()
         child.stdout.take().unwrap(),
         child.stdin.take().unwrap(),
         sy::remote::operand::SessionQuery::Destination {
+            assume_exclusive_destination: false,
             path: destination.path(),
             source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
             preview: false,
