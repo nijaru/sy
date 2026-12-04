@@ -107,7 +107,11 @@ impl SshRemoteSession {
                 let reader = child.stdout.take().context("failed to open SSH stdout")?;
                 ClientRemoteSession::connect(reader, writer, query, router_config)
                     .await
-                    .context("SSH handshake failed (ensure a matching sy binary is installed on the remote PATH)")
+                    .with_context(|| format!(
+                        "SSH handshake failed (local sy {}, protocol {}; ensure a matching sy binary is installed on the remote PATH)",
+                        env!("CARGO_PKG_VERSION"),
+                        crate::protocol::SUPPORTED_VERSIONS
+                    ))
             } => result,
         };
         match connection {
@@ -321,7 +325,13 @@ mod tests {
             Ok(_) => panic!("malformed handshake must fail"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("SSH handshake failed"));
+        let message = error.to_string();
+        assert!(message.contains(&format!(
+            "SSH handshake failed (local sy {}, protocol {}",
+            env!("CARGO_PKG_VERSION"),
+            crate::protocol::SUPPORTED_VERSIONS
+        )));
+        assert!(message.contains("remote PATH"));
         let pid = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
         assert_process_gone(pid).await;
     }

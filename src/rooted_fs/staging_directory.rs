@@ -56,13 +56,9 @@ fn create_private_dir_at(
             });
         }
     };
-    // Do not mutate or remove a same-name replacement if another actor raced
-    // the mkdirat/openat interval.
     // SAFETY: `geteuid` reads effective process credentials without pointers.
     let effective_uid = unsafe { libc::geteuid() };
-    if created.st_mode & libc::S_IFMT != libc::S_IFDIR || created.st_uid != effective_uid {
-        return Err(RootedFsError::StagingDirectoryChanged);
-    }
+    validate_created_directory(component, &created, effective_uid)?;
 
     let directory = match open_dir_at(parent, component) {
         Ok(directory) => directory,
@@ -98,6 +94,28 @@ fn create_private_dir_at(
         };
     }
     Ok(directory)
+}
+
+#[cfg(unix)]
+fn validate_created_directory(
+    component: &OsStr,
+    created: &libc::stat,
+    effective_uid: libc::uid_t,
+) -> Result<()> {
+    // A mount can synthesize ownership, and a replacement can race mkdirat.
+    // In either case lack of ownership must not authorize mutation or cleanup.
+    if created.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(RootedFsError::StagingDirectoryChanged);
+    }
+    if created.st_uid != effective_uid {
+        return Err(RootedFsError::PrivateDirectoryOwnerMismatch {
+            name: PathBuf::from(component),
+            expected_uid: effective_uid,
+            actual_uid: created.st_uid,
+            mode: directory::mode_bits(created),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -150,7 +168,10 @@ fn make_directory_private(parent: RawFd, fd: RawFd, _retained: bool) -> Result<(
     let private_permissions_error = || {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "staging directory did not retain private permissions and inherited group ownership",
+            format!(
+                "could not establish private directory permissions: expected mode {expected_mode:#06o} and inherited group, found mode {mode:#06o} (gid {})",
+                initial.st_gid
+            ),
         )
     };
     if mode & !expected_mode != 0
@@ -252,6 +273,40 @@ pub(super) fn remove_owned_staging_dir_at(
             }
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creation_observation_distinguishes_unexpected_owner_from_wrong_type() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = File::open(scratch.path()).unwrap();
+        let mut observed = stat_fd(directory.as_raw_fd()).unwrap();
+        let euid = observed.st_uid;
+        let name = OsStr::new(".sy-stage-example");
+        validate_created_directory(name, &observed, euid).unwrap();
+
+        // Model a mount reporting different ownership and fixed mode despite
+        // successful mkdirat(0700). Do not require a privileged test mount.
+        observed.st_uid ^= 1;
+        observed.st_mode = libc::S_IFDIR | 0o777;
+        assert!(matches!(
+            validate_created_directory(name, &observed, euid),
+            Err(RootedFsError::PrivateDirectoryOwnerMismatch {
+                name: path,
+                expected_uid,
+                actual_uid,
+                mode: 0o777,
+            }) if path == Path::new(name) && expected_uid == euid && actual_uid == observed.st_uid
+        ));
+        observed.st_mode = libc::S_IFLNK | 0o777;
+        assert!(matches!(
+            validate_created_directory(name, &observed, euid),
+            Err(RootedFsError::StagingDirectoryChanged)
+        ));
     }
 }
 

@@ -202,11 +202,18 @@ async fn routed_push_source_failure_cuts_off_and_joins_waiting_operation() {
         std::fs::read(source_dir.path().join("b")).unwrap(),
         b"source b"
     );
-    let ControllerError::JoinedOperations { operation, sibling } = error else {
+    let ControllerError::JoinedOperations {
+        operation,
+        siblings,
+    } = error
+    else {
         panic!("lost waiting worker's operation failure: {error:?}");
     };
+    let [JoinedWorkerFailure::Operation(sibling)] = siblings.as_slice() else {
+        panic!("expected one joined operation failure: {siblings:?}");
+    };
     assert!(
-        matches!(&*sibling, ControllerError::Backend { source, .. }
+        matches!(sibling, ControllerError::Backend { source, .. }
         if matches!(source.downcast_ref::<crate::engine::executor::ExecutionError>(),
             Some(crate::engine::executor::ExecutionError::File(
                 crate::engine::file::FileError::Rooted(crate::rooted_fs::RootedFsError::CommitCancelled))))),

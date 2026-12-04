@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1]
+
+### Fixed
+
+- Report the observed owner and mode when a destination cannot create a
+  private staging directory, rather than reporting a changed inode. The copy
+  still refuses to stage data on mounts that cannot enforce private access.
+- Include the local release and wire version in SSH handshake failures and
+  print protocol mismatches without debug dumps. The wire stays at v4.3 and
+  remains compatible with 0.5.0.
+- Report failures from parallel workers without repeating the preceding chain
+  for each failure. Confirmed progress and unconfirmed publications are still
+  reported.
+
 ## [0.5.0]
 
 ### Added

@@ -249,6 +249,16 @@ pub enum RootedFsError {
     #[error("staging directory identity changed; refusing to remove an unowned directory")]
     StagingDirectoryChanged,
 
+    #[error(
+        "cannot establish a private directory {name:?}: expected owner uid {expected_uid}, found uid {actual_uid} (mode {mode:#06o}); the directory was left untouched"
+    )]
+    PrivateDirectoryOwnerMismatch {
+        name: PathBuf,
+        expected_uid: u32,
+        actual_uid: u32,
+        mode: u32,
+    },
+
     #[error("private staging entry changed at {0}; refusing publication or unowned cleanup")]
     StagingEntryChanged(PathBuf),
 

@@ -12,22 +12,30 @@ without attempting rsync wire compatibility.
 
 ## Install
 
-This README covers `sy` 0.5. Download the 0.5.0 archive for your platform from
-[GitHub Releases](https://github.com/nijaru/sy/releases), or install it from
+This README covers `sy` 0.5. Download the archive for your platform from
+[GitHub Releases](https://github.com/nijaru/sy/releases), or install from
 crates.io with stable Rust:
 
 ```bash
-cargo install sy --version 0.5.0 --locked
+cargo install sy --locked
 ```
 
-If 0.5.0 isn't available yet, build this checkout on Linux or macOS. Windows
-is compile-checked only and does not support synchronization. For SSH, use
-matching 0.5 binaries on both ends: 0.5 is not wire-compatible with 0.4, and
-development builds can differ even when their package versions match.
+To build this checkout on Linux or macOS:
 
 ```bash
 cargo build --locked --release
 ./target/release/sy /source /destination --dry-run
+```
+
+Windows builds are compile-checked but do not support synchronization. For SSH,
+use matching release binaries on both ends. The 0.5 wire protocol is incompatible
+with 0.4; development builds can also have different protocols despite reporting
+the same package version. If the handshake fails, check which executables the
+local and remote shells find:
+
+```bash
+command -v sy; sy --version
+ssh host 'command -v sy; sy --version'
 ```
 
 > [!WARNING]
@@ -241,6 +249,10 @@ snapshots or whole-run rollback. Full contracts and release gates live in
   same-filesystem staging, checked against the expected destination identity,
   and swapped into place. Cancelling or losing an SSH session stops new commits,
   but an already-admitted commit or earlier published files are not rolled back.
+  A destination mount must support owner-only staging directories. Mounts that
+  force ownership or mode bits (for example, some NTFS-3G configurations) can
+  pass a read-only preview but refuse writes. Use a destination that honors
+  private directory ownership and permissions.
 - **Concurrent writers**: Validation and rename are separate syscalls, not an
   atomic compare-and-swap. Files modified during a sync fail safely and can be
   retried on a later run.

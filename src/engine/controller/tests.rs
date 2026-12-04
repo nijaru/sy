@@ -254,11 +254,18 @@ async fn native_source_race_joins_cutoff_sibling_before_fresh_retry() {
     );
     release.send(()).unwrap();
     let result = joined.await;
-    let ControllerError::JoinedOperations { operation, sibling } = result else {
+    let ControllerError::JoinedOperations {
+        operation,
+        siblings,
+    } = result
+    else {
         panic!("expected joined operations: {result:?}")
     };
     assert!(matches!(*operation, ControllerError::Backend { .. }));
-    assert!(matches!(*sibling, ControllerError::Backend { source, .. }
+    let [JoinedWorkerFailure::Operation(sibling)] = siblings.as_slice() else {
+        panic!("expected one joined operation failure: {siblings:?}")
+    };
+    assert!(matches!(sibling, ControllerError::Backend { source, .. }
         if matches!(source.downcast_ref::<ExecutionError>(),
             Some(ExecutionError::Endpoint(SyncError::Io(io)))
                 if matches!(io.get_ref().and_then(|e| e.downcast_ref::<RootedFsError>()),

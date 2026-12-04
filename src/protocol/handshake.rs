@@ -2,6 +2,7 @@ use super::{ProtocolError, Result};
 use bitflags::bitflags;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 const MAX_BUILD_ID_BYTES: usize = 128;
 // Four u16 varints, one u64 varint, two platform bytes and a string length.
@@ -31,6 +32,12 @@ pub struct ProtocolVersion {
     pub minor: u16,
 }
 
+impl fmt::Display for ProtocolVersion {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(output, "{}.{}", self.major, self.minor)
+    }
+}
+
 pub const PROTOCOL_V4: ProtocolVersion = ProtocolVersion { major: 4, minor: 3 };
 
 /// Both handshake entrypoints reject other schemas before opening operands.
@@ -57,6 +64,16 @@ impl VersionRange {
         Self {
             min: version,
             max: version,
+        }
+    }
+}
+
+impl fmt::Display for VersionRange {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.min == self.max {
+            self.min.fmt(output)
+        } else {
+            write!(output, "{}–{}", self.min, self.max)
         }
     }
 }
@@ -422,10 +439,12 @@ mod tests {
             major: 3,
             minor: 13,
         });
-        assert!(matches!(
-            negotiate_version(client, server),
-            Err(ProtocolError::NoCompatibleVersion { .. })
-        ));
+        let error = negotiate_version(client, server).unwrap_err();
+        assert!(matches!(error, ProtocolError::NoCompatibleVersion { .. }));
+        assert_eq!(
+            error.to_string(),
+            format!("no compatible protocol version (client {PROTOCOL_V4}, server 3.13)")
+        );
     }
 
     #[test]

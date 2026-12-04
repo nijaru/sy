@@ -117,7 +117,7 @@ pub enum ProtocolError {
     #[error("invalid relative wire path: {0}")]
     InvalidRelativePath(&'static str),
 
-    #[error("no compatible protocol version (client {client:?}, server {server:?})")]
+    #[error("no compatible protocol version (client {client}, server {server})")]
     NoCompatibleVersion {
         client: VersionRange,
         server: VersionRange,

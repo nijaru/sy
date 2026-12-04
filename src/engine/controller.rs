@@ -74,13 +74,13 @@ pub enum ControllerError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    /// Both operations have returned after their endpoint-owned cleanup. This
-    /// is not evidence that cleanup failed; each typed result retains that fact.
-    #[error("{operation}; joined sibling operation also failed: {sibling}")]
+    /// Workers have returned after their endpoint-owned cleanup. Keep each
+    /// failure without recursively wrapping the same diagnostic on every join.
+    #[error("{operation}{}", JoinedWorkerFailures(.siblings))]
     JoinedOperations {
         #[source]
         operation: Box<ControllerError>,
-        sibling: Box<ControllerError>,
+        siblings: Vec<JoinedWorkerFailure>,
     },
 
     #[error(
@@ -1932,29 +1932,49 @@ async fn collect_finalization<E: std::error::Error + Send + Sync + 'static>(
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum JoinedWorkerFailure {
+    #[error("joined sibling operation also failed: {0}")]
+    Operation(ControllerError),
+    #[error("owned worker drain also failed: {0}")]
+    Drain(ControllerError),
+}
+
+struct JoinedWorkerFailures<'a>(&'a [JoinedWorkerFailure]);
+
+impl std::fmt::Display for JoinedWorkerFailures<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for error in self.0 {
+            write!(formatter, "; {error}")?;
+        }
+        Ok(())
+    }
+}
+
 async fn join_failed_workers<E: std::error::Error + Send + Sync + 'static>(
     workers: &mut JoinSet<std::result::Result<WorkResult, E>>,
-    mut error: ControllerError,
+    error: ControllerError,
 ) -> ControllerError {
     let mut transfers = 0;
+    let mut siblings = Vec::new();
     while let Some(result) = workers.join_next().await {
         match result {
             Ok(Ok(WorkResult::Transfer(_))) => transfers += 1,
             Ok(Ok(WorkResult::Metadata | WorkResult::DirectoryPrepared(_))) => {}
-            Ok(Err(secondary)) => {
-                error = ControllerError::JoinedOperations {
-                    operation: Box::new(error),
-                    sibling: Box::new(ControllerError::backend("execution", secondary)),
-                };
-            }
-            Err(secondary) => {
-                error = ControllerError::OwnedDrain {
-                    operation: Box::new(error),
-                    source: Box::new(secondary),
-                };
-            }
+            Ok(Err(secondary)) => siblings.push(JoinedWorkerFailure::Operation(
+                ControllerError::backend("execution", secondary),
+            )),
+            Err(secondary) => siblings.push(JoinedWorkerFailure::Drain(secondary)),
         }
     }
+    let error = if siblings.is_empty() {
+        error
+    } else {
+        ControllerError::JoinedOperations {
+            operation: Box::new(error),
+            siblings,
+        }
+    };
     if transfers == 0 {
         error
     } else {
@@ -1977,7 +1997,9 @@ async fn failure_drain_reports_confirmed_transfers_without_masking_errors() {
             reused_bytes: 0,
         }))
     });
-    workers.spawn(async { Err(std::io::Error::other("sibling failed")) });
+    for message in ["second failed", "third failed", "fourth failed"] {
+        workers.spawn(async move { Err(std::io::Error::other(message)) });
+    }
     workers.spawn(async { Ok(WorkResult::Metadata) });
     let error =
         join_failed_workers(&mut workers, ControllerError::Worker("first failed".into())).await;
@@ -1989,13 +2011,24 @@ async fn failure_drain_reports_confirmed_transfers_without_masking_errors() {
     else {
         panic!("expected one confirmed transfer: {error:?}");
     };
-    assert!(matches!(
-        operation.as_ref(),
-        ControllerError::JoinedOperations { .. }
-    ));
+    let ControllerError::JoinedOperations {
+        operation: primary,
+        siblings,
+    } = operation.as_ref()
+    else {
+        panic!("expected a single drain aggregate: {error:?}");
+    };
+    assert!(matches!(primary.as_ref(), ControllerError::Worker(_)));
+    assert_eq!(siblings.len(), 3);
     let message = error.to_string();
-    assert!(message.contains("first failed"));
-    assert!(message.contains("sibling failed"));
+    for detail in [
+        "first failed",
+        "second failed",
+        "third failed",
+        "fourth failed",
+    ] {
+        assert_eq!(message.matches(detail).count(), 1, "{message}");
+    }
     assert!(message.contains("1 additional transfer"));
 }
 

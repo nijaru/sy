@@ -7,6 +7,52 @@ fn relative(path: &str) -> RelativePath {
 }
 
 #[tokio::test]
+async fn staging_rejects_broad_directory_permissions_without_changing_old() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    std::fs::write(&target, b"old").unwrap();
+    let rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    rooted.pause_mutation_at(
+        0,
+        PublicationPause {
+            point: PublicationPausePoint::AfterPrivateDirectoryCreation,
+            reached,
+            resume: resume_rx,
+        },
+    );
+    let worker =
+        tokio::task::spawn_blocking(move || rooted.begin_staged_file_blocking(&relative("target")));
+    tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let stage = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    // Mimic a filesystem that grants broader mode bits than mkdir requested.
+    std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o777)).unwrap();
+    drop(resume);
+    let result = worker.await.unwrap();
+    assert!(matches!(
+        result,
+        Err(RootedFsError::Io(error))
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                && error.to_string().contains("found mode 0o0777")
+    ));
+    assert!(
+        !stage.exists(),
+        "the held stage belongs to us and is removed"
+    );
+    assert_eq!(std::fs::read(target).unwrap(), b"old");
+}
+
+#[tokio::test]
 async fn commit_and_finalize_refuses_a_substituted_published_name() {
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("target");
