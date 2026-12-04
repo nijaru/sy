@@ -1944,7 +1944,12 @@ fn selected_follow_cannot_replace_an_intermediate_source_link() {
             refused(
                 Command::new(env!("CARGO_BIN_EXE_sy"))
                     .args(["--copy-links", "--ignore-times"])
-                    .args(backup.then_some("--backup=simple"))
+                    .args(
+                        backup
+                            .then_some(["--backup", "--backup-mode=simple"])
+                            .into_iter()
+                            .flatten(),
+                    )
                     .args(preview.then_some("--dry-run"))
                     .arg(&selected)
                     .arg(&output)

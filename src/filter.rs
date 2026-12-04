@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
-use std::fs::File;
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
@@ -19,6 +21,8 @@ pub struct FilterRule {
     pub action: FilterAction,
     /// Compiled glob pattern
     pub pattern: glob::Pattern,
+    #[cfg(unix)]
+    native_glob: Option<regex::bytes::Regex>,
     /// Original pattern string (for debugging)
     pub pattern_str: String,
     /// Whether pattern contains '/' or was anchored with leading '/'
@@ -52,8 +56,13 @@ impl FilterRule {
         let pattern = glob::Pattern::new(pattern_for_glob)
             .with_context(|| format!("Invalid filter pattern: {}", pattern))?;
 
+        #[cfg(unix)]
+        let native_glob = native_glob(pattern_for_glob, anchored);
+
         Ok(Self {
             action,
+            #[cfg(unix)]
+            native_glob,
             pattern,
             pattern_str,
             has_slash,
@@ -74,87 +83,142 @@ impl FilterRule {
         }
     }
 
-    /// Check if this rule matches the given path
-    ///
-    /// Implements rsync-style matching:
-    /// - If pattern ends with '/', it's a directory pattern - match directory and all contents
-    /// - If pattern starts with '/' or contains '/', match against full relative path
-    /// - Otherwise, match against basename only
-    pub fn matches(&self, path: &Path, is_dir: bool) -> bool {
-        if self.is_dir_only {
-            // Pattern ends with '/' - directory-only pattern
-            // Matches the directory itself AND everything inside it
-
-            if self.has_slash {
-                // Pattern with slash like "foo/bar/" or "/build/" - match against full path
-                if let Some(path_str) = path.to_str() {
-                    // Check if path itself matches (if it's a directory)
-                    if is_dir && self.matches_str(path_str) {
-                        return true;
-                    }
-                    // Check if path is inside a matching directory
-                    for ancestor in path.ancestors().skip(1) {
-                        if let Some(ancestor_str) = ancestor.to_str() {
-                            if !ancestor_str.is_empty() && self.matches_str(ancestor_str) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                false
-            } else {
-                // Pattern like "*/" or "build/" - match against basename
-                // Special case: "*/" only matches directories, not their contents
-                // But "build/" matches the directory AND its contents
-                let pattern_str = self.pattern.as_str();
-                let is_wildcard_only = pattern_str == "*";
-
-                if is_wildcard_only {
-                    // "*/" pattern - only match directories, not their contents
-                    if !is_dir {
-                        return false;
-                    }
-                    if let Some(basename) = path.file_name().and_then(|n| n.to_str()) {
-                        return self.pattern.matches(basename);
-                    }
-                    false
-                } else {
-                    // Specific directory name like "build/" - match directory and its contents
-                    if let Some(basename) = path.file_name().and_then(|n| n.to_str()) {
-                        // Check if path itself is the matching directory
-                        if is_dir && self.pattern.matches(basename) {
-                            return true;
-                        }
-                    }
-                    // Check if any parent directory basename matches
-                    for ancestor in path.ancestors().skip(1) {
-                        if let Some(ancestor_basename) =
-                            ancestor.file_name().and_then(|n| n.to_str())
-                        {
-                            if self.pattern.matches(ancestor_basename) {
-                                return true;
-                            }
-                        }
-                    }
-                    false
-                }
+    fn matches_native(&self, value: &OsStr) -> bool {
+        if let Some(value) = value.to_str() {
+            return self.matches_str(value);
+        }
+        #[cfg(unix)]
+        {
+            if let Some(pattern) = &self.native_glob {
+                use std::os::unix::ffi::OsStrExt;
+                return pattern.is_match(value.as_bytes());
             }
-        } else if self.has_slash {
-            // Pattern has '/' or leading '/' - match against full path
-            if let Some(path_str) = path.to_str() {
-                self.matches_str(path_str)
-            } else {
-                false
-            }
+            // Keep a non-UTF-8 name out of deletion scope if the legacy glob
+            // syntax cannot be represented by the native matcher.
+            self.action == FilterAction::Exclude && self.pattern.as_str().contains(['*', '?', '['])
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
+    fn matches_name(&self, path: &Path) -> bool {
+        if self.has_slash {
+            self.matches_native(path.as_os_str())
         } else {
-            // No '/' in pattern - match against basename only (rsync behavior)
-            if let Some(basename) = path.file_name().and_then(|n| n.to_str()) {
-                self.pattern.matches(basename)
-            } else {
-                false
+            path.file_name()
+                .is_some_and(|name| self.matches_native(name))
+        }
+    }
+
+    /// Directory-only rules match a directory and its descendants.
+    /// The wildcard-only directory rule `*/` matches only the directory itself.
+    pub fn matches(&self, path: &Path, is_dir: bool) -> bool {
+        if !self.is_dir_only {
+            return self.matches_name(path);
+        }
+        (is_dir && self.matches_name(path))
+            || (self.pattern.as_str() != "*" || self.has_slash)
+                && path
+                    .ancestors()
+                    .skip(1)
+                    .any(|ancestor| !ancestor.as_os_str().is_empty() && self.matches_name(ancestor))
+    }
+}
+
+#[cfg(unix)]
+fn native_glob(pattern: &str, anchored: bool) -> Option<regex::bytes::Regex> {
+    if !pattern.contains(['*', '?', '[']) {
+        // An exact UTF-8 literal cannot equal a non-UTF-8 name.
+        return None;
+    }
+    let options = glob::MatchOptions {
+        require_literal_separator: anchored,
+        ..glob::MatchOptions::new()
+    };
+    let mut expression = String::from(r"(?s-u:\A");
+    let mut chars = pattern.char_indices().peekable();
+    while let Some((index, character)) = chars.next() {
+        match character {
+            '*' if chars.next_if(|&(_, next)| next == '*').is_some() => {
+                if chars.next_if(|&(_, next)| next == '/').is_some() {
+                    expression.push_str("(?:.*/)?");
+                } else {
+                    expression.push_str(".*");
+                }
+            }
+            '*' => expression.push_str(if anchored { "[^/]*" } else { ".*" }),
+            '?' => expression.push_str(if anchored { "[^/]" } else { "." }),
+            '[' => {
+                let negated = chars.next_if(|&(_, next)| next == '!').is_some();
+                // The legacy grammar accepts a literal ']' as the first member.
+                chars.next()?;
+                let (end, _) = chars.find(|&(_, next)| next == ']')?;
+                let class = &pattern[index..=end];
+                if !class.is_ascii() {
+                    // Unicode classes do not have an equivalent one-byte class.
+                    return None;
+                }
+                let class = glob::Pattern::new(class).ok()?;
+                // NUL cannot occur in a filesystem path and keeps an otherwise
+                // empty byte class valid.
+                expression.push_str(r"[\x00");
+                for byte in 1..=127 {
+                    let mut buffer = [0];
+                    if class.matches_with(char::from(byte).encode_utf8(&mut buffer), options) {
+                        expression.push_str(&format!(r"\x{byte:02x}"));
+                    }
+                }
+                if negated {
+                    expression.push_str(r"\x80-\xff");
+                }
+                expression.push(']');
+            }
+            literal => {
+                let mut bytes = [0; 4];
+                for byte in literal.encode_utf8(&mut bytes).as_bytes() {
+                    expression.push_str(&format!(r"\x{byte:02x}"));
+                }
             }
         }
     }
+    expression.push_str(r"\z)");
+    regex::bytes::Regex::new(&expression).ok()
+}
+
+fn open_filter_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "filter must be a regular file",
+        ));
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "filter must be a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Open an explicitly requested filter file without following symlinks or
+/// waiting for a special-file writer.
+pub fn read_filter_file(path: &Path) -> Result<BufReader<File>> {
+    open_filter_file(path).map(BufReader::new).with_context(|| {
+        format!(
+            "Cannot open filter file as a regular non-symlink file: {}",
+            path.display()
+        )
+    })
 }
 
 /// Filter engine that processes include/exclude rules
@@ -175,8 +239,14 @@ impl FilterEngine {
     /// Rules can be:
     /// - "+ pattern" - Include rule
     /// - "- pattern" - Exclude rule
-    /// - "pattern" - Defaults to exclude
+    /// - "include pattern" and "exclude pattern" are long forms
+    /// - "!" clears the current rule list
+    /// - "pattern" defaults to exclude
     pub fn add_rule(&mut self, rule: &str) -> Result<()> {
+        self.parse_rule(rule, false)
+    }
+
+    fn parse_rule(&mut self, rule: &str, file_patterns: bool) -> Result<()> {
         let rule = rule.trim();
 
         if rule.is_empty() || rule.starts_with('#') {
@@ -184,17 +254,36 @@ impl FilterEngine {
             return Ok(());
         }
 
-        let (action, pattern) = if let Some(pattern) = rule.strip_prefix("+ ") {
-            (FilterAction::Include, pattern.trim())
-        } else if let Some(pattern) = rule.strip_prefix("+") {
-            (FilterAction::Include, pattern.trim())
-        } else if let Some(pattern) = rule.strip_prefix("- ") {
-            (FilterAction::Exclude, pattern.trim())
-        } else if let Some(pattern) = rule.strip_prefix("-") {
-            (FilterAction::Exclude, pattern.trim())
-        } else {
-            // Default to exclude if no prefix
-            (FilterAction::Exclude, rule)
+        if rule == "!" {
+            self.rules.clear();
+            return Ok(());
+        }
+        let prefix = rule.split_whitespace().next().unwrap_or_default();
+        let (action, pattern) = match prefix {
+            "+" | "include" => (FilterAction::Include, rule[prefix.len()..].trim()),
+            "-" | "exclude" => (FilterAction::Exclude, rule[prefix.len()..].trim()),
+            "merge" | "dir-merge" | "protect" | "risk" | "hide" | "show" | "clear" | "P" | "R"
+            | "H" | "S" | "C" | "p" | "r" | "h" | "s" | "." | ":" => {
+                anyhow::bail!(
+                    "Unsupported rsync filter prefix '{prefix}'; use '+ PATTERN' or '- PATTERN'"
+                );
+            }
+            _ if rule.starts_with('!')
+                || (prefix.len() < rule.len()
+                    && (!file_patterns
+                        || prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic()
+                        || prefix.starts_with(['+', '-', ':'])
+                        || prefix.contains(','))) =>
+            {
+                anyhow::bail!(
+                    "Unsupported rsync filter prefix '{prefix}'; use '+ PATTERN' or '- PATTERN'"
+                );
+            }
+            _ => match rule.as_bytes()[0] {
+                b'+' => (FilterAction::Include, &rule[1..]),
+                b'-' => (FilterAction::Exclude, &rule[1..]),
+                _ => (FilterAction::Exclude, rule),
+            },
         };
 
         if pattern.is_empty() {
@@ -246,10 +335,10 @@ impl FilterEngine {
 
     /// Load filter rules from a file
     pub fn add_rules_from_file(&mut self, file_path: &Path) -> Result<()> {
-        let file = File::open(file_path)
-            .with_context(|| format!("Failed to open filter file: {}", file_path.display()))?;
+        self.add_rules_from_reader(file_path, read_filter_file(file_path)?)
+    }
 
-        let reader = BufReader::new(file);
+    fn add_rules_from_reader(&mut self, file_path: &Path, reader: BufReader<File>) -> Result<()> {
         let mut parsed = Self::new();
 
         for (line_num, line) in reader.lines().enumerate() {
@@ -261,7 +350,7 @@ impl FilterEngine {
                 )
             })?;
 
-            parsed.add_rule(&line).with_context(|| {
+            parsed.parse_rule(&line, true).with_context(|| {
                 format!(
                     "Invalid rule at line {} in {}",
                     line_num + 1,
@@ -303,16 +392,19 @@ impl FilterEngine {
     pub fn add_syignore_if_exists(&mut self, directory: &Path) -> Result<bool> {
         let syignore_path = directory.join(".syignore");
 
-        match std::fs::symlink_metadata(&syignore_path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        let file = match open_filter_file(&syignore_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Cannot inspect {}", syignore_path.display()));
+                return Err(error).with_context(|| {
+                    format!(
+                        "Cannot open {} as a regular non-symlink file",
+                        syignore_path.display()
+                    )
+                });
             }
-        }
-
-        self.add_rules_from_file(&syignore_path)?;
+        };
+        self.add_rules_from_reader(&syignore_path, BufReader::new(file))?;
         Ok(true)
     }
 
@@ -604,6 +696,37 @@ mod tests {
         assert!(!filter2.should_include(Path::new("other/build"), false)); // basename is "build"
         assert!(filter2.should_include(Path::new("build/output.txt"), false)); // basename is "output.txt", not "build"
         assert!(filter2.should_include(Path::new("building"), false)); // basename is "building", not "build"
+    }
+
+    #[test]
+    fn long_filter_prefixes_and_clear_use_rule_order() {
+        let mut filter = FilterEngine::new();
+        filter.add_rule("exclude obsolete").unwrap();
+        filter.add_rule("!").unwrap();
+        filter.add_rule("include important.log").unwrap();
+        filter.add_rule("exclude *.log").unwrap();
+        assert!(filter.should_include(Path::new("obsolete"), false));
+        assert!(filter.should_include(Path::new("important.log"), false));
+        assert!(filter.should_exclude(Path::new("ordinary.log"), false));
+        assert!(filter.add_rule("bogus pattern").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wildcard_filters_match_opaque_unix_path_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = |bytes: &'static [u8]| Path::new(OsStr::from_bytes(bytes));
+        let mut filter = FilterEngine::new();
+        filter.add_exclude("/logs/*.log").unwrap();
+        filter.add_exclude("**/cache-?/").unwrap();
+        assert!(filter.should_exclude(path(b"logs/\xff.log"), false));
+        assert!(filter.should_include(path(b"logs/nested/\xff.log"), false));
+        assert!(filter.should_include(path(b"logs/\xff.txt"), false));
+        assert!(filter.should_exclude(path(b"deep/cache-\xff/child"), false));
+        let mut literal = FilterEngine::new();
+        literal.add_exclude("�.log").unwrap();
+        assert!(literal.should_include(path(b"\xff.log"), false));
     }
 
     #[test]

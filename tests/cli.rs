@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::process::{Command, Output};
 use sy::cli::{Arguments, Cli, SymlinkMode, VerifyMode};
+use sy::engine::backup::BackupMode;
 use sy::engine::compression::CompressionDetection;
 use usage::test::{self as harness, Page};
 
@@ -114,7 +115,7 @@ fn defaults_and_profile_only_invocations() {
     assert_eq!(cli.verify, VerifyMode::No);
     assert_eq!(cli.compress, CompressionDetection::Never);
     assert_eq!(cli.links, SymlinkMode::Preserve);
-    assert!(cli.backup.is_none());
+    assert!(!cli.backup && cli.backup_mode.is_none());
     assert!(cli.validate().is_err());
     for words in [
         vec!["--list-profiles"],
@@ -130,7 +131,6 @@ fn short_aliases_and_bundles() {
     type Switch = (&'static str, &'static str, fn(&Cli) -> bool);
     let switches: &[Switch] = &[
         ("-n", "--dry-run", |c| c.dry_run),
-        ("-d", "--delete", |c| c.delete),
         ("-q", "--quiet", |c| c.quiet),
         ("-i", "--itemize-changes", |c| c.itemize_changes),
         ("-L", "--copy-links", |c| c.copy_links),
@@ -263,15 +263,19 @@ fn values_cardinality_and_exclusion_order() {
 #[test]
 fn optional_values_and_enum_choices() {
     for flag in ["-b", "--backup"] {
-        assert_eq!(parse(&[flag]).backup.as_deref(), Some("simple"));
+        let cli = parse(&[flag, "src", "dst"]);
+        assert!(cli.backup);
+        assert!(cli.backup_mode.is_none());
+        assert_eq!(cli.source.unwrap().path(), std::path::Path::new("src"));
+        assert_eq!(cli.destination.unwrap().path(), std::path::Path::new("dst"));
     }
-    for words in [vec!["--backup=none"], vec!["-b", "none"]] {
-        assert_eq!(parse(&words).backup.as_deref(), Some("none"));
-    }
-    // Validation of arbitrary backup modes remains the engine's contract.
     assert_eq!(
-        parse(&["--backup=custom"]).backup.as_deref(),
-        Some("custom")
+        parse(&["--backup", "--backup-mode=simple"]).backup_mode,
+        Some(BackupMode::Simple)
+    );
+    assert_eq!(
+        parse(&["--backup-dir=backups", "--backup-mode", "numbered"]).backup_mode,
+        Some(BackupMode::Numbered)
     );
     for flag in ["-z", "--compress"] {
         assert_eq!(parse(&[flag]).compress, CompressionDetection::Auto);
@@ -317,6 +321,12 @@ fn parse_errors_are_nonzero_and_do_not_start_sync() {
         vec!["--verify=bad"],
         vec!["--compress=bad"],
         vec!["--links=bad"],
+        vec!["--backup=simple"],
+        vec!["--backup=numbered"],
+        vec!["--backup=none"],
+        vec!["--backup", "--backup-mode=none"],
+        vec!["--backup", "--backup-mode=custom"],
+        vec!["--modify-window=-1"],
         vec!["--parallel=many"],
         vec!["--timeout=-1"],
         vec!["--min-size=NaN"],
@@ -355,8 +365,7 @@ fn semantic_conflicts_remain_application_errors() {
         ],
         vec!["host:/src", "/dest", "--remove-source-files"],
         vec!["host:/src", "/dest", "--links=follow"],
-        vec!["host:/src", "/dest", "--backup=invalid"],
-        vec!["host:/src", "/dest", "-j", "0"],
+        vec!["host:/src", "/dest", "--backup-mode=simple"],
         vec!["host1:/src", "host2:/dest"],
     ] {
         assert!(parse(&words).validate().is_err(), "{words:?}");
@@ -594,4 +603,94 @@ fn native_paths_survive_real_copy() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(std::fs::read(&destination).unwrap(), b"native paths\n");
+}
+
+#[test]
+fn removed_delete_short_requires_explicit_mirror_intent() {
+    for spelling in ["-d", "-ad", "-nd"] {
+        let output = binary(&[spelling, "source", "destination"]);
+        assert_eq!(output.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("-d is no longer an alias for --delete"),
+            "{error}"
+        );
+        assert!(
+            error.contains("rsync uses -d for non-recursive directories"),
+            "{error}"
+        );
+    }
+    assert!(parse(&["--delete"]).delete);
+    assert_eq!(
+        parse(&["--", "-d", "destination"]).source.unwrap().path(),
+        std::path::Path::new("-d")
+    );
+    assert_eq!(
+        parse(&["--filter", "-d", "source", "destination"]).filter,
+        ["-d"]
+    );
+}
+
+#[test]
+fn json_run_failures_end_with_a_structured_error() {
+    let fixture = tempfile::tempdir().unwrap();
+    let missing = fixture.path().join("missing");
+    let destination = fixture.path().join("destination");
+    for words in [
+        vec!["--json"],
+        vec![
+            "--json",
+            missing.to_str().unwrap(),
+            destination.to_str().unwrap(),
+        ],
+    ] {
+        let output = binary(&words);
+        assert!(!output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let event: serde_json::Value =
+            serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["terminal"], true);
+        assert!(event["error"].as_str().unwrap().contains("Source"));
+        assert!(!destination.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_json_stdout_does_not_panic_or_prevent_copying() {
+    use std::process::Stdio;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("file"), b"content").unwrap();
+
+    // Discard the read end before the child starts, leaving stdout with
+    // a deterministically closed pipe even for the first event.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_sy"))
+        .arg("--json")
+        .arg(format!("{}/", source.display()))
+        .arg(&destination)
+        .stdout(Stdio::from(writer))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read(destination.join("file")).unwrap(), b"content");
+
+    let (out_reader, out_writer) = std::io::pipe().unwrap();
+    let (err_reader, err_writer) = std::io::pipe().unwrap();
+    drop((out_reader, err_reader));
+    let status = Command::new(env!("CARGO_BIN_EXE_sy"))
+        .arg("--json")
+        .arg(fixture.path().join("missing"))
+        .arg(destination)
+        .stdout(Stdio::from(out_writer))
+        .stderr(Stdio::from(err_writer))
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
 }

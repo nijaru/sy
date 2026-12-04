@@ -844,3 +844,138 @@ fn test_gitignore_delete_limit_denominator_excludes_ignored() {
     assert!(dest.path().join("a.log").exists());
     assert!(dest.path().join("b.log").exists());
 }
+
+#[test]
+fn unsupported_rsync_filters_fail_before_changes() {
+    let (source, dest) = setup_test_dir();
+    fs::write(source.path().join("new"), b"new").unwrap();
+    for rule in [
+        "P cache",
+        "R cache",
+        "H cache",
+        "S cache",
+        "C cache",
+        "p cache",
+        "r cache",
+        "h cache",
+        "s cache",
+        "merge rules",
+        "dir-merge rules",
+        ". rules",
+        ": rules",
+        "-s cache",
+        "Z cache",
+    ] {
+        let output = Command::new(sy_bin())
+            .args(sync_args(&source, &dest, &["--filter", rule]))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{rule}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Unsupported rsync filter prefix"),
+            "{rule}: {output:?}"
+        );
+        assert!(!dest.path().join("new").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn special_filter_inputs_fail_promptly_but_excluded_source_fifo_is_safe() {
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    let (source, dest) = setup_test_dir();
+    let run = |extra: &[&str]| {
+        let mut command = tokio::process::Command::new(sy_bin());
+        command
+            .args(sync_args(&source, &dest, extra))
+            .kill_on_drop(true);
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), command.output())
+                .await
+                .expect("filter file opening blocked")
+                .unwrap()
+        }
+    };
+    let fifo = source.path().join("pipe");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(source.path().join("keep"), b"source").unwrap();
+    let old = dest.path().join("pipe");
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("child"), b"old").unwrap();
+
+    // The source FIFO is excluded, but a directory of the same name matches
+    // the earlier include. Its child still must not be deleted.
+    let output = run(&[
+        "--filter",
+        "+ pipe/",
+        "--exclude=pipe",
+        "--delete",
+        "--max-delete=unlimited",
+    ])
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(dest.path().join("keep")).unwrap(), b"source");
+    assert_eq!(fs::read(old.join("child")).unwrap(), b"old");
+
+    let ignore = source.path().join(".syignore");
+    assert!(Command::new("mkfifo")
+        .arg(&ignore)
+        .status()
+        .unwrap()
+        .success());
+    for extra in [&["--exclude=pipe"][..], &["--dry-run", "--exclude=pipe"]] {
+        let output = run(extra).await;
+        assert!(!output.status.success(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(".syignore") && error.contains("regular file"),
+            "{error}"
+        );
+    }
+    fs::remove_file(&ignore).unwrap();
+    symlink(source.path().join("missing-rules"), &ignore).unwrap();
+    let output = run(&["--exclude=pipe"]).await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("non-symlink"),
+        "{output:?}"
+    );
+    fs::remove_file(&ignore).unwrap();
+    for flag in ["--exclude-from", "--include-from"] {
+        let output = run(&[flag, fifo.to_str().unwrap()]).await;
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("regular file"),
+            "{output:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wildcard_exclude_protects_destination_only_non_utf8_name_from_delete() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (source, dest) = setup_test_dir();
+    let log = dest.path().join(std::ffi::OsStr::from_bytes(b"\xff.log"));
+    let other = dest.path().join(std::ffi::OsStr::from_bytes(b"\xff.txt"));
+    fs::write(&log, b"protected").unwrap();
+    fs::write(&other, b"delete").unwrap();
+    let output = Command::new(sy_bin())
+        .args(sync_args(
+            &source,
+            &dest,
+            &["--delete", "--max-delete=unlimited", "--exclude=*.log"],
+        ))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(log).unwrap(), b"protected");
+    assert!(!other.exists());
+}

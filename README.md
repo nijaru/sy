@@ -99,7 +99,7 @@ Run `sy --help` or see [man/sy.1](man/sy.1) for the complete flag reference.
 | `--stats` / `--perf` | Print transfer statistics / timing summary |
 | `--exclude <PATTERN>` | Exclude files matching pattern (repeatable) |
 | `--include <PATTERN>` | Include files matching pattern (evaluated before `--exclude`) |
-| `--filter <RULE>` | rsync-style `+`/`-` rules evaluated strictly in CLI order |
+| `--filter <RULE>` | Ordered `+ PATTERN` / `- PATTERN` rules (also `include` / `exclude`). `!` clears the current list |
 | `-z, --compress[=MODE]` | zstd compression (`auto`, `extension`, `always`, `never`) |
 | `-j, --parallel <N>` | Upper limit on file concurrency; defaults adapt to the operation and resource limits |
 
@@ -169,6 +169,17 @@ pulls. Local copies and pushes can use either option, but not both when
 copying a directory: removing one source name could invalidate another
 file's followed link.
 
+Use `--delete` explicitly for mirror deletion. The former `-d` alias is
+rejected, and `--dirs` is the non-recursive directory option. The default
+deletion ceiling is 50% of eligible destination entries. Use
+`--max-delete=0` to refuse all deletions or `--max-delete=unlimited` to
+remove the ceiling.
+
+`--modify-window <SECS>` gives the size-and-mtime quick comparison a
+timestamp tolerance. The default is zero. `--no-perms`, `--no-times`,
+and `--no-links` disable the corresponding preservation behaviors,
+including when `-a` is set.
+
 ### Filters
 
 ```bash
@@ -197,6 +208,7 @@ that cannot be read or parsed stops the run, including previews. See
 # Back up overwritten or deleted files
 sy /source /dest --backup
 sy /source /dest --backup --backup-dir /backups --suffix .bak
+sy /source /dest --backup --backup-mode=numbered
 
 # Verify staged bytes with BLAKE3 before committing local writes
 sy /source /dest --verify=after
@@ -205,7 +217,12 @@ sy /source /dest --verify=after
 sy /source /dest --verify=only
 ```
 
-An in-tree backup can replace an existing backup slot, but not a destination
+`--backup` takes no value. `--backup` and `--backup-dir` enable simple
+backups by default. `--backup-mode=numbered` adds a numeric run version
+(`file.~VERSION~`) and protects existing numbered backups during mirror
+deletion. Overwriting a destination symlink with backups enabled is refused.
+
+An in-tree simple backup can replace an existing backup slot, but not a destination
 name that another source entry maps to or a nonempty directory. If the names
 overlap, use a different suffix or a separate backup directory. In-tree
 rotation can retain older suffix chains such as `file.bak.bak` even with

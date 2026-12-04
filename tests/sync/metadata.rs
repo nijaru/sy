@@ -666,3 +666,47 @@ fn test_archive_short_flag_preserves_permissions() {
         "Permissions should be preserved"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn archive_preservation_overrides_leave_mode_time_and_skipped_links_alone() {
+    use filetime::{set_file_mtime, FileTime};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let from = source.join("file");
+    let to = destination.join("file");
+    fs::write(&from, b"same").unwrap();
+    fs::write(&to, b"same").unwrap();
+    fs::set_permissions(&from, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&to, fs::Permissions::from_mode(0o644)).unwrap();
+    set_file_mtime(&from, FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+    let old_time = FileTime::from_unix_time(1_700_000_005, 0);
+    set_file_mtime(&to, old_time).unwrap();
+    symlink("missing target", source.join("link")).unwrap();
+    fs::write(destination.join("link"), b"protected").unwrap();
+
+    let output = Command::new(sy_bin())
+        .arg(format!("{}/", source.display()))
+        .arg(&destination)
+        .args([
+            "-alpt",
+            "--no-perms",
+            "--no-times",
+            "--no-links",
+            "--checksum",
+            "--delete",
+            "--max-delete=0",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let metadata = fs::metadata(&to).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o644);
+    assert_eq!(FileTime::from_last_modification_time(&metadata), old_time);
+    assert_eq!(fs::read(destination.join("link")).unwrap(), b"protected");
+}

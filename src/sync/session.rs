@@ -176,6 +176,7 @@ impl SyncSession {
     }
 
     pub async fn sync(&self) -> Result<SyncStats> {
+        self.config.validate_execution_options()?;
         let strategy = self.select_strategy();
         tracing::info!(?strategy, "selected sync strategy");
         match strategy {
@@ -264,6 +265,7 @@ impl SyncSession {
     /// bounded ordered merge used by synchronization. Regular files are
     /// compared with streaming BLAKE3 only after cheap kind/size checks.
     pub async fn verify(&self) -> Result<VerificationResult> {
+        self.config.validate_execution_options()?;
         self.source.as_endpoint().ok_or_else(|| {
             SyncError::Config("source must be local for verification".to_string())
         })?;

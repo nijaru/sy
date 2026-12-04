@@ -572,7 +572,16 @@ async fn io_timeout_bounds_a_silent_application_handshake() {
 }
 
 #[tokio::test]
-async fn interrupt_during_silent_application_handshake_reaps_connector() {
+async fn sigint_during_silent_application_handshake_reaps_connector() {
+    signal_during_silent_handshake("-INT").await;
+}
+
+#[tokio::test]
+async fn sigterm_during_silent_application_handshake_reaps_connector() {
+    signal_during_silent_handshake("-TERM").await;
+}
+
+async fn signal_during_silent_handshake(signal: &str) {
     // No --timeout. Keep the silent connector alive longer than the wait
     // below, but bound its lifetime even if the test fails.
     let fake = FakeSsh::new("exec /bin/sleep 8");
@@ -595,7 +604,7 @@ async fn interrupt_during_silent_application_handshake_reaps_connector() {
     .await
     .expect("connector never started");
     assert!(Command::new("/bin/kill")
-        .args(["-INT", &cli_pid])
+        .args([signal, &cli_pid])
         .status()
         .await
         .unwrap()

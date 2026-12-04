@@ -307,6 +307,14 @@ pub(crate) fn entry_not_source_ignored(
     !scope.protects(entry)
 }
 
+pub(crate) fn entry_is_numbered_backup(entry: &Entry) -> bool {
+    entry
+        .path
+        .as_path()
+        .file_name()
+        .is_some_and(sy::engine::backup::BackupMode::is_numbered_name)
+}
+
 pub(crate) fn entry_in_size_scope(
     entry: &Entry,
     min_size: Option<u64>,
@@ -343,6 +351,7 @@ pub(crate) fn comparison_policy(config: &SyncConfig) -> ComparisonPolicy {
     };
     ComparisonPolicy {
         mode,
+        modify_window: config.comparison.modify_window,
         ignore_existing: config.comparison.ignore_existing,
         existing_only: config.existing,
         update_only: config.comparison.update_only,

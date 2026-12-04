@@ -142,7 +142,17 @@ impl SourceRoot {
     }
 
     pub fn entries(&self, request: ScanRequest) -> EntryStream {
-        super::local_entry_scan::source_entry_stream(self.clone(), request)
+        self.filtered_entries(request, crate::filter::FilterEngine::new())
+    }
+
+    /// Prune excluded subtrees while keeping their names visible to reconciliation.
+    /// The planner must apply the same filter to the returned observations.
+    pub fn filtered_entries(
+        &self,
+        request: ScanRequest,
+        filter: crate::filter::FilterEngine,
+    ) -> EntryStream {
+        super::local_entry_scan::source_entry_stream(self.clone(), request, filter)
     }
 
     pub fn selected_entries(

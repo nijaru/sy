@@ -35,30 +35,46 @@ impl SshRun {
 }
 
 #[cfg(unix)]
-type Signal = tokio::signal::unix::Signal;
+type Signals = [tokio::signal::unix::Signal; 2];
 #[cfg(windows)]
-type Signal = tokio::signal::windows::CtrlC;
+type Signals = tokio::signal::windows::CtrlC;
 
 /// Register before starting owned work. One listener spans local planning
 /// and execution, or the SSH handshake through the connector's final exit.
-pub(super) struct Interrupt(Option<Signal>);
+pub(super) struct Interrupt(Option<Signals>);
 
 impl Interrupt {
     pub(super) fn listen() -> Result<Self> {
         #[cfg(unix)]
-        let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+        let signals = {
+            use tokio::signal::unix::{signal, SignalKind};
+            [
+                signal(SignalKind::interrupt()).map_err(map_io)?,
+                signal(SignalKind::terminate()).map_err(map_io)?,
+            ]
+        };
         #[cfg(windows)]
-        let signal = tokio::signal::windows::ctrl_c();
-        Ok(Self(Some(signal.map_err(map_io)?)))
+        let signals = tokio::signal::windows::ctrl_c().map_err(map_io)?;
+        Ok(Self(Some(signals)))
     }
 
     pub(super) async fn wait(&mut self) {
-        if let Some(signal) = &mut self.0 {
-            if signal.recv().await.is_some() {
-                return;
+        let Some(signals) = &mut self.0 else {
+            return std::future::pending().await;
+        };
+        #[cfg(unix)]
+        {
+            let [interrupt, terminate] = signals;
+            tokio::select! {
+                Some(()) = interrupt.recv() => {}
+                Some(()) = terminate.recv() => {}
+                else => std::future::pending().await,
             }
         }
-        std::future::pending().await
+        #[cfg(windows)]
+        if signals.recv().await.is_none() {
+            std::future::pending().await
+        }
     }
 
     pub(super) async fn controller_stop(&mut self) -> std::io::Result<()> {

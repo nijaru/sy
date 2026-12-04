@@ -889,7 +889,7 @@ fn retained_backup_slot_does_not_qualify_a_hypothetical_backup() {
         "--backup",
         "--suffix=.bak",
         "--delete",
-        "--max-delete=0",
+        "--max-delete=unlimited",
     ];
     for preview in [true, false] {
         let mut flags = flags.to_vec();

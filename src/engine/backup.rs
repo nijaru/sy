@@ -2,6 +2,43 @@
 use super::domain::{InvalidRelativePath, RelativePath};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BackupMode {
+    #[default]
+    Simple,
+    Numbered,
+}
+
+impl BackupMode {
+    /// Use the same numbered version for all backups produced by a run.
+    pub(crate) fn suffix(self, simple_suffix: &str) -> std::io::Result<String> {
+        match self {
+            Self::Simple => Ok(simple_suffix.to_owned()),
+            Self::Numbered => {
+                let time = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(std::io::Error::other)?;
+                let nonce =
+                    getrandom::u64().map_err(|error| std::io::Error::other(error.to_string()))?;
+                Ok(format!(".~{}{:020}~", time.as_nanos(), nonce))
+            }
+        }
+    }
+
+    pub fn is_numbered_name(name: &std::ffi::OsStr) -> bool {
+        let bytes = name.as_encoded_bytes();
+        let Some(stem) = bytes.strip_suffix(b"~") else {
+            return false;
+        };
+        stem.windows(2)
+            .rposition(|pair| pair == b".~")
+            .is_some_and(|start| {
+                let version = &stem[start + 2..];
+                !version.is_empty() && version.iter().all(u8::is_ascii_digit)
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackupAddress {
     Main(RelativePath),

@@ -403,6 +403,7 @@ pub(super) fn walk_tree(
         Directory::root(root)?,
         SourceIgnoreScope::new(root, request.respect_gitignore),
         None,
+        &crate::filter::FilterEngine::new(),
     )
 }
 
@@ -411,6 +412,7 @@ pub(super) fn walk_tree_rooted(
     request: ScanRequest,
     sender: &Sender,
     budget: SortBudget,
+    filter: &crate::filter::FilterEngine,
 ) -> Result<(), LocalScanError> {
     walk_tree_with_root(
         rooted.root_path(),
@@ -420,9 +422,26 @@ pub(super) fn walk_tree_rooted(
         Directory::held(rooted)?,
         SourceIgnoreScope::with_rooted_authority(rooted.clone(), request.respect_gitignore),
         Some(rooted),
+        filter,
     )
 }
 
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // libc mode widths vary by platform.
+fn mode_kind(mode: u32) -> (bool, bool) {
+    let kind = mode & libc::S_IFMT as u32;
+    (
+        kind == libc::S_IFDIR as u32,
+        ![
+            libc::S_IFREG as u32,
+            libc::S_IFLNK as u32,
+            libc::S_IFDIR as u32,
+        ]
+        .contains(&kind),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_tree_with_root(
     root: &Path,
     request: ScanRequest,
@@ -431,6 +450,7 @@ fn walk_tree_with_root(
     mut directory: Directory,
     mut scope: SourceIgnoreScope,
     rooted: Option<&crate::rooted_fs::RootedFs>,
+    filter: &crate::filter::FilterEngine,
 ) -> Result<(), LocalScanError> {
     scope.prepare_source()?;
     if request.max_depth == Some(0) {
@@ -578,18 +598,23 @@ fn walk_tree_with_root(
                 .transpose()
                 .map_err(io::Error::other)?;
             #[cfg(unix)]
-            let direct_dir = direct_stat
-                .as_ref()
-                .map(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR);
+            let direct_kind = direct_stat.as_ref().map(|stat| {
+                #[allow(clippy::unnecessary_cast)] // libc mode widths vary by platform.
+                mode_kind(stat.st_mode as u32)
+            });
             #[cfg(not(unix))]
-            let direct_dir = None;
-            let (is_directory, metadata) = if let Some(is_directory) = direct_dir {
-                (is_directory, None)
+            let direct_kind = None;
+            let ((is_directory, is_special), metadata) = if let Some(kind) = direct_kind {
+                (kind, None)
             } else if let Some(rooted) = rooted {
                 let metadata = rooted
                     .source_scan_metadata_blocking(&selected, request.follow_symlinks)
                     .map_err(io::Error::other)?;
-                (metadata.is_dir, None)
+                #[cfg(unix)]
+                let kind = mode_kind(metadata.mode);
+                #[cfg(not(unix))]
+                let kind = (metadata.is_dir, false);
+                (kind, None)
             } else {
                 let metadata = entry_metadata(&absolute, request)?;
                 if scratch.matches(&absolute, &metadata, request.follow_symlinks)? {
@@ -601,12 +626,30 @@ fn walk_tree_with_root(
                         return Err(LocalScanError::SymlinkLoop(absolute));
                     }
                 }
-                (metadata.is_dir(), Some(metadata))
+                let kind = (
+                    metadata.is_dir(),
+                    !(metadata.is_file() || metadata.is_dir() || metadata.is_symlink()),
+                );
+                (kind, Some(metadata))
             };
             if !request.include_git_dir && name == ".git" {
                 continue;
             }
             if dir_has_rules && scope.source_match(&relative, is_directory)? {
+                continue;
+            }
+            let excluded = filter.should_exclude(&relative, is_directory);
+            if excluded && is_special {
+                // This non-directory marker carries only the name. The same
+                // filter rejects it during planning, while reconciliation
+                // can still protect a differently typed OLD at this address.
+                use crate::engine::domain::{Entry, Timestamp};
+                if sender
+                    .blocking_send(Ok(Entry::file(selected, 0, Timestamp::UNIX_EPOCH)))
+                    .is_err()
+                {
+                    return Ok(());
+                }
                 continue;
             }
             let entry = match rooted {
@@ -640,7 +683,12 @@ fn walk_tree_with_root(
                     request,
                 )?,
             };
-            let child = if is_directory && request.max_depth.is_none_or(|limit| depth + 1 < limit) {
+            // Send the excluded directory itself so an OLD of any kind at
+            // this address remains source-backed during reconciliation.
+            let child = if is_directory
+                && !excluded
+                && request.max_depth.is_none_or(|limit| depth + 1 < limit)
+            {
                 let child = directory.child(&name, request.follow_symlinks && rooted.is_none())?;
                 let child_identity = child.identity()?;
                 #[cfg(unix)]

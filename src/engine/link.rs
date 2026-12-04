@@ -22,6 +22,8 @@ pub enum LinkError {
     InvalidShape,
     #[error("link operation requires an observed destination identity for {0}")]
     MissingDestination(RelativePath),
+    #[error("cannot overwrite destination symlink '{0}' with --backup: symlink overwrite backups are unsupported")]
+    SymlinkOverwriteBackup(RelativePath),
     #[error("connected-to-connected link operations are unsupported")]
     ConnectedToConnected,
 }
@@ -79,6 +81,9 @@ pub(crate) async fn prepare<'a>(
     } = plan;
     if candidate.kind != EntryKind::Symlink || old.is_some_and(|old| old.path != *path) {
         return Err(LinkError::InvalidShape);
+    }
+    if backup.is_some() && old.is_some_and(Entry::is_symlink) {
+        return Err(LinkError::SymlinkOverwriteBackup(path.clone()));
     }
     let source_identity = candidate.identity.ok_or(LinkError::InvalidShape)?;
     let expected = match old {

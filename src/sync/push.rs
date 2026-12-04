@@ -194,6 +194,7 @@ async fn execute_bound(
     let scan_started = std::time::Instant::now();
     let source_request = source_scan_request(config, scan_options);
     let source_rooted = source_authority.rooted();
+    let backup_suffix = config.backup_suffix()?;
     let backup_plan = if config.backup.is_some() {
         let dir = match &config.backup_dir {
             Some(dir) => {
@@ -208,7 +209,7 @@ async fn execute_bound(
             None => None,
         };
         Some(sy::engine::backup::FileBackup::connected(
-            sy::engine::backup::BackupPolicy::in_root(dir, config.suffix.clone()),
+            sy::engine::backup::BackupPolicy::in_root(dir, backup_suffix.clone()),
         ))
     } else {
         None
@@ -255,19 +256,21 @@ async fn execute_bound(
                 })
                 .await
                 .map_err(map_io)?;
-            let source = filtered_source_stream(
-                match &scope {
-                    sy::engine::domain::SyncScope::Tree => source_authority.entries(source_request),
-                    sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => {
-                        source_authority.selected_entries(source.clone(), source_request, false)
-                    }
-                },
-                config.filter_engine.clone(),
-            );
+            let source = match &scope {
+                sy::engine::domain::SyncScope::Tree => {
+                    source_authority.filtered_entries(source_request, config.filter_engine.clone())
+                }
+                sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => {
+                    source_authority.selected_entries(source.clone(), source_request, false)
+                }
+            };
             let min_size = config.min_size;
             let max_size = config.max_size;
             let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
+            let mut source_filter = SourceFilterSelection::new(config.filter_engine.clone());
             let delete_filter = config.filter_engine.clone();
+            let retain_numbered_backups =
+                config.backup == Some(sy::engine::backup::BackupMode::Numbered);
             let max_depth = selection_max_depth(config, scan_options);
             let include_git_dir = scan_options.include_git_dir;
             // Source-derived ignore scope: destination-only paths the source rules
@@ -295,12 +298,14 @@ async fn execute_bound(
                 },
                 preflight,
                 move |entry| {
-                    entry_in_size_scope(entry, min_size, max_size)
+                    source_filter.includes(entry)
+                        && entry_in_size_scope(entry, min_size, max_size)
                         && entry_selected_by_symlink_mode(entry, skip_symlinks)
                 },
                 move |entry| {
                     futures::future::ready(Ok(delete_filter
                         .should_include(entry.path.as_path(), entry.is_directory())
+                        && !(retain_numbered_backups && entry_is_numbered_backup(entry))
                         && entry_in_depth_scope(entry, max_depth)
                         && entry_in_vcs_scope(entry, include_git_dir)
                         && entry_not_source_ignored(&ignore_scope, entry)))
@@ -897,7 +902,7 @@ mod tests {
         .await
         .unwrap();
         let mut config = supported_config();
-        config.backup = Some("simple".to_string());
+        config.backup = Some(sy::engine::backup::BackupMode::Simple);
         config.delete = DeleteMode::Enabled {
             limit: DeleteLimit::Percentage(100),
             force: false,

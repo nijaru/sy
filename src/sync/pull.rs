@@ -218,13 +218,14 @@ async fn execute_bound(
         .bwlimit
         .map(sy::sync::ratelimit::RateLimiter::new)
         .map(std::sync::Arc::new);
+    let backup_suffix = config.backup_suffix()?;
     let backup_directory = pull_backup_dir(config, destination_root);
     let backup_namespace = if config.backup.is_some() {
         Some(
             sy::engine::backup::BackupPolicy::capture_local(
                 destination_root,
                 backup_directory.as_deref(),
-                config.suffix.clone(),
+                backup_suffix.clone(),
             )
             .await
             .map_err(map_io)?,
@@ -247,7 +248,7 @@ async fn execute_bound(
                 sy::engine::backup::FileBackup::local(
                     destination_root,
                     backup_directory.as_deref(),
-                    config.suffix.clone(),
+                    backup_suffix.clone(),
                     backup_namespace.as_ref().and_then(|(_, root)| root.clone()),
                 )
             })
@@ -320,12 +321,14 @@ async fn execute_bound(
                     return Err(map_controller_error(error));
                 }
             };
-            let source = filtered_source_stream(source, config.filter_engine.clone());
             let min_size = config.min_size;
             let max_size = config.max_size;
             let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
 
+            let mut source_filter = SourceFilterSelection::new(config.filter_engine.clone());
             let delete_filter = config.filter_engine.clone();
+            let retain_numbered_backups =
+                config.backup == Some(sy::engine::backup::BackupMode::Numbered);
             let max_depth = selection_max_depth(config, scan_options);
             let include_git_dir = scan_options.include_git_dir;
             let tree_scope = scope == sy::engine::domain::SyncScope::Tree;
@@ -344,12 +347,14 @@ async fn execute_bound(
                 },
                 preflight,
                 move |entry| {
-                    entry_in_size_scope(entry, min_size, max_size)
+                    source_filter.includes(entry)
+                        && entry_in_size_scope(entry, min_size, max_size)
                         && entry_selected_by_symlink_mode(entry, skip_symlinks)
                 },
                 move |entry| {
                     let eligible = tree_scope
                         && delete_filter.should_include(entry.path.as_path(), entry.is_directory())
+                        && !(retain_numbered_backups && entry_is_numbered_backup(entry))
                         && entry_in_depth_scope(entry, max_depth)
                         && entry_in_vcs_scope(entry, include_git_dir);
                     let path = entry.path.clone();
@@ -1165,7 +1170,7 @@ mod tests {
         config.itemize_changes = true;
         config.json = true;
         config.perf = true;
-        config.backup = Some(String::new());
+        config.backup = Some(sy::engine::backup::BackupMode::Simple);
         config.timeout = Some(30);
         assert_eq!(pull_unsupported_reason(&config), None);
 

@@ -59,7 +59,7 @@ pub fn enforce_delete_policy(
     eligible_destination_entries: u64,
     delete_candidates: u64,
 ) -> Result<()> {
-    if policy.force {
+    if policy.force && policy.limit != DeleteLimit::Count(0) {
         return Ok(());
     }
 
@@ -147,15 +147,17 @@ impl DeleteTracker {
         &mut self,
         destination: &Entry,
         in_scope: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.close_candidate_directories(&destination.path);
         if self.destination_is_eligible(destination, in_scope) {
             self.eligible_destination_entries =
                 checked_add(self.eligible_destination_entries, 1, "eligible destination")?;
             self.delete_candidates = checked_add(self.delete_candidates, 1, "delete candidate")?;
-            self.append_candidate(destination).await
+            self.append_candidate(destination).await?;
+            Ok(true)
         } else {
-            self.protect_candidate_directories().await
+            self.protect_candidate_directories().await?;
+            Ok(false)
         }
     }
 
@@ -678,13 +680,17 @@ mod tests {
     #[tokio::test]
     async fn force_bypasses_limit() {
         let mut tracker = DeleteTracker::new(DeletePolicy {
-            limit: DeleteLimit::Count(0),
+            limit: DeleteLimit::Count(1),
             force: true,
         })
         .await
         .unwrap();
         tracker
             .observe_destination_only(&file("remove"), true)
+            .await
+            .unwrap();
+        tracker
+            .observe_destination_only(&file("remove-too"), true)
             .await
             .unwrap();
         assert!(tracker.finish().await.is_ok());

@@ -164,7 +164,7 @@ async fn remote_preservation_admission_precedes_directory_root_and_backup_effect
                         )
                     });
                     let mut config = SyncConfig::test_default();
-                    config.backup = Some("simple".into());
+                    config.backup = Some(sy::engine::backup::BackupMode::Simple);
                     // ACL refusal includes an independently supported request:
                     // support for xattrs must not waive unsupported ACLs.
                     config.preserve.xattrs =

@@ -1,4 +1,5 @@
 use crate::cli::SymlinkMode;
+use crate::engine::backup::BackupMode;
 use crate::engine::compression::CompressionDetection;
 use crate::filter::FilterEngine;
 use std::path::PathBuf;
@@ -26,7 +27,7 @@ pub struct SyncConfig {
     pub remove_source_files: bool,
     pub existing: bool,
     pub dirs: bool,
-    pub backup: Option<String>,
+    pub backup: Option<BackupMode>,
     pub backup_dir: Option<PathBuf>,
     pub suffix: String,
     pub timeout: Option<u64>,
@@ -38,6 +39,31 @@ pub struct SyncConfig {
 }
 
 impl SyncConfig {
+    pub(super) fn backup_suffix(&self) -> crate::error::Result<String> {
+        self.backup
+            .unwrap_or_default()
+            .suffix(&self.suffix)
+            .map_err(Into::into)
+    }
+
+    pub(super) fn validate_execution_options(&self) -> crate::error::Result<()> {
+        use crate::error::SyncError;
+
+        if self.max_concurrent == 0 {
+            return Err(SyncError::Config(
+                "--parallel must be greater than 0".to_owned(),
+            ));
+        }
+        if u32::try_from(self.max_concurrent).is_err()
+            || self.max_concurrent > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err(SyncError::Config(
+                "--parallel exceeds scheduler range".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn file_window(&self, remote: bool) -> usize {
         let requested = if remote {
             sy::engine::scheduler::remote_window(self.max_concurrent, self.automatic_parallel)
@@ -109,6 +135,9 @@ impl DeleteMode {
 }
 
 pub fn parse_delete_limit(value: &str) -> std::result::Result<DeleteLimit, String> {
+    if value.eq_ignore_ascii_case("unlimited") {
+        return Ok(DeleteLimit::Unlimited);
+    }
     if let Some(percent) = value.strip_suffix('%') {
         let percentage = percent
             .parse::<u8>()
@@ -121,19 +150,14 @@ pub fn parse_delete_limit(value: &str) -> std::result::Result<DeleteLimit, Strin
         return Ok(DeleteLimit::Percentage(percentage));
     }
 
-    let count = value
-        .parse::<u64>()
-        .map_err(|_| format!("--max-delete must be a number or percentage (got: '{value}')"))?;
-    if count == 0 {
-        Ok(DeleteLimit::Unlimited)
-    } else {
-        Ok(DeleteLimit::Count(count))
-    }
+    value.parse::<u64>().map(DeleteLimit::Count).map_err(|_| {
+        format!("--max-delete must be a count, percentage, or unlimited (got: '{value}')")
+    })
 }
 
 pub fn format_delete_limit(limit: DeleteLimit) -> String {
     match limit {
-        DeleteLimit::Unlimited => "0".to_string(),
+        DeleteLimit::Unlimited => "unlimited".to_string(),
         DeleteLimit::Percentage(value) => format!("{value}%"),
         DeleteLimit::Count(value) => value.to_string(),
     }
@@ -142,6 +166,7 @@ pub fn format_delete_limit(limit: DeleteLimit) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct ComparisonConfig {
     pub ignore_times: bool,
+    pub modify_window: u64,
     pub size_only: bool,
     pub checksum: bool,
     pub update_only: bool,
@@ -179,8 +204,12 @@ mod delete_limit_tests {
 
     #[test]
     fn parses_typed_delete_limits_without_ambiguous_zero() {
-        assert_eq!(parse_delete_limit("0").unwrap(), DeleteLimit::Unlimited);
-        assert_eq!(format_delete_limit(DeleteLimit::Unlimited), "0");
+        assert_eq!(parse_delete_limit("0").unwrap(), DeleteLimit::Count(0));
+        assert_eq!(
+            parse_delete_limit("UnLiMiTeD").unwrap(),
+            DeleteLimit::Unlimited
+        );
+        assert_eq!(format_delete_limit(DeleteLimit::Unlimited), "unlimited");
         assert_eq!(format_delete_limit(DeleteLimit::Percentage(50)), "50%");
         assert_eq!(format_delete_limit(DeleteLimit::Count(1000)), "1000");
         assert_eq!(

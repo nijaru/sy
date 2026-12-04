@@ -87,6 +87,15 @@ fn validate_and_record_parallel<'v>(
                 action = Some(flag);
                 break;
             }
+            Err(usage::Error::UnknownFlag { token }) if removed_delete_short(token) => {
+                return Err(usage::Error::InvalidValue(Box::new(usage::InvalidValue {
+                    name: "-d",
+                    value: String::from("-d"),
+                    reason: String::from(
+                        "-d is no longer an alias for --delete. Use --delete explicitly to mirror; rsync uses -d for non-recursive directories (sy: --dirs).",
+                    ),
+                })));
+            }
             Err(_) => break, // The derived parser owns its normal diagnostics.
             _ => {}
         }
@@ -116,4 +125,26 @@ fn validate_and_record_parallel<'v>(
         }
     }
     Ok(parallel_explicit)
+}
+
+fn removed_delete_short(token: &[u8]) -> bool {
+    let Some(shorts) = token
+        .strip_prefix(b"-")
+        .filter(|shorts| !shorts.starts_with(b"-"))
+    else {
+        return false;
+    };
+    for short in shorts {
+        if *short == b'd' {
+            return true;
+        }
+        if !ParsedArguments::command()
+            .flags
+            .iter()
+            .any(|flag| flag.shorts.contains(short) && !flag.takes_value)
+        {
+            return false;
+        }
+    }
+    false
 }

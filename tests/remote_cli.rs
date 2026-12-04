@@ -734,7 +734,7 @@ async fn backup_output_cannot_replace_an_unchanged_source_name() {
         };
         source.push("/");
         for preview in [true, false] {
-            let mut flags = vec!["-a", "--backup=simple", "--suffix=.bak"];
+            let mut flags = vec!["-a", "--backup", "--backup-mode=simple", "--suffix=.bak"];
             if preview {
                 flags.push("--dry-run");
             }
@@ -1726,7 +1726,8 @@ async fn hardlink_topology_preview_matches_apply_with_backups_and_an_excluded_al
         ));
         let flags = [
             "-aHi",
-            "--backup=simple",
+            "--backup",
+            "--backup-mode=simple",
             "--suffix=.bak",
             "--exclude=c",
             "--json",
@@ -2313,6 +2314,151 @@ async fn selected_remote_backup_rejects_unscanned_native_aliases_before_effects(
                     std::fs::read_link(&source).unwrap(),
                     std::path::Path::new("opaque")
                 );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pruned_source_directory_protects_different_destination_kinds_in_every_direction() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    for direction in ["local", "push", "pull"] {
+        let scope = fixture.path().join(direction);
+        let source = scope.join("source");
+        let destination = scope.join("destination");
+        for name in ["cache-file", "cache-link", "cache-dir"] {
+            std::fs::create_dir_all(source.join(name)).unwrap();
+            std::fs::write(source.join(name).join("keep"), b"excluded").unwrap();
+        }
+        std::fs::create_dir_all(destination.join("cache-dir")).unwrap();
+        std::fs::write(destination.join("cache-dir/keep"), b"protected subtree").unwrap();
+        std::fs::write(destination.join("cache-file"), b"protected file").unwrap();
+        symlink("literal old target", destination.join("cache-link")).unwrap();
+        std::fs::write(destination.join("obsolete"), b"delete").unwrap();
+        let (mut from, to) = match direction {
+            "push" => operands(&source, &destination, false),
+            "pull" => operands(&source, &destination, true),
+            _ => (source.into_os_string(), destination.as_os_str().to_owned()),
+        };
+        from.push("/");
+        let flags = [
+            "--filter=+ keep",
+            "--exclude=cache-*/",
+            "--delete",
+            "--max-delete=1",
+        ];
+        let output = run_copy(&from, &to, &flags, &search_path).await;
+        assert!(output.status.success(), "{direction}: {output:?}");
+        assert_eq!(
+            std::fs::read(destination.join("cache-file")).unwrap(),
+            b"protected file"
+        );
+        assert_eq!(
+            std::fs::read_link(destination.join("cache-link")).unwrap(),
+            std::path::Path::new("literal old target")
+        );
+        assert_eq!(
+            std::fs::read(destination.join("cache-dir/keep")).unwrap(),
+            b"protected subtree"
+        );
+        assert!(!destination.join("obsolete").exists());
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[tokio::test]
+async fn invalid_worker_count_fails_before_preview_or_apply_in_every_direction() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let ssh_log = fixture.path().join("worker-count-launches");
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("file"), b"source").unwrap();
+    for direction in ["local", "push", "pull"] {
+        let (mut from, to) = match direction {
+            "push" => operands(&source, &destination, false),
+            "pull" => operands(&source, &destination, true),
+            _ => (
+                source.as_os_str().to_owned(),
+                destination.as_os_str().to_owned(),
+            ),
+        };
+        from.push("/");
+        for invalid in ["--parallel=0", "--parallel=4294967296"] {
+            for preview in [true, false] {
+                let mut flags = vec![invalid, "--json"];
+                if preview {
+                    flags.push("--dry-run");
+                }
+                let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
+                    .args([&from, &to])
+                    .args(flags)
+                    .env("PATH", &search_path)
+                    .env("SY_TEST_AGENT", env!("CARGO_BIN_EXE_sy"))
+                    .env("SY_TEST_SSH_LOG", &ssh_log)
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(!output.status.success(), "{direction}: {output:?}");
+                let event: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(event["type"], "error");
+                assert_eq!(event["terminal"], true);
+                let message = event["error"].as_str().unwrap();
+                assert!(message.contains("--parallel"), "{message}");
+                assert!(!destination.exists());
+                assert!(!ssh_log.exists());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn overwriting_a_symlink_with_backups_refuses_in_every_direction() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    for direction in ["local", "push", "pull"] {
+        for source_link in [false, true] {
+            let scope = fixture.path().join(format!("{direction}-{source_link}"));
+            let source = scope.join("source");
+            let destination = scope.join("destination");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::create_dir_all(&destination).unwrap();
+            if source_link {
+                symlink("literal new target", source.join("link")).unwrap();
+            } else {
+                std::fs::write(source.join("link"), b"new file").unwrap();
+            }
+            symlink("literal old target", destination.join("link")).unwrap();
+            std::fs::write(source.join("new"), b"unrelated new file").unwrap();
+            let (mut from, to) = match direction {
+                "push" => operands(&source, &destination, false),
+                "pull" => operands(&source, &destination, true),
+                _ => (source.into_os_string(), destination.as_os_str().to_owned()),
+            };
+            from.push("/");
+            for preview in [true, false] {
+                let mut flags = vec!["--backup"];
+                if preview {
+                    flags.push("--dry-run");
+                }
+                let output = run_copy(&from, &to, &flags, &search_path).await;
+                assert!(!output.status.success(), "{direction}: {output:?}");
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    error.contains("symlink overwrite backups are unsupported"),
+                    "{direction}: {error}"
+                );
+                assert_eq!(
+                    std::fs::read_link(destination.join("link")).unwrap(),
+                    std::path::Path::new("literal old target")
+                );
+                assert!(!destination.join("new").exists());
             }
         }
     }

@@ -18,7 +18,8 @@ fn truncated_sorted_source_run_is_an_error_before_any_entry_is_emitted() {
         &rooted,
         ScanRequest::default(),
         &sender,
-        SortBudget::default()
+        SortBudget::default(),
+        &crate::filter::FilterEngine::new(),
     )
     .is_err());
     assert!(receiver.try_recv().is_err());
@@ -159,7 +160,14 @@ fn parallel_direct_source_matches_sequential_with_rules_links_and_depth_limits()
             };
             let scan = |budget| {
                 let (sender, mut receiver) = tokio::sync::mpsc::channel(2048);
-                walk_tree_rooted(&rooted, request, &sender, budget).unwrap();
+                walk_tree_rooted(
+                    &rooted,
+                    request,
+                    &sender,
+                    budget,
+                    &crate::filter::FilterEngine::new(),
+                )
+                .unwrap();
                 drop(sender);
                 let mut entries = Vec::new();
                 while let Some(entry) = receiver.blocking_recv() {

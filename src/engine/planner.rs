@@ -16,6 +16,7 @@ pub enum ComparisonMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ComparisonPolicy {
     pub mode: ComparisonMode,
+    pub modify_window: u64,
     pub ignore_existing: bool,
     pub existing_only: bool,
     pub update_only: bool,
@@ -101,7 +102,11 @@ pub fn plan_entry(
         });
     }
 
-    if policy.update_only && destination.modified > source.modified {
+    if policy.update_only
+        && source.is_file()
+        && destination.is_file()
+        && destination.modified > source.modified
+    {
         return PlanDecision::Ready(SyncOp::Skip {
             source,
             reason: SkipReason::DestinationNewer,
@@ -182,7 +187,9 @@ fn plan_file(source: Entry, destination: Entry, policy: ComparisonPolicy) -> Pla
             }
         }
         ComparisonMode::Quick => {
-            if source.size == destination.size && source.modified == destination.modified {
+            if source.size == destination.size
+                && quick_mtime_equal(source.modified, destination.modified, policy.modify_window)
+            {
                 PlanDecision::Ready(metadata_or_skip(
                     source,
                     destination,
@@ -210,6 +217,19 @@ fn plan_file(source: Entry, destination: Entry, policy: ComparisonPolicy) -> Pla
             }
         }
     }
+}
+
+fn quick_mtime_equal(
+    source: super::domain::Timestamp,
+    destination: super::domain::Timestamp,
+    window_seconds: u64,
+) -> bool {
+    const NANOS_PER_SECOND: i128 = 1_000_000_000;
+    let difference = (i128::from(source.seconds()) - i128::from(destination.seconds()))
+        * NANOS_PER_SECOND
+        + i128::from(source.nanoseconds())
+        - i128::from(destination.nanoseconds());
+    difference.abs() <= i128::from(window_seconds) * NANOS_PER_SECOND
 }
 
 fn metadata_or_skip(

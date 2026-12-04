@@ -1,4 +1,5 @@
 use super::{parse_bandwidth_limit, parse_size, Cli, CompressionDetection};
+use crate::engine::backup::BackupMode;
 use crate::path::{requires_directory, SyncPath};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -108,6 +109,18 @@ impl usage::spec::ValueEnum for CompressionDetection {
             "extension" => Some(Self::Extension),
             "always" => Some(Self::Always),
             "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
+impl usage::spec::ValueEnum for BackupMode {
+    const CHOICES: &'static [&'static str] = &["simple", "numbered"];
+
+    fn from_choice(value: &str) -> Option<Self> {
+        match value {
+            "simple" => Some(Self::Simple),
+            "numbered" => Some(Self::Numbered),
             _ => None,
         }
     }

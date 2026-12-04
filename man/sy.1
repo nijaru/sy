@@ -21,7 +21,7 @@ Show changes without applying them (dry\-run)
 \fB\-\-diff\fR
 Show file sizes and byte changes (requires \-\-dry\-run)
 .TP
-\fB\-d, \-\-delete\fR
+\fB\-\-delete\fR
 Delete files in destination not present in source
 .TP
 \fB\-\-dirs\fR
@@ -37,13 +37,13 @@ Cap parallel file transfers; resource limits may lower this
 Maximum deletions allowed
 \- Absolute count: \-\-max\-delete=1000
 \- Percentage: \-\-max\-delete=50%
-\- 0 = unlimited
+\- 0 refuses any deletion; unlimited removes the ceiling
 .RS
 \fIDefault: \fR50%
 .RE
 .TP
 \fB\-\-force\-delete\fR
-Force deletion even if it exceeds safety threshold (use with \-\-delete)
+Bypass the delete safety threshold except for an explicit zero count
 .TP
 \fB\-\-remove\-source\-files\fR
 Remove source files after successful transfer (like mv)
@@ -75,8 +75,26 @@ Preserve access control lists (ACLs)
 \fB\-F, \-\-preserve\-flags\fR
 Preserve BSD file flags (macOS only: hidden, immutable, nodump, etc.; refused on other platforms)
 .TP
+\fB\-\-no\-perms\fR
+Disable permission preservation (\-a or \-p)
+.TP
+\fB\-\-no\-times\fR
+Disable modification time preservation (\-a or \-t)
+.TP
+\fB\-l\fR
+Preserve symlinks as symlinks (the default)
+.TP
+\fB\-\-no\-links\fR
+Skip symlinks, overriding symlink preservation or following
+.TP
+\fB\-\-modify\-window\fR \fI<SECS>\fR
+Allow this many seconds of mtime difference in the size\-plus\-mtime quick check
+.RS
+\fIDefault: \fR0
+.RE
+.TP
 \fB\-u, \-\-update\fR
-Skip files where destination is newer than source (rsync \-\-update)
+Skip regular files if the destination is a newer regular file
 .TP
 \fB\-\-existing\fR
 Don't create new files on destination, only update existing
@@ -111,11 +129,12 @@ Exclude files matching pattern (repeatable; e.g., "*.log", "node_modules", "targ
 Include files matching pattern (repeatable; evaluated before \-\-exclude; use \-\-filter for mixed order)
 .TP
 \fB\-\-filter\fR \fI<FILTER>\fR
-Filter rules in rsync syntax (repeatable; first match wins)
+Include and exclude filter rules (repeatable; first match wins)
 Examples:
 \- "+ *.rs": include Rust files
 \- "\- *.log": exclude log files
 \- "\- target/*": exclude target contents
+\- "!": clear the current rule list
 .TP
 \fB\-\-exclude\-from\fR \fI<EXCLUDE_FROM>\fR
 Read exclude patterns from file (one pattern per line)
@@ -138,14 +157,17 @@ Minimum file size to sync (e.g., "1MB", "500KB")
 \fB\-\-max\-size\fR \fI<MAX_SIZE>\fR
 Maximum file size to sync (e.g., "100MB", "1GB")
 .TP
-\fB\-b, \-\-backup\fR \fI<BACKUP>\fR
-Make backups of existing destination files Optional MODE: none, simple (default with \-b)
+\fB\-b, \-\-backup\fR
+Make backups of existing destination files
+.TP
+\fB\-\-backup\-mode\fR \fI<MODE>\fR
+Backup naming (simple or numbered, defaults to simple when backups are enabled)
 .TP
 \fB\-\-backup\-dir\fR \fI<BACKUP_DIR>\fR
 Directory to store backup files (default: same as destination)
 .TP
 \fB\-\-suffix\fR \fI<SUFFIX>\fR
-Backup file suffix
+Suffix for simple backups
 .RS
 \fIDefault: \fR~
 .RE

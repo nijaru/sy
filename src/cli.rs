@@ -8,6 +8,7 @@ pub use args::PathError;
 pub use parser::Arguments;
 use std::path::PathBuf;
 
+use crate::engine::backup::BackupMode;
 use crate::engine::compression::CompressionDetection;
 
 use crate::sync::scanner::ScanOptions;
@@ -133,7 +134,7 @@ pub struct Cli {
     pub diff: bool,
 
     /// Delete files in destination not present in source
-    #[usage(display_order = 30, short, long)]
+    #[usage(display_order = 30, long)]
     pub delete: bool,
 
     /// Transfer directories without recursing (like rsync -d)
@@ -147,11 +148,11 @@ pub struct Cli {
     /// Maximum deletions allowed
     /// - Absolute count: --max-delete=1000
     /// - Percentage: --max-delete=50%
-    /// - 0 = unlimited
+    /// - 0 refuses any deletion; unlimited removes the ceiling
     #[usage(verbatim_doc_comment, display_order = 60, long, default = "50%")]
     pub max_delete: String,
 
-    /// Force deletion even if it exceeds safety threshold (use with --delete)
+    /// Bypass the delete safety threshold except for an explicit zero count
     #[usage(display_order = 70, long)]
     pub force_delete: bool,
 
@@ -192,8 +193,28 @@ pub struct Cli {
     #[usage(display_order = 160, short = 'F', long)]
     pub preserve_flags: bool,
 
+    /// Disable permission preservation (-a or -p)
+    #[usage(display_order = 161, long)]
+    pub no_perms: bool,
+
+    /// Disable modification time preservation (-a or -t)
+    #[usage(display_order = 162, long)]
+    pub no_times: bool,
+
+    /// Preserve symlinks as symlinks (the default)
+    #[usage(display_order = 163, short = 'l')]
+    pub preserve_links: bool,
+
+    /// Skip symlinks, overriding symlink preservation or following
+    #[usage(display_order = 164, long)]
+    pub no_links: bool,
+
     // Comparison and verification
-    /// Skip files where destination is newer than source (rsync --update)
+    /// Allow this many seconds of mtime difference in the size-plus-mtime quick check
+    #[usage(display_order = 165, long, value_name = "SECS", default = "0")]
+    pub modify_window: u64,
+
+    /// Skip regular files if the destination is a newer regular file
     #[usage(display_order = 170, short = 'u', long)]
     pub update: bool,
 
@@ -241,11 +262,12 @@ pub struct Cli {
     #[usage(display_order = 250, long)]
     pub include: Vec<String>,
 
-    /// Filter rules in rsync syntax (repeatable; first match wins)
+    /// Include and exclude filter rules (repeatable; first match wins)
     /// Examples:
     /// - "+ *.rs": include Rust files
     /// - "- *.log": exclude log files
     /// - "- target/*": exclude target contents
+    /// - "!": clear the current rule list
     #[usage(verbatim_doc_comment, display_order = 260, long, allow_hyphen_values)]
     pub filter: Vec<String>,
 
@@ -279,15 +301,18 @@ pub struct Cli {
 
     // Backup
     /// Make backups of existing destination files
-    /// Optional MODE: none, simple (default with -b)
-    #[usage(display_order = 340, short = 'b', long, default_missing = "simple")]
-    pub backup: Option<String>,
+    #[usage(display_order = 340, short = 'b', long)]
+    pub backup: bool,
+
+    /// Backup naming (simple or numbered, defaults to simple when backups are enabled)
+    #[usage(display_order = 345, long, value_name = "MODE", value_enum)]
+    pub backup_mode: Option<BackupMode>,
 
     /// Directory to store backup files (default: same as destination)
     #[usage(display_order = 350, long, value_hint = usage::ValueHint::DirPath)]
     pub backup_dir: Option<PathBuf>,
 
-    /// Backup file suffix
+    /// Suffix for simple backups
     #[usage(display_order = 360, long, default = "~")]
     pub suffix: String,
 
@@ -388,14 +413,8 @@ impl Cli {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.parallel == 0 {
-            anyhow::bail!("--parallel must be greater than 0");
-        }
-
-        if let Some(ref mode) = self.backup {
-            if !matches!(mode.as_str(), "none" | "simple") {
-                anyhow::bail!("Invalid --backup mode '{mode}': expected 'none' or 'simple'");
-            }
+        if self.backup_mode.is_some() && !(self.backup || self.backup_dir.is_some()) {
+            anyhow::bail!("--backup-mode requires --backup or --backup-dir");
         }
 
         // --diff is a dry-run display variant; without --dry-run it silently
@@ -443,8 +462,6 @@ impl Cli {
         if enabled_count > 1 {
             anyhow::bail!("--ignore-times, --size-only, and --checksum are mutually exclusive");
         }
-
-        // Validate deletion threshold (0-100)
 
         // --verify=only conflicts with modification flags
         if self.verify == VerifyMode::Only {
@@ -504,8 +521,12 @@ impl Cli {
 
     /// Get the effective symlink mode (applying --copy-links flag override)
     pub fn symlink_mode(&self) -> SymlinkMode {
-        if self.copy_links {
+        if self.no_links {
+            SymlinkMode::Skip
+        } else if self.copy_links {
             SymlinkMode::Follow
+        } else if self.preserve_links {
+            SymlinkMode::Preserve
         } else {
             self.links
         }
@@ -545,23 +566,17 @@ impl Cli {
 
     /// Check if permissions should be preserved (archive mode or explicit flag)
     pub fn should_preserve_permissions(&self) -> bool {
-        self.archive || self.preserve_permissions
+        !self.no_perms && (self.archive || self.preserve_permissions)
     }
 
     /// Check if modification times should be preserved (archive mode or explicit flag)
     pub fn should_preserve_times(&self) -> bool {
-        self.archive || self.preserve_times
+        !self.no_times && (self.archive || self.preserve_times)
     }
 
     /// Check if symlinks should be preserved (archive mode enables by default)
     pub fn should_preserve_symlinks(&self) -> bool {
-        // Archive mode implies -l (preserve symlinks)
-        // Unless user explicitly set --links to something else or used -L
-        if self.archive && !self.copy_links {
-            true
-        } else {
-            self.symlink_mode() == SymlinkMode::Preserve
-        }
+        self.symlink_mode() == SymlinkMode::Preserve
     }
 }
 

@@ -1699,7 +1699,7 @@ fn test_backup_dir_preserves_tree_structure() {
 }
 
 #[test]
-fn test_backup_none_disables_backups_and_backup_dir_enables_backups() {
+fn test_backup_dir_enables_backups_without_backup_flag() {
     let (source, dest) = setup_test_dir("backup_none");
     fs::write(dest.path().join("file.txt"), "old").unwrap();
     fs::write(source.path().join("file.txt"), "new content").unwrap();
@@ -1708,7 +1708,6 @@ fn test_backup_none_disables_backups_and_backup_dir_enables_backups() {
         .args([
             &format!("{}/", source.path().display()),
             dest.path().to_str().unwrap(),
-            "--backup=none",
         ])
         .output()
         .unwrap();
@@ -1936,4 +1935,78 @@ fn test_root_anchored_exclude_matches_only_at_root() {
         fs::read_to_string(dest.path().join("sub/root.txt")).unwrap(),
         "nested"
     );
+}
+
+#[test]
+fn absolute_zero_deletion_limit_refuses_and_unlimited_allows() {
+    let (source, dest) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    fs::write(source.path().join("new"), b"new").unwrap();
+    let old = dest.path().join("old");
+    fs::write(&old, b"old").unwrap();
+    let run = |options: &[&str]| {
+        Command::new(sy_bin())
+            .arg(format!("{}/", source.path().display()))
+            .arg(dest.path())
+            .arg("--delete")
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    for options in [
+        &[][..],
+        &["--max-delete=0", "--dry-run"],
+        &["--max-delete=0"],
+        &["--max-delete=0", "--force-delete"],
+    ] {
+        let output = run(options);
+        assert!(!output.status.success(), "{options:?}: {output:?}");
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        assert!(!dest.path().join("new").exists());
+    }
+    assert!(run(&["--max-delete=UnLiMiTeD"]).status.success());
+    assert!(!old.exists());
+    assert!(run(&["--max-delete=0"]).status.success());
+}
+
+#[test]
+fn numbered_mode_retains_distinct_backup_versions_during_mirror() {
+    let (source, dest) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let input = source.path().join("file");
+    let target = dest.path().join("file");
+    fs::write(&target, b"old").unwrap();
+    for content in [b"first".as_slice(), b"second"] {
+        fs::write(&input, content).unwrap();
+        let output = Command::new(sy_bin())
+            .args([
+                "--backup",
+                "--backup-mode=numbered",
+                "--delete",
+                "--max-delete=unlimited",
+            ])
+            .arg(format!("{}/", source.path().display()))
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fs::read(&target).unwrap(), content);
+    }
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(dest.path()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "file" {
+            continue;
+        }
+        let version = name
+            .to_str()
+            .unwrap()
+            .strip_prefix("file.~")
+            .unwrap()
+            .strip_suffix('~')
+            .unwrap();
+        assert!(!version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit()));
+        versions.push(fs::read(entry.path()).unwrap());
+    }
+    versions.sort();
+    assert_eq!(versions, [b"first".to_vec(), b"old".to_vec()]);
 }

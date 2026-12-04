@@ -147,6 +147,7 @@ async fn run_with_authorities(
     let (destination_endpoint, namespace) =
         destination_endpoint.with_namespace_qualification().await?;
     let destination_authority = destination_endpoint.acquired_rooted_fs();
+    let backup_suffix = config.backup_suffix()?;
     let backup_directory = backup_dir(config, destination_root);
     #[cfg(unix)]
     if config.backup.is_some() && backup_directory.is_none() {
@@ -156,7 +157,7 @@ async fn run_with_authorities(
         } = &scope
         {
             let mut name = destination.as_path().as_os_str().to_os_string();
-            name.push(&config.suffix);
+            name.push(&backup_suffix);
             let backup =
                 sy::engine::domain::RelativePath::new(PathBuf::from(name)).map_err(map_io)?;
             let authority = destination_endpoint
@@ -180,7 +181,7 @@ async fn run_with_authorities(
             sy::engine::backup::BackupPolicy::capture_local(
                 destination_root,
                 backup_directory.as_deref(),
-                config.suffix.clone(),
+                backup_suffix.clone(),
             )
             .await
             .map_err(map_io)?,
@@ -229,7 +230,10 @@ async fn run_with_authorities(
     // direction.
     let (source, destination) = match &scope {
         SyncScope::Tree => (
-            source_authority.entries(source_scan_request(config, scan_options)),
+            source_authority.filtered_entries(
+                source_scan_request(config, scan_options),
+                config.filter_engine.clone(),
+            ),
             destination_authority.as_ref().map_or_else(
                 || sy::engine::reconcile::EntryStream::new(futures::stream::empty()),
                 |rooted| rooted.entry_stream(destination_scan_request(config)),
@@ -256,14 +260,16 @@ async fn run_with_authorities(
         ),
     };
     let (stop_scan, stop) = PreflightStop::channel();
-    let source = stop.watch(filtered_source_stream(source, config.filter_engine.clone()));
+    let source = stop.watch(source);
     let destination = stop.watch(destination);
     let tree_scope = scope == SyncScope::Tree;
 
     let min_size = config.min_size;
     let max_size = config.max_size;
     let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
+    let mut source_filter = SourceFilterSelection::new(config.filter_engine.clone());
     let delete_filter = config.filter_engine.clone();
+    let retain_numbered_backups = config.backup == Some(sy::engine::backup::BackupMode::Numbered);
     let max_depth = selection_max_depth(config, scan_options);
     let include_git_dir = scan_options.include_git_dir;
     // Source-derived ignore scope: destination-only paths the source rules
@@ -296,12 +302,14 @@ async fn run_with_authorities(
             },
             preflight,
             move |entry| {
-                entry_in_size_scope(entry, min_size, max_size)
+                source_filter.includes(entry)
+                    && entry_in_size_scope(entry, min_size, max_size)
                     && entry_selected_by_symlink_mode(entry, skip_symlinks)
             },
             move |entry| {
                 futures::future::ready(Ok(tree_scope
                     && delete_filter.should_include(entry.path.as_path(), entry.is_directory())
+                    && !(retain_numbered_backups && entry_is_numbered_backup(entry))
                     && entry_in_depth_scope(entry, max_depth)
                     && entry_in_vcs_scope(entry, include_git_dir)
                     && entry_not_source_ignored(&ignore_scope, entry)))
@@ -406,7 +414,7 @@ async fn run_with_authorities(
                 sy::engine::backup::FileBackup::local(
                     destination_root,
                     backup_dir(config, destination_root).as_deref(),
-                    config.suffix.clone(),
+                    backup_suffix.clone(),
                     backup_namespace.as_ref().and_then(|(_, root)| root.clone()),
                 )
             })

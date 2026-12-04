@@ -660,8 +660,14 @@ where
                 source,
                 destination,
             } => {
+                let selected = plan_in_scope(&source);
                 if let Some(delete) = &mut delete {
-                    let in_scope = delete_in_scope(&destination).await?;
+                    // A pruned SOURCE directory still owns this name even if
+                    // OLD is a regular file or a symlink. An out-of-scope
+                    // matched OLD directory also protects all its descendants.
+                    let in_scope = (selected
+                        || !(source.is_directory() || destination.is_directory()))
+                        && delete_in_scope(&destination).await?;
                     delete.observe_matched(&destination, in_scope).await?;
                 }
                 // Kept destination names still constrain selected siblings even
@@ -674,7 +680,7 @@ where
                         .record_source_claim(&destination.path)
                         .await?;
                 }
-                if !plan_in_scope(&source) {
+                if !selected {
                     continue;
                 }
                 if source.is_directory() && destination.is_directory() {
@@ -694,10 +700,11 @@ where
             ReconcileItem::DestinationOnly(destination) => {
                 if let Some(delete) = &mut delete {
                     let in_scope = delete_in_scope(&destination).await?;
-                    delete
+                    if delete
                         .observe_destination_only(&destination, in_scope)
-                        .await?;
-                    if in_scope && !clean_dirs.is_empty() {
+                        .await?
+                        && !clean_dirs.is_empty()
+                    {
                         for (dir_op, dir_meta) in clean_dirs.drain(..) {
                             has_directory_operations = true;
                             if let Some(meta) = dir_meta {
@@ -723,6 +730,19 @@ where
                 finish_content_comparison(source, destination, contents_equal, policy)
             }
         };
+        if backups_enabled {
+            match &operation {
+                SyncOp::Update { destination, .. } | SyncOp::Replace { destination, .. }
+                    if destination.is_symlink() =>
+                {
+                    return Err(ControllerError::backend(
+                        "backup preflight",
+                        super::link::LinkError::SymlinkOverwriteBackup(destination.path.clone()),
+                    ));
+                }
+                _ => {}
+            }
+        }
         if let SyncOp::Replace {
             source,
             destination,

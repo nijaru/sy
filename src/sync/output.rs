@@ -1,11 +1,12 @@
 //! Unified per-operation output for the sync engines.
 //!
-//! One reporter serves `--itemize`, `--json`, and `--perf` on local sync and
-//! v3 remote push. The reporter owns quiet gating: `--quiet` prints no
+//! One reporter serves `--itemize`, `--json`, and `--perf` on local and remote
+//! sync. The reporter owns quiet gating: `--quiet` prints no
 //! per-operation lines, and JSON mode implies quiet for human surfaces so
 //! stdout belongs to NDJSON events alone. Itemize lines go to stderr in the
 //! rsync shape (`<f<`, `<f>`, `*deleting`).
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -101,6 +102,8 @@ pub enum SyncEvent {
         #[serde(serialize_with = "super::json_path::serialize_path")]
         path: PathBuf,
         error: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        terminal: Option<bool>,
     },
     /// Final event after all work, including deletion replay and directory
     /// finalization, has finished.
@@ -153,9 +156,17 @@ pub struct VerificationError {
 
 impl SyncEvent {
     /// Emit this event as NDJSON on stdout.
-    pub fn emit(&self) {
-        if let Ok(json) = serde_json::to_string(self) {
-            println!("{json}");
+    pub fn emit(&self) -> io::Result<()> {
+        let json = serde_json::to_string(self).map_err(io::Error::other)?;
+        match writeln!(io::stdout().lock(), "{json}") {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
+        }
+    }
+
+    fn report(&self) {
+        if let Err(error) = self.emit() {
+            tracing::error!(%error, "failed to emit sync event");
         }
     }
 }
@@ -182,7 +193,7 @@ pub struct SummaryCounts {
     pub verification_failures: usize,
 }
 
-/// Output surface shared by the local and v3 remote engines.
+/// Output surface shared by local, push, and pull execution.
 ///
 /// Built from user flags by each run; all human per-operation output goes to
 /// stderr so JSON owns stdout.
@@ -244,7 +255,7 @@ impl SyncReporter {
                     entries_seen: *seen,
                     path: path.to_path_buf(),
                 }
-                .emit();
+                .report();
             } else {
                 eprintln!("{phase}: {seen} seen ({})", path.display());
             }
@@ -275,7 +286,7 @@ impl SyncReporter {
                 source: source.to_path_buf(),
                 destination: destination.to_path_buf(),
             }
-            .emit();
+            .report();
         } else if !self.quiet && *scope == crate::engine::domain::SyncScope::Tree {
             if self.itemize {
                 eprintln!("Itemized paths are relative to: {}", destination.display());
@@ -318,7 +329,7 @@ impl SyncReporter {
                 size,
                 bytes_transferred: bytes,
             }
-            .emit();
+            .report();
         }
     }
 
@@ -331,7 +342,7 @@ impl SyncReporter {
                 bytes_transferred: bytes,
                 delta_used,
             }
-            .emit();
+            .report();
         }
     }
 
@@ -347,7 +358,7 @@ impl SyncReporter {
                 path: path.to_path_buf(),
                 reason: reason.to_string(),
             }
-            .emit();
+            .report();
         }
     }
 
@@ -357,7 +368,7 @@ impl SyncReporter {
             SyncEvent::Delete {
                 path: path.to_path_buf(),
             }
-            .emit();
+            .report();
         }
     }
 
@@ -366,8 +377,9 @@ impl SyncReporter {
             SyncEvent::Error {
                 path: path.to_path_buf(),
                 error: error.to_string(),
+                terminal: None,
             }
-            .emit();
+            .report();
         }
     }
 
@@ -389,7 +401,7 @@ impl SyncReporter {
                 files_verified: counts.files_verified as usize,
                 verification_failures: counts.verification_failures,
             }
-            .emit();
+            .report();
         }
         if !self.perf {
             return;
@@ -411,7 +423,7 @@ impl SyncReporter {
                 files_deleted: counts.files_deleted as u64,
                 avg_transfer_speed: avg,
             }
-            .emit();
+            .report();
         } else if !self.quiet {
             eprintln!("{}", human_performance(total_secs, timings, avg));
         }
@@ -575,6 +587,7 @@ mod tests {
             SyncEvent::Error {
                 path: path.clone(),
                 error: "denied".into(),
+                terminal: None,
             },
         ] {
             let value = serde_json::to_value(event).unwrap();

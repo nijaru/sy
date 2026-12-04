@@ -723,3 +723,75 @@ fn test_nanosecond_mtime_preserved() {
         );
     }
 }
+
+#[test]
+fn modify_window_changes_only_quick_content_comparison() {
+    use filetime::{set_file_mtime, FileTime};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    let run = |flags: &[&str]| {
+        let output = Command::new(sy_bin())
+            .arg(&source)
+            .arg(&destination)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    fs::write(&source, b"new").unwrap();
+    fs::write(&destination, b"old").unwrap();
+    let source_time = FileTime::from_unix_time(1_700_000_000, 123);
+    set_file_mtime(&source, source_time).unwrap();
+    set_file_mtime(&destination, FileTime::from_unix_time(1_700_000_002, 123)).unwrap();
+
+    run(&["--modify-window=2"]);
+    assert_eq!(fs::read(&destination).unwrap(), b"old");
+    run(&["--modify-window=2", "--checksum"]);
+    assert_eq!(fs::read(&destination).unwrap(), b"new");
+
+    fs::write(&destination, b"old").unwrap();
+    set_file_mtime(&destination, FileTime::from_unix_time(1_700_000_002, 124)).unwrap();
+    run(&["--modify-window=2"]);
+    assert_eq!(fs::read(&destination).unwrap(), b"new");
+
+    fs::write(&destination, b"old").unwrap();
+    set_file_mtime(&destination, FileTime::from_unix_time(1_700_000_002, 123)).unwrap();
+    run(&["--modify-window=2", "--remove-source-files"]);
+    assert_eq!(fs::read(&source).unwrap(), b"new");
+    assert_eq!(fs::read(&destination).unwrap(), b"old");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_mode_does_not_keep_newer_symlink_with_different_target() {
+    use filetime::{set_symlink_file_times, FileTime};
+    use std::os::unix::fs::symlink;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    symlink("new target", &source).unwrap();
+    symlink("old target", &destination).unwrap();
+    let time = FileTime::from_unix_time(1_700_000_000, 0);
+    set_symlink_file_times(&source, time, time).unwrap();
+    assert!(
+        fs::symlink_metadata(&destination)
+            .unwrap()
+            .modified()
+            .unwrap()
+            > time.into()
+    );
+    let output = Command::new(sy_bin())
+        .arg(&source)
+        .arg(&destination)
+        .arg("--update")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_link(&destination).unwrap(),
+        std::path::Path::new("new target")
+    );
+}

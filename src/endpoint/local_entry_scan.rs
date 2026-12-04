@@ -118,11 +118,18 @@ pub fn selected_leaf_stream(
 pub(crate) fn source_entry_stream(
     root: super::source_root::SourceRoot,
     request: ScanRequest,
+    filter: crate::filter::FilterEngine,
 ) -> EntryStream {
     EntryStream::spawn_blocking(CHANNEL_CAPACITY, move |sender| {
         root.validate_blocking()?;
         let result = scan_result(
-            traversal::walk_tree_rooted(&root.rooted(), request, &sender, Default::default()),
+            traversal::walk_tree_rooted(
+                &root.rooted(),
+                request,
+                &sender,
+                Default::default(),
+                &filter,
+            ),
             &sender,
         );
         let result = source_scan_result(&root, result);

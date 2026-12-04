@@ -367,7 +367,7 @@ where
             force: false,
         };
         if backup {
-            config.backup = Some(String::new());
+            config.backup = Some(sy::engine::backup::BackupMode::Simple);
         }
         let stats = execute(source.path().into(), destination.path().into(), config)
             .await

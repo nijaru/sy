@@ -1,5 +1,6 @@
 use anyhow::{Context as _, Result};
 use colored::Colorize;
+use std::io::{self, Write};
 use sy::cli::{self, Cli, VerifyMode};
 use sy::config::Config;
 use sy::filter::FilterEngine;
@@ -60,7 +61,20 @@ async fn main_async() {
                 message.push_str(&part);
             }
         }
-        eprintln!("Error: {message}");
+        if cli.json {
+            let event = sync::output::SyncEvent::Error {
+                path: cli
+                    .source
+                    .as_ref()
+                    .map_or_else(Default::default, |source| source.path().to_path_buf()),
+                error: message.clone(),
+                terminal: Some(true),
+            };
+            if let Err(error) = event.emit() {
+                let _ = writeln!(io::stderr().lock(), "Error writing JSON event: {error}");
+            }
+        }
+        let _ = writeln!(io::stderr().lock(), "Error: {message}");
         std::process::exit(1);
     }
 }
@@ -225,12 +239,9 @@ async fn run(cli: &mut Cli, parallel_explicit: bool) -> Result<()> {
     // Load --include-from file (before --exclude, rsync-compatible ordering)
     if let Some(ref include_from) = cli.include_from {
         // Read as include patterns (not rsync rules)
-        use std::fs::File;
-        use std::io::{BufRead, BufReader};
+        use std::io::BufRead;
 
-        let file = File::open(include_from)
-            .with_context(|| format!("Failed to open include file: {}", include_from.display()))?;
-        let reader = BufReader::new(file);
+        let reader = sy::filter::read_filter_file(include_from)?;
 
         for (line_num, line) in reader.lines().enumerate() {
             let line = line.with_context(|| {
@@ -280,12 +291,9 @@ async fn run(cli: &mut Cli, parallel_explicit: bool) -> Result<()> {
     // Load --exclude-from file
     if let Some(ref exclude_from) = cli.exclude_from {
         // Read as exclude patterns (not rsync rules)
-        use std::fs::File;
-        use std::io::{BufRead, BufReader};
+        use std::io::BufRead;
 
-        let file = File::open(exclude_from)
-            .with_context(|| format!("Failed to open exclude file: {}", exclude_from.display()))?;
-        let reader = BufReader::new(file);
+        let reader = sy::filter::read_filter_file(exclude_from)?;
 
         for (line_num, line) in reader.lines().enumerate() {
             let line = line.with_context(|| {
@@ -365,6 +373,8 @@ Or install from local source with: cargo install --path . --features acl"#
         anyhow::bail!("BSD flag preservation is only supported on macOS");
     }
 
+    let backup =
+        (cli.backup || cli.backup_dir.is_some()).then(|| cli.backup_mode.unwrap_or_default());
     let config = sync::SyncConfig {
         dry_run: cli.dry_run,
         diff_mode: cli.diff,
@@ -397,6 +407,7 @@ Or install from local source with: cargo install --path . --features acl"#
         },
         comparison: sync::ComparisonConfig {
             ignore_times: cli.ignore_times,
+            modify_window: cli.modify_window,
             size_only: cli.size_only,
             checksum: cli.checksum,
             update_only: cli.update,
@@ -408,12 +419,7 @@ Or install from local source with: cargo install --path . --features acl"#
         remove_source_files: cli.remove_source_files,
         existing: cli.existing,
         dirs: cli.dirs,
-        backup: match cli.backup.as_deref() {
-            Some("none") => None,
-            Some(mode) => Some(mode.to_string()),
-            None if cli.backup_dir.is_some() => Some("simple".to_string()),
-            None => None,
-        },
+        backup,
         backup_dir: cli.backup_dir.clone(),
         suffix: cli.suffix.clone(),
         timeout: cli.timeout,
@@ -477,7 +483,7 @@ Or install from local source with: cargo install --path . --features acl"#
                 duration_secs: result.duration.as_secs_f64(),
                 exit_code,
             };
-            event.emit();
+            event.emit()?;
         } else if !cli.quiet {
             // Human-readable output
             if exit_code == 0 {
