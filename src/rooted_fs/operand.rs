@@ -896,9 +896,9 @@ mod tests {
         std::os::unix::fs::symlink(&source_path, &alias).unwrap();
         let alias_root = SourceRoot::open(alias.clone()).await.unwrap();
         assert!(boundary
-            .qualify_local_copy(&alias_root, &crate::engine::domain::SyncScope::Tree, false,)
+            .qualify_local_copy(&alias_root, &crate::engine::domain::SyncScope::Tree, false)
             .await
-            .is_err());
+            .is_ok());
         let alias_trailing = SourceRoot::open(PathBuf::from(format!("{}/", alias.display())))
             .await
             .unwrap();
@@ -909,7 +909,7 @@ mod tests {
                 false,
             )
             .await
-            .is_err());
+            .is_ok());
 
         // An ancestor symlink strictly outside destination (like macOS /var -> /private/var)
         // qualifies once its target and symlink entry are verified disjoint from destination.

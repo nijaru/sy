@@ -1940,19 +1940,22 @@ fn selected_follow_cannot_replace_an_intermediate_source_link() {
         std::fs::write(&data, b"SOURCE").unwrap();
         std::os::unix::fs::symlink(&hop, &selected).unwrap();
         std::os::unix::fs::symlink(&data, &hop).unwrap();
-        refused(
-            Command::new(env!("CARGO_BIN_EXE_sy"))
-                .args(["--copy-links", "--ignore-times"])
-                .args(backup.then_some("--backup=simple"))
-                .arg(&selected)
-                .arg(&output)
-                .output()
-                .unwrap(),
-        );
-        assert_eq!(std::fs::read_link(&hop).unwrap(), data);
-        assert_eq!(std::fs::read(&selected).unwrap(), b"SOURCE");
-        if backup {
-            assert_eq!(std::fs::read(output).unwrap(), b"OLD");
+        for preview in [true, false] {
+            refused(
+                Command::new(env!("CARGO_BIN_EXE_sy"))
+                    .args(["--copy-links", "--ignore-times"])
+                    .args(backup.then_some("--backup=simple"))
+                    .args(preview.then_some("--dry-run"))
+                    .arg(&selected)
+                    .arg(&output)
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(std::fs::read_link(&hop).unwrap(), data);
+            assert_eq!(std::fs::read(&selected).unwrap(), b"SOURCE");
+            if backup {
+                assert_eq!(std::fs::read(&output).unwrap(), b"OLD");
+            }
         }
     }
 }

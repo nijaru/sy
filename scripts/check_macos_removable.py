@@ -88,8 +88,9 @@ def check_volume(sy, env, mount, scratch, format_name):
     check_refusal(sy, env, format_name, 'pending external backup',
                   ('--backup-dir', mount / 'backup', src, existing), [mount, local])
 
-    # A fitted source-side filesystem filter would break this positive case.
-    output = local / 'from-removable'
+    # A source-side guard would break this positive case. Use distinct names
+    # so neither volume can pass by skipping an already-synchronized file.
+    output = local / f'from-{mount.name.lower()}'
     result = run(sy, old, output, env=env)
     require(result.returncode == 0 and output.read_bytes() == b'OLD',
             f'{format_name} read-only source copy failed: {result.stderr!r}')
