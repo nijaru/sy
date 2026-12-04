@@ -494,23 +494,30 @@ impl NativeState {
             let (original, current) = rooted
                 .capture_source_removal_state_blocking(&source.path, version)
                 .map_err(|e| self.error(e, false))?;
-            let snapshot = Continuation { original, current };
-            if let Some(expected) = self
+            let mut snapshot = self
                 .states
                 .get(*identity.as_bytes())
                 .map_err(|e| self.error(e, false))?
-            {
-                if expected != snapshot {
-                    return Err(self.error(
-                        RootedFsError::SourceBindingChanged(source.path.as_path().to_path_buf()),
-                        false,
-                    ));
-                }
-            } else {
-                self.states
-                    .set(*identity.as_bytes(), snapshot)
-                    .map_err(|e| self.error(e, false))?;
+                .unwrap_or(Continuation {
+                    original,
+                    current: Some(current),
+                    pending: 0,
+                });
+            if snapshot.original != original || snapshot.current != Some(current) {
+                return Err(self.error(
+                    RootedFsError::SourceBindingChanged(source.path.as_path().to_path_buf()),
+                    false,
+                ));
             }
+            snapshot.pending = snapshot.pending.checked_add(1).ok_or_else(|| {
+                self.error(
+                    RemovalCause::Invalid("source continuation count overflow"),
+                    false,
+                )
+            })?;
+            self.states
+                .set(*identity.as_bytes(), snapshot)
+                .map_err(|e| self.error(e, false))?;
         } else {
             existing::validate_path(&rooted, source).map_err(|e| self.error(e, false))?;
         }
@@ -536,9 +543,11 @@ impl NativeState {
                 .states
                 .get(*original_identity.as_bytes())
                 .map_err(|e| self.error(e, false))?
-                .map(|state| OwnSourceEffect {
-                    original_identity: state.original,
-                    current: state.current,
+                .and_then(|state| {
+                    state.current.map(|current| OwnSourceEffect {
+                        original_identity: state.original,
+                        current,
+                    })
                 });
         }
         Ok((self, Some(proof)))
@@ -566,15 +575,48 @@ impl NativeState {
                 .ok_or_else(|| {
                     self.error(RemovalCause::Invalid("unvalidated source removal"), false)
                 })?;
-            let updated = rooted
-                .remove_source_file_member_blocking(&source.path, &expected.current)
-                .map_err(|e| {
-                    let uncertain = !matches!(e, RootedFsError::CommitCancelled);
-                    self.error(e, uncertain)
-                })?;
+            let current = expected.current.ok_or_else(|| {
+                self.error(
+                    RemovalCause::Invalid("source inode has no surviving continuation"),
+                    false,
+                )
+            })?;
+            let remaining = expected.pending.checked_sub(1).ok_or_else(|| {
+                self.error(
+                    RemovalCause::Invalid("source continuation exhausted"),
+                    false,
+                )
+            })?;
+            let updated = match rooted.remove_source_file_member_blocking(
+                &source.path,
+                &current,
+                remaining != 0,
+            ) {
+                Ok(updated) => updated,
+                Err(error @ RootedFsError::SourceUnlinkCommitted { .. }) => {
+                    self.removed = next;
+                    return Err(self.error(error, false));
+                }
+                Err(error) => {
+                    let uncertain = !matches!(
+                        error,
+                        RootedFsError::CommitCancelled
+                            | RootedFsError::RetirementWitnessUnavailable(_)
+                            | RootedFsError::SourceBindingChanged(_)
+                    );
+                    return Err(self.error(error, uncertain));
+                }
+            };
             // Count the native effect BEFORE any fallible continuation-state I/O.
             self.removed = next;
-            expected.current = updated;
+            if remaining != 0 && updated.is_none() {
+                return Err(self.error(
+                    RemovalCause::Invalid("source inode has no surviving continuation"),
+                    false,
+                ));
+            }
+            expected.pending = remaining;
+            expected.current = if remaining == 0 { None } else { updated };
             self.states
                 .set(*identity.as_bytes(), expected)
                 .map_err(|e| self.error(e, false))?;
@@ -582,7 +624,9 @@ impl NativeState {
             existing::remove_observed_source_blocking(&rooted, source).map_err(|e| {
                 let uncertain = !matches!(
                     e,
-                    ExistingDestinationError::Rooted(RootedFsError::CommitCancelled)
+                    ExistingDestinationError::Rooted(
+                        RootedFsError::CommitCancelled | RootedFsError::SourceBindingChanged(_)
+                    )
                 );
                 self.error(e, uncertain)
             })?;

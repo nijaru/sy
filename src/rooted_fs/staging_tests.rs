@@ -950,7 +950,7 @@ fn publication_pin_cannot_adopt_an_unrelated_binding() {
     assert!(matches!(
         staged
             .namespace
-            .handoff_published_pin(Some(&mut staged.file), &parent, &name),
+            .handoff_observation_pin(Some(&mut staged.file), &parent, &name),
         Err(RootedFsError::StagingEntryChanged(_))
     ));
     staged.abort().unwrap();

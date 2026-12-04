@@ -731,11 +731,13 @@ fn continuation_state_corruption_is_terminal_even_for_other_and_missing_keys() {
         .unwrap();
     let current = root
         .rooted()
-        .remove_source_file_member_blocking(&entry.path, &before)
+        .remove_source_file_member_blocking(&entry.path, &before, false)
         .unwrap();
+    assert!(current.is_none());
     let state = Continuation {
         original: entry.identity.unwrap(),
         current,
+        pending: 0,
     };
     for corrupt_key in [false, true] {
         let mut index = StateIndex::new().unwrap();
@@ -839,10 +841,12 @@ fn aliases_replay_under_low_fd_limit_with_one_continuation_per_identity() {
                 let root = SourceRoot::open(source.path().into()).await.unwrap();
                 crate::rooted_fs::test_source::scan(&root.rooted()).await;
                 let original = observed(&root, "member-0");
-                let mut native = NativeState::new(root)
-                    .unwrap()
-                    .validate(&original, version(&source, &original))
-                    .unwrap();
+                let mut native = NativeState::new(root).unwrap();
+                for n in 0..aliases {
+                    let mut entry = original.clone();
+                    entry.path = rel(&format!("member-{n}"));
+                    native = native.validate(&entry, version(&source, &entry)).unwrap();
+                }
                 let mut state_bytes = None;
                 for n in 0..aliases {
                     let mut entry = original.clone();

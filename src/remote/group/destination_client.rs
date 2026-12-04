@@ -360,6 +360,13 @@ impl DestinationGroup {
             .await?
             .ok_or(GroupError::Phase("destination reply missing"))?;
         let frame = routed.frame();
+        if frame.kind() == FrameKind::Error
+            && frame.flags() == FrameFlags::FINAL
+            && frame.payload().len() <= super::MAX_GROUP_ERROR_BYTES
+        {
+            let detail = String::from_utf8_lossy(frame.payload());
+            return Err(GroupError::PeerDestination(super::error_text(&detail)));
+        }
         if frame.kind() != FrameKind::GroupResult || !frame.flags().is_empty() {
             return Err(GroupError::Phase("destination reply kind or flags"));
         }

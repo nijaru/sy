@@ -66,6 +66,19 @@ shared memory and task caps. It
 verifies the applied limits, copied files, and absence of OOM kills. It
 does not require OpenSSH or establish a minimum RAM requirement.
 
+### Linux FUSE retirement check
+
+On an owned scratch directory on a permission-enforcing FUSE filesystem (for
+example a disposable NTFS-3G image mounted with `permissions`), run:
+
+```sh
+SY_TEST_FUSE_ROOT=/path/to/scratch cargo test --locked --test local_fuse_retirement -- --ignored
+```
+
+This exercises the real CLI for linked-file replacement and deletion, source
+removal and refusal when a surviving destination link is outside the sync root.
+It creates its own temporary subdirectory and does not mount or remount anything.
+
 ### macOS removable-filesystem check
 
 On macOS with Python 3 and `hdiutil`, exercise FAT and exFAT destination

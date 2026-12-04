@@ -173,7 +173,7 @@ impl RootedStagedFile {
         #[cfg(unix)]
         if self.namespace.sealed.is_none() {
             if let Err(operation) = self.prepare_publication_blocking() {
-                return Err(self.namespace.abort_after(operation));
+                return Err(self.namespace.abort_file_after(&mut self.file, operation));
             }
         }
         // Preparation just checked both descriptors and the private binding.
@@ -208,7 +208,7 @@ impl RootedStagedFile {
     }
 
     /// Explicitly abort and report cleanup failures rather than relying on Drop.
-    pub fn abort(self) -> Result<()> {
-        self.namespace.abort()
+    pub fn abort(mut self) -> Result<()> {
+        self.namespace.abort_file_blocking(&mut self.file)
     }
 }

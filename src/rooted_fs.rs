@@ -198,6 +198,19 @@ pub enum RootedFsError {
     #[error("destination was deleted at {path}, but required finalization failed: {reason}")]
     DeletionCommittedFinalizationFailed { path: PathBuf, reason: String },
 
+    #[error("cannot safely retire shared entry {0}: no surviving hardlink could be verified within the rooted search")]
+    RetirementWitnessUnavailable(PathBuf),
+
+    #[error("surviving hardlink changed during retirement: {0}")]
+    RetirementWitnessChanged(PathBuf),
+
+    #[error("SOURCE name {path} was unlinked, but required finalization failed: {source}")]
+    SourceUnlinkCommitted {
+        path: PathBuf,
+        #[source]
+        source: Box<RootedFsError>,
+    },
+
     #[error("rooted filesystem path must contain only normal relative components")]
     InvalidRelativePath,
 
@@ -562,7 +575,9 @@ impl RootedCopySource<'_> {
             self.verify()
         };
         if let Err(operation) = prepare() {
-            return Err(staged.namespace.abort_after(operation));
+            return Err(staged
+                .namespace
+                .abort_file_after(&mut staged.file, operation));
         }
         staged.commit()?.finalize_blocking(None)?;
         Ok(())
@@ -1564,13 +1579,19 @@ impl RootedFs {
     }
 
     /// Only confirmed own SOURCE unlinks advance this drained continuation.
+    /// None means no SOURCE continuation is available or required, not a new inode state.
     /// A selected FILE link retires its LINK name, never the captured referent.
     #[cfg(unix)]
     pub(crate) fn remove_source_file_member_blocking(
         &self,
         relative: &RelativePath,
         expected: &HardlinkSourceState,
-    ) -> Result<HardlinkSourceState> {
+        _keep_continuation: bool,
+    ) -> Result<Option<HardlinkSourceState>> {
+        let after_unlink = |source| RootedFsError::SourceUnlinkCommitted {
+            path: relative.as_path().to_path_buf(),
+            source: Box::new(source),
+        };
         self.verify_source_root_path_blocking()?;
         self.validate_source_input_binding_blocking(relative)?;
         let (parent, leaf) = self.open_parent_blocking(relative.as_path())?;
@@ -1599,16 +1620,19 @@ impl RootedFs {
                 return Err(self.changed_source_read(relative));
             }
             unlink_at(parent.as_raw_fd(), &leaf, false)?;
-            let after =
-                hardlink_state_from_stat(&stat_fd(target.as_raw_fd())?, relative.as_path())?;
+            let observed =
+                (|| hardlink_state_from_stat(&stat_fd(target.as_raw_fd())?, relative.as_path()))();
+            let after = observed.map_err(after_unlink)?;
             if after != *expected {
-                return Err(RootedFsError::DestinationChanged(
-                    relative.as_path().to_path_buf(),
-                ));
+                return Err(after_unlink(self.changed_source_read(relative)));
             }
-            return Ok(after);
+            return Ok(Some(after));
         }
         let (member, before) = self.open_source_member_blocking(relative.as_path(), expected)?;
+        #[cfg(target_os = "linux")]
+        if retirement::witness::is_fuse(member.parent.as_raw_fd())? {
+            return self.remove_fuse_source_member(relative, member, expected, _keep_continuation);
+        }
         self.verify_parent_binding_blocking(relative.as_path(), &member.parent)?;
         let _permit = self.admit_mutation_blocking()?;
         self.verify_source_root_path_blocking()?;
@@ -1619,14 +1643,77 @@ impl RootedFs {
             return Err(self.changed_source_read(relative));
         }
         unlink_at(member.parent.as_raw_fd(), &member.leaf, false)?;
-        let after =
-            hardlink_state_from_stat(&stat_fd(member.file.as_raw_fd())?, relative.as_path())?;
+        let observed =
+            (|| hardlink_state_from_stat(&stat_fd(member.file.as_raw_fd())?, relative.as_path()))();
+        let after = observed.map_err(after_unlink)?;
         if !after_own_unlink(before, after) {
-            return Err(RootedFsError::DestinationChanged(
-                relative.as_path().to_path_buf(),
-            ));
+            return Err(after_unlink(self.changed_source_read(relative)));
         }
-        Ok(after)
+        Ok((after.nlink != 0).then_some(after))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remove_fuse_source_member(
+        &self,
+        relative: &RelativePath,
+        member: SourceMember,
+        expected: &HardlinkSourceState,
+        keep_continuation: bool,
+    ) -> Result<Option<HardlinkSourceState>> {
+        let SourceMember { parent, leaf, file } = member;
+        let held = stat_fd(file.as_raw_fd())?;
+        if hardlink_state_from_stat(&held, relative.as_path())? != *expected {
+            return Err(self.changed_source_read(relative));
+        }
+        let witness = if keep_continuation {
+            if expected.nlink <= 1 {
+                return Err(RootedFsError::RetirementWitnessUnavailable(
+                    relative.as_path().to_path_buf(),
+                ));
+            }
+            Some(retirement::witness::Witness::find(
+                self,
+                relative.as_path(),
+                &parent,
+                &held,
+            )?)
+        } else {
+            None
+        };
+        self.validate_source_input_file_blocking(relative, &file)?;
+        // A FUSE data open on this name can delay the very unlink we are
+        // verifying. Close it before the final rooted binding and stat checks.
+        drop(file);
+        let _permit = self.admit_mutation_blocking()?;
+        self.verify_source_root_path_blocking()?;
+        self.validate_source_input_binding_blocking(relative)?;
+        self.verify_parent_binding_blocking(relative.as_path(), &parent)?;
+        let named = stat_at_no_follow(parent.as_raw_fd(), &leaf)?;
+        if !staging::same_observation(&held, &named)
+            || if let Some(witness) = &witness {
+                !staging::same_observation(&held, &witness.observe()?)
+            } else {
+                false
+            }
+        {
+            return Err(self.changed_source_read(relative));
+        }
+        unlink_at(parent.as_raw_fd(), &leaf, false)?;
+        // With no later name to authorize, report just the native unlink.
+        let Some(witness) = witness else {
+            return Ok(None);
+        };
+        let observed = (|| {
+            let after = hardlink_state_from_stat(&witness.observe()?, relative.as_path())?;
+            if !after_own_unlink(*expected, after) {
+                return Err(self.changed_source_read(relative));
+            }
+            Ok(Some(after))
+        })();
+        observed.map_err(|source| RootedFsError::SourceUnlinkCommitted {
+            path: relative.as_path().to_path_buf(),
+            source: Box::new(source),
+        })
     }
 
     #[cfg(not(unix))]
@@ -1634,7 +1721,8 @@ impl RootedFs {
         &self,
         _relative: &RelativePath,
         _expected: &HardlinkSourceState,
-    ) -> Result<HardlinkSourceState> {
+        _keep_continuation: bool,
+    ) -> Result<Option<HardlinkSourceState>> {
         Err(RootedFsError::UnsupportedPlatform)
     }
 
@@ -1814,12 +1902,14 @@ impl RootedFs {
         #[cfg(unix)]
         {
             self.verify_source_root_path_blocking()?;
-            self.remove_path_blocking(
+            match self.remove_path_blocking(
                 relative.as_path(),
                 false,
                 RemovalAuthority::Source(expected_identity),
-            )
-            .map(|_| ())
+            )? {
+                RemovalOutcome::Removed => Ok(()),
+                _ => Err(self.changed_source_read(relative)),
+            }
         }
         #[cfg(not(unix))]
         {
@@ -2514,6 +2604,7 @@ impl RootedFs {
         lineage: &mut RetirementLineage,
         admit: impl FnOnce() -> Result<[Option<PublicationPermit<'a>>; 3]>,
     ) -> Result<RemovalOutcome> {
+        let changed_source = || RootedFsError::SourceBindingChanged(relative.to_path_buf());
         let expected_identity = match authority {
             RemovalAuthority::Source(expected) => Some(expected),
             RemovalAuthority::Destination(expected) => expected
@@ -2535,9 +2626,14 @@ impl RootedFs {
         };
         if stat_res < 0 {
             let error = std::io::Error::last_os_error();
-            // A vanished entry is idempotent success.
+            // A vanished destination is idempotent success. A vanished
+            // source was not retired by this operation.
             if error.raw_os_error() == Some(libc::ENOENT) {
-                return Ok(RemovalOutcome::AlreadyAbsent);
+                return if matches!(authority, RemovalAuthority::Source(_)) {
+                    Err(changed_source())
+                } else {
+                    Ok(RemovalOutcome::AlreadyAbsent)
+                };
             }
             return Err(error.into());
         }
@@ -2576,7 +2672,8 @@ impl RootedFs {
         let mut retired = match authority {
             RemovalAuthority::Source(_) => None,
             RemovalAuthority::Destination(expected) => OldDestinationObservation::capture(
-                parent.as_raw_fd(),
+                self,
+                &parent,
                 &leaf,
                 relative,
                 expected.map_or(
@@ -2597,6 +2694,11 @@ impl RootedFs {
         }
         if matches!(authority, RemovalAuthority::Source(_)) {
             self.verify_source_root_path_blocking()?;
+            self.verify_parent_binding_blocking(relative, &parent)?;
+            let named = stat_at_optional(parent.as_raw_fd(), &leaf)?.ok_or_else(changed_source)?;
+            if !staging::same_observation(&stat, &named) {
+                return Err(changed_source());
+            }
         }
         match unlink_at(parent.as_raw_fd(), &leaf, is_directory) {
             Ok(()) => {
@@ -2610,9 +2712,12 @@ impl RootedFs {
                 }
                 Ok(RemovalOutcome::Removed)
             }
-            // A vanished entry is idempotent success.
             Err(RootedFsError::Io(error)) if error.raw_os_error() == Some(libc::ENOENT) => {
-                Ok(RemovalOutcome::AlreadyAbsent)
+                if matches!(authority, RemovalAuthority::Source(_)) {
+                    Err(changed_source())
+                } else {
+                    Ok(RemovalOutcome::AlreadyAbsent)
+                }
             }
             // Report what the syscall observed without recursing. The engine
             // owns planned retention (including backup outputs); an unprotected

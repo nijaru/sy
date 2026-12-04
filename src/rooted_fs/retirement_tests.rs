@@ -270,6 +270,41 @@ fn destination_unlinks_advance_aliases_but_source_unlink_stays_exact() {
     );
 }
 
+#[test]
+fn source_symlink_retirement_rejects_disappearance_or_replacement_after_admission() {
+    for replace in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("link");
+        std::os::unix::fs::symlink("original", &path).unwrap();
+        let rooted = RootedFs::open_blocking_for_worker(directory.path().to_path_buf()).unwrap();
+        let relative = RelativePath::new("link").unwrap();
+        let (_, expected) = rooted.path_identity_blocking(&relative).unwrap().unwrap();
+        let mut lineage = rooted.retirement.lock().unwrap();
+        let outcome = rooted.remove_path_with_lineage(
+            relative.as_path(),
+            false,
+            RemovalAuthority::Source(expected),
+            &mut lineage,
+            || {
+                std::fs::remove_file(&path).unwrap();
+                if replace {
+                    std::os::unix::fs::symlink("replacement", &path).unwrap();
+                }
+                Ok([None, None, None])
+            },
+        );
+        assert!(matches!(
+            outcome,
+            Err(RootedFsError::SourceBindingChanged(_))
+        ));
+        if replace {
+            assert_eq!(std::fs::read_link(&path).unwrap(), Path::new("replacement"));
+        } else {
+            assert!(std::fs::symlink_metadata(&path).is_err());
+        }
+    }
+}
+
 #[tokio::test]
 async fn visible_single_link_refuses_changes_after_capture_before_native_effect() {
     use std::io::{Read, Seek, SeekFrom};

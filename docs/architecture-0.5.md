@@ -249,6 +249,14 @@ survives private-name retirement, verify a no-follow observation pin on that
 link against the existing seal before closing the private data descriptors.
 FUSE can otherwise delay the unlink while a private data handle stays open.
 The pin change does not advance the seal or authorize any different inode.
+For user-file retirement on FUSE, a pin on the retiring name can become
+unobservable. When later work needs the post-unlink inode state, acquire a
+separately verified surviving link before mutation. Limit witness lookup to
+the declared root and affected mount, with bounded work and queue memory.
+Refuse before the operation if no witness can be established. Source replay
+closes its data reader before unlink and records a terminal unlink without
+inventing an inode state when no later candidate uses it.
+
 Staging privacy assumes no hostile same-user interference; do not invent
 creator proofs that the OS did not supply.
 

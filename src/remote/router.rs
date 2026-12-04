@@ -302,9 +302,8 @@ impl RouterSender {
     ///
     /// Frame-count and byte permits are acquired before enqueueing and remain
     /// held until the writer finishes the frame, providing backpressure without
-    /// a second hidden buffering policy. Acknowledgements additionally wait for
-    /// the writer to flush them so a completed operation cannot lose its final
-    /// success signal when the router is dropped immediately afterward.
+    /// a second hidden buffering policy. Operation results wait for the writer
+    /// to flush them so a success or failure isn't lost when the router closes.
     pub async fn send(&self, frame: Frame) -> Result<(), SharedRouterError> {
         let mut terminal = self.inner.terminal.subscribe();
         self.check_active()?;
@@ -321,7 +320,7 @@ impl RouterSender {
         };
         let (written, completion) = if matches!(
             frame.kind(),
-            FrameKind::Ack | FrameKind::GroupResult | FrameKind::FileAborted
+            FrameKind::Ack | FrameKind::GroupResult | FrameKind::FileAborted | FrameKind::Error
         ) {
             let (written, completion) = oneshot::channel();
             (Some(written), Some(completion))

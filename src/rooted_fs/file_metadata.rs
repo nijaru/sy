@@ -312,7 +312,9 @@ impl RootedFs {
                 staged.prepare_publication_blocking()
             })();
             if let Err(operation) = prepare {
-                return Err(staged.namespace.abort_after(operation));
+                return Err(staged
+                    .namespace
+                    .abort_file_after(&mut staged.file, operation));
             }
             #[cfg(target_os = "macos")]
             let flags = Some(preservation.bsd_flags.unwrap_or(before.st_flags));

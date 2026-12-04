@@ -66,6 +66,8 @@ pub(crate) enum GroupError {
         operation: Box<GroupError>,
         cleanup: Box<GroupError>,
     },
+    #[error("remote destination hardlink group failed: {0}")]
+    PeerDestination(String),
     #[error("invalid group stream phase: {0}")]
     Phase(&'static str),
     #[error("group native worker failed: {0}")]
@@ -73,6 +75,18 @@ pub(crate) enum GroupError {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, GroupError>;
+
+const MAX_GROUP_ERROR_BYTES: usize = 2048;
+
+fn error_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .scan(0, |len, ch| {
+            *len += ch.len_utf8();
+            (*len <= MAX_GROUP_ERROR_BYTES).then_some(ch)
+        })
+        .collect()
+}
 
 async fn send_result(
     sender: &RouterSender,

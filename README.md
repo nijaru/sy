@@ -251,7 +251,9 @@ snapshots or whole-run rollback. Full contracts and release gates live in
   but an already-admitted commit or earlier published files are not rolled back.
   A destination mount must support owner-only staging directories. Mounts that
   force ownership or mode bits (for example, some NTFS-3G configurations) can
-  pass a read-only preview but refuse writes. On macOS, `sy` refuses
+  pass a read-only preview but refuse writes. On Linux FUSE, replacing or
+  deleting a hardlinked destination requires a verified surviving link within
+  the sync root. On macOS, `sy` refuses
   volumes that report file permissions cannot be set (including the tested
   FAT and exFAT drivers) during planning, even for dry runs. You can copy
   *from* these volumes to a supported destination.

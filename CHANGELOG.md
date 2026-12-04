@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release staging data handles before retiring private hardlinks on Linux.
   This fixes spurious finalization failures when a FUSE driver defers unlink
   until the handle closes.
+- Verify retirement of already-linked files through a surviving hardlink on
+  Linux FUSE. Close source data handles before `--remove-source-files` unlinks
+  the input, and report known unlinks accurately if final verification fails.
+- Clean up aborted FUSE stages without waiting for an open private data handle,
+  and deliver remote hardlink-group errors before the session closes.
 - Accept disjoint local directory operands spelled through a symlink, including
   a trailing slash, but reject source lookups that pass through the write scope.
 - Include the local release and wire version in SSH handshake failures and

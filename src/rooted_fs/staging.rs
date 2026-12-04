@@ -695,27 +695,34 @@ impl RootedNamespaceTransaction {
         }
         let parent = Arc::clone(&self.parent_fd);
         let leaf = self.destination_name.clone();
-        self.handoff_published_pin(data, &parent, &leaf)
+        self.handoff_observation_pin(data, &parent, &leaf)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn close_private_data_before_abort(
+        &mut self,
+        data: Option<&mut File>,
+    ) -> Result<()> {
+        let parent = Arc::clone(&self.staging_dir_fd);
+        let leaf = self.temp_name.clone();
+        self.verify_private_cleanup_directory_blocking()?;
+        if stat_at_optional(parent.as_raw_fd(), &leaf)?.is_some() {
+            self.handoff_observation_pin(data, &parent, &leaf)?;
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn staging_is_on_fuse(&self) -> Result<bool> {
-        let mut status = MaybeUninit::<libc::statfs>::zeroed();
-        // SAFETY: the staging directory is held and the output buffer is valid.
-        if unsafe { libc::fstatfs(self.staging_dir_fd.as_raw_fd(), status.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: the successful call populated the zero-initialized buffer.
-        let kind = unsafe { status.assume_init() }.f_type;
-        Ok(i128::from(kind) == i128::from(libc::FUSE_SUPER_MAGIC))
+        super::retirement::witness::is_fuse(self.staging_dir_fd.as_raw_fd())
     }
 
-    /// Use a verified, observation-only pin on a surviving public link before
-    /// retiring the private one. FUSE can defer unlink of an open pathname,
-    /// keeping a hidden hardlink until the data descriptors close. O_PATH does
-    /// not open the file on the server. The original seal stays authoritative.
+    /// FUSE can defer unlink of an open pathname until the data descriptors
+    /// close. O_PATH does not open the file on the server. Keep the original
+    /// seal on a surviving public link, or on the private name for terminal
+    /// abort where no subsequent work can depend on the retired observation.
     #[cfg(target_os = "linux")]
-    pub(super) fn handoff_published_pin(
+    pub(super) fn handoff_observation_pin(
         &mut self,
         data: Option<&mut File>,
         parent: &OwnedFd,

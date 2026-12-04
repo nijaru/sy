@@ -319,7 +319,7 @@ impl RootedStagedGroup {
                     )?;
                     #[cfg(target_os = "linux")]
                     if group.anchor.namespace.staging_is_on_fuse()? {
-                        group.anchor.namespace.handoff_published_pin(
+                        group.anchor.namespace.handoff_observation_pin(
                             Some(&mut group.anchor.file),
                             &parent,
                             &leaf,

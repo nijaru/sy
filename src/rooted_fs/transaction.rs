@@ -59,12 +59,13 @@ impl RootedNamespaceTransaction {
         &mut self,
         admission: Option<&PublicationAdmission>,
         validate_source: impl Fn() -> Result<()>,
-        data: Option<&mut File>,
+        mut data: Option<&mut File>,
     ) -> Result<VerifiedObservation> {
-        match self.commit_blocking(admission, validate_source, data) {
-            Err(operation) if self.disposition == NamespaceDisposition::Owned => {
-                Err(self.abort_after(operation))
-            }
+        match self.commit_blocking(admission, validate_source, data.as_deref_mut()) {
+            Err(operation) if self.disposition == NamespaceDisposition::Owned => Err(match data {
+                Some(data) => self.abort_file_after(data, operation),
+                None => self.abort_after(operation),
+            }),
             Err(operation) => Err(operation),
             Ok(()) => self
                 .sealed
@@ -80,7 +81,19 @@ impl RootedNamespaceTransaction {
     }
 
     pub(super) fn abort_after(&mut self, operation: RootedFsError) -> RootedFsError {
-        match self.abort_blocking() {
+        Self::abort_error(operation, self.abort_blocking())
+    }
+
+    pub(super) fn abort_file_after(
+        &mut self,
+        data: &mut File,
+        operation: RootedFsError,
+    ) -> RootedFsError {
+        Self::abort_error(operation, self.abort_file_blocking(data))
+    }
+
+    fn abort_error(operation: RootedFsError, cleanup: Result<()>) -> RootedFsError {
+        match cleanup {
             Ok(()) => operation,
             Err(abort) => RootedFsError::StagingOperationAbortFailed {
                 operation: operation.to_string(),
@@ -91,10 +104,26 @@ impl RootedNamespaceTransaction {
 
     #[cfg(unix)]
     pub(super) fn abort_blocking(&mut self) -> Result<()> {
+        self.abort_staging(true)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn abort_file_blocking(&mut self, _data: &mut File) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.staged.is_some() && self.staging_is_on_fuse()? {
+            self.close_private_data_before_abort(Some(_data))?;
+        }
+        // Unlike an alias abort or group finalization, this owner is being
+        // consumed. A post-unlink seal cannot be used by another operation.
+        self.abort_staging(false)
+    }
+
+    #[cfg(unix)]
+    fn abort_staging(&mut self, advance_seal: bool) -> Result<()> {
         let remove_file = self
             .remove_owned_contents()
             .and_then(|removed| {
-                if removed && self.strict_cleanup {
+                if removed && self.strict_cleanup && advance_seal {
                     self.advance_staging(-1)?;
                 }
                 Ok(())
@@ -133,6 +162,11 @@ impl RootedNamespaceTransaction {
 
     #[cfg(not(unix))]
     pub(super) fn abort_blocking(&mut self) -> Result<()> {
+        Err(RootedFsError::UnsupportedPlatform)
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn abort_file_blocking(&mut self, _data: &mut File) -> Result<()> {
         Err(RootedFsError::UnsupportedPlatform)
     }
 
@@ -375,7 +409,8 @@ impl RootedNamespaceTransaction {
             // only for native publication/cleanup. This is still not portable CAS.
             self.retired_destination = match lineage.as_deref_mut() {
                 Some(lineage) => OldDestinationObservation::capture(
-                    self.parent_fd.as_raw_fd(),
+                    &self.rooted,
+                    &self.parent_fd,
                     &self.destination_name,
                     &self.destination_path,
                     self.expected_destination,
@@ -699,7 +734,11 @@ impl Drop for RootedNamespaceTransaction {
         #[cfg(unix)]
         {
             // Drop cannot report failure; explicit abort reports retained artifacts.
-            let _ = self.abort_blocking();
+            #[cfg(target_os = "linux")]
+            if self.staged.is_some() && self.staging_is_on_fuse().is_ok_and(|fuse| fuse) {
+                let _ = self.close_private_data_before_abort(None);
+            }
+            let _ = self.abort_staging(false);
         }
     }
 }

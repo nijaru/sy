@@ -3,19 +3,21 @@
 //! constant RAM and one scratch descriptor regardless of tree/group size.
 //!
 //! The root's blocking-worker lock covers validation, native mutation and
-//! old-observation finalization. Shared lineage advances only through the same
-//! original descriptor. Closing independent cancellation admission never waits
+//! old-observation finalization. Shared lineage advances only through a pin
+//! verified before the mutation. Closing independent cancellation never waits
 //! for filesystem work or this lock.
 
 use super::{
-    identity_from_stat, stat_at_optional, stat_fd, HeldDestinationExpectation, Result,
+    identity_from_stat, stat_at_optional, stat_fd, HeldDestinationExpectation, Result, RootedFs,
     RootedFsError,
 };
+#[cfg(target_os = "linux")]
+pub(super) mod witness;
 use crate::engine::domain::EntryIdentity;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
 #[derive(Clone, Copy)]
@@ -34,14 +36,15 @@ pub(super) enum OldDestinationObservation {
 
 impl OldDestinationObservation {
     pub(super) fn capture(
-        parent: RawFd,
+        rooted: &RootedFs,
+        parent: &OwnedFd,
         leaf: &OsStr,
         path: &Path,
         expected: HeldDestinationExpectation,
         lineage: &mut RetirementLineage,
         operation: RetirementStep,
     ) -> Result<Option<Self>> {
-        let Some(named) = stat_at_optional(parent, leaf)? else {
+        let Some(named) = stat_at_optional(parent.as_raw_fd(), leaf)? else {
             return match expected {
                 HeldDestinationExpectation::Unchanged(_) => {
                     Err(RootedFsError::DestinationChanged(path.to_path_buf()))
@@ -70,7 +73,7 @@ impl OldDestinationObservation {
         {
             Ok(Some(Self::VisibleSingleLink { before: named }))
         } else {
-            RetiredDestinationObservation::capture(parent, leaf, path, named)
+            RetiredDestinationObservation::capture(rooted, parent, leaf, path, named)
                 .map(|old| Some(Self::PinnedRetirement(old)))
         }
     }
@@ -116,11 +119,14 @@ pub(super) struct RetiredDestinationObservation {
     file: std::sync::Arc<File>,
     before: libc::stat,
     tracks_lineage: bool,
+    #[cfg(target_os = "linux")]
+    witness: Option<witness::Witness>,
 }
 
 impl RetiredDestinationObservation {
-    pub(super) fn capture(
-        parent: RawFd,
+    fn capture(
+        _rooted: &RootedFs,
+        parent: &OwnedFd,
         leaf: &OsStr,
         path: &Path,
         named: libc::stat,
@@ -139,7 +145,7 @@ impl RetiredDestinationObservation {
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
         // SAFETY: the held parent and live single-component name are valid;
         // native no-follow observation flags never traverse the leaf.
-        let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -153,6 +159,12 @@ impl RetiredDestinationObservation {
             file,
             before,
             tracks_lineage,
+            #[cfg(target_os = "linux")]
+            witness: if tracks_lineage && witness::is_fuse(parent.as_raw_fd())? {
+                Some(witness::Witness::find(_rooted, path, parent, &before)?)
+            } else {
+                None
+            },
         };
         observation.verify(&named, path)?;
         Ok(observation)
@@ -164,6 +176,12 @@ impl RetiredDestinationObservation {
             || !super::staging::same_observation(&self.before, named)
         {
             return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(witness) = &self.witness {
+            if !super::staging::same_observation(&self.before, &witness.observe()?) {
+                return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
+            }
         }
         Ok(())
     }
@@ -180,6 +198,12 @@ impl RetiredDestinationObservation {
             return Ok(());
         }
         let result = (|| {
+            #[cfg(target_os = "linux")]
+            let after = match (&self.witness, step) {
+                (Some(witness), RetirementStep::Unlink) => witness.observe()?,
+                _ => stat_fd(self.file.as_raw_fd())?,
+            };
+            #[cfg(not(target_os = "linux"))]
             let after = stat_fd(self.file.as_raw_fd())?;
             let before = &self.before;
             let links_match = match step {

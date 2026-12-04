@@ -11,8 +11,9 @@ use crate::endpoint::io::Preservation;
 use crate::endpoint::ExpectedDestination;
 use crate::engine::domain::{EntryIdentity, EntryKind, RelativePath, Timestamp};
 use crate::protocol::{
-    FrameKind, PlatformOs, ResolvedOperand, WireAcl, WireEntryKind, WireFileBegin, WireGroupMember,
-    WireGroupOpen, WireGroupResult, WireGroupRole, WireGroupSeal, WireGroupStep, WireXattrResult,
+    Frame, FrameFlags, FrameKind, PlatformOs, ResolvedOperand, StreamId, WireAcl, WireEntryKind,
+    WireFileBegin, WireGroupMember, WireGroupOpen, WireGroupResult, WireGroupRole, WireGroupSeal,
+    WireGroupStep, WireXattrResult,
 };
 use crate::remote::path::decode_relative_path;
 use crate::remote::router::{IncomingStream, RouterSender, StreamInbox};
@@ -447,7 +448,27 @@ pub(super) async fn serve(
         .await
     }
     .await;
-    complete_operation(native, result, published).await
+    report_failure(
+        sender,
+        stream,
+        complete_operation(native, result, published).await,
+    )
+    .await
+}
+
+/// Flush the existing stream Error frame before failing the session. A client
+/// waiting for a publication reply must not lose the cause to orderly EOF.
+async fn report_failure(sender: &RouterSender, stream: StreamId, result: Result<()>) -> Result<()> {
+    if let Err(error) = &result {
+        let detail = super::error_text(&error.to_string());
+        if let Ok(frame) = Frame::new(FrameKind::Error, FrameFlags::FINAL, stream, detail) {
+            // A stuck peer must not delay teardown indefinitely. Transport
+            // loss or timeout does not replace the original operation error.
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sender.send(frame)).await;
+        }
+    }
+    result
 }
 
 async fn finish_proofs(
@@ -716,6 +737,11 @@ pub(crate) async fn serve_prepared(
     } else {
         result
     };
-    complete_operation(native, result, published).await?;
+    report_failure(
+        sender,
+        inbox.stream_id(),
+        complete_operation(native, result, published).await,
+    )
+    .await?;
     Ok(summary)
 }
