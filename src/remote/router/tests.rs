@@ -1071,25 +1071,71 @@ async fn control_ping_is_answered_without_an_inbox() {
     assert_eq!(pong.payload(), &Bytes::from_static(b"ping"));
 }
 
-/// --timeout: a session that receives no inbound frame within the
-/// configured window aborts with the typed idle error; stream waiters
-/// observe the failure rather than a silent clean end.
 #[tokio::test]
-async fn idle_timeout_aborts_silent_session() {
+async fn idle_timeout_allows_quiescence_and_aborts_an_unanswered_request() {
+    let idle_timeout = Duration::from_millis(150);
     let config = RouterConfig {
-        idle_timeout: Some(Duration::from_millis(150)),
+        idle_timeout: Some(idle_timeout),
         ..RouterConfig::default()
     };
     let (router_io, peer_io) = tokio::io::duplex(4096);
     let (router_reader, router_writer) = tokio::io::split(router_io);
-    let (_peer_reader, _peer_writer) = tokio::io::split(peer_io);
+    let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_io);
     let router =
         FrameRouter::start(router_reader, router_writer, RouterRole::Client, config).unwrap();
-    let mut inbox = router.sender().open_stream().unwrap();
+    let sender = router.sender();
+    let mut first = sender.open_stream().unwrap();
+    sender
+        .send(frame(FrameKind::HashRequest, first.stream_id(), b"first"))
+        .await
+        .unwrap();
+    crate::protocol::read_frame(&mut peer_reader).await.unwrap();
+    write_frame(
+        &mut peer_writer,
+        &frame(FrameKind::HashResult, first.stream_id(), b"hash"),
+    )
+    .await
+    .unwrap();
+    assert!(first.recv().await.unwrap().is_some());
+    drop(first);
 
-    // The peer never writes; the deadline must fire and the inbox must
-    // surface the typed timeout (not a clean `None`).
-    let error = inbox.recv().await.unwrap_err();
+    // Between requests, local work may take several I/O timeout windows.
+    assert!(tokio::time::timeout(idle_timeout * 3, sender.closed())
+        .await
+        .is_err());
+
+    let mut inbox = sender.open_stream().unwrap();
+    sender
+        .send(frame(FrameKind::HashRequest, inbox.stream_id(), b"second"))
+        .await
+        .unwrap();
+    let request = crate::protocol::read_frame(&mut peer_reader).await.unwrap();
+    assert_eq!(request.stream_id(), inbox.stream_id());
+    let error = tokio::time::timeout(idle_timeout * 4, inbox.recv())
+        .await
+        .expect("unanswered request escaped the configured timeout")
+        .unwrap_err();
+    assert!(matches!(*error, RouterError::IdleTimeoutExceeded));
+}
+
+#[tokio::test]
+async fn idle_timeout_aborts_a_partial_header_without_an_active_stream() {
+    let (router_io, mut peer) = tokio::io::duplex(64);
+    let (reader, writer) = tokio::io::split(router_io);
+    let router = FrameRouter::start(
+        reader,
+        writer,
+        RouterRole::Client,
+        RouterConfig {
+            idle_timeout: Some(Duration::from_millis(50)),
+            ..RouterConfig::default()
+        },
+    )
+    .unwrap();
+    peer.write_all(&[0]).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(1), router.sender().closed())
+        .await
+        .expect("partial header escaped the configured timeout");
     assert!(matches!(*error, RouterError::IdleTimeoutExceeded));
 }
 

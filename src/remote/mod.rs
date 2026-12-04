@@ -523,7 +523,12 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
     let rest = if bytes == b"~" {
         Some(&b""[..])
     } else {
-        bytes.strip_prefix(b"~/")
+        bytes.strip_prefix(b"~/").map(|mut rest| {
+            while let Some(suffix) = rest.strip_prefix(b"/") {
+                rest = suffix;
+            }
+            rest
+        })
     };
 
     match (rest, dirs::home_dir()) {
@@ -542,7 +547,14 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
         .strip_prefix("~/")
         .or_else(|| value.strip_prefix("~\\"))
     {
-        dirs::home_dir().map_or(path, |home| home.join(rest))
+        let rest = rest.trim_start_matches(['/', '\\']);
+        dirs::home_dir().map_or(path, |home| {
+            if rest.is_empty() {
+                home
+            } else {
+                home.join(rest)
+            }
+        })
     } else {
         path
     }
@@ -551,6 +563,26 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_tilde_paths_keep_redundant_separators_under_home() {
+        let home = dirs::home_dir().expect("test requires a home directory");
+        for (input, relative) in [
+            ("~", ""),
+            ("~/", ""),
+            ("~//", ""),
+            ("~/backup", "backup"),
+            ("~//backup/", "backup/"),
+            ("~///a/b", "a/b"),
+        ] {
+            assert_eq!(
+                expand_tilde(PathBuf::from(input)),
+                home.join(relative),
+                "{input}"
+            );
+        }
+        assert_eq!(expand_tilde(PathBuf::from("/backup")), Path::new("/backup"));
+    }
 
     #[tokio::test]
     async fn control_plane_round_trip_opens_root_after_platform_negotiation() {

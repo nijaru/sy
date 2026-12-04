@@ -49,6 +49,7 @@ struct Pause {
 
 struct ReadClock {
     phase: Phase,
+    boundary_expected: bool,
     expires: Instant,
     // At most one sleeper per retained input frame and one head-of-line writer.
     pacing: BTreeMap<(Instant, Direction), usize>,
@@ -68,6 +69,10 @@ impl ReadClock {
         self.paused
             .as_ref()
             .map_or(self.expires, |pause| deadline(pause.until, pause.remaining))
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        (!matches!(self.phase, Phase::Boundary) || self.boundary_expected).then(|| self.expires())
     }
 
     fn update(&mut self, now: Instant) {
@@ -111,6 +116,7 @@ impl Idle {
             timeout,
             read: watch::Sender::new(ReadClock {
                 phase: Phase::Boundary,
+                boundary_expected: false,
                 expires,
                 pacing: BTreeMap::new(),
                 paused: None,
@@ -120,10 +126,37 @@ impl Idle {
         })
     }
 
+    pub(super) fn expect_boundary_read(&self, expected: bool) {
+        self.read.send_if_modified(|clock| {
+            if clock.boundary_expected == expected {
+                return false;
+            }
+            clock.boundary_expected = expected;
+            if matches!(clock.phase, Phase::Boundary) {
+                clock.reset(Instant::now(), self.timeout);
+                return true;
+            }
+            false
+        });
+    }
+
     pub(super) fn phase(&self, phase: Phase) {
         self.read.send_modify(|clock| {
             clock.phase = phase;
             clock.reset(Instant::now(), self.timeout);
+        });
+    }
+
+    pub(super) fn finish_admission(&self) {
+        self.read.send_if_modified(|clock| {
+            // The next header can already be partially read while the older
+            // frame waits for admission. Keep its in-frame deadline in that case.
+            if !matches!(clock.phase, Phase::Admission) {
+                return false;
+            }
+            clock.phase = Phase::Boundary;
+            clock.reset(Instant::now(), self.timeout);
+            true
         });
     }
 
@@ -158,30 +191,30 @@ impl Idle {
 
     pub(super) async fn read_expired(idle: Option<&Self>) {
         match idle {
-            Some(idle) => {
-                expired(
-                    idle.read.subscribe(),
-                    ReadClock::expires,
-                    tokio::time::sleep_until,
-                )
-                .await
-            }
+            Some(idle) => expired(idle.read.subscribe(), ReadClock::deadline, wait_until).await,
             None => std::future::pending().await,
         }
     }
 
     pub(super) async fn write_expired(idle: Option<&Self>) {
         match idle {
-            Some(idle) => expired(idle.write.subscribe(), |at| *at, tokio::time::sleep_until).await,
+            Some(idle) => expired(idle.write.subscribe(), |at| Some(*at), wait_until).await,
             None => std::future::pending().await,
         }
     }
 }
 
+async fn wait_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn expired<T, F: std::future::Future<Output = ()>>(
     mut state: watch::Receiver<T>,
-    at: impl Fn(&T) -> Instant,
-    mut sleep_until: impl FnMut(Instant) -> F,
+    at: impl Fn(&T) -> Option<Instant>,
+    mut sleep_until: impl FnMut(Option<Instant>) -> F,
 ) {
     loop {
         let expires = at(&state.borrow_and_update());
@@ -191,7 +224,7 @@ async fn expired<T, F: std::future::Future<Output = ()>>(
             () = sleep_until(expires) => {
                 // Progress on another worker can land after changed() was
                 // polled but before this timer wins.
-                if at(&state.borrow()) <= Instant::now() {
+                if at(&state.borrow()).is_some_and(|at| at <= Instant::now()) {
                     return;
                 }
             }
@@ -286,19 +319,19 @@ mod tests {
         let (tx, rx) = watch::channel(old);
         let expiry = expired(
             rx,
-            |at| *at,
+            |at| Some(*at),
             |deadline| {
                 let tx = &tx;
                 std::future::poll_fn(move |_| {
-                    if deadline == old {
+                    if deadline == Some(old) {
                         // Invoke this only when the timer is polled, not when it
                         // is constructed, to put progress between select arms.
                         tx.send_replace(extended);
                         Poll::Ready(())
-                    } else if deadline == extended {
+                    } else if deadline == Some(extended) {
                         Poll::Pending
                     } else {
-                        assert!(deadline < old);
+                        assert!(deadline.unwrap() < old);
                         Poll::Ready(())
                     }
                 })
@@ -316,6 +349,7 @@ mod tests {
         let at = |secs| start + Duration::from_secs(secs);
         let mut clock = ReadClock {
             phase: Phase::Admission,
+            boundary_expected: false,
             expires: at(2),
             pacing: BTreeMap::from([
                 ((at(3), Direction::Outbound), 1),
@@ -341,6 +375,7 @@ mod tests {
         let at = |secs| start + Duration::from_secs(secs);
         let mut clock = ReadClock {
             phase: Phase::Boundary,
+            boundary_expected: true,
             expires: at(2),
             pacing: BTreeMap::from([((at(9), Direction::Outbound), 1)]),
             paused: None,

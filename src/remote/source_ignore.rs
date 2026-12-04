@@ -1,6 +1,6 @@
 //! Read-only remote source policy for completed local deletion preflight.
 
-use crate::engine::domain::RelativePath;
+use crate::engine::domain::{EntryKind, RelativePath};
 use crate::engine::ignore_scope::SourceIgnoreScope;
 use crate::protocol::{
     Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, StreamId, WireSourceIgnoreRequest,
@@ -83,8 +83,25 @@ impl SourceIgnoreHandler {
         let protected = tokio::task::spawn_blocking(move || -> Result<bool> {
             rooted.verify_source_root_path_blocking()?;
             let mut scopes = scopes.lock().map_err(|_| SourceIgnoreError::Poisoned)?;
-            let protected = scopes[usize::from(request.respect_gitignore)]
-                .deletion_ignored(path.as_path(), request.is_directory)?;
+            let scope = &mut scopes[usize::from(request.respect_gitignore)];
+            let mut protected = scope.deletion_ignored(path.as_path(), request.is_directory)?;
+            if !protected && !request.is_directory {
+                // A source directory pruned from the scan can have a different
+                // kind at the same name on the destination.
+                match rooted.path_identity_blocking(&path) {
+                    Ok(Some((EntryKind::Directory, _))) => {
+                        protected = scope.deletion_ignored(path.as_path(), true)?;
+                    }
+                    // Destination-only names need no matching SOURCE entry.
+                    Ok(_) => {}
+                    Err(RootedFsError::Io(error))
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             rooted.verify_source_root_path_blocking()?;
             Ok(protected)
         })

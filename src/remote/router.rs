@@ -386,6 +386,17 @@ struct RouterInner {
     next_stream_id: AtomicU32,
 }
 
+impl RouterInner {
+    // Update under the stream registry lock so the read clock sees stream
+    // admission, retirement, and the start of the EOF wait in order.
+    fn update_boundary_expectation(&self, streams: &HashMap<StreamId, StreamRoute>) {
+        if self.config.idle_timeout.is_some() {
+            self.idle
+                .expect_boundary_read(!streams.is_empty() || *self.closing.borrow());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RouterSender {
     inner: Arc<RouterInner>,
@@ -600,6 +611,7 @@ impl StreamInbox {
                 if let Some(route) = streams.get_mut(&self.stream_id) {
                     if ended {
                         streams.remove(&self.stream_id);
+                        inner.update_boundary_expectation(&streams);
                     } else {
                         *route = StreamRoute::DiscardRefused(kind);
                     }
@@ -683,6 +695,7 @@ impl Drop for StreamInbox {
         if let Ok(mut streams) = inner.streams.lock() {
             if matches!(streams.get(&self.stream_id), Some(StreamRoute::Deliver(_))) {
                 streams.remove(&self.stream_id);
+                inner.update_boundary_expectation(&streams);
             }
         };
     }
@@ -941,14 +954,14 @@ impl FrameRouter {
     /// join both actors after peer EOF. The SSH owner bounds this wait.
     pub(crate) async fn finish(&mut self) -> Result<(), SharedRouterError> {
         {
-            let _streams = self
-                .sender
-                .inner
+            let inner = &self.sender.inner;
+            let streams = inner
                 .streams
                 .lock()
                 .map_err(|_| Arc::new(RouterError::StatePoisoned))?;
-            self.sender.inner.publication.close();
-            self.sender.inner.closing.send_replace(true);
+            inner.publication.close();
+            inner.closing.send_replace(true);
+            inner.update_boundary_expectation(&streams);
         }
         self.tasks.finish().await?;
         match self.sender.inner.terminal.borrow().as_ref() {
@@ -1053,6 +1066,7 @@ where
                         .lock()
                         .map_err(|_| Arc::new(RouterError::StatePoisoned))?;
                     streams.remove(&header.stream_id);
+                    inner.update_boundary_expectation(&streams);
                 }
                 continue;
             }
@@ -1174,6 +1188,7 @@ impl PendingInbound {
             biased;
             result = self.drain(inner), if self.frame.is_some() => {
                 result?;
+                inner.idle.finish_admission();
                 read.await
             }
             result = &mut read => result,
@@ -1461,6 +1476,7 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
             StreamRoute::DiscardRefused(kind) => {
                 if kind.ends_at(routed.frame.kind(), routed.frame.flags()) {
                     streams.remove(&stream_id);
+                    inner.update_boundary_expectation(&streams);
                 }
                 Ok(())
             }
@@ -1494,6 +1510,7 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
         ensure_stream_capacity(inner, &streams)?;
         let (sender, receiver) = mpsc::unbounded_channel();
         streams.insert(stream_id, StreamRoute::Deliver(sender));
+        inner.update_boundary_expectation(&streams);
         let inbox = StreamInbox {
             stream_id,
             receiver,
@@ -1556,6 +1573,7 @@ fn register_stream(
     ensure_stream_capacity(inner, &streams).map_err(Arc::new)?;
     let (sender, receiver) = mpsc::unbounded_channel();
     streams.insert(stream_id, StreamRoute::Deliver(sender));
+    inner.update_boundary_expectation(&streams);
     Ok(StreamInbox {
         stream_id,
         receiver,

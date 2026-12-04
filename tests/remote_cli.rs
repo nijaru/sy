@@ -2324,6 +2324,40 @@ async fn selected_remote_backup_rejects_unscanned_native_aliases_before_effects(
 }
 
 #[tokio::test]
+async fn pull_gitignore_directory_rule_protects_a_local_file_in_preview_and_apply() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let source = fixture.path().join("src");
+    let destination = fixture.path().join("dst");
+    std::fs::create_dir_all(source.join("build")).unwrap();
+    std::fs::write(source.join(".gitignore"), b"build/\n").unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::write(destination.join("build"), b"protected local file").unwrap();
+    std::fs::write(destination.join("obsolete"), b"delete").unwrap();
+    let (mut from, to) = operands(&source, &destination, true);
+    from.push("/");
+
+    for preview in [true, false] {
+        let mut flags = vec!["-ai", "--gitignore", "--delete", "--force-delete"];
+        if preview {
+            flags.push("--dry-run");
+        }
+        let output = copy(&from, &to, &flags, &search_path).await;
+        let itemized = String::from_utf8_lossy(&output.stderr);
+        let deletions: Vec<_> = itemized
+            .lines()
+            .filter_map(|line| line.strip_prefix("*deleting   "))
+            .collect();
+        assert_eq!(deletions, ["obsolete"], "preview={preview}");
+        assert_eq!(
+            std::fs::read(destination.join("build")).unwrap(),
+            b"protected local file"
+        );
+        assert_eq!(destination.join("obsolete").exists(), preview);
+    }
+}
+
+#[tokio::test]
 async fn pruned_source_directory_protects_different_destination_kinds_in_every_direction() {
     use std::os::unix::fs::symlink;
 
