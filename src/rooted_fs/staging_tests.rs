@@ -897,6 +897,70 @@ fn abort_cleanup_tolerates_missing_contents_but_never_recurses_owned_directory()
     assert!(!private.exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linked_publication_releases_data_handles_after_verifying_public_link() {
+    let root = tempfile::tempdir().unwrap();
+    let rooted = RootedFs::open_blocking(root.path().to_path_buf()).unwrap();
+    let mut staged = rooted
+        .begin_staged_file_with_expectation_blocking(
+            &relative("target"),
+            ExpectedDestination::Absent,
+        )
+        .unwrap();
+    staged.file_mut().write_all(b"new").unwrap();
+    // Force the atomic link fallback even on a filesystem with RENAME_NOREPLACE.
+    staged.namespace.strict_cleanup = true;
+    let observation = staged.publish_prepared_blocking(None, || Ok(())).unwrap();
+    // SAFETY: F_GETFL only reads the flags of the still-held descriptor.
+    let flags = unsafe { libc::fcntl(staged.file.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0 && flags & libc::O_PATH != 0);
+    let published = RootedPublishedFile::from_committed(
+        staged.file,
+        rooted,
+        relative("target"),
+        None,
+        observation,
+    )
+    .unwrap();
+    published.finalize_blocking(None).unwrap();
+    let target = root.path().join("target");
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::nlink(&target.metadata().unwrap()),
+        1
+    );
+    assert_eq!(root.path().read_dir().unwrap().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publication_pin_cannot_adopt_an_unrelated_binding() {
+    let fixture = tempfile::tempdir().unwrap();
+    let rooted = RootedFs::open_blocking(fixture.path().to_path_buf()).unwrap();
+    let mut staged = rooted
+        .begin_staged_file_blocking(&relative("target"))
+        .unwrap();
+    staged.file_mut().write_all(b"same bytes").unwrap();
+    staged.prepare_publication_blocking().unwrap();
+    std::fs::write(fixture.path().join("unrelated"), b"same bytes").unwrap();
+    let (parent, name) = rooted
+        .open_parent_blocking(relative("unrelated").as_path())
+        .unwrap();
+    assert!(matches!(
+        staged
+            .namespace
+            .handoff_published_pin(Some(&mut staged.file), &parent, &name),
+        Err(RootedFsError::StagingEntryChanged(_))
+    ));
+    staged.abort().unwrap();
+    assert_eq!(
+        std::fs::read(fixture.path().join("unrelated")).unwrap(),
+        b"same bytes"
+    );
+    assert_eq!(fixture.path().read_dir().unwrap().count(), 1);
+}
+
 #[test]
 fn pending_publication_retains_sealed_fields_after_native_effect() {
     let root = tempfile::tempdir().unwrap();

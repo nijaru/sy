@@ -137,38 +137,41 @@ fn directory_statfs(fd: BorrowedFd<'_>) -> std::io::Result<libc::statfs> {
 }
 
 #[cfg(target_os = "macos")]
-fn check_staging_filesystem(stat: &libc::statfs) -> std::io::Result<()> {
+fn check_staging_filesystem(
+    stat: &libc::statfs,
+    capabilities: Option<&libc::vol_capabilities_attr_t>,
+) -> std::io::Result<()> {
     let name = stat.f_fstypename.map(|byte| byte as u8);
-    // The macOS FAT drivers can synthesize permissions and change the inode
-    // of a still-open newly created file after its first write. Do not let
-    // those volumes acquire staging custody, even if mkdir(0700) looks valid.
-    let filesystem = if name.starts_with(b"exfat\0") {
-        "exFAT"
-    } else if name.starts_with(b"msdos\0") {
-        "MS-DOS FAT"
-    } else {
-        return Ok(());
+    let name = &name[..name
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(name.len())];
+    let no_permissions = libc::VOL_CAP_FMT_NO_PERMISSIONS;
+    let reason = match capabilities.filter(|caps| caps.valid[0] & no_permissions != 0) {
+        Some(caps) if caps.capabilities[0] & no_permissions != 0 => {
+            "the volume does not support setting file permissions"
+        }
+        // Retain the safe refusal for older FAT drivers that do not advertise
+        // this bit. Mode 0700 can be synthetic on these filesystems.
+        None if matches!(name, b"exfat" | b"msdos") => "the driver may synthesize file permissions",
+        _ => return Ok(()),
     };
+    let filesystem = String::from_utf8_lossy(name);
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        format!("{filesystem} destinations on macOS do not support safe private staging"),
+        format!("{filesystem} destinations on macOS do not support safe private staging: {reason}"),
     ))
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn require_staging_filesystem(fd: BorrowedFd<'_>) -> std::io::Result<()> {
-    check_staging_filesystem(&directory_statfs(fd)?)
+    check_staging_filesystem(&directory_statfs(fd)?, directory_capabilities(fd)?.as_ref())
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn qualify_directory(
+fn directory_capabilities(
     fd: BorrowedFd<'_>,
-    usage: DirectoryUse,
-) -> std::io::Result<DirectoryNamespace> {
-    let stat = directory_statfs(fd)?;
-    if matches!(usage, DirectoryUse::Destination) {
-        check_staging_filesystem(&stat)?;
-    }
+) -> std::io::Result<Option<libc::vol_capabilities_attr_t>> {
     #[repr(C)]
     struct Buffer {
         length: u32,
@@ -202,24 +205,37 @@ pub(crate) fn qualify_directory(
     };
     if status != 0 {
         let error = std::io::Error::last_os_error();
-        if !matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS)) {
-            return Err(error);
-        }
+        return if matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS)) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
     }
-    if status == 0 && buffer.length as usize != std::mem::size_of::<Buffer>() {
+    if buffer.length as usize != std::mem::size_of::<Buffer>() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "invalid native volume-capabilities response",
         ));
     }
-    let case =
-        if status != 0 || buffer.capabilities.valid[0] & libc::VOL_CAP_FMT_CASE_SENSITIVE == 0 {
-            Folding::Unspecified
-        } else if buffer.capabilities.capabilities[0] & libc::VOL_CAP_FMT_CASE_SENSITIVE != 0 {
-            Folding::Exact
-        } else {
-            Folding::Folded
-        };
+    Ok(Some(buffer.capabilities))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn qualify_directory(
+    fd: BorrowedFd<'_>,
+    usage: DirectoryUse,
+) -> std::io::Result<DirectoryNamespace> {
+    let stat = directory_statfs(fd)?;
+    let capabilities = directory_capabilities(fd)?;
+    if matches!(usage, DirectoryUse::Destination) {
+        check_staging_filesystem(&stat, capabilities.as_ref())?;
+    }
+    let case_sensitive = libc::VOL_CAP_FMT_CASE_SENSITIVE;
+    let case = match capabilities.filter(|caps| caps.valid[0] & case_sensitive != 0) {
+        Some(caps) if caps.capabilities[0] & case_sensitive != 0 => Folding::Exact,
+        Some(_) => Folding::Folded,
+        None => Folding::Unspecified,
+    };
     let hfs = stat
         .f_fstypename
         .iter()

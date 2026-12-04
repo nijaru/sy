@@ -1,4 +1,4 @@
-//! Original-descriptor publication authority and finalized observational proofs.
+//! Descriptor-bound publication authority and finalized observational proofs.
 use super::{staging::VerifiedObservation, Result, RootedFs, RootedFsError};
 use crate::endpoint::publication::PublicationAdmission;
 use crate::engine::domain::{EntryIdentity, EntryKind, RelativePath};
@@ -10,9 +10,10 @@ use {
     std::os::fd::AsRawFd,
 };
 
-/// Original staging descriptor and its verification/preparation observation,
-/// advanced only by our native namespace bookkeeping. A held descriptor alone
-/// must not adopt foreign edits to that same inode.
+/// Held publication descriptor and its preparation observation, advanced only
+/// by our native namespace bookkeeping. The pin is either the original staging
+/// descriptor or a verified observation-only handoff to a published link. A
+/// held descriptor alone must not adopt foreign edits to that same inode.
 pub struct RootedPublishedFile {
     file: File,
     rooted: RootedFs,

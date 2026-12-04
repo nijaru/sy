@@ -679,6 +679,86 @@ impl RootedNamespaceTransaction {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn pin_linked_publication(&mut self, data: Option<&mut File>) -> Result<()> {
+        if !matches!(
+            self.expected_destination,
+            HeldDestinationExpectation::Absent
+        ) || self.cleanup_owned.is_none()
+            || (data.is_none()
+                && !self
+                    .staged
+                    .as_ref()
+                    .is_some_and(|owned| matches!(owned.origin, StagingObjectOrigin::Allocated)))
+        {
+            return Ok(());
+        }
+        let parent = Arc::clone(&self.parent_fd);
+        let leaf = self.destination_name.clone();
+        self.handoff_published_pin(data, &parent, &leaf)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn staging_is_on_fuse(&self) -> Result<bool> {
+        let mut status = MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: the staging directory is held and the output buffer is valid.
+        if unsafe { libc::fstatfs(self.staging_dir_fd.as_raw_fd(), status.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: the successful call populated the zero-initialized buffer.
+        let kind = unsafe { status.assume_init() }.f_type;
+        Ok(i128::from(kind) == i128::from(libc::FUSE_SUPER_MAGIC))
+    }
+
+    /// Use a verified, observation-only pin on a surviving public link before
+    /// retiring the private one. FUSE can defer unlink of an open pathname,
+    /// keeping a hidden hardlink until the data descriptors close. O_PATH does
+    /// not open the file on the server. The original seal stays authoritative.
+    #[cfg(target_os = "linux")]
+    pub(super) fn handoff_published_pin(
+        &mut self,
+        data: Option<&mut File>,
+        parent: &OwnedFd,
+        leaf: &OsStr,
+    ) -> Result<()> {
+        let before = self.observe_staging()?.stat;
+        let name = component_cstring(leaf)?;
+        // SAFETY: the parent is held, and name is a live single component.
+        // O_PATH|O_NOFOLLOW acquires only the binding, not an I/O handle.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: successful openat returned a new owned descriptor.
+        let pin = unsafe { File::from_raw_fd(fd) };
+        let pinned = stat_fd(pin.as_raw_fd())?;
+        if !same_observation(&before, &pinned) {
+            return Err(self.staging_changed());
+        }
+        let Some(owned) = self.staged.as_mut() else {
+            return Err(self.staging_changed());
+        };
+        owned.file = Arc::new(if let Some(data) = data {
+            if !same_observation(&before, &stat_fd(data.as_raw_fd())?) {
+                return Err(RootedFsError::StagingEntryChanged(
+                    self.destination_path.clone(),
+                ));
+            }
+            let next = pin.try_clone()?;
+            *data = pin;
+            next
+        } else {
+            pin
+        });
+        Ok(())
+    }
+
     #[cfg(unix)]
     pub(super) fn verify_private_cleanup_parent_blocking(&self) -> Result<()> {
         if self.shared_staging_directory {

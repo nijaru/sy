@@ -52,15 +52,16 @@ impl RootedNamespaceTransaction {
         if let Err(operation) = self.seal_staging() {
             return Err(self.abort_after(operation));
         }
-        self.commit_sealed_in_place(admission, validate_source)
+        self.commit_sealed_in_place(admission, validate_source, None)
     }
 
     pub(super) fn commit_sealed_in_place(
         &mut self,
         admission: Option<&PublicationAdmission>,
         validate_source: impl Fn() -> Result<()>,
+        data: Option<&mut File>,
     ) -> Result<VerifiedObservation> {
-        match self.commit_blocking(admission, validate_source) {
+        match self.commit_blocking(admission, validate_source, data) {
             Err(operation) if self.disposition == NamespaceDisposition::Owned => {
                 Err(self.abort_after(operation))
             }
@@ -136,10 +137,11 @@ impl RootedNamespaceTransaction {
     }
 
     #[cfg(unix)]
-    pub(super) fn commit_blocking(
+    fn commit_blocking(
         &mut self,
         admission: Option<&PublicationAdmission>,
         validate_source: impl Fn() -> Result<()>,
+        _data: Option<&mut File>,
     ) -> Result<()> {
         self.rooted.require_writable()?;
         // Own the session reference outside `self`: the permit covers cleanup
@@ -219,6 +221,13 @@ impl RootedNamespaceTransaction {
             lineage.as_deref_mut(),
             validate_source,
         )?;
+        #[cfg(target_os = "linux")]
+        self.pin_linked_publication(_data).map_err(|error| {
+            RootedFsError::CommittedFinalizationFailed {
+                path: self.destination_path.clone(),
+                reason: error.to_string(),
+            }
+        })?;
         self.finish_commit_blocking(lineage.as_deref_mut())
     }
 
@@ -606,10 +615,11 @@ impl RootedNamespaceTransaction {
     }
 
     #[cfg(not(unix))]
-    pub(super) fn commit_blocking(
+    fn commit_blocking(
         &mut self,
         _admission: Option<&PublicationAdmission>,
         _validate_source: impl Fn() -> Result<()>,
+        _data: Option<&mut File>,
     ) -> Result<()> {
         Err(RootedFsError::UnsupportedPlatform)
     }

@@ -237,12 +237,20 @@ atomically per name, not as an atomic group; report each confirmed publication
 and any partial group failure. A failed group prevents source removal.
 
 Keep stages on the destination filesystem, in an owned private namespace.
-On macOS, refuse FAT and exFAT write scopes, even in sync preview: these
-drivers can change a staged file's identity after creation and synthesize
-permission bits. Read-only source use is separate.
-Use exclusive file creation and actual descriptors. Apply ordinary binding and
-expected-destination checks at publication. Staging privacy assumes no hostile
-same-user interference; do not invent creator proofs that the OS did not supply.
+On macOS, reject a write scope if the volume reports that file permissions
+cannot be set, even in sync preview. Also refuse FAT-family drivers that do
+not advertise that capability: synthetic permission bits do not establish
+privacy, and these drivers can change a staged file's identity. Read-only
+source use is separate.
+
+Use exclusive file creation and actual descriptors. Apply ordinary binding
+and expected-destination checks at publication. On Linux, when an own link
+survives private-name retirement, verify a no-follow observation pin on that
+link against the existing seal before closing the private data descriptors.
+FUSE can otherwise delay the unlink while a private data handle stays open.
+The pin change does not advance the seal or authorize any different inode.
+Staging privacy assumes no hostile same-user interference; do not invent
+creator proofs that the OS did not supply.
 
 Directory creation and existing-directory metadata are not atomic subtree
 transactions. Create new directories with owner-writable working permissions,

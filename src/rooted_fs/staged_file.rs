@@ -179,7 +179,7 @@ impl RootedStagedFile {
         // Preparation just checked both descriptors and the private binding.
         // The namespace owner checks the same seal again after admission.
         self.namespace
-            .commit_sealed_in_place(admission, validate_source)
+            .commit_sealed_in_place(admission, validate_source, Some(&mut self.file))
     }
 
     /// Publish and return the completion proof when no post-publication setters

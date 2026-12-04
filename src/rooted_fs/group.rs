@@ -308,14 +308,26 @@ impl RootedStagedGroup {
                         group.anchor.namespace.destination_path.clone(),
                     ));
                 }
-                publication::verify_file_binding(
-                    &group.anchor.file,
-                    &rooted,
-                    &representative,
-                    &observed.stat,
-                )?;
-                // Retirement must precede immutable/append flags. abort uses
-                // strict original-FD/name validation and records its own -1.
+                {
+                    let (parent, leaf) = rooted.open_parent_blocking(representative.as_path())?;
+                    publication::verify_file_binding_at(
+                        &group.anchor.file,
+                        &parent,
+                        &leaf,
+                        &representative,
+                        &observed.stat,
+                    )?;
+                    #[cfg(target_os = "linux")]
+                    if group.anchor.namespace.staging_is_on_fuse()? {
+                        group.anchor.namespace.handoff_published_pin(
+                            Some(&mut group.anchor.file),
+                            &parent,
+                            &leaf,
+                        )?;
+                    }
+                }
+                // Retirement must precede immutable/append flags. Abort
+                // validates the sealed binding and records its own -1.
                 group.anchor.namespace.abort_blocking()?;
                 group.anchor.namespace.sealed.ok_or_else(|| {
                     RootedFsError::StagingEntryChanged(
