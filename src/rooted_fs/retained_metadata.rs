@@ -13,7 +13,10 @@ impl RootedStagedFile {
             let before = stat_fd(original.as_raw_fd())?;
             self.validate_private_staging_blocking()?;
             let current = stat_fd(self.file.as_raw_fd())?;
-            if before.st_uid != current.st_uid || before.st_gid != current.st_gid {
+            let preserve_private_metadata = self.namespace.mount.enforces_private_permissions;
+            if preserve_private_metadata
+                && (before.st_uid != current.st_uid || before.st_gid != current.st_gid)
+            {
                 // SAFETY: the destination is our held private regular file;
                 // both IDs come directly from the observed original inode.
                 if unsafe { libc::fchown(self.file.as_raw_fd(), before.st_uid, before.st_gid) } != 0
@@ -23,16 +26,17 @@ impl RootedStagedFile {
             }
             // Explicit SOURCE fields supersede OLD defaults. Reading those
             // discarded fields can fail unnecessarily or exceed their budget.
-            if !overrides.xattrs {
+            if preserve_private_metadata && !overrides.xattrs {
                 let attrs = read_xattrs_from_file(original)?;
                 metadata::mirror_xattrs_fd(&self.file, &attrs)?;
             }
-            if !overrides.acl {
+            if preserve_private_metadata && !overrides.acl {
                 copy_native_acl(original, &self.file)?;
             }
             apply_fd_metadata(
                 self.file.as_raw_fd(),
-                Some(before.st_mode as u32 & 0o7777),
+                self.namespace
+                    .staged_mode(Some(before.st_mode as u32 & 0o7777)),
                 Some(
                     Timestamp::new(
                         before.st_mtime,

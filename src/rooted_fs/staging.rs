@@ -103,6 +103,7 @@ struct SharedRootStaging {
     name: OsString,
     directory: Arc<OwnedFd>,
     dev: libc::dev_t,
+    mount_id: Option<u64>,
     gid: libc::gid_t,
 }
 
@@ -193,6 +194,7 @@ impl RootedFs {
         parent: &Arc<OwnedFd>,
         pool: Option<&Arc<Pool>>,
         allow_shared: bool,
+        mount: crate::fs_util::namespace::MountCapabilities,
     ) -> Result<CheckedOutStage> {
         let parent_stat = stat_fd(parent.as_raw_fd())?;
         let parent_is_setgid = parent_stat.st_mode & libc::S_ISGID != 0;
@@ -204,7 +206,19 @@ impl RootedFs {
                 } else {
                     stat_fd(self.root_fd.as_raw_fd())?
                 };
-                let eligible = parent_stat.st_dev == root_stat.st_dev
+                let root_mount = if Arc::ptr_eq(parent, &self.root_fd) {
+                    mount
+                } else {
+                    Self::destination_mount(self.root_fd.as_ref())?
+                };
+                // With no mount ID on Linux, only the same held root is a
+                // qualified sharing candidate (bind mounts can share st_dev).
+                let same_mount = mount.mount_id == root_mount.mount_id
+                    && (!cfg!(target_os = "linux")
+                        || mount.mount_id.is_some()
+                        || Arc::ptr_eq(parent, &self.root_fd));
+                let eligible = same_mount
+                    && parent_stat.st_dev == root_stat.st_dev
                     && parent_stat.st_gid == root_stat.st_gid
                     && (root_stat.st_mode & libc::S_ISGID) == 0;
                 if eligible {
@@ -219,14 +233,18 @@ impl RootedFs {
                                 shared.name.clone(),
                                 Arc::clone(&shared.directory),
                                 shared.dev,
+                                shared.mount_id,
                                 shared.gid,
                             )
                         });
                         (existing, disabled)
                     };
                     if !disabled {
-                        if let Some((name, directory, dev, gid)) = existing {
-                            if dev == parent_stat.st_dev && gid == parent_stat.st_gid {
+                        if let Some((name, directory, dev, mount_id, gid)) = existing {
+                            if dev == parent_stat.st_dev
+                                && mount_id == mount.mount_id
+                                && gid == parent_stat.st_gid
+                            {
                                 let held = stat_fd(directory.as_raw_fd())?;
                                 let named = stat_at_optional(self.root_fd.as_raw_fd(), &name)?;
                                 if named.is_some_and(|named| same_inode(&held, &named)) {
@@ -272,6 +290,7 @@ impl RootedFs {
                                         name: created_name.clone(),
                                         directory: Arc::clone(&created_dir),
                                         dev: created_stat.st_dev,
+                                        mount_id: mount.mount_id,
                                         gid: created_stat.st_gid,
                                     });
                                     Ok((created_name.clone(), Arc::clone(&created_dir)))
@@ -573,7 +592,7 @@ impl RootedNamespaceTransaction {
     }
 
     #[cfg(unix)]
-    fn staging_changed(&self) -> RootedFsError {
+    pub(super) fn staging_changed(&self) -> RootedFsError {
         RootedFsError::StagingEntryChanged(self.destination_path.clone())
     }
 
@@ -624,7 +643,14 @@ impl RootedNamespaceTransaction {
         let created = stat_fd(file.as_raw_fd())?;
         self.take_staging_pin(file, created, StagingObjectOrigin::Allocated);
         let named = stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?;
-        if created.st_nlink != 1 || !named.is_some_and(|named| same_observation(&created, &named)) {
+        let owned = self.staged.as_ref().ok_or_else(|| self.staging_changed())?;
+        let matches_created = if self.allows_provisional_stage(owned) {
+            self.verify_private_cleanup_directory_blocking()?;
+            named.is_some_and(|named| Self::provisional_binding(&created, &named))
+        } else {
+            named.is_some_and(|named| same_observation(&created, &named))
+        };
+        if created.st_nlink != 1 || !matches_created {
             return Err(self.staging_changed());
         }
         Ok(self
@@ -636,12 +662,38 @@ impl RootedNamespaceTransaction {
     }
 
     #[cfg(unix)]
+    pub(super) fn allows_provisional_stage(&self, owned: &OwnedStagingEntry) -> bool {
+        self.rooted.mount_policy.assume_exclusive
+            && self.mount.provisional_inode_on_write
+            && self.group_links.is_none()
+            && !self.strict_cleanup
+            && matches!(owned.origin, StagingObjectOrigin::Allocated)
+            && owned.created.st_mode & libc::S_IFMT == libc::S_IFREG
+    }
+
+    #[cfg(unix)]
+    pub(super) fn provisional_binding(before: &libc::stat, after: &libc::stat) -> bool {
+        before.st_dev == after.st_dev
+            && after.st_mode & libc::S_IFMT == libc::S_IFREG
+            && before.st_size == after.st_size
+            && after.st_nlink == 1
+    }
+
+    #[cfg(unix)]
     pub(super) fn observe_staging(&self) -> Result<VerifiedObservation> {
         let owned = self.staged.as_ref().ok_or_else(|| self.staging_changed())?;
         let held = stat_fd(owned.file.as_raw_fd())?;
         let named = stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?
             .ok_or_else(|| self.staging_changed())?;
-        if !same_inode(&owned.created, &held) || !same_observation(&held, &named) {
+        if self.allows_provisional_stage(owned) {
+            self.verify_private_cleanup_directory_blocking()?;
+            if held.st_dev != owned.created.st_dev
+                || !Self::provisional_binding(&held, &held)
+                || !Self::provisional_binding(&held, &named)
+            {
+                return Err(self.staging_changed());
+            }
+        } else if !same_inode(&owned.created, &held) || !same_observation(&held, &named) {
             return Err(self.staging_changed());
         }
         if let Some(sealed) = self.sealed {
@@ -712,12 +764,61 @@ impl RootedNamespaceTransaction {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn staging_is_on_fuse(&self) -> Result<bool> {
-        super::retirement::witness::is_fuse(self.staging_dir_fd.as_raw_fd())
+    #[cfg(target_os = "macos")]
+    pub(super) fn handoff_provisional_stage(&mut self, data: &mut File) -> Result<()> {
+        let before = self.observe_staging()?.stat;
+        if !same_observation(&before, &stat_fd(data.as_raw_fd())?) {
+            return Err(self.staging_changed());
+        }
+        let pin = with_component(&self.temp_name, |name| {
+            // SAFETY: the stage directory is held and name is a live C string.
+            let fd = unsafe {
+                libc::openat(
+                    self.staging_dir_fd.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: openat returned a new descriptor.
+            Ok(unsafe { File::from_raw_fd(fd) })
+        })?;
+        let pinned = stat_fd(pin.as_raw_fd())?;
+        if !Self::provisional_binding(&before, &pinned) {
+            return Err(self.staging_changed());
+        }
+        let data_pin = pin.try_clone()?;
+        *data = data_pin;
+        let staging_changed = self.staging_changed();
+        self.staged.as_mut().ok_or(staging_changed)?.file = Arc::new(pin);
+        self.verify_private_cleanup_directory_blocking()?;
+        let named = stat_at_no_follow(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?;
+        if !Self::provisional_binding(&before, &named) {
+            return Err(self.staging_changed());
+        }
+        // Closing the data description can itself finish allocation. Keep
+        // the original size/device seal for the verified namespace move.
+        Ok(())
     }
 
-    /// FUSE can defer unlink of an open pathname until the data descriptors
+    #[cfg(target_os = "macos")]
+    pub(super) fn reopen_provisional_publication(&mut self, data: &mut File) -> Result<()> {
+        let before = self.sealed.ok_or_else(|| self.staging_changed())?.stat;
+        let parent = self.parent_fd.as_raw_fd();
+        let named = stat_at_no_follow(parent, &self.destination_name)?;
+        let opened = open_file_at(parent, &self.destination_name)?;
+        let held = stat_fd(opened.as_raw_fd())?;
+        if !Self::provisional_binding(&before, &named) || !same_observation(&held, &named) {
+            return Err(self.staging_changed());
+        }
+        *data = opened;
+        self.sealed = Some(VerifiedObservation { stat: held });
+        Ok(())
+    }
+
+    /// These mounts can defer unlink of an open pathname until the data descriptors
     /// close. O_PATH does not open the file on the server. Keep the original
     /// seal on a surviving public link, or on the private name for terminal
     /// abort where no subsequent work can depend on the retired observation.
@@ -821,7 +922,21 @@ impl RootedNamespaceTransaction {
         else {
             return Ok(false);
         };
-        if !self
+        let provisional_cleanup = self.disposition == NamespaceDisposition::Owned
+            && self
+                .staged
+                .as_ref()
+                .is_some_and(|owned| self.allows_provisional_stage(owned));
+        if provisional_cleanup {
+            let owned = self.staged.as_ref().ok_or_else(|| self.staging_changed())?;
+            let held = match self.sealed {
+                Some(sealed) => sealed.stat,
+                None => stat_fd(owned.file.as_raw_fd())?,
+            };
+            if held.st_dev != owned.created.st_dev || !Self::provisional_binding(&held, &named) {
+                return Err(self.staging_changed());
+            }
+        } else if !self
             .cleanup_owned
             .as_ref()
             .is_some_and(|owned| same_inode(owned, &named))
@@ -836,7 +951,7 @@ impl RootedNamespaceTransaction {
             }
         }
         let owned = self.staged.as_ref().ok_or_else(|| self.staging_changed())?;
-        if same_inode(&owned.created, &named) {
+        if !provisional_cleanup && same_inode(&owned.created, &named) {
             let held = stat_fd(owned.file.as_raw_fd())?;
             let require_seal =
                 self.strict_cleanup || self.disposition != NamespaceDisposition::Owned;
@@ -884,7 +999,8 @@ impl RootedNamespaceTransaction {
             self.staging_dir_fd.as_raw_fd(),
             &self.temp_name,
             named.st_mode & libc::S_IFMT == libc::S_IFDIR,
-        )?;
+        )
+        .map_err(|error| self.namespace_mutation_error("unlink staged entry", error))?;
         if let Some(link) = self.group_private_link.take() {
             if let (group_links::PrivateLink::Anchor, Some(links)) = (link, &self.group_links) {
                 links

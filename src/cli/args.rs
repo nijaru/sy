@@ -65,9 +65,15 @@ pub(super) struct ParsedArguments {
 
 impl ParsedArguments {
     pub(super) fn into_cli(self) -> Result<Cli, PathError> {
+        let destination = self.destination.map(sync_path).transpose()?;
+        if self.options.assume_exclusive_destination
+            && destination.as_ref().is_some_and(SyncPath::is_remote)
+        {
+            return Err(PathError::ExclusiveSshPush);
+        }
         Ok(Cli {
             source: self.source.map(sync_path).transpose()?,
-            destination: self.destination.map(sync_path).transpose()?,
+            destination,
             min_size: self.min_size.map(|size| size.0),
             max_size: self.max_size.map(|size| size.0),
             bwlimit: self.bwlimit.map(|size| size.0),
@@ -128,6 +134,8 @@ impl usage::spec::ValueEnum for BackupMode {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PathError {
+    #[error("--assume-exclusive-destination requires a local destination (local copy or SSH pull); SSH push does not negotiate it")]
+    ExclusiveSshPush,
     #[error("object-store URLs require UTF-8: {0:?}")]
     ObjectUrl(PathBuf),
     #[error("remote host/user must be UTF-8 (use ./ for a local path): {0:?}")]

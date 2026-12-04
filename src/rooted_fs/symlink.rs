@@ -86,7 +86,19 @@ impl RootedFs {
                     )
                 };
                 if result < 0 {
-                    return Err(std::io::Error::last_os_error().into());
+                    let error = std::io::Error::last_os_error();
+                    let code = error.raw_os_error();
+                    if namespace.mount.windows_name_rules
+                        && (code == Some(libc::EPERM)
+                            || code == Some(libc::ENOTSUP)
+                            || code == Some(libc::EOPNOTSUPP))
+                    {
+                        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+                            format!("destination mount cannot represent symlink {relative}; use --no-links to skip symlinks")).into());
+                    }
+                    return Err(
+                        namespace.namespace_mutation_error("create private symlink", error.into())
+                    );
                 }
                 #[cfg(test)]
                 self.pause_mutation(PublicationPausePoint::AfterSymlinkCreation);

@@ -625,6 +625,7 @@ where
             }
         }
 
+        let mut policy = policy;
         let mut pending_dir_finalize: Option<FinalizeMetadata> = None;
         let decision = match item {
             ReconcileItem::SourceOnly {
@@ -641,6 +642,9 @@ where
                     .record(&destination_path, qualification)
                     .await?;
                 if !policy.existing_only {
+                    policy.destination_mtime = qualification
+                        .qualify_output(&destination_path, source.kind, source.size)
+                        .await?;
                     if backups_enabled {
                         collision_detector
                             .record_source_claim(&destination_path)
@@ -682,6 +686,11 @@ where
                 }
                 if !selected {
                     continue;
+                }
+                if !policy.ignore_existing {
+                    policy.destination_mtime = qualification
+                        .qualify_output(&destination.path, source.kind, source.size)
+                        .await?;
                 }
                 if source.is_directory() && destination.is_directory() {
                     collision_detector

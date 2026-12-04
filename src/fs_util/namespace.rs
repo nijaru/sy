@@ -3,18 +3,254 @@ use crate::engine::namespace::{Folding, NamespaceSemantics};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, BorrowedFd};
 
+use std::io;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum MountClass {
+    Native,
+    Fat32,
+    Exfat,
+    Ntfs3g,
+    Ntfs3,
+    Fuse,
+    Nfs,
+    Smb,
+    MacFat32,
+    MacExfat,
+    MacNtfs,
+}
+
+impl MountClass {
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        use MountClass::*;
+        [
+            Native, Fat32, Exfat, Ntfs3g, Ntfs3, Fuse, Nfs, Smb, MacFat32, MacExfat, MacNtfs,
+        ]
+        .get(usize::from(code))
+        .copied()
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn linux(magic: u32, subtype: &str) -> Self {
+        match magic {
+            0x4d44 => Self::Fat32,
+            0x2011_bab0 => Self::Exfat,
+            0x7366_746e => Self::Ntfs3,
+            0x6573_5546 if matches!(subtype, "fuseblk" | "fuse.ntfs-3g" | "fuse.lowntfs-3g") => {
+                Self::Ntfs3g
+            }
+            0x6573_5546 => Self::Fuse,
+            0x6969 => Self::Nfs,
+            0x517b | 0xff53_4d42 | 0xfe53_4d42 => Self::Smb,
+            _ => Self::Native,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn macos(name: &[u8]) -> Self {
+        match name {
+            b"msdos" => Self::MacFat32,
+            b"exfat" => Self::MacExfat,
+            b"ntfs" => Self::MacNtfs,
+            b"smbfs" => Self::Smb,
+            b"nfs" => Self::Nfs,
+            name if name.starts_with(b"macfuse") || name.starts_with(b"osxfuse") => Self::Fuse,
+            _ => Self::Native,
+        }
+    }
+}
+
+/// Effective destination behavior, based on the held mount and its driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MountCapabilities {
+    pub class: MountClass,
+    pub enforces_private_permissions: bool,
+    pub provisional_inode_on_write: bool,
+    pub supports_old_preserving_exchange: bool,
+    pub supports_no_replace_or_link: bool,
+    pub deferred_unlink_semantics: bool,
+    pub requires_writeback_before_publish: bool,
+    pub windows_name_rules: bool,
+    pub max_file_size: Option<u64>,
+    pub mtime_granularity_secs: u64,
+    pub mount_id: Option<u64>,
+}
+
+impl MountCapabilities {
+    pub(crate) const fn new(class: MountClass, permissions: bool, mount_id: Option<u64>) -> Self {
+        use MountClass::*;
+        let fat32 = matches!(class, Fat32 | MacFat32);
+        let fat = fat32 || matches!(class, Exfat | MacExfat);
+        let network = matches!(class, Nfs | Smb);
+        Self {
+            class,
+            // SMB client mode bits alone cannot establish server-side privacy.
+            enforces_private_permissions: permissions && !fat && !matches!(class, Smb),
+            provisional_inode_on_write: matches!(class, MacFat32 | MacExfat),
+            supports_old_preserving_exchange: permissions && matches!(class, Native),
+            supports_no_replace_or_link: !matches!(class, MacExfat),
+            deferred_unlink_semantics: network || matches!(class, Fuse | Ntfs3g),
+            requires_writeback_before_publish: network,
+            windows_name_rules: fat || matches!(class, Ntfs3 | Ntfs3g | MacNtfs),
+            max_file_size: if fat32 { Some(u32::MAX as u64) } else { None },
+            mtime_granularity_secs: if fat32 { 2 } else { 0 },
+            mount_id,
+        }
+    }
+
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub(crate) const NATIVE: Self = Self::new(MountClass::Native, true, None);
+
+    pub(crate) fn ambiguous_mutation(self, error: &io::Error) -> bool {
+        self.requires_writeback_before_publish
+            && matches!(
+                error.raw_os_error(),
+                Some(libc::EIO | libc::ESTALE | libc::ETIMEDOUT)
+            )
+    }
+
+    pub(crate) fn defers_name(self, name: &[u8]) -> bool {
+        match self.class {
+            MountClass::Nfs => name.starts_with(b".nfs"),
+            MountClass::Fuse | MountClass::Ntfs3g => name.starts_with(b".fuse_hidden"),
+            MountClass::Smb => name.starts_with(b".nfs") || name.starts_with(b".fuse_hidden"),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn validate_component(self, name: &std::ffi::OsStr) -> io::Result<()> {
+        let bytes = name.as_encoded_bytes();
+        if self.windows_name_rules
+            && (bytes
+                .iter()
+                .any(|&byte| byte < 0x20 || b":*?<>|\"\\".contains(&byte))
+                || bytes.last().is_some_and(|byte| matches!(byte, b'.' | b' ')))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("destination mount cannot represent Windows-illegal filename {name:?}"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_size(self, path: &std::path::Path, size: u64) -> io::Result<()> {
+        if let Some(limit) = self.max_file_size {
+            if size > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{} is {size} bytes, exceeding the FAT32 file limit of {limit} bytes",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn is_fat(self) -> bool {
+        matches!(
+            self.class,
+            MountClass::Fat32 | MountClass::MacFat32 | MountClass::Exfat | MountClass::MacExfat
+        )
+    }
+
+    pub(crate) const fn mtime_granularity_nanos(self) -> u32 {
+        match self.class {
+            // exFAT stores the finer mtime field in 10 ms increments.
+            MountClass::Exfat | MountClass::MacExfat => 10_000_000,
+            MountClass::Ntfs3 | MountClass::Ntfs3g | MountClass::MacNtfs => 100,
+            _ => 1,
+        }
+    }
+}
+
+/// The operator assertion only affects mounts that cannot enforce privacy.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DestinationMountPolicy {
+    pub assume_exclusive: bool,
+    pub preserve_posix_metadata: bool,
+    pub preserve_hardlinks: bool,
+}
+
+impl DestinationMountPolicy {
+    pub(crate) fn protects_name(self, mount: MountCapabilities, name: &[u8]) -> bool {
+        mount.defers_name(name)
+            || (self.assume_exclusive
+                && mount.provisional_inode_on_write
+                && name.strip_prefix(b".sy-stage-").is_some_and(|rest| {
+                    let mut fields = rest.splitn(2, |&byte| byte == b'-');
+                    matches!((fields.next(), fields.next()), (Some(pid), Some(id))
+                        if [pid, id].into_iter().all(|part| !part.is_empty() && part.iter().all(u8::is_ascii_digit)))
+                }))
+    }
+
+    pub(crate) fn validate_name(
+        self,
+        mount: MountCapabilities,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<()> {
+        mount.validate_component(name)?;
+        if self.protects_name(mount, name.as_encoded_bytes()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("destination name is reserved for filesystem or staging cleanup: {name:?}"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(
+        self,
+        mount: MountCapabilities,
+        path: &std::path::Path,
+    ) -> io::Result<()> {
+        if !mount.enforces_private_permissions {
+            let message = if !self.assume_exclusive {
+                "destination mount cannot enforce private 0700 staging. On Linux, use a permission-enforcing mount (ntfs3 or ntfs-3g -o permissions for NTFS). Use --assume-exclusive-destination only if you exclusively control all access to the volume"
+            } else if self.preserve_posix_metadata {
+                "destination mount cannot preserve permissions, ACLs, xattrs, or flags as requested. Use -a --no-perms and remove any explicit -p/-A/-X/-F preservation that still applies"
+            } else {
+                ""
+            };
+            if !message.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("{}: {message}", path.display()),
+                ));
+            }
+        }
+        if mount.is_fat() && self.preserve_hardlinks {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{}: FAT destinations cannot preserve hardlinks; omit --hard-links",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Only qualified ordinary-mkdir inheritance permits a precise prediction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirectoryNamespace {
     pub semantics: NamespaceSemantics,
     pub filesystem: [u64; 3],
     pub inherits: bool,
+    pub mount: MountCapabilities,
 }
 
 impl DirectoryNamespace {
     /// True when this filesystem's directory name rules are volume-wide and
     /// cannot be toggled per-directory while `(st_dev, st_ino)` is unchanged.
     pub(crate) const fn has_static_directory_profile(self) -> bool {
+        if self.mount.requires_writeback_before_publish || self.mount.deferred_unlink_semantics {
+            return false;
+        }
         #[cfg(target_os = "macos")]
         {
             // macOS qualify_directory inspects volume-level statfs and
@@ -49,18 +285,23 @@ pub(crate) fn directory_semantics(fd: BorrowedFd<'_>) -> std::io::Result<Namespa
     Ok(qualify_directory(fd, DirectoryUse::Observe)?.semantics)
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn qualify_directory(
-    fd: BorrowedFd<'_>,
-    _usage: DirectoryUse,
-) -> std::io::Result<DirectoryNamespace> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn directory_statfs(fd: BorrowedFd<'_>) -> io::Result<libc::statfs> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: live FD and writable native output buffer.
     if unsafe { libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: reserved fields were zeroed; fstatfs initialized the result fields.
-    let stat = unsafe { stat.assume_init() };
+    Ok(unsafe { stat.assume_init() })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn qualify_directory(
+    fd: BorrowedFd<'_>,
+    usage: DirectoryUse,
+) -> io::Result<DirectoryNamespace> {
+    let stat = directory_statfs(fd)?;
     let mut fsid = [0u8; 8];
     // SAFETY: fsid is an initialized native fixed-size value; copy only its bytes.
     unsafe {
@@ -69,6 +310,11 @@ pub(crate) fn qualify_directory(
             fsid.as_mut_ptr(),
             8,
         )
+    };
+    let mount = if matches!(usage, DirectoryUse::Destination) {
+        linux_mount(fd, stat.f_type as u32)?
+    } else {
+        MountCapabilities::NATIVE
     };
     let (semantics, inherits) = match stat.f_type {
         // ext4, F2FS and tmpfs have per-directory casefold flags inherited by mkdir.
@@ -93,6 +339,7 @@ pub(crate) fn qualify_directory(
         _ => (NamespaceSemantics::UNSPECIFIED, false),
     };
     Ok(DirectoryNamespace {
+        mount,
         semantics,
         // GNU and musl disagree on f_type signedness; retain the same bits.
         filesystem: [i128::from(stat.f_type) as u64, u64::from_ne_bytes(fsid), 0],
@@ -125,47 +372,125 @@ fn linux_casefolded(fd: BorrowedFd<'_>) -> std::io::Result<Option<bool>> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn directory_statfs(fd: BorrowedFd<'_>) -> std::io::Result<libc::statfs> {
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: live FD and writable native output buffer.
-    if unsafe { libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
+#[cfg(target_os = "linux")]
+pub(crate) fn mount_id(fd: BorrowedFd<'_>) -> io::Result<Option<u64>> {
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: the held FD and empty path select the mount observed by this FD.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_MNT_ID,
+            stat.as_mut_ptr(),
+        )
+    } != 0
+    {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM) => Ok(None),
+            _ => Err(error),
+        };
     }
-    // SAFETY: reserved fields were zeroed; fstatfs initialized the result fields.
-    Ok(unsafe { stat.assume_init() })
+    // SAFETY: successful statx initialized the result.
+    let stat = unsafe { stat.assume_init() };
+    Ok((stat.stx_mask & libc::STATX_MNT_ID != 0).then_some(stat.stx_mnt_id))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn has_deferred_unlink_semantics(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    Ok(MountCapabilities::new(
+        MountClass::linux(directory_statfs(fd)?.f_type as u32, ""),
+        true,
+        None,
+    )
+    .deferred_unlink_semantics)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mount(fd: BorrowedFd<'_>, magic: u32) -> io::Result<MountCapabilities> {
+    let id = mount_id(fd)?;
+    let mut class = MountClass::linux(magic, "");
+    let mut permissions = true;
+    if matches!(class, MountClass::Fuse | MountClass::Nfs) {
+        use std::io::{BufRead, BufReader};
+        // Match kernel options by FD mount ID. FUSE flags qualify kernel
+        // mode enforcement; NFSv4 server ACLs cannot be proved from mode bits.
+        permissions = false;
+        if let (Some(id), Ok(table)) = (id, std::fs::File::open("/proc/self/mountinfo")) {
+            for line in BufReader::new(table).lines() {
+                let line = line?;
+                let Some((mount, fs)) = line.split_once(" - ") else {
+                    continue;
+                };
+                if mount.split_whitespace().next().and_then(|s| s.parse().ok()) != Some(id) {
+                    continue;
+                }
+                let mut fields = fs.split_whitespace();
+                class = MountClass::linux(magic, fields.next().unwrap_or(""));
+                permissions = fields.nth(1).is_some_and(|options| {
+                    options.split(',').any(|option| match class {
+                        MountClass::Nfs => matches!(option, "vers=2" | "vers=3"),
+                        _ => option == "default_permissions",
+                    })
+                });
+                break;
+            }
+        }
+    }
+    if permissions && class == MountClass::Ntfs3g {
+        // Fixed uid/gid/masks can also set FUSE's default_permissions bit.
+        // NTFS-3G exposes the POSIX ACL view only when it has a user
+        // mapping. Query it on the held directory without a write probe.
+        // SAFETY: live descriptor/name; a zero-sized query writes no buffer.
+        let queried = unsafe {
+            libc::fgetxattr(
+                fd.as_raw_fd(),
+                c"system.posix_acl_access".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        permissions =
+            queried >= 0 || io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA);
+    }
+    Ok(MountCapabilities::new(class, permissions, id))
 }
 
 #[cfg(target_os = "macos")]
-fn check_staging_filesystem(
+fn macos_mount(
     stat: &libc::statfs,
-    capabilities: Option<&libc::vol_capabilities_attr_t>,
-) -> std::io::Result<()> {
+    caps: Option<&libc::vol_capabilities_attr_t>,
+) -> MountCapabilities {
     let name = stat.f_fstypename.map(|byte| byte as u8);
-    let name = &name[..name
+    let length = name
         .iter()
         .position(|&byte| byte == 0)
-        .unwrap_or(name.len())];
+        .unwrap_or(name.len());
+    let class = MountClass::macos(&name[..length]);
     let no_permissions = libc::VOL_CAP_FMT_NO_PERMISSIONS;
-    let reason = match capabilities.filter(|caps| caps.valid[0] & no_permissions != 0) {
-        Some(caps) if caps.capabilities[0] & no_permissions != 0 => {
-            "the volume does not support setting file permissions"
-        }
-        // Retain the safe refusal for older FAT drivers that do not advertise
-        // this bit. Mode 0700 can be synthetic on these filesystems.
-        None if matches!(name, b"exfat" | b"msdos") => "the driver may synthesize file permissions",
-        _ => return Ok(()),
-    };
-    let filesystem = String::from_utf8_lossy(name);
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        format!("{filesystem} destinations on macOS do not support safe private staging: {reason}"),
-    ))
+    MountCapabilities::new(
+        class,
+        !matches!(class, MountClass::Nfs | MountClass::Fuse)
+            && !caps.is_some_and(|caps| caps.valid[0] & caps.capabilities[0] & no_permissions != 0),
+        None,
+    )
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn require_staging_filesystem(fd: BorrowedFd<'_>) -> std::io::Result<()> {
-    check_staging_filesystem(&directory_statfs(fd)?, directory_capabilities(fd)?.as_ref())
+pub(crate) fn mount_capabilities(fd: BorrowedFd<'_>) -> io::Result<MountCapabilities> {
+    #[cfg(target_os = "linux")]
+    return linux_mount(fd, directory_statfs(fd)?.f_type as u32);
+    #[cfg(target_os = "macos")]
+    return Ok(macos_mount(
+        &directory_statfs(fd)?,
+        directory_capabilities(fd)?.as_ref(),
+    ));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = fd;
+        Ok(MountCapabilities::NATIVE)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -205,7 +530,10 @@ fn directory_capabilities(
     };
     if status != 0 {
         let error = std::io::Error::last_os_error();
-        return if matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS)) {
+        return if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS)
+        ) {
             Ok(None)
         } else {
             Err(error)
@@ -223,17 +551,16 @@ fn directory_capabilities(
 #[cfg(target_os = "macos")]
 pub(crate) fn qualify_directory(
     fd: BorrowedFd<'_>,
-    usage: DirectoryUse,
+    _usage: DirectoryUse,
 ) -> std::io::Result<DirectoryNamespace> {
     let stat = directory_statfs(fd)?;
     let capabilities = directory_capabilities(fd)?;
-    if matches!(usage, DirectoryUse::Destination) {
-        check_staging_filesystem(&stat, capabilities.as_ref())?;
-    }
+    let mount = macos_mount(&stat, capabilities.as_ref());
     let case_sensitive = libc::VOL_CAP_FMT_CASE_SENSITIVE;
     let case = match capabilities.filter(|caps| caps.valid[0] & case_sensitive != 0) {
         Some(caps) if caps.capabilities[0] & case_sensitive != 0 => Folding::Exact,
         Some(_) => Folding::Folded,
+        None if mount.is_fat() => Folding::Folded,
         None => Folding::Unspecified,
     };
     let hfs = stat
@@ -258,6 +585,7 @@ pub(crate) fn qualify_directory(
         )
     };
     Ok(DirectoryNamespace {
+        mount,
         semantics: NamespaceSemantics {
             case,
             normalization: if hfs {
@@ -273,7 +601,7 @@ pub(crate) fn qualify_directory(
         ],
         // APFS logical parent does not establish a new child's physical volume
         // or its independent normalization features. Predict conservatively.
-        inherits: hfs,
+        inherits: hfs || mount.is_fat(),
     })
 }
 
@@ -285,6 +613,7 @@ pub(crate) fn qualify_directory(
     Ok(DirectoryNamespace {
         semantics: NamespaceSemantics::UNSPECIFIED,
         filesystem: [0; 3],
+        mount: MountCapabilities::NATIVE,
         inherits: false,
     })
 }
@@ -309,5 +638,132 @@ mod tests {
     fn unsupported_flags_do_not_certify_exact_names() {
         let file = std::fs::File::open("/dev/null").unwrap();
         assert_eq!(linux_casefolded(file.as_fd()).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod mounted_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn mounted_filesystem_classes() {
+        use MountClass::*;
+        for (magic, subtype, class, private, deferred, writeback, windows) in [
+            (0xef53, "", Native, true, false, false, false),
+            (0x4d44, "", Fat32, false, false, false, true),
+            (0x2011_bab0, "", Exfat, false, false, false, true),
+            (0x6573_5546, "fuseblk", Ntfs3g, false, true, false, true),
+            (0x6573_5546, "fuse.sshfs", Fuse, false, true, false, false),
+            (0x7366_746e, "", Ntfs3, true, false, false, true),
+            (0x6969, "", Nfs, true, true, true, false),
+            (0x517b, "", Smb, false, true, true, false),
+            (0xff53_4d42, "", Smb, false, true, true, false),
+            (0xfe53_4d42, "", Smb, false, true, true, false),
+        ] {
+            assert_eq!(MountClass::linux(magic, subtype), class);
+            let caps = MountCapabilities::new(class, private, Some(17));
+            assert_eq!(caps.enforces_private_permissions, private);
+            assert_eq!(caps.deferred_unlink_semantics, deferred);
+            assert_eq!(caps.requires_writeback_before_publish, writeback);
+            assert_eq!(caps.windows_name_rules, windows);
+            assert_eq!(caps.supports_old_preserving_exchange, class == Native);
+            assert_eq!(caps.mount_id, Some(17));
+            assert_eq!(MountClass::from_code(class as u8), Some(class));
+        }
+        assert!(MountCapabilities::new(Ntfs3g, true, None).enforces_private_permissions);
+        assert!(!MountCapabilities::new(Native, false, None).supports_old_preserving_exchange);
+        for (name, class) in [(b"msdos".as_slice(), MacFat32), (b"exfat", MacExfat)] {
+            assert_eq!(MountClass::macos(name), class);
+            let caps = MountCapabilities::new(class, true, None);
+            assert!(caps.provisional_inode_on_write);
+            assert!(!caps.enforces_private_permissions);
+            assert!(!caps.supports_old_preserving_exchange);
+            assert_eq!(caps.supports_no_replace_or_link, class == MacFat32);
+        }
+        assert!(
+            MountCapabilities::new(MountClass::macos(b"apfs"), true, None)
+                .supports_old_preserving_exchange
+        );
+    }
+
+    #[test]
+    fn windows_component_rules_and_fat32_limit() {
+        let fat = MountCapabilities::new(MountClass::Fat32, true, None);
+        for forbidden in [
+            "bad:name",
+            "bad*name",
+            "bad?name",
+            "bad<name",
+            "bad>name",
+            "bad|name",
+            "bad\"name",
+            "bad\\name",
+            "bad\u{1f}name",
+            "bad.",
+            "bad ",
+        ] {
+            assert!(
+                fat.validate_component(OsStr::new(forbidden)).is_err(),
+                "{forbidden:?}"
+            );
+            assert!(MountCapabilities::NATIVE
+                .validate_component(OsStr::new(forbidden))
+                .is_ok());
+        }
+        assert!(fat
+            .validate_component(OsStr::new(".normal name.ext"))
+            .is_ok());
+        assert_eq!(fat.max_file_size, Some(4_294_967_295));
+        assert!(fat.validate_size(Path::new("large"), 4_294_967_295).is_ok());
+        assert!(fat
+            .validate_size(Path::new("large"), 4_294_967_296)
+            .is_err());
+        let exfat = MountCapabilities::new(MountClass::Exfat, true, None);
+        assert!(exfat
+            .validate_size(Path::new("large"), 4_294_967_296)
+            .is_ok());
+    }
+
+    #[test]
+    fn permissionless_destination_requires_assertion_and_compatible_metadata() {
+        let caps = MountCapabilities::new(MountClass::Ntfs3g, false, None);
+        let path = Path::new("/mnt/windows");
+        let mut policy = DestinationMountPolicy::default();
+        let error = policy.validate(caps, path).unwrap_err().to_string();
+        assert!(error.contains("private 0700 staging") && error.contains("ntfs-3g -o permissions"));
+        assert!(error.contains("--assume-exclusive-destination"));
+        policy.assume_exclusive = true;
+        assert!(policy.validate(caps, path).is_ok());
+        policy.preserve_posix_metadata = true;
+        let error = policy.validate(caps, path).unwrap_err().to_string();
+        assert!(error.contains("-a --no-perms") && error.contains("-p/-A/-X/-F"));
+        assert!(policy.validate(MountCapabilities::NATIVE, path).is_ok());
+    }
+
+    #[test]
+    fn only_network_ambiguity_shuts_down_admission() {
+        for class in [
+            MountClass::Native,
+            MountClass::Ntfs3g,
+            MountClass::Nfs,
+            MountClass::Smb,
+        ] {
+            let caps = MountCapabilities::new(class, true, None);
+            for code in [
+                libc::EIO,
+                libc::ESTALE,
+                libc::ETIMEDOUT,
+                libc::EEXIST,
+                libc::ENOENT,
+            ] {
+                assert_eq!(
+                    caps.ambiguous_mutation(&io::Error::from_raw_os_error(code)),
+                    matches!(class, MountClass::Nfs | MountClass::Smb)
+                        && matches!(code, libc::EIO | libc::ESTALE | libc::ETIMEDOUT)
+                );
+            }
+        }
     }
 }

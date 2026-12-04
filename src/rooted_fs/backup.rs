@@ -51,6 +51,21 @@ impl BackupRoot {
         }
     }
 
+    #[cfg(unix)]
+    pub fn set_mount_policy(&self, policy: DestinationMountPolicy) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| RootedFsError::NamespaceCatalogueTerminal)?;
+        if state.prepared {
+            return Err(RootedFsError::NamespaceCatalogueTerminal);
+        }
+        if let Ok(root) = &mut state.original {
+            *root = root.clone().with_mount_policy(policy);
+        }
+        Ok(())
+    }
+
     pub(in crate::rooted_fs) fn original(&self) -> Result<DestinationRoot> {
         let state = self
             .state

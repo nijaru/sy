@@ -233,6 +233,13 @@ async fn execute_bound(
     } else {
         None
     };
+    #[cfg(unix)]
+    if let Some((_, Some(root))) = &backup_namespace {
+        root.set_mount_policy(super::policy::destination_mount_policy(config))
+            .map_err(map_io)?;
+    }
+    #[cfg(unix)]
+    let destination = destination.with_mount_policy(destination_mount_policy(config));
     let mut executor = SyncExecutor::new(
         sy::endpoint::execution::EndpointPair::Pull {
             source: remote.clone(),

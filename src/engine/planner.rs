@@ -17,12 +17,36 @@ pub enum ComparisonMode {
 pub struct ComparisonPolicy {
     pub mode: ComparisonMode,
     pub modify_window: u64,
+    pub destination_mtime: DestinationMtime,
     pub ignore_existing: bool,
     pub existing_only: bool,
     pub update_only: bool,
     pub preserve_permissions: bool,
     pub preserve_times: bool,
 }
+
+/// The native representation used for comparison, in whole seconds or
+/// subsecond increments. Custody and readback continue to use exact timestamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DestinationMtime {
+    pub seconds: u64,
+    pub nanoseconds: u32,
+}
+
+impl DestinationMtime {
+    fn project(self, time: super::domain::Timestamp) -> i128 {
+        let whole = i128::from(time.seconds());
+        if self.seconds > 0 {
+            let step = i128::from(self.seconds);
+            whole.div_euclid(step) * step * NANOS_PER_SECOND
+        } else {
+            let step = i128::from(self.nanoseconds.max(1));
+            whole * NANOS_PER_SECOND + i128::from(time.nanoseconds()) / step * step
+        }
+    }
+}
+
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
 /// Preservation policy attached to a completed semantic plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -188,7 +212,12 @@ fn plan_file(source: Entry, destination: Entry, policy: ComparisonPolicy) -> Pla
         }
         ComparisonMode::Quick => {
             if source.size == destination.size
-                && quick_mtime_equal(source.modified, destination.modified, policy.modify_window)
+                && quick_mtime_equal_on_mount(
+                    source.modified,
+                    destination.modified,
+                    policy.modify_window,
+                    policy.destination_mtime,
+                )
             {
                 PlanDecision::Ready(metadata_or_skip(
                     source,
@@ -219,16 +248,13 @@ fn plan_file(source: Entry, destination: Entry, policy: ComparisonPolicy) -> Pla
     }
 }
 
-fn quick_mtime_equal(
+fn quick_mtime_equal_on_mount(
     source: super::domain::Timestamp,
     destination: super::domain::Timestamp,
     window_seconds: u64,
+    mount: DestinationMtime,
 ) -> bool {
-    const NANOS_PER_SECOND: i128 = 1_000_000_000;
-    let difference = (i128::from(source.seconds()) - i128::from(destination.seconds()))
-        * NANOS_PER_SECOND
-        + i128::from(source.nanoseconds())
-        - i128::from(destination.nanoseconds());
+    let difference = mount.project(source) - DestinationMtime::default().project(destination);
     difference.abs() <= i128::from(window_seconds) * NANOS_PER_SECOND
 }
 
@@ -243,7 +269,13 @@ fn metadata_or_skip(
     let permission_change = policy.preserve_permissions
         && !source.is_symlink()
         && source.unix_mode != destination.unix_mode;
-    let time_change = policy.preserve_times && source.modified != destination.modified;
+    let time_change = policy.preserve_times
+        && !quick_mtime_equal_on_mount(
+            source.modified,
+            destination.modified,
+            0,
+            policy.destination_mtime,
+        );
 
     if permission_change || time_change {
         SyncOp::Metadata {
@@ -271,6 +303,44 @@ mod tests {
 
     fn file(path: &str, size: u64, modified: i64) -> Entry {
         Entry::file(RelativePath::new(path).unwrap(), size, timestamp(modified))
+    }
+
+    #[test]
+    fn fat_quick_comparison_matches_the_stored_bucket_only() {
+        let mut policy = ComparisonPolicy {
+            destination_mtime: DestinationMtime {
+                seconds: 2,
+                nanoseconds: 1,
+            },
+            preserve_times: true,
+            ..ComparisonPolicy::default()
+        };
+        let path = RelativePath::new("file").unwrap();
+        let mut source = file("file", 4, 101);
+        source.modified = Timestamp::new(101, 999_999_999).unwrap();
+        assert!(matches!(
+            plan_entry(
+                source.clone(),
+                Some(file("file", 4, 100)),
+                path.clone(),
+                policy
+            ),
+            PlanDecision::Ready(SyncOp::Unchanged { .. })
+        ));
+        assert!(matches!(
+            plan_entry(
+                source.clone(),
+                Some(file("file", 4, 102)),
+                path.clone(),
+                policy
+            ),
+            PlanDecision::Ready(SyncOp::Update { .. })
+        ));
+        policy.modify_window = 2;
+        assert!(matches!(
+            plan_entry(source, Some(file("file", 4, 102)), path, policy),
+            PlanDecision::Ready(SyncOp::Metadata { .. })
+        ));
     }
 
     #[test]

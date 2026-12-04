@@ -160,7 +160,9 @@ impl RetiredDestinationObservation {
             before,
             tracks_lineage,
             #[cfg(target_os = "linux")]
-            witness: if tracks_lineage && witness::is_fuse(parent.as_raw_fd())? {
+            witness: if tracks_lineage
+                && witness::has_deferred_unlink_semantics(parent.as_raw_fd())?
+            {
                 Some(witness::Witness::find(_rooted, path, parent, &before)?)
             } else {
                 None

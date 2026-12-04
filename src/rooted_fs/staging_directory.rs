@@ -29,19 +29,18 @@ pub(super) fn create_private_destination_dir_at(
 
 #[cfg(unix)]
 fn create_private_dir_at(
-    _rooted: &RootedFs,
+    rooted: &RootedFs,
     parent: RawFd,
     component: &OsStr,
     retained: bool,
 ) -> Result<OwnedFd> {
     let name = component_cstring(component)?;
-    // Also guard native callers without a destination catalogue, and check
-    // the mount of the actual staging parent rather than assuming the root's.
-    #[cfg(target_os = "macos")]
-    crate::fs_util::namespace::require_staging_filesystem(
-        // SAFETY: the caller holds parent for the duration of the query.
-        unsafe { std::os::fd::BorrowedFd::borrow_raw(parent) },
-    )?;
+    let mount = RootedFs::mount_for_fd(parent)?;
+    rooted
+        .mount_policy
+        .validate(mount, &rooted.root_path.join(component))?;
+    let exclusive_stage =
+        !retained && rooted.mount_policy.assume_exclusive && !mount.enforces_private_permissions;
     let result = unsafe {
         // SAFETY: `parent` is a held directory descriptor and `name` is a live
         // single component. The directory is created beneath that descriptor.
@@ -51,7 +50,7 @@ fn create_private_dir_at(
         return Err(std::io::Error::last_os_error().into());
     }
     #[cfg(test)]
-    _rooted.pause_mutation(PublicationPausePoint::AfterPrivateDirectoryCreation);
+    rooted.pause_mutation(PublicationPausePoint::AfterPrivateDirectoryCreation);
 
     let created = match stat_at_no_follow(parent, component) {
         Ok(metadata) => metadata,
@@ -65,7 +64,13 @@ fn create_private_dir_at(
     };
     // SAFETY: `geteuid` reads effective process credentials without pointers.
     let effective_uid = unsafe { libc::geteuid() };
-    validate_created_directory(component, &created, effective_uid)?;
+    if exclusive_stage {
+        if created.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(RootedFsError::StagingDirectoryChanged);
+        }
+    } else {
+        validate_created_directory(component, &created, effective_uid)?;
+    }
 
     let directory = match open_dir_at(parent, component) {
         Ok(directory) => directory,
@@ -91,7 +96,19 @@ fn create_private_dir_at(
     if opened.st_dev != created.st_dev || opened.st_ino != created.st_ino {
         return Err(RootedFsError::StagingDirectoryChanged);
     }
-    if let Err(error) = make_directory_private(parent, directory.as_raw_fd(), retained) {
+    if exclusive_stage {
+        return Ok(directory);
+    }
+    let privacy = make_directory_private(parent, directory.as_raw_fd(), retained);
+    #[cfg(target_os = "linux")]
+    let privacy = if mount.deferred_unlink_semantics && !mount.requires_writeback_before_publish {
+        // FUSE can enable kernel permission checks while synthesizing modes.
+        // Verify a change on the empty directory before admitting staged bytes.
+        privacy.and_then(|()| verify_fuse_mode_change(directory.as_raw_fd()))
+    } else {
+        privacy
+    };
+    if let Err(error) = privacy {
         return match remove_owned_staging_dir_at(parent, directory.as_raw_fd(), component) {
             Ok(()) => Err(error),
             Err(cleanup) => Err(RootedFsError::StagingPreparationCleanupFailed {
@@ -101,6 +118,25 @@ fn create_private_dir_at(
         };
     }
     Ok(directory)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_fuse_mode_change(fd: RawFd) -> Result<()> {
+    let initial = stat_fd(fd)?;
+    let original = initial.st_mode & 0o7777;
+    let narrowed = original & !libc::S_IRUSR;
+    // SAFETY: fd pins the run-created, empty stage directory. Both modes grant
+    // access only to its owner, and no stage entry exists yet.
+    let changed =
+        unsafe { libc::fchmod(fd, narrowed) } == 0 && stat_fd(fd)?.st_mode & 0o7777 == narrowed;
+    // SAFETY: same FD and its original verified owner-only mode.
+    let restored =
+        unsafe { libc::fchmod(fd, original) } == 0 && stat_fd(fd)?.st_mode & 0o7777 == original;
+    if !changed || !restored {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+            "FUSE destination mount cannot enforce private 0700 staging; use ntfs3 or ntfs-3g -o permissions for NTFS, or --assume-exclusive-destination if you exclusively control the volume").into());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

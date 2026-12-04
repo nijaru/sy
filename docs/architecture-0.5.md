@@ -236,26 +236,34 @@ Incompatible explicit inode-level metadata demands fail planning. Publish member
 atomically per name, not as an atomic group; report each confirmed publication
 and any partial group failure. A failed group prevents source removal.
 
-Keep stages on the destination filesystem, in an owned private namespace.
-On macOS, reject a write scope if the volume reports that file permissions
-cannot be set, even in sync preview. Also refuse FAT-family drivers that do
-not advertise that capability: synthetic permission bits do not establish
-privacy, and these drivers can change a staged file's identity. Read-only
-source use is separate.
+Keep stages on the destination filesystem, in an owned private namespace by
+default. Refuse a write scope that cannot establish private owner-only staging,
+including in preview. For a local destination, including SSH pull,
+`--assume-exclusive-destination` asserts that the operator controls all access
+to the mount for the full run. That assertion permits staging on
+permissionless mounts with compatible preservation options. Only qualified
+FSKit FAT stages may advance across driver-assigned inode changes. If exFAT
+has neither no-replace rename nor hardlinks, the assertion also permits
+absence-check plus rename. Read-only source use is independent of this policy.
+Mounted filesystems that cannot prove OLD-preserving exchange never use it.
 
 Use exclusive file creation and actual descriptors. Apply ordinary binding
 and expected-destination checks at publication. On Linux, when an own link
 survives private-name retirement, verify a no-follow observation pin on that
 link against the existing seal before closing the private data descriptors.
-FUSE can otherwise delay the unlink while a private data handle stays open.
+FUSE, NFS and SMB can delay unlink while a private data handle stays open.
 The pin change does not advance the seal or authorize any different inode.
-For user-file retirement on FUSE, a pin on the retiring name can become
-unobservable. When later work needs the post-unlink inode state, acquire a
+For user-file retirement on those mounts, a pin on the retiring name can
+become unobservable. When later work needs the post-unlink inode state, acquire a
 separately verified surviving link before mutation. Limit witness lookup to
 the declared root and affected mount, with bounded work and queue memory.
 Refuse before the operation if no witness can be established. Source replay
 closes its data reader before unlink and records a terminal unlink without
-inventing an inode state when no later candidate uses it.
+inventing an inode state when no later candidate uses it. On NFS and SMB,
+require staged file writeback before publication. An ambiguous rename, link,
+or unlink error stops destructive admission and retains the remaining names
+for inspection. SMB and NFS configurations with unqualified server
+permissions require the exclusive-destination assertion.
 
 Staging privacy assumes no hostile same-user interference; do not invent
 creator proofs that the OS did not supply.

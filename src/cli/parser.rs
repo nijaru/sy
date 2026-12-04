@@ -148,3 +148,31 @@ fn removed_delete_short(token: &[u8]) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_destination_requires_a_local_receiver() {
+        let parse = |words: &[&str]| {
+            let words: Vec<_> = words.iter().map(OsStr::new).collect();
+            Arguments::parse_from(&words).unwrap().into_cli()
+        };
+        assert!(!parse(&["src", "dst"]).unwrap().assume_exclusive_destination);
+        assert!(
+            parse(&["--assume-exclusive-destination", "src", "dst"])
+                .unwrap()
+                .assume_exclusive_destination
+        );
+        assert!(
+            parse(&["--assume-exclusive-destination", "host:/src", "dst"])
+                .unwrap()
+                .assume_exclusive_destination
+        );
+        assert!(matches!(
+            parse(&["--assume-exclusive-destination", "src", "host:/dst"]),
+            Err(PathError::ExclusiveSshPush)
+        ));
+    }
+}

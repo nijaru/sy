@@ -1398,7 +1398,7 @@ async fn exchange_cleanup_retains_raced_in_children_and_reports_committed_failur
         staged.seal_staging().unwrap();
         let mut lineage = rooted.retirement.lock().unwrap();
         staged
-            .publish_blocking(None, None, None, Some(&mut lineage), || Ok(()))
+            .publish_blocking(None, None, None, Some(&mut lineage), || Ok(()), None)
             .unwrap();
         // A writer can keep using its old directory FD after exchange.
         let mut child =

@@ -183,9 +183,8 @@ impl RootedStagedGroup {
         alias.cleanup_owned = Some(observed.stat);
         alias.sealed = Some(observed);
         let prepare = (|| {
-            let _permits = alias
-                .rooted
-                .admit_mutation_with_transaction_blocking(Some(admission))?;
+            let rooted = alias.rooted.clone();
+            let _permits = rooted.admit_mutation_with_transaction_blocking(Some(admission))?;
             validate_source()?;
             // Admission may perform I/O. Recheck both private-directory
             // bindings, destination ancestry/OLD, and the creator seal; a
@@ -208,7 +207,8 @@ impl RootedStagedGroup {
                 &self.anchor.namespace.temp_name,
                 alias.staging_dir_fd.as_raw_fd(),
                 &alias.temp_name,
-            )?;
+            )
+            .map_err(|error| alias.namespace_mutation_error("link private group member", error))?;
             if alias.group_links.is_some() {
                 alias.group_private_link = Some(group_links::PrivateLink::Alias);
             }
@@ -225,6 +225,9 @@ impl RootedStagedGroup {
                 self.anchor.observe_original_file()?;
                 Ok(())
             }),
+            Err(operation) if alias.disposition == NamespaceDisposition::Uncertain => {
+                Err(operation)
+            }
             Err(operation) => Err(alias.abort_after(operation)),
         };
         // Abort has already reported retained artifacts. Do not let Drop
@@ -238,7 +241,12 @@ impl RootedStagedGroup {
         // A retained populated alias may have moved into SOURCE without any
         // FILE stat change. Exact nlink alone cannot authorize anchor retirement.
         // An empty pre-link alias or a proven own unlink does not revoke it.
-        if alias.group_private_link.is_some() {
+        if alias.group_private_link.is_some()
+            || matches!(
+                &result,
+                Err(RootedFsError::NamespaceMutationUncertain { .. })
+            )
+        {
             if let Some(links) = &alias.group_links {
                 links
                     .lock()
@@ -318,7 +326,7 @@ impl RootedStagedGroup {
                         &observed.stat,
                     )?;
                     #[cfg(target_os = "linux")]
-                    if group.anchor.namespace.staging_is_on_fuse()? {
+                    if group.anchor.namespace.mount.deferred_unlink_semantics {
                         group.anchor.namespace.handoff_observation_pin(
                             Some(&mut group.anchor.file),
                             &parent,

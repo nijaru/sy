@@ -150,6 +150,39 @@ pub trait NamespaceQualification: Send + Sync {
         None
     }
     fn qualify<'a>(&'a self, parent: NamespaceParent) -> BoxFuture<'a, Result<NamespaceSemantics>>;
+    /// Validate a selected write against its held containing mount and return
+    /// that mount's timestamp projection for comparison.
+    fn qualify_output<'a>(
+        &'a self,
+        _path: &'a RelativePath,
+        _kind: crate::engine::domain::EntryKind,
+        _size: u64,
+    ) -> BoxFuture<'a, Result<super::planner::DestinationMtime>> {
+        Box::pin(async { Ok(super::planner::DestinationMtime::default()) })
+    }
+    /// Bound the synthesized copy for a deletion backup before mutations.
+    fn validate_delete_backup<'a>(
+        &'a self,
+        _output: &'a RelativePath,
+        _main: &'a dyn NamespaceQualification,
+        _input: &'a super::delete_plan::DeleteAction,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn backup_input_size<'a>(
+        &'a self,
+        _input: &'a super::delete_plan::DeleteAction,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cannot qualify the size of the backup input",
+            )
+            .into())
+        })
+    }
+
     /// Prove that native lookup of a derived backup does not reach an unscanned
     /// differently spelled name, including its original in-root ancestors.
     fn validate_backup_address<'a>(&'a self, path: RelativePath) -> BoxFuture<'a, Result<()>>;

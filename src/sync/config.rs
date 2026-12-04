@@ -8,6 +8,7 @@ pub use sy::engine::delete_plan::DeleteLimit;
 #[derive(Debug, Clone)]
 pub struct SyncConfig {
     pub dry_run: bool,
+    pub assume_exclusive_destination: bool,
     pub diff_mode: bool,
     pub delete: DeleteMode,
     pub quiet: bool,
@@ -76,6 +77,7 @@ impl SyncConfig {
     pub fn test_default() -> Self {
         Self {
             dry_run: false,
+            assume_exclusive_destination: false,
             diff_mode: false,
             delete: DeleteMode::Disabled,
             quiet: true,

@@ -417,6 +417,20 @@ pub(super) fn walk_tree_with(
             names = spool.open(frame.run).map_err(RootedScanError::Scratch)?;
             continue;
         };
+        if rooted.destination_namespace.is_some() && scope.is_none() {
+            let name_bytes = name.as_bytes();
+            let potential_artifact = name_bytes.starts_with(b".nfs")
+                || name_bytes.starts_with(b".fuse_hidden")
+                || (rooted.mount_policy.assume_exclusive && name_bytes.starts_with(b".sy-stage-"));
+            if potential_artifact {
+                let mount = RootedFs::mount_for_fd(directory.as_raw_fd())
+                    .map_err(|error| RootedScanError::Scratch(io::Error::other(error)))?;
+                if rooted.mount_policy.protects_name(mount, name_bytes) {
+                    // Leave driver-retired names and retained FSKit stages alone.
+                    continue;
+                }
+            }
+        }
         let relative_path = path.join(&name);
         validate_path_bound(&relative_path)?;
         let relative = RelativePath::new(relative_path.clone())

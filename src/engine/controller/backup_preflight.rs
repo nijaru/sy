@@ -43,12 +43,27 @@ impl Declarations<'_> {
         Ok(())
     }
 
-    async fn validate_output(&mut self, address: BackupAddress) -> Result<()> {
+    async fn validate_output(
+        &mut self,
+        address: BackupAddress,
+        size: u64,
+        deletion: Option<&super::DeleteAction>,
+    ) -> Result<()> {
         let backup = self.backup;
         match address {
             BackupAddress::Main(output) => {
                 self.main.record(&output, backup.qualification).await?;
                 self.main.record_backup_claim(&output).await?;
+                backup
+                    .qualification
+                    .qualify_output(&output, crate::engine::domain::EntryKind::File, size)
+                    .await?;
+                if let Some(input) = deletion {
+                    backup
+                        .qualification
+                        .validate_delete_backup(&output, backup.qualification, input)
+                        .await?;
+                }
                 backup.qualification.validate_backup_address(output).await?;
             }
             BackupAddress::FixedRoot(path) => {
@@ -73,6 +88,14 @@ impl Declarations<'_> {
                     )
                 })?;
                 detector.record(&path, qualification).await?;
+                qualification
+                    .qualify_output(&path, crate::engine::domain::EntryKind::File, size)
+                    .await?;
+                if let Some(input) = deletion {
+                    qualification
+                        .validate_delete_backup(&path, backup.qualification, input)
+                        .await?;
+                }
                 qualification.validate_backup_address(path).await?;
             }
         }
@@ -144,19 +167,19 @@ pub(super) async fn complete(
             SyncOp::Update { destination, .. } | SyncOp::Replace { destination, .. }
                 if destination.is_file() =>
             {
-                Some(destination.path)
+                Some((destination.path, destination.size))
             }
             SyncOp::Metadata { destination, .. } | SyncOp::Unchanged { destination, .. }
                 if possible_repair && destination.is_file() =>
             {
-                Some(destination.path)
+                Some((destination.path, destination.size))
             }
             _ => None,
         };
-        if let Some(path) = candidate {
+        if let Some((path, size)) = candidate {
             let address = declarations.address(&path)?;
             declarations.retain(&address).await?;
-            declarations.validate_output(address).await?;
+            declarations.validate_output(address, size, None).await?;
         }
     }
     plan.reader.rewind()?;
@@ -182,7 +205,9 @@ pub(super) async fn complete(
             stop.check()?;
             if action.kind == crate::engine::domain::EntryKind::File {
                 let address = declarations.address(&action.path)?;
-                declarations.validate_output(address).await?;
+                declarations
+                    .validate_output(address, 0, Some(&action))
+                    .await?;
             }
         }
         delete.rewind_actions().await?;

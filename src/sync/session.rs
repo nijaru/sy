@@ -178,6 +178,12 @@ impl SyncSession {
     pub async fn sync(&self) -> Result<SyncStats> {
         self.config.validate_execution_options()?;
         let strategy = self.select_strategy();
+        if self.config.assume_exclusive_destination && matches!(self.dest, EndpointPair::Ssh { .. })
+        {
+            return Err(SyncError::Config(
+                crate::cli::PathError::ExclusiveSshPush.to_string(),
+            ));
+        }
         tracing::info!(?strategy, "selected sync strategy");
         match strategy {
             SyncStrategy::DirectLocal => self.direct_local().await,

@@ -377,6 +377,7 @@ Or install from local source with: cargo install --path . --features acl"#
         (cli.backup || cli.backup_dir.is_some()).then(|| cli.backup_mode.unwrap_or_default());
     let config = sync::SyncConfig {
         dry_run: cli.dry_run,
+        assume_exclusive_destination: cli.assume_exclusive_destination,
         diff_mode: cli.diff,
         delete: if cli.delete {
             let limit = sync::parse_delete_limit(&cli.max_delete).map_err(anyhow::Error::msg)?;

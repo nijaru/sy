@@ -665,6 +665,7 @@ async fn uniform_hint_requires_identical_inheriting_filesystem_profiles() {
             semantics: NamespaceSemantics::BYTE_EXACT,
             inherits: true,
             filesystem: [1, 2, 3],
+            mount: MountCapabilities::NATIVE,
         };
         {
             let mut c = proof.owner.lock().unwrap();

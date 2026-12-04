@@ -339,6 +339,20 @@ pub(crate) fn compression_policy(config: &SyncConfig) -> Option<CompressionPolic
     }
 }
 
+#[cfg(unix)]
+pub(super) fn destination_mount_policy(
+    config: &SyncConfig,
+) -> sy::rooted_fs::DestinationMountPolicy {
+    sy::rooted_fs::DestinationMountPolicy {
+        assume_exclusive: config.assume_exclusive_destination,
+        preserve_posix_metadata: config.preserve.permissions
+            || config.preserve.xattrs
+            || config.preserve.acls
+            || config.preserve.flags,
+        preserve_hardlinks: config.preserve.hardlinks,
+    }
+}
+
 pub(crate) fn comparison_policy(config: &SyncConfig) -> ComparisonPolicy {
     let mode = if config.comparison.checksum {
         ComparisonMode::Checksum
@@ -352,6 +366,7 @@ pub(crate) fn comparison_policy(config: &SyncConfig) -> ComparisonPolicy {
     ComparisonPolicy {
         mode,
         modify_window: config.comparison.modify_window,
+        destination_mtime: Default::default(),
         ignore_existing: config.comparison.ignore_existing,
         existing_only: config.existing,
         update_only: config.comparison.update_only,

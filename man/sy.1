@@ -87,6 +87,11 @@ Preserve symlinks as symlinks (the default)
 \fB\-\-no\-links\fR
 Skip symlinks, overriding symlink preservation or following
 .TP
+\fB\-\-assume\-exclusive\-destination\fR
+Assert exclusive control of all access to a local destination mount for the entire run.
+
+This operator assertion admits mounts that cannot enforce private POSIX staging, such as removable FAT32/exFAT or fixed\-mode NTFS\-3G. Applies to local copies and SSH pulls.
+.TP
 \fB\-\-modify\-window\fR \fI<SECS>\fR
 Allow this many seconds of mtime difference in the size\-plus\-mtime quick check
 .RS

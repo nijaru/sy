@@ -38,12 +38,27 @@ impl RootedStagedFile {
         Ok(observed)
     }
 
+    #[cfg(unix)]
+    fn flush_provisional_stage_before_sealing(&self) -> Result<()> {
+        if self.namespace.sealed.is_none()
+            && self
+                .namespace
+                .staged
+                .as_ref()
+                .is_some_and(|owned| self.namespace.allows_provisional_stage(owned))
+        {
+            self.file.sync_all()?;
+        }
+        Ok(())
+    }
+
     /// Hash staged bytes through the already-open descriptor so restrictive
     /// final permissions do not prevent verification before commit.
     pub fn staged_hash_blocking(&mut self) -> Result<blake3::Hash> {
         #[cfg(unix)]
         {
             use std::io::{Seek, SeekFrom};
+            self.flush_provisional_stage_before_sealing()?;
             let before = self.observe_original_file()?;
             let size = u64::try_from(before.stat.st_size).map_err(|_| {
                 RootedFsError::StagingEntryChanged(self.namespace.destination_path.clone())
@@ -74,6 +89,7 @@ impl RootedStagedFile {
     pub fn prepare_publication_blocking(&mut self) -> Result<()> {
         #[cfg(unix)]
         {
+            self.flush_provisional_stage_before_sealing()?;
             let observed = self.observe_original_file()?;
             self.namespace.sealed.get_or_insert(observed);
             Ok(())
@@ -95,7 +111,11 @@ impl RootedStagedFile {
         #[cfg(unix)]
         {
             self.validate_private_staging_blocking()?;
-            apply_fd_metadata(self.file.as_raw_fd(), unix_mode, modified)
+            apply_fd_metadata(
+                self.file.as_raw_fd(),
+                self.namespace.staged_mode(unix_mode),
+                modified,
+            )
         }
         #[cfg(not(unix))]
         {
@@ -124,7 +144,7 @@ impl RootedStagedFile {
             };
             preservation.validate()?;
             self.validate_private_staging_blocking()?;
-            preservation.apply(&self.file, unix_mode, modified)
+            preservation.apply(&self.file, self.namespace.staged_mode(unix_mode), modified)
         }
         #[cfg(not(unix))]
         {

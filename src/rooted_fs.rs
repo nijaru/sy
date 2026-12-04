@@ -6,6 +6,8 @@ mod namespace;
 #[cfg(not(unix))]
 #[path = "rooted_fs/namespace/unsupported.rs"]
 mod namespace;
+#[cfg(unix)]
+pub use crate::fs_util::namespace::DestinationMountPolicy;
 pub use namespace::DestinationNamespace;
 mod file_metadata;
 pub(crate) use file_metadata::MetadataObservation;
@@ -275,6 +277,16 @@ pub enum RootedFsError {
     #[error("private staging entry changed at {0}; refusing publication or unowned cleanup")]
     StagingEntryChanged(PathBuf),
 
+    #[error("outcome uncertain for {operation} at {path}: {source}")]
+    NamespaceMutationUncertain {
+        operation: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[error("destination mount cannot perform an OLD-preserving exchange at {0}")]
+    MountExchangeUnsupported(PathBuf),
+
     #[error("staging preparation failed ({operation}) and cleanup also failed ({cleanup})")]
     StagingPreparationCleanupFailed { operation: String, cleanup: String },
 
@@ -340,6 +352,8 @@ pub struct RootedFs {
     verify_destination_address: bool,
     #[cfg(unix)]
     staging_pool: Option<Arc<staging::Pool>>,
+    #[cfg(unix)]
+    mount_policy: DestinationMountPolicy,
     #[cfg(unix)]
     pub(crate) fresh_clone_disabled: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(unix)]
@@ -557,6 +571,10 @@ impl RootedCopySource<'_> {
             {
                 return Err(RootedFsError::CopySourceChanged(self.path.to_path_buf()));
             }
+            staged
+                .namespace
+                .mount
+                .validate_size(destination, metadata.len())?;
             let mode = metadata.permissions().mode() & 0o7777;
             let nanos = u32::try_from(metadata.mtime_nsec())
                 .map_err(|_| RootedFsError::TimestampOutOfRange)?;
@@ -641,6 +659,9 @@ enum NamespaceDisposition {
     /// The native name publication succeeded, regardless of later checks.
     #[cfg(unix)]
     Published,
+    /// A network error may follow a committed namespace mutation.
+    #[cfg(unix)]
+    Uncertain,
     /// Cleanup ownership was explicitly released; an error may retain artifacts.
     #[cfg(unix)]
     Released,
@@ -658,6 +679,8 @@ struct RootedNamespaceTransaction {
     independent_publication: bool,
     #[cfg(unix)]
     parent_fd: Arc<OwnedFd>,
+    #[cfg(unix)]
+    mount: crate::fs_util::namespace::MountCapabilities,
     #[cfg(unix)]
     batch_parent: Option<Arc<batch::BatchDirectory>>,
     #[cfg(unix)]
@@ -1619,7 +1642,7 @@ impl RootedFs {
             {
                 return Err(self.changed_source_read(relative));
             }
-            unlink_at(parent.as_raw_fd(), &leaf, false)?;
+            self.unlink_source_at(&parent, &leaf, relative)?;
             let observed =
                 (|| hardlink_state_from_stat(&stat_fd(target.as_raw_fd())?, relative.as_path()))();
             let after = observed.map_err(after_unlink)?;
@@ -1630,8 +1653,13 @@ impl RootedFs {
         }
         let (member, before) = self.open_source_member_blocking(relative.as_path(), expected)?;
         #[cfg(target_os = "linux")]
-        if retirement::witness::is_fuse(member.parent.as_raw_fd())? {
-            return self.remove_fuse_source_member(relative, member, expected, _keep_continuation);
+        if retirement::witness::has_deferred_unlink_semantics(member.parent.as_raw_fd())? {
+            return self.remove_deferred_unlink_source_member(
+                relative,
+                member,
+                expected,
+                _keep_continuation,
+            );
         }
         self.verify_parent_binding_blocking(relative.as_path(), &member.parent)?;
         let _permit = self.admit_mutation_blocking()?;
@@ -1642,7 +1670,7 @@ impl RootedFs {
         {
             return Err(self.changed_source_read(relative));
         }
-        unlink_at(member.parent.as_raw_fd(), &member.leaf, false)?;
+        self.unlink_source_at(&member.parent, &member.leaf, relative)?;
         let observed =
             (|| hardlink_state_from_stat(&stat_fd(member.file.as_raw_fd())?, relative.as_path()))();
         let after = observed.map_err(after_unlink)?;
@@ -1653,7 +1681,7 @@ impl RootedFs {
     }
 
     #[cfg(target_os = "linux")]
-    fn remove_fuse_source_member(
+    fn remove_deferred_unlink_source_member(
         &self,
         relative: &RelativePath,
         member: SourceMember,
@@ -1681,7 +1709,7 @@ impl RootedFs {
             None
         };
         self.validate_source_input_file_blocking(relative, &file)?;
-        // A FUSE data open on this name can delay the very unlink we are
+        // A data open on this mount can delay the very unlink we are
         // verifying. Close it before the final rooted binding and stat checks.
         drop(file);
         let _permit = self.admit_mutation_blocking()?;
@@ -1698,7 +1726,7 @@ impl RootedFs {
         {
             return Err(self.changed_source_read(relative));
         }
-        unlink_at(parent.as_raw_fd(), &leaf, false)?;
+        self.unlink_source_at(&parent, &leaf, relative)?;
         // With no later name to authorize, report just the native unlink.
         let Some(witness) = witness else {
             return Ok(None);
@@ -1950,6 +1978,7 @@ impl RootedFs {
             run_admission: None,
             verify_destination_address: false,
             staging_pool: None,
+            mount_policy: DestinationMountPolicy::default(),
             fresh_clone_disabled: Arc::default(),
             fresh_clone_probe: Arc::default(),
             source_path_continuity: false,
@@ -2124,11 +2153,18 @@ impl RootedFs {
                 &mut lineage,
             )?
         };
-        let reusable = matches!(expected, ExpectedDestination::Absent)
+        let mount = Self::destination_mount(parent_fd.as_ref())?;
+        self.mount_policy
+            .validate(mount, &self.root_path.join(relative))?;
+        self.mount_policy.validate_name(mount, &destination_name)?;
+        let reusable = mount.enforces_private_permissions
+            && matches!(expected, ExpectedDestination::Absent)
             && matches!(origin, StagingOrigin::Created);
         let pool = self.staging_pool.as_ref().filter(|_| reusable);
-        let allow_shared = matches!(origin, StagingOrigin::Created);
-        let checked = self.checkout_staging_directory(relative, &parent_fd, pool, allow_shared)?;
+        let allow_shared =
+            mount.enforces_private_permissions && matches!(origin, StagingOrigin::Created);
+        let checked =
+            self.checkout_staging_directory(relative, &parent_fd, pool, allow_shared, mount)?;
         Ok(RootedNamespaceTransaction {
             #[cfg(test)]
             publication_pause: None,
@@ -2137,6 +2173,7 @@ impl RootedFs {
             independent_publication: matches!(expected, ExpectedDestination::Absent)
                 && matches!(origin, StagingOrigin::Created),
             parent_fd,
+            mount,
             batch_parent: None,
             staging_parent_fd: checked.staging_parent_fd,
             staging_dir_fd: checked.staging_dir_fd,
@@ -2700,7 +2737,13 @@ impl RootedFs {
                 return Err(changed_source());
             }
         }
-        match unlink_at(parent.as_raw_fd(), &leaf, is_directory) {
+        let mount = Self::destination_mount(&parent)?;
+        match self.classify_namespace_result(
+            mount,
+            relative,
+            "unlink",
+            unlink_at(parent.as_raw_fd(), &leaf, is_directory),
+        ) {
             Ok(()) => {
                 if let Some(retired) = &mut retired {
                     retired
@@ -2731,6 +2774,54 @@ impl RootedFs {
             }
             Err(error) => Err(error),
         }
+    }
+
+    #[cfg(unix)]
+    fn classify_namespace_error(
+        &self,
+        mount: crate::fs_util::namespace::MountCapabilities,
+        path: &Path,
+        operation: &'static str,
+        error: RootedFsError,
+    ) -> RootedFsError {
+        match error {
+            RootedFsError::Io(source) if mount.ambiguous_mutation(&source) => {
+                if let Some(admission) = &self.run_admission {
+                    admission.close();
+                }
+                if let Some(admission) = self.mutation_admission() {
+                    admission.close();
+                }
+                RootedFsError::NamespaceMutationUncertain {
+                    operation,
+                    path: self.root_path.join(path),
+                    source,
+                }
+            }
+            other => other,
+        }
+    }
+
+    #[cfg(unix)]
+    fn classify_namespace_result<T>(
+        &self,
+        mount: crate::fs_util::namespace::MountCapabilities,
+        path: &Path,
+        operation: &'static str,
+        result: Result<T>,
+    ) -> Result<T> {
+        result.map_err(|error| self.classify_namespace_error(mount, path, operation, error))
+    }
+
+    #[cfg(unix)]
+    fn unlink_source_at(&self, parent: &OwnedFd, leaf: &OsStr, path: &RelativePath) -> Result<()> {
+        let mount = Self::destination_mount(parent)?;
+        self.classify_namespace_result(
+            mount,
+            path.as_path(),
+            "unlink source",
+            unlink_at(parent.as_raw_fd(), leaf, false),
+        )
     }
 
     #[cfg(unix)]

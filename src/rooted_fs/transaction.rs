@@ -103,14 +103,52 @@ impl RootedNamespaceTransaction {
     }
 
     #[cfg(unix)]
+    pub(super) fn staged_mode(&self, mode: Option<u32>) -> Option<u32> {
+        if self.mount.enforces_private_permissions {
+            mode
+        } else {
+            None
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn namespace_mutation_error(
+        &mut self,
+        operation: &'static str,
+        error: RootedFsError,
+    ) -> RootedFsError {
+        let result = self.rooted.classify_namespace_error(
+            self.mount,
+            &self.destination_path,
+            operation,
+            error,
+        );
+        if matches!(result, RootedFsError::NamespaceMutationUncertain { .. }) {
+            self.disposition = NamespaceDisposition::Uncertain;
+        }
+        result
+    }
+
+    #[cfg(unix)]
     pub(super) fn abort_blocking(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.disposition == NamespaceDisposition::Owned
+            && self.group_links.is_none()
+            && !self.strict_cleanup
+            && self.staged.as_ref().is_some_and(|staged| {
+                matches!(staged.origin, staging::StagingObjectOrigin::Allocated)
+            })
+            && self.mount.deferred_unlink_semantics
+        {
+            self.close_private_data_before_abort(None)?;
+        }
         self.abort_staging(true)
     }
 
     #[cfg(unix)]
     pub(super) fn abort_file_blocking(&mut self, _data: &mut File) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if self.staged.is_some() && self.staging_is_on_fuse()? {
+        if self.staged.is_some() && self.mount.deferred_unlink_semantics {
             self.close_private_data_before_abort(Some(_data))?;
         }
         // Unlike an alias abort or group finalization, this owner is being
@@ -120,6 +158,9 @@ impl RootedNamespaceTransaction {
 
     #[cfg(unix)]
     fn abort_staging(&mut self, advance_seal: bool) -> Result<()> {
+        if self.disposition == NamespaceDisposition::Uncertain {
+            return Ok(());
+        }
         let remove_file = self
             .remove_owned_contents()
             .and_then(|removed| {
@@ -129,6 +170,9 @@ impl RootedNamespaceTransaction {
                 Ok(())
             })
             .err();
+        if self.disposition == NamespaceDisposition::Uncertain {
+            return Err(remove_file.expect("uncertainty follows a failed unlink"));
+        }
         let remove_dir = if remove_file.is_none() {
             self.release_private_directory_blocking().err()
         } else {
@@ -153,11 +197,46 @@ impl RootedNamespaceTransaction {
             return Ok(());
         }
         self.verify_private_cleanup_parent_blocking()?;
-        remove_owned_staging_dir_at(
+        let result = remove_owned_staging_dir_at(
             self.staging_parent_fd.as_raw_fd(),
             self.staging_dir_fd.as_raw_fd(),
             &self.staging_dir_name,
+        );
+        if self.rooted.mount_policy.assume_exclusive
+            && self.mount.provisional_inode_on_write
+            && matches!(&result, Err(RootedFsError::Io(error)) if error.raw_os_error() == Some(libc::ENOTEMPTY))
+            && self.retain_fskit_sidecars()?
+        {
+            return Ok(());
+        }
+        self.rooted.classify_namespace_result(
+            self.mount,
+            &self.destination_path,
+            "remove staging directory",
+            result,
         )
+    }
+
+    #[cfg(unix)]
+    pub(super) fn retain_fskit_sidecars(&self) -> Result<bool> {
+        let mut sidecars = false;
+        for entry in crate::fs_util::directory_stream::DirectoryStream::open(
+            self.staging_dir_fd.as_raw_fd(),
+        )? {
+            if !entry?.as_bytes().starts_with(b"._") {
+                return Ok(false);
+            }
+            sidecars = true;
+        }
+        if !sidecars {
+            return Ok(false);
+        }
+        let directory = self
+            .rooted
+            .root_path
+            .join(self.destination_path.with_file_name(&self.staging_dir_name));
+        tracing::warn!(path = %directory.display(), "retained staging directory containing AppleDouble sidecars");
+        Ok(true)
     }
 
     #[cfg(not(unix))]
@@ -254,6 +333,10 @@ impl RootedNamespaceTransaction {
             admission,
             lineage.as_deref_mut(),
             validate_source,
+            #[cfg(target_os = "macos")]
+            _data,
+            #[cfg(not(target_os = "macos"))]
+            None,
         )?;
         #[cfg(target_os = "linux")]
         self.pin_linked_publication(_data).map_err(|error| {
@@ -273,7 +356,14 @@ impl RootedNamespaceTransaction {
         transaction_admission: Option<&'a PublicationAdmission>,
         mut lineage: Option<&mut RetirementLineage>,
         validate_source: impl Fn() -> Result<()>,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] data: Option<&mut File>,
     ) -> Result<[Option<PublicationPermit<'a>>; 3]> {
+        if self.mount.requires_writeback_before_publish {
+            let staged = self.staged.as_ref().ok_or_else(|| self.staging_changed())?;
+            if staged.created.st_mode & libc::S_IFMT == libc::S_IFREG {
+                staged.file.sync_data()?;
+            }
+        }
         let ordinary_create = self.rooted.verify_destination_address
             && self.independent_publication
             && lineage.is_none()
@@ -377,6 +467,12 @@ impl RootedNamespaceTransaction {
                 _ => false,
             };
 
+            if is_type_transition && !self.mount.supports_old_preserving_exchange {
+                return Err(RootedFsError::MountExchangeUnsupported(
+                    self.destination_path.clone(),
+                ));
+            }
+
             if dest_stat.is_some_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR) {
                 let directory = open_dir_at(self.parent_fd.as_raw_fd(), &self.destination_name)?;
                 if !scan::directory_is_empty(directory.as_raw_fd())
@@ -472,6 +568,18 @@ impl RootedNamespaceTransaction {
             self.observe_staging()?;
             (permits, is_type_transition)
         };
+        #[cfg(target_os = "macos")]
+        let provisional_data = if self
+            .staged
+            .as_ref()
+            .is_some_and(|owned| self.allows_provisional_stage(owned))
+        {
+            let data = data.ok_or_else(|| self.staging_changed())?;
+            self.handoff_provisional_stage(data)?;
+            Some(data)
+        } else {
+            None
+        };
         let mut published_via_link = false;
         if is_type_transition {
             rename_exchange_at(
@@ -479,7 +587,8 @@ impl RootedNamespaceTransaction {
                 &self.temp_name,
                 self.parent_fd.as_raw_fd(),
                 &self.destination_name,
-            )?;
+            )
+            .map_err(|error| self.namespace_mutation_error("exchange destination", error))?;
             self.disposition = NamespaceDisposition::Published;
         } else if matches!(
             self.expected_destination,
@@ -496,7 +605,7 @@ impl RootedNamespaceTransaction {
                     RootedFsError::Io(ref io) if io.raw_os_error() == Some(libc::EEXIST) => {
                         RootedFsError::DestinationChanged(self.destination_path.clone())
                     }
-                    other => other,
+                    other => self.namespace_mutation_error("rename destination", other),
                 })?
             } else {
                 false
@@ -504,28 +613,44 @@ impl RootedNamespaceTransaction {
             if !renamed {
                 // linkat does not replace a name that appeared after validation, and
                 // does not follow the staged symlink. Staging is on this filesystem.
-                link_at(
+                match link_at(
                     self.staging_dir_fd.as_raw_fd(),
                     &self.temp_name,
                     self.parent_fd.as_raw_fd(),
                     &self.destination_name,
-                )
-                .map_err(|error| match error {
-                    RootedFsError::Io(ref io) if io.raw_os_error() == Some(libc::EEXIST) => {
-                        RootedFsError::DestinationChanged(self.destination_path.clone())
+                ) {
+                    Ok(()) => published_via_link = true,
+                    Err(RootedFsError::Io(ref error))
+                        if error.raw_os_error() == Some(libc::EEXIST) =>
+                    {
+                        return Err(RootedFsError::DestinationChanged(
+                            self.destination_path.clone(),
+                        ));
                     }
-                    other => other,
-                })?;
-                published_via_link = true;
+                    Err(RootedFsError::Io(ref error))
+                        if self.rooted.mount_policy.assume_exclusive
+                            && !self.mount.supports_no_replace_or_link
+                            && self.group_links.is_none()
+                            && !self.strict_cleanup
+                            && (error.raw_os_error() == Some(libc::EINVAL)
+                                || error.raw_os_error() == Some(libc::ENOTSUP)
+                                || error.raw_os_error() == Some(libc::EOPNOTSUPP)) =>
+                    {
+                        verify_absent_at(
+                            self.parent_fd.as_raw_fd(),
+                            &self.destination_name,
+                            &self.destination_path,
+                        )?;
+                        self.rename_staged_into_destination()?;
+                    }
+                    Err(error) => {
+                        return Err(self.namespace_mutation_error("link destination", error))
+                    }
+                }
             }
             self.disposition = NamespaceDisposition::Published;
         } else {
-            rename_between_at(
-                self.staging_dir_fd.as_raw_fd(),
-                &self.temp_name,
-                self.parent_fd.as_raw_fd(),
-                &self.destination_name,
-            )?;
+            self.rename_staged_into_destination()?;
             self.disposition = NamespaceDisposition::Published;
         }
 
@@ -557,11 +682,33 @@ impl RootedNamespaceTransaction {
         } else {
             None
         };
-        self.advance_staging(if published_via_link { 1 } else { 0 })
-            .map_err(|error| RootedFsError::CommittedFinalizationFailed {
-                path: self.destination_path.clone(),
-                reason: error.to_string(),
+        #[cfg(target_os = "macos")]
+        let mut reopened = false;
+        #[cfg(not(target_os = "macos"))]
+        let reopened = false;
+        #[cfg(target_os = "macos")]
+        if let Some(data) = provisional_data {
+            if published_via_link {
+                return Err(RootedFsError::CommittedFinalizationFailed {
+                    path: self.destination_path.clone(),
+                    reason: "FSKit regular file unexpectedly published by hardlink".into(),
+                });
+            }
+            self.reopen_provisional_publication(data).map_err(|error| {
+                RootedFsError::CommittedFinalizationFailed {
+                    path: self.destination_path.clone(),
+                    reason: error.to_string(),
+                }
             })?;
+            reopened = true;
+        }
+        if !reopened {
+            self.advance_staging(if published_via_link { 1 } else { 0 })
+                .map_err(|error| RootedFsError::CommittedFinalizationFailed {
+                    path: self.destination_path.clone(),
+                    reason: error.to_string(),
+                })?;
+        }
         if let Some(observation) = self.retired_destination.as_mut() {
             observation
                 .record(
@@ -588,6 +735,16 @@ impl RootedNamespaceTransaction {
     }
 
     #[cfg(unix)]
+    fn rename_staged_into_destination(&mut self) -> Result<()> {
+        rename_between_at(
+            self.staging_dir_fd.as_raw_fd(),
+            &self.temp_name,
+            self.parent_fd.as_raw_fd(),
+            &self.destination_name,
+        )
+        .map_err(|error| self.namespace_mutation_error("rename destination", error))
+    }
+
     #[cfg(unix)]
     pub(super) fn finish_commit_blocking(
         &mut self,
@@ -735,7 +892,7 @@ impl Drop for RootedNamespaceTransaction {
         {
             // Drop cannot report failure; explicit abort reports retained artifacts.
             #[cfg(target_os = "linux")]
-            if self.staged.is_some() && self.staging_is_on_fuse().is_ok_and(|fuse| fuse) {
+            if self.staged.is_some() && self.mount.deferred_unlink_semantics {
                 let _ = self.close_private_data_before_abort(None);
             }
             let _ = self.abort_staging(false);

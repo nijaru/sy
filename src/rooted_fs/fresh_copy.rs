@@ -234,7 +234,7 @@ impl PendingClone {
         source: &File,
         size: u64,
     ) -> Result<std::result::Result<Self, RootedNamespaceTransaction>> {
-        if namespace.parent_is_setgid {
+        if namespace.parent_is_setgid || !namespace.mount.enforces_private_permissions {
             return Ok(Err(namespace));
         }
         let eligible = clean_clone_source(source, size, namespace.staging_dir_fd.as_raw_fd());

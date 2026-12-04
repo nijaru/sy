@@ -117,6 +117,8 @@ async fn run_with_authorities(
             )
             .await
             .map_err(map_io)?;
+        let qualified =
+            qualified.with_mount_policy(super::policy::destination_mount_policy(config));
         (
             destination_endpoint.with_destination_authority(if config.preserve.hardlinks {
                 qualified.with_private_staging()
@@ -189,6 +191,11 @@ async fn run_with_authorities(
     } else {
         None
     };
+    #[cfg(unix)]
+    if let Some((_, Some(root))) = &backup_namespace {
+        root.set_mount_policy(super::policy::destination_mount_policy(config))
+            .map_err(map_io)?;
+    }
     #[cfg(unix)]
     if let (Some(directory), Some((_, external))) = (&backup_directory, &backup_namespace) {
         let selected = match &scope {

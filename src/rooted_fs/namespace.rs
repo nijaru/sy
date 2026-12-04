@@ -5,10 +5,14 @@ use crate::engine::namespace::{
     Folding, NamespaceParent, NamespacePreflightError, NamespaceQualification, NamespaceSemantics,
     Result as NamespaceResult,
 };
-use crate::fs_util::namespace::{qualify_directory, DirectoryNamespace, DirectoryUse};
+use crate::fs_util::namespace::{
+    mount_capabilities, qualify_directory, DirectoryNamespace, DirectoryUse, MountCapabilities,
+    MountClass,
+};
 use crate::scratch_index::ScratchIndex;
 use futures::future::BoxFuture;
 use std::collections::VecDeque;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
 
@@ -20,7 +24,7 @@ pub(super) type Shared = Arc<Mutex<Catalogue>>;
 
 // A bounded hint for planning only. Catalogue::seal rechecks original bindings
 // and profiles against native directories before any mutation is admitted.
-type PlanningProfiles = Arc<Mutex<Option<VecDeque<(PathBuf, NamespaceSemantics)>>>>;
+type PlanningProfiles = Arc<Mutex<Option<VecDeque<(PathBuf, DirectoryNamespace)>>>>;
 const PLANNING_PROFILES: usize = 8;
 
 /// The same concrete owner is retained by the destination and qualification RPC.
@@ -28,6 +32,7 @@ const PLANNING_PROFILES: usize = 8;
 pub struct DestinationNamespace {
     owner: Shared,
     prefix: PathBuf,
+    mount_policy: DestinationMountPolicy,
     planning_profiles: Option<PlanningProfiles>,
 }
 impl std::fmt::Debug for DestinationNamespace {
@@ -110,11 +115,21 @@ impl Record {
         for n in self.profile.filesystem {
             b.extend_from_slice(&n.to_le_bytes());
         }
+        b.push(self.profile.mount.class as u8);
+        b.push(u8::from(self.profile.mount.enforces_private_permissions));
+        b.extend_from_slice(
+            &self
+                .profile
+                .mount
+                .mount_id
+                .unwrap_or_default()
+                .to_le_bytes(),
+        );
         b.extend_from_slice(self.name.as_bytes());
         b
     }
     fn decode(b: &[u8]) -> Result<(Key, Self)> {
-        if b.len() < 108 || b[64] > 1 || b[83] > 1 {
+        if b.len() < 118 || b[64] > 1 || b[83] > 1 || b[109] > 1 {
             return Err(invalid());
         }
         let u64_at = |i| -> Result<u64> {
@@ -124,7 +139,13 @@ impl Record {
         };
         let k = b[..32].try_into().map_err(|_| invalid())?;
         let parent = b[32..64].try_into().map_err(|_| invalid())?;
-        let name = OsStr::from_bytes(&b[108..]).to_owned();
+        let name = OsStr::from_bytes(&b[118..]).to_owned();
+        let mount_id = u64_at(110)?;
+        let mount = MountCapabilities::new(
+            MountClass::from_code(b[108]).ok_or_else(invalid)?,
+            b[109] != 0,
+            (mount_id != 0).then_some(mount_id),
+        );
         if name.as_bytes().contains(&0) || name.as_bytes().contains(&b'/') {
             return Err(invalid());
         }
@@ -142,6 +163,7 @@ impl Record {
                     semantics: decode_axes(&b[81..83])?,
                     inherits: b[83] != 0,
                     filesystem: [u64_at(84)?, u64_at(92)?, u64_at(100)?],
+                    mount,
                 },
             },
         ))
@@ -174,6 +196,7 @@ impl Record {
                 DirectoryNamespace {
                     semantics: NamespaceSemantics::UNSPECIFIED,
                     filesystem: [0; 3],
+                    mount: profile.mount,
                     inherits: false,
                 }
             },
@@ -190,6 +213,15 @@ impl Record {
         }
         // On filesystems with volume-wide (non-per-directory) folding semantics,
         // matching (st_dev, st_ino) already pins the same filesystem and inode.
+        #[cfg(target_os = "linux")]
+        if let Some(expected) = self.profile.mount.mount_id {
+            // SAFETY: the directory binding keeps this FD live.
+            if crate::fs_util::namespace::mount_id(unsafe { BorrowedFd::borrow_raw(fd) })?
+                != Some(expected)
+            {
+                return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
+            }
+        }
         if self.profile.has_static_directory_profile() {
             return Ok(());
         }
@@ -209,6 +241,7 @@ pub(super) struct Catalogue {
     // Only mkdir preparation is serialized; byte transfers never hold this.
     creation: Arc<Mutex<()>>,
     anchor: Arc<OwnedFd>,
+    mount_policy: DestinationMountPolicy,
     index: ScratchIndex<48>,
     tape: File,
     tape_buffer: Option<Vec<u8>>,
@@ -219,8 +252,14 @@ pub(super) struct Catalogue {
     uniform: Option<DirectoryNamespace>,
 }
 impl Catalogue {
-    fn new(anchor: Arc<OwnedFd>, buffer_small: bool) -> Result<Self> {
+    fn new(
+        anchor: Arc<OwnedFd>,
+        buffer_small: bool,
+        mount_policy: DestinationMountPolicy,
+        path: &Path,
+    ) -> Result<Self> {
         let root = Record::observed(anchor.as_raw_fd(), key(Path::new("")), OsString::new())?;
+        mount_policy.validate(root.profile.mount, path)?;
         let mut index = ScratchIndex::new()?;
         if buffer_small {
             index.buffer_small_index()?;
@@ -228,6 +267,7 @@ impl Catalogue {
         let mut c = Self {
             creation: Arc::new(Mutex::new(())),
             anchor,
+            mount_policy,
             index,
             tape: tempfile::tempfile()?,
             tape_buffer: buffer_small.then(Vec::new),
@@ -444,6 +484,11 @@ impl Catalogue {
                 return Err(invalid());
             }
             if new_record {
+                if next.observed.is_none() {
+                    self.mount_policy
+                        .validate_name(record.profile.mount, name)?;
+                }
+                self.mount_policy.validate(next.profile.mount, &prefix)?;
                 self.insert(k, &next)?;
             }
             record = next;
@@ -458,7 +503,9 @@ impl Catalogue {
         bounded(path)?;
         let parent_path = path.parent().ok_or(RootedFsError::InvalidRelativePath)?;
         let name = path.file_name().ok_or(RootedFsError::InvalidRelativePath)?;
-        let (_, parent) = self.walk_from_checked(base, held, parent_path, false, true)?;
+        let (record, parent) = self.walk_from_checked(base, held, parent_path, false, true)?;
+        self.mount_policy
+            .validate_name(record.profile.mount, name)?;
         if let Some(parent) = parent {
             let address = base.join(path);
             let parent = parent.as_raw_fd();
@@ -524,6 +571,45 @@ fn observed_open_error(error: RootedFsError, path: &Path) -> RootedFsError {
     }
 }
 
+impl DestinationNamespace {
+    async fn profile(&self, parent: NamespaceParent) -> NamespaceResult<DirectoryNamespace> {
+        let path = match parent {
+            NamespaceParent::Root => self.prefix.clone(),
+            NamespaceParent::Directory(path) => self.prefix.join(path.as_path()),
+        };
+        if let Some(profiles) = &self.planning_profiles {
+            let profiles = profiles.lock().map_err(|_| namespace_error(invalid()))?;
+            if let Some(profile) = profiles.as_ref().and_then(|profiles| {
+                profiles
+                    .iter()
+                    .find_map(|(parent, semantics)| (parent == &path).then_some(*semantics))
+            }) {
+                return Ok(profile);
+            }
+        }
+        let owner = Arc::clone(&self.owner);
+        let profiles = self.planning_profiles.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut c = owner.lock().map_err(|_| invalid())?;
+            let profile = c.operation(|c| Ok(c.walk(&path, true)?.0.profile))?;
+            if let Some(profiles) = profiles {
+                if let Some(profiles) = profiles.lock().map_err(|_| invalid())?.as_mut() {
+                    if !profiles.iter().any(|(parent, _)| parent == &path) {
+                        if profiles.len() == PLANNING_PROFILES {
+                            profiles.pop_front();
+                        }
+                        profiles.push_back((path, profile));
+                    }
+                }
+            }
+            Ok(profile)
+        })
+        .await
+        .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
+        .map_err(namespace_error)
+    }
+}
+
 impl NamespaceQualification for DestinationNamespace {
     fn uniform_semantics(&self) -> Option<NamespaceSemantics> {
         let c = self.owner.lock().ok()?;
@@ -533,47 +619,90 @@ impl NamespaceQualification for DestinationNamespace {
             .map(|p| p.semantics)
     }
 
-    fn qualify<'a>(
-        &'a self,
+    fn qualify(
+        &self,
         parent: NamespaceParent,
-    ) -> BoxFuture<'a, NamespaceResult<NamespaceSemantics>> {
+    ) -> BoxFuture<'_, NamespaceResult<NamespaceSemantics>> {
+        Box::pin(async move { Ok(self.profile(parent).await?.semantics) })
+    }
+
+    fn qualify_output<'a>(
+        &'a self,
+        path: &'a RelativePath,
+        kind: EntryKind,
+        size: u64,
+    ) -> BoxFuture<'a, NamespaceResult<crate::engine::planner::DestinationMtime>> {
         Box::pin(async move {
-            let path = match parent {
-                NamespaceParent::Root => self.prefix.clone(),
-                NamespaceParent::Directory(path) => self.prefix.join(path.as_path()),
-            };
-            if let Some(profiles) = &self.planning_profiles {
-                let profiles = profiles.lock().map_err(|_| namespace_error(invalid()))?;
-                if let Some(profile) = profiles.as_ref().and_then(|profiles| {
-                    profiles
-                        .iter()
-                        .find_map(|(parent, semantics)| (parent == &path).then_some(*semantics))
-                }) {
-                    return Ok(profile);
-                }
+            let parent = path
+                .parent()
+                .map_or(NamespaceParent::Root, NamespaceParent::Directory);
+            let name = path
+                .as_path()
+                .file_name()
+                .ok_or_else(|| namespace_error(invalid()))?;
+            let mount = self.profile(parent).await?.mount;
+            self.mount_policy.validate_name(mount, name)?;
+            if kind == EntryKind::File {
+                mount.validate_size(path.as_path(), size)?;
+            } else if kind == EntryKind::Symlink && mount.is_fat() {
+                return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+                    format!("destination mount cannot represent symlink {path}; use --no-links to skip symlinks")).into());
             }
-            let owner = Arc::clone(&self.owner);
-            let profiles = self.planning_profiles.clone();
+            Ok(crate::engine::planner::DestinationMtime {
+                seconds: mount.mtime_granularity_secs,
+                nanoseconds: mount.mtime_granularity_nanos(),
+            })
+        })
+    }
+    fn validate_delete_backup<'a>(
+        &'a self,
+        output: &'a RelativePath,
+        main: &'a dyn NamespaceQualification,
+        input: &'a crate::engine::delete_plan::DeleteAction,
+    ) -> BoxFuture<'a, NamespaceResult<()>> {
+        Box::pin(async move {
+            let parent = output
+                .parent()
+                .map_or(NamespaceParent::Root, NamespaceParent::Directory);
+            let mount = self.profile(parent).await?.mount;
+            if mount.max_file_size.is_some() {
+                mount.validate_size(output.as_path(), main.backup_input_size(input).await?)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn backup_input_size<'a>(
+        &'a self,
+        input: &'a crate::engine::delete_plan::DeleteAction,
+    ) -> BoxFuture<'a, NamespaceResult<u64>> {
+        let path = self.prefix.join(input.path.as_path());
+        let this = self.clone();
+        let identity = input.identity;
+        Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let mut c = owner.lock().map_err(|_| invalid())?;
-                let profile = c.operation(|c| Ok(c.walk(&path, true)?.0.profile.semantics))?;
-                if let Some(profiles) = profiles {
-                    if let Some(profiles) = profiles.lock().map_err(|_| invalid())?.as_mut() {
-                        if !profiles.iter().any(|(parent, _)| parent == &path) {
-                            if profiles.len() == PLANNING_PROFILES {
-                                profiles.pop_front();
-                            }
-                            profiles.push_back((path, profile));
-                        }
+                let mut c = this.owner.lock().map_err(|_| invalid())?;
+                c.operation(|c| {
+                    let parent = path.parent().ok_or_else(invalid)?;
+                    let name = path.file_name().ok_or_else(invalid)?;
+                    let (_, fd) = c.walk(parent, false)?;
+                    let fd = fd.ok_or_else(invalid)?;
+                    let stat = stat_at_no_follow(fd.as_raw_fd(), name)?;
+                    if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+                        || identity.is_none()
+                        || identity_from_stat(&stat) != identity
+                    {
+                        return Err(RootedFsError::DestinationChanged(path.clone()));
                     }
-                }
-                Ok(profile)
+                    u64::try_from(stat.st_size).map_err(|error| std::io::Error::other(error).into())
+                })
             })
             .await
-            .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
+            .map_err(|error| NamespacePreflightError::Worker(error.to_string()))?
             .map_err(namespace_error)
         })
     }
+
     fn validate_backup_address(&self, path: RelativePath) -> BoxFuture<'_, NamespaceResult<()>> {
         let this = self.clone();
         Box::pin(async move {
@@ -692,6 +821,15 @@ pub(super) enum QualifiedDirectory {
 }
 
 impl RootedFs {
+    pub(super) fn destination_mount(fd: &impl AsFd) -> Result<MountCapabilities> {
+        Ok(mount_capabilities(fd.as_fd())?)
+    }
+
+    pub(super) fn mount_for_fd(fd: RawFd) -> Result<MountCapabilities> {
+        // SAFETY: callers hold this descriptor for the synchronous query.
+        Ok(mount_capabilities(unsafe { BorrowedFd::borrow_raw(fd) })?)
+    }
+
     /// The caller resolved the qualified parent once and verified its named
     /// child against this held FD. Require the child's own original profile
     /// without walking that same parent chain again.
@@ -733,6 +871,7 @@ impl RootedFs {
             }
             let name = path.file_name().ok_or_else(invalid)?.to_owned();
             let record = Record::observed(fd, key(parent), name)?;
+            c.mount_policy.validate(record.profile.mount, &path)?;
             c.insert(k, &record)
         })
     }
@@ -764,20 +903,25 @@ impl RootedFs {
             // spelling. Pending preflight still predicts from its held ancestor;
             // acquisition retains that owner's records and prefix. Old clones
             // keep their old mapping, while local callers enforce path continuity.
-            let mut c = Catalogue::new(Arc::clone(&self.root_fd), self.verify_destination_address)?;
+            let mut c = Catalogue::new(
+                Arc::clone(&self.root_fd),
+                self.verify_destination_address,
+                self.mount_policy,
+                &self.root_path,
+            )?;
             c.operation(|c| c.walk(&prefix, true).map(|_| ()))?;
             self.namespace_prefix = PathBuf::new();
             let owner = Arc::new(Mutex::new(c));
             self.destination_namespace = Some(Arc::clone(&owner));
             self.namespace_qualification_required = true;
-            let planning_profiles = self
-                .verify_destination_address
-                .then(|| Arc::new(Mutex::new(Some(VecDeque::new()))));
+            let planning_profiles = Some(Arc::new(Mutex::new(Some(VecDeque::new()))));
+            let mount_policy = self.mount_policy;
             Ok((
                 self,
                 DestinationNamespace {
                     owner,
                     prefix,
+                    mount_policy,
                     planning_profiles,
                 },
             ))
@@ -1011,6 +1155,7 @@ impl RootedFs {
                 c.walk_from(&self.namespace_prefix, &self.root_fd, parent_path, false)?;
             parent_record.verify(parent, &self.namespace_prefix.join(parent_path))?;
             let observed = Record::observed(child, original.parent, original.name.clone())?;
+            c.mount_policy.validate(observed.profile.mount, &path)?;
             let named = stat_at_optional(parent, &original.name)?.ok_or_else(invalid)?;
             if observed.observed != Some((named.st_dev as u64, named.st_ino as u64))
                 || named.st_mode & libc::S_IFMT != libc::S_IFDIR
@@ -1019,7 +1164,9 @@ impl RootedFs {
             }
             // Unknown prediction was collision-checked conservatively. Qualified
             // inheritance must match both filesystem facts and the native axes.
-            if original.profile.inherits && original.profile != observed.profile {
+            if original.profile.mount != observed.profile.mount
+                || (original.profile.inherits && original.profile != observed.profile)
+            {
                 return Err(RootedFsError::DestinationChanged(path.clone()));
             }
             c.insert(key(&path), &observed)

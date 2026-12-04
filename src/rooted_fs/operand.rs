@@ -76,7 +76,24 @@ impl PendingRoot {
     }
 }
 
+impl BoundDestination {
+    #[cfg(unix)]
+    pub fn with_mount_policy(mut self, policy: DestinationMountPolicy) -> Self {
+        self.root = self.root.with_mount_policy(policy);
+        self
+    }
+}
+
 impl DestinationRoot {
+    #[cfg(unix)]
+    pub fn with_mount_policy(mut self, policy: DestinationMountPolicy) -> Self {
+        match &mut self {
+            Self::Present(rooted) => rooted.mount_policy = policy,
+            Self::Pending(pending) => pending.ancestor.mount_policy = policy,
+        }
+        self
+    }
+
     #[cfg(unix)]
     pub(super) fn inherit_backup_ownership(&mut self, main: &RootedFs) {
         let rooted = match self {

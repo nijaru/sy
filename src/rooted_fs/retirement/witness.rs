@@ -16,15 +16,11 @@ use std::path::{Component, Path, PathBuf};
 const MAX_ENTRIES: usize = 8192;
 const MAX_QUEUED_PATH_BYTES: usize = 1024 * 1024;
 
-pub(in crate::rooted_fs) fn is_fuse(fd: RawFd) -> Result<bool> {
-    let mut buf = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: fd is held and buf is writable for the complete native result.
-    if unsafe { libc::fstatfs(fd, buf.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: successful fstatfs populated the zero-initialized buffer.
-    let kind = unsafe { buf.assume_init() }.f_type;
-    Ok(i128::from(kind) == i128::from(libc::FUSE_SUPER_MAGIC))
+pub(in crate::rooted_fs) fn has_deferred_unlink_semantics(fd: RawFd) -> Result<bool> {
+    // SAFETY: the caller holds the FD through the synchronous query.
+    Ok(crate::fs_util::namespace::has_deferred_unlink_semantics(
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
+    )?)
 }
 
 fn mount_id(fd: RawFd) -> Result<u64> {

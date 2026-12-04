@@ -798,7 +798,7 @@ fn exchanged_old_cleanup_requires_ownership_for_directories_and_single_link_file
         namespace.seal_staging().unwrap();
         let mut lineage = rooted.retirement.lock().unwrap();
         namespace
-            .publish_blocking(None, None, None, Some(&mut lineage), || Ok(()))
+            .publish_blocking(None, None, None, Some(&mut lineage), || Ok(()), None)
             .unwrap();
         std::fs::rename(private.join("contents"), root.path().join("old")).unwrap();
         std::fs::write(private.join("contents"), b"foreign").unwrap();
@@ -835,7 +835,7 @@ fn exchange_cleanup_retains_an_edited_old_inode() {
     namespace.seal_staging().unwrap();
     let mut lineage = rooted.retirement.lock().unwrap();
     let _permits = namespace
-        .publish_blocking(None, None, None, Some(&mut lineage), || Ok(()))
+        .publish_blocking(None, None, None, Some(&mut lineage), || Ok(()), None)
         .unwrap();
     std::fs::write(&old, b"edited old").unwrap();
     assert!(matches!(
@@ -860,7 +860,7 @@ fn displaced_exchange_retirement_cannot_report_complete_cleanup() {
     let mut lineage = rooted.retirement.lock().unwrap();
     let _permits = staged
         .namespace
-        .publish_blocking(None, None, None, Some(&mut lineage), || Ok(()))
+        .publish_blocking(None, None, None, Some(&mut lineage), || Ok(()), None)
         .unwrap();
     std::fs::rename(private.join("contents"), root.path().join("retained-old")).unwrap();
     assert!(matches!(
@@ -977,7 +977,7 @@ fn pending_publication_retains_sealed_fields_after_native_effect() {
     } = staged;
     let mut lineage = rooted.retirement.lock().unwrap();
     namespace
-        .publish_blocking(None, None, None, Some(&mut lineage), || Ok(()))
+        .publish_blocking(None, None, None, Some(&mut lineage), || Ok(()), None)
         .unwrap();
     // A same-inode edit after publication cannot be adopted by from_committed.
     // ctime may advance only around our own namespace effects, never here.
@@ -1002,4 +1002,96 @@ fn pending_publication_retains_sealed_fields_after_native_effect() {
         xattr::get(root.path().join("target"), "user.sy-foreign").unwrap(),
         Some(b"changed".to_vec())
     );
+}
+
+#[tokio::test]
+async fn uncertain_network_rename_retains_stage_and_closes_admission() {
+    use crate::fs_util::namespace::{MountCapabilities, MountClass};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
+    let admission = Arc::new(PublicationAdmission::default());
+    rooted.bind_run_mutations(Arc::clone(&admission));
+    let mut staged = rooted
+        .begin_staged_path_blocking(Path::new("destination"), ExpectedDestination::Absent)
+        .unwrap();
+    let private = root
+        .path()
+        .join(&staged.namespace.staging_dir_name)
+        .join(&staged.namespace.temp_name);
+    let mut file = staged.try_clone_file().unwrap();
+    std::io::Write::write_all(&mut file, b"staged bytes").unwrap();
+    drop(file);
+
+    staged.namespace.mount = MountCapabilities::new(MountClass::Nfs, true, None);
+    let error = staged.namespace.namespace_mutation_error(
+        "rename destination",
+        std::io::Error::from_raw_os_error(libc::ETIMEDOUT).into(),
+    );
+    assert!(matches!(
+        error,
+        RootedFsError::NamespaceMutationUncertain { .. }
+    ));
+    assert!(admission.is_closed());
+    drop(staged);
+    assert_eq!(std::fs::read(private).unwrap(), b"staged bytes");
+    assert!(!root.path().join("destination").exists());
+}
+
+#[tokio::test]
+async fn fskit_sidecar_cleanup_leaves_the_artifact_for_future_runs() {
+    use crate::fs_util::namespace::{MountCapabilities, MountClass};
+
+    let root = tempfile::tempdir().unwrap();
+    let rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
+    let mut staged = rooted
+        .begin_staged_path_blocking(Path::new("output"), ExpectedDestination::Absent)
+        .unwrap();
+    let name = &staged.namespace.staging_dir_name;
+    let directory = root.path().join(name);
+    // Exercise the ENOTEMPTY handler directly. On APFS rmdir may remove
+    // AppleDouble files itself, so an actual rmdir cannot model this case.
+    std::fs::remove_file(directory.join(&staged.namespace.temp_name)).unwrap();
+    let sidecar = directory.join("._foreign");
+    std::fs::write(&sidecar, b"sidecar").unwrap();
+
+    let mount = MountCapabilities::new(MountClass::MacExfat, false, None);
+    staged.namespace.mount = mount;
+    staged.namespace.rooted.mount_policy.assume_exclusive = true;
+    assert!(staged
+        .namespace
+        .rooted
+        .mount_policy
+        .protects_name(mount, name.as_bytes()));
+    assert!(!staged
+        .namespace
+        .rooted
+        .mount_policy
+        .protects_name(mount, b".sy-stage-report-1"));
+    assert!(staged.namespace.retain_fskit_sidecars().unwrap());
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"sidecar");
+    std::fs::write(directory.join("foreign"), b"ordinary file").unwrap();
+    assert!(!staged.namespace.retain_fskit_sidecars().unwrap());
+    assert_eq!(std::fs::read(sidecar).unwrap(), b"sidecar");
+}
+
+#[tokio::test]
+async fn old_preserving_exchange_is_refused_before_mounted_replacement() {
+    use crate::fs_util::namespace::{MountCapabilities, MountClass};
+
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    let rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
+    let mut staged = rooted
+        .begin_staged_path_blocking(Path::new("old"), ExpectedDestination::SnapshotAtOpen)
+        .unwrap();
+    staged.file_mut().write_all(b"new bytes").unwrap();
+    staged.namespace.mount = MountCapabilities::new(MountClass::MacFat32, false, None);
+    assert!(matches!(
+        staged.commit(),
+        Err(RootedFsError::MountExchangeUnsupported(_))
+    ));
+    assert!(old.is_dir());
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
 }
