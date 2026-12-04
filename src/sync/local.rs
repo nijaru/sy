@@ -243,7 +243,12 @@ async fn run_with_authorities(
             ),
             destination_authority.as_ref().map_or_else(
                 || sy::engine::reconcile::EntryStream::new(futures::stream::empty()),
-                |rooted| rooted.entry_stream(destination_scan_request(config)),
+                |rooted| {
+                    rooted.protected_entry_stream(
+                        destination_scan_request(config),
+                        Default::default(),
+                    )
+                },
             ),
         ),
         SyncScope::SelectedLeaf {
@@ -384,7 +389,7 @@ async fn run_with_authorities(
             .during_local_preflight(|| {}, report_preview(plan, copied_root, &reporter, config))
             .await?;
         stats.duration = scan_started.elapsed();
-        finish_report(&reporter, &stats, stats.duration, std::time::Duration::ZERO);
+        finish_report(&reporter, &stats, stats.duration, std::time::Duration::ZERO)?;
         return Ok(stats);
     }
 
@@ -456,7 +461,7 @@ async fn run_with_authorities(
         })?;
     }
     stats.duration = scan_elapsed + transfer_started.elapsed();
-    finish_report(&reporter, &stats, scan_elapsed, transfer_started.elapsed());
+    finish_report(&reporter, &stats, scan_elapsed, transfer_started.elapsed())?;
     Ok(stats)
 }
 

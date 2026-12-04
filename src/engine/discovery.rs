@@ -31,6 +31,13 @@ enum Kind {
     Symlink,
 }
 
+#[derive(Serialize, Deserialize)]
+enum Identity {
+    None,
+    Endpoint([u8; 32]),
+    Protected,
+}
+
 // Borrowed slices keep a malicious/corrupt length from allocating a collection.
 // These records are process-private, not an application wire schema.
 #[derive(Serialize, Deserialize)]
@@ -43,7 +50,7 @@ struct Record<'a> {
     nanoseconds: u32,
     mode: Option<u32>,
     target: Option<&'a [u8]>,
-    identity: Option<[u8; 32]>,
+    identity: Identity,
     hardlink_group: Option<[u8; 32]>,
 }
 
@@ -91,7 +98,13 @@ fn encode(entry: &Entry) -> io::Result<Vec<u8>> {
         nanoseconds: entry.modified.nanoseconds(),
         mode: entry.unix_mode,
         target: target.as_deref(),
-        identity: entry.identity.map(|value| *value.as_bytes()),
+        identity: if entry.is_protected() {
+            Identity::Protected
+        } else {
+            entry.identity.map_or(Identity::None, |value| {
+                Identity::Endpoint(*value.as_bytes())
+            })
+        },
         hardlink_group: entry.hardlink_group.map(|value| *value.as_bytes()),
     })
     .map_err(|_| invalid("cannot encode discovery record"))
@@ -122,19 +135,25 @@ fn decode(payload: &[u8]) -> io::Result<Entry> {
             Ok::<_, io::Error>(path)
         })
         .transpose()?;
+    let kind = match record.kind {
+        Kind::File => EntryKind::File,
+        Kind::Directory => EntryKind::Directory,
+        Kind::Symlink => EntryKind::Symlink,
+    };
+    let identity = match record.identity {
+        Identity::None => None,
+        Identity::Endpoint(bytes) => Some(EntryIdentity::from_bytes(bytes)),
+        Identity::Protected => return Ok(Entry::protected(path, kind)),
+    };
     Ok(Entry {
         path,
-        kind: match record.kind {
-            Kind::File => EntryKind::File,
-            Kind::Directory => EntryKind::Directory,
-            Kind::Symlink => EntryKind::Symlink,
-        },
+        kind,
         size: record.size,
         modified: Timestamp::new(record.seconds, record.nanoseconds)
             .map_err(|_| invalid("invalid discovery timestamp"))?,
         unix_mode: record.mode,
         symlink_target: target,
-        identity: record.identity.map(EntryIdentity::from_bytes),
+        identity,
         hardlink_group: record.hardlink_group.map(EntryIdentity::from_bytes),
     })
 }

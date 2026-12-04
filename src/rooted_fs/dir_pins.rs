@@ -30,6 +30,8 @@ pub(super) struct DirPin {
     root: Arc<OwnedFd>,
     path: RelativePath,
     identity: libc::stat,
+    #[cfg(target_os = "linux")]
+    mount_id: u64,
     requalify: bool,
     source: bool,
     _slot: PinSlot,
@@ -52,6 +54,14 @@ impl DirPin {
         if !stat_at_optional(parent, name)?
             .is_some_and(|stat| staging::same_inode(&self.identity, &stat))
         {
+            return Err(RootedFsError::DestinationChanged(
+                self.path.as_path().to_owned(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if !with_component(name, |name| {
+            Ok(crate::fs_util::namespace::named_mount_id(parent, name)? == Some(self.mount_id))
+        })? {
             return Err(RootedFsError::DestinationChanged(
                 self.path.as_path().to_owned(),
             ));
@@ -184,6 +194,12 @@ impl DirPinCache {
                 false
             };
             let identity = stat_fd(fd.as_raw_fd())?;
+            #[cfg(target_os = "linux")]
+            let Some(mount_id) =
+                crate::fs_util::namespace::mount_id(std::os::fd::AsFd::as_fd(&fd))?
+            else {
+                return Ok(None);
+            };
             pin = Some(Arc::new(DirPin {
                 fd: Arc::new(fd),
                 parent: pin,
@@ -191,6 +207,8 @@ impl DirPinCache {
                 path: RelativePath::new(prefix.clone())
                     .map_err(|_| RootedFsError::InvalidRelativePath)?,
                 identity,
+                #[cfg(target_os = "linux")]
+                mount_id,
                 requalify,
                 source,
                 _slot: slot,
@@ -295,6 +313,31 @@ pub(super) fn creation_lock(parent: RawFd) -> Result<std::sync::MutexGuard<'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cached_parent_rejects_a_named_mount_change_with_the_same_inode() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("parent")).unwrap();
+        let rooted = RootedFs::open_blocking(root.path().into()).unwrap();
+        let path = RelativePath::new("parent/child").unwrap();
+        let pins = DirPinCache {
+            limit: 1,
+            ..DirPinCache::new()
+        };
+        let Some(pin) = pins.get(&rooted, &path, false).unwrap() else {
+            return; // statx is unavailable, so caching is disabled.
+        };
+        pins.invalidate();
+        let mut pin = Arc::into_inner(pin).unwrap();
+        pin.verify(&rooted).unwrap();
+        // Model a previously pinned mount while preserving every inode field.
+        pin.mount_id ^= 1;
+        assert!(matches!(
+            pin.verify(&rooted),
+            Err(RootedFsError::DestinationChanged(_))
+        ));
+    }
 
     #[tokio::test]
     async fn moved_pinned_parent_after_admission_cannot_receive_mkdir() {

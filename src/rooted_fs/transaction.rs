@@ -601,11 +601,11 @@ impl RootedNamespaceTransaction {
                     self.parent_fd.as_raw_fd(),
                     &self.destination_name,
                 )
-                .map_err(|error| match error {
-                    RootedFsError::Io(ref io) if io.raw_os_error() == Some(libc::EEXIST) => {
-                        RootedFsError::DestinationChanged(self.destination_path.clone())
-                    }
-                    other => self.namespace_mutation_error("rename destination", other),
+                .or_else(|error| match error {
+                    RootedFsError::Io(ref io) if io.raw_os_error() == Some(libc::EEXIST) => Err(
+                        RootedFsError::DestinationChanged(self.destination_path.clone()),
+                    ),
+                    other => self.reconcile_stage_rename_error(other).map(|()| true),
                 })?
             } else {
                 false
@@ -742,7 +742,46 @@ impl RootedNamespaceTransaction {
             self.parent_fd.as_raw_fd(),
             &self.destination_name,
         )
-        .map_err(|error| self.namespace_mutation_error("rename destination", error))
+        .or_else(|error| self.reconcile_stage_rename_error(error))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn reconcile_stage_rename_error(&mut self, error: RootedFsError) -> Result<()> {
+        use crate::fs_util::namespace::MountClass;
+        match error {
+            RootedFsError::Io(source)
+                if self.mount.class == MountClass::Nfs
+                    && source.raw_os_error() == Some(libc::ENOENT) =>
+            {
+                // An NFS server may finish the rename and return ENOENT on
+                // replay. An absent stage alone cannot establish publication.
+                if self.stage_rename_observed().unwrap_or(false) {
+                    return Ok(());
+                }
+                self.disposition = NamespaceDisposition::Uncertain;
+                Err(self.rooted.uncertain_namespace_mutation(
+                    &self.destination_path,
+                    "rename destination",
+                    source,
+                ))
+            }
+            other => Err(self.namespace_mutation_error("rename destination", other)),
+        }
+    }
+
+    #[cfg(unix)]
+    fn stage_rename_observed(&self) -> Result<bool> {
+        self.verify_parent_binding()?;
+        if stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?.is_some() {
+            return Ok(false);
+        }
+        let sealed = self.sealed.ok_or_else(|| self.staging_changed())?;
+        let staged = self.staged.as_ref().ok_or_else(|| self.staging_changed())?;
+        let held = stat_fd(staged.file.as_raw_fd())?;
+        Ok(staging::same_preserved_state(&sealed.stat, &held)
+            && sealed.stat.st_nlink == held.st_nlink
+            && stat_at_optional(self.parent_fd.as_raw_fd(), &self.destination_name)?
+                .is_some_and(|named| staging::same_observation(&held, &named)))
     }
 
     #[cfg(unix)]

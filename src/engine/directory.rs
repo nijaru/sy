@@ -216,7 +216,8 @@ mod local_workers {
     }
 
     pub(super) struct Phase {
-        window: usize,
+        workers: usize,
+        slots: Arc<tokio::sync::Semaphore>,
         pool: Mutex<Option<Pool>>,
     }
 
@@ -226,18 +227,20 @@ mod local_workers {
 
     impl Phase {
         pub(super) fn new(window: usize) -> Self {
+            let workers = window.clamp(1, 4);
             Self {
-                window,
+                workers,
+                slots: Arc::new(tokio::sync::Semaphore::new(workers * 4)),
                 pool: Mutex::new(None),
             }
         }
 
         fn start(&self) -> Pool {
-            let (jobs, receive) = mpsc::sync_channel::<Job>(self.window);
+            let (jobs, receive) = mpsc::sync_channel::<Job>(self.workers * 4);
             let receive = Arc::new(Mutex::new(receive));
             let pins = Arc::new(DirPinCache::new());
             let mut threads = Vec::new();
-            for _ in 0..self.window.min(4) {
+            for _ in 0..self.workers {
                 let receive = Arc::clone(&receive);
                 let pins = Arc::clone(&pins);
                 let thread = std::thread::Builder::new()
@@ -293,14 +296,30 @@ mod local_workers {
         }
     }
 
+    #[test]
+    fn directory_queue_is_bounded_by_the_worker_count() {
+        let phase = Phase::new(100_000_000);
+        assert_eq!(phase.workers, 4);
+        let slots = &phase.slots;
+        let permits: Vec<_> = (0..16).map(|_| slots.try_acquire().unwrap()).collect();
+        assert!(slots.try_acquire().is_err());
+        drop(permits);
+        assert_eq!(slots.available_permits(), 16);
+    }
+
     pub(super) async fn run<T: Send + 'static>(
         job: impl FnOnce(Option<&DirPinCache>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         use crate::resource::ProcessProfile;
         if ProcessProfile::current() == ProcessProfile::Normal {
             if let Ok(phase) = PHASE.try_with(Arc::clone) {
+                let slot = Arc::clone(&phase.slots)
+                    .acquire_owned()
+                    .await
+                    .expect("directory queue is open");
                 let (reply, receive) = tokio::sync::oneshot::channel();
                 phase.queue(Box::new(move |pins| {
+                    drop(slot);
                     let result = job(Some(pins));
                     if result.is_err() {
                         pins.invalidate();

@@ -109,7 +109,7 @@ impl NativeDestination {
             .map_err(super::local::map_rooted_fs_error)?;
         let entries = match &self.selected_name {
             Some(name) => rooted.selected_entry_stream(name.clone(), request),
-            None => rooted.entry_stream(request),
+            None => rooted.protected_entry_stream(request, Default::default()),
         };
         Ok((namespace, entries))
     }

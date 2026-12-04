@@ -80,7 +80,18 @@ impl RootedFs {
     pub(crate) fn entry_stream(&self, request: ScanRequest) -> EntryStream {
         let rooted = self.clone();
         EntryStream::spawn_blocking(CHANNEL_CAPACITY, move |sender| {
-            scan_worker(rooted, request, sender, false)
+            scan_worker(rooted, request, sender, false, None)
+        })
+    }
+
+    pub(crate) fn protected_entry_stream(
+        &self,
+        request: ScanRequest,
+        filter: crate::filter::FilterEngine,
+    ) -> EntryStream {
+        let rooted = self.clone();
+        EntryStream::spawn_blocking(CHANNEL_CAPACITY, move |sender| {
+            scan_worker(rooted, request, sender, false, Some(&filter))
         })
     }
 
@@ -88,7 +99,7 @@ impl RootedFs {
         self.mark_source_session();
         let rooted = self.clone();
         EntryStream::spawn_blocking(CHANNEL_CAPACITY, move |sender| {
-            scan_worker(rooted, request, sender, true)
+            scan_worker(rooted, request, sender, true, None)
         })
     }
 
@@ -189,6 +200,7 @@ fn scan_worker(
     request: ScanRequest,
     sender: tokio::sync::mpsc::Sender<Result<Entry, BoxError>>,
     source: bool,
+    protected: Option<&crate::filter::FilterEngine>,
 ) -> Result<(), BoxError> {
     if request.respect_gitignore && !source {
         return Err(Box::new(RootedScanError::GitignoreUnsupported));
@@ -211,6 +223,7 @@ fn scan_worker(
         &sender,
         SortBudget::default(),
         scope.as_mut(),
+        protected,
     ) {
         Ok(()) => Ok(()),
         Err(RootedScanError::Scratch(error))
@@ -323,12 +336,14 @@ fn walk_tree(
     sender: &tokio::sync::mpsc::Sender<Result<Entry, BoxError>>,
     budget: SortBudget,
     scope: Option<&mut crate::engine::ignore_scope::SourceIgnoreScope>,
+    protected: Option<&crate::filter::FilterEngine>,
 ) -> Result<(), RootedScanError> {
     walk_tree_with(
         rooted,
         request,
         budget,
         scope,
+        protected,
         || sender.is_closed(),
         |entry| Ok(sender.blocking_send(Ok(entry)).is_ok()),
     )
@@ -341,6 +356,7 @@ pub(super) fn walk_tree_with(
     request: ScanRequest,
     budget: SortBudget,
     mut scope: Option<&mut crate::engine::ignore_scope::SourceIgnoreScope>,
+    protected: Option<&crate::filter::FilterEngine>,
     cancelled: impl Fn() -> bool,
     mut consume: impl FnMut(Entry) -> Result<bool, BoxError>,
 ) -> Result<(), RootedScanError> {
@@ -417,6 +433,7 @@ pub(super) fn walk_tree_with(
             names = spool.open(frame.run).map_err(RootedScanError::Scratch)?;
             continue;
         };
+        let mut protected_artifact = false;
         if rooted.destination_namespace.is_some() && scope.is_none() {
             let name_bytes = name.as_bytes();
             let potential_artifact = name_bytes.starts_with(b".nfs")
@@ -426,8 +443,10 @@ pub(super) fn walk_tree_with(
                 let mount = RootedFs::mount_for_fd(directory.as_raw_fd())
                     .map_err(|error| RootedScanError::Scratch(io::Error::other(error)))?;
                 if rooted.mount_policy.protects_name(mount, name_bytes) {
-                    // Leave driver-retired names and retained FSKit stages alone.
-                    continue;
+                    if protected.is_none() {
+                        continue;
+                    }
+                    protected_artifact = true;
                 }
             }
         }
@@ -435,6 +454,16 @@ pub(super) fn walk_tree_with(
         validate_path_bound(&relative_path)?;
         let relative = RelativePath::new(relative_path.clone())
             .map_err(|_| RootedScanError::InvalidRelativePath(relative_path))?;
+        if protected_artifact {
+            // Driver-retired names can disappear between enumeration and stat.
+            // The protected name alone is enough to retain its ancestors.
+            if !consume(Entry::protected(relative, EntryKind::File))
+                .map_err(RootedScanError::Consumer)?
+            {
+                return Ok(());
+            }
+            continue;
+        }
         let stat = match prefetched {
             Some(stat) => stat.map_err(|source| RootedScanError::Metadata {
                 path: relative.as_path().to_owned(),
@@ -442,6 +471,19 @@ pub(super) fn walk_tree_with(
             })?,
             None => lstat_at(directory.as_raw_fd(), &name, relative.as_path())?,
         };
+        let kind = match stat.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => EntryKind::Directory,
+            libc::S_IFLNK => EntryKind::Symlink,
+            _ => EntryKind::File,
+        };
+        if protected.is_some_and(|filter| {
+            filter.should_exclude(relative.as_path(), kind == EntryKind::Directory)
+        }) {
+            if !consume(Entry::protected(relative, kind)).map_err(RootedScanError::Consumer)? {
+                return Ok(());
+            }
+            continue;
+        }
         if scope.is_some() {
             rooted
                 .validate_source_path_blocking(&relative)
@@ -905,6 +947,7 @@ mod tests {
                         request,
                         budget,
                         None,
+                        None,
                         || false,
                         |entry| {
                             entries.push(entry);
@@ -934,7 +977,7 @@ mod tests {
         let weak = std::sync::Arc::downgrade(&rooted.root_fd);
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let worker = tokio::task::spawn_blocking(move || {
-            scan_worker(rooted, ScanRequest::default(), sender, false)
+            scan_worker(rooted, ScanRequest::default(), sender, false, None)
         });
         // Reach a child directory, where the pool has actually admitted work.
         for _ in 0..8 {
@@ -1095,6 +1138,7 @@ mod tests {
                     fan_in: 2,
                 },
                 None,
+                None,
             )
         });
         (receiver, worker)
@@ -1244,6 +1288,7 @@ mod tests {
             &sender,
             SortBudget::default(),
             Some(&mut scope),
+            None,
         )
         .unwrap_err();
         assert!(matches!(error, RootedScanError::Scratch(_)));

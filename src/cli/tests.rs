@@ -1723,3 +1723,11 @@ fn create_test_cli() -> Cli {
         recursive: false,
     }
 }
+
+#[cfg(feature = "ssh")]
+#[test]
+fn pull_validation_uses_effective_symlink_mode() {
+    let cli = parse_cli(&["--dry-run", "--no-links", "-L", "host:/a", "/foo"]);
+    assert_eq!(cli.symlink_mode(), SymlinkMode::Skip);
+    cli.validate().unwrap();
+}

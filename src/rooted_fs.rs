@@ -1,5 +1,6 @@
 #[cfg(all(unix, feature = "acl"))]
 mod acl_state;
+#[cfg(unix)]
 pub(crate) mod dir_pins;
 mod directory;
 #[cfg(unix)]
@@ -355,10 +356,8 @@ pub struct RootedFs {
     staging_pool: Option<Arc<staging::Pool>>,
     #[cfg(unix)]
     mount_policy: DestinationMountPolicy,
-    #[cfg(unix)]
-    pub(crate) fresh_clone_disabled: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(unix)]
-    fresh_clone_probe: Arc<std::sync::Mutex<()>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    unsupported_clone_pairs: Arc<fresh_copy::ClonePairHints>,
     // Catalogue key of this held root; acquisition retains the original index.
     #[cfg(unix)]
     namespace_prefix: PathBuf,
@@ -1116,6 +1115,15 @@ impl RootedFs {
         crate::engine::reconcile::EntryStream::new(futures::stream::once(async {
             Err(Box::new(RootedFsError::UnsupportedPlatform) as crate::engine::reconcile::BoxError)
         }))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn protected_entry_stream(
+        &self,
+        request: crate::engine::scan::ScanRequest,
+        _filter: crate::filter::FilterEngine,
+    ) -> crate::engine::reconcile::EntryStream {
+        self.entry_stream(request)
     }
 
     #[cfg(not(unix))]
@@ -1988,8 +1996,8 @@ impl RootedFs {
             verify_destination_address: false,
             staging_pool: None,
             mount_policy: DestinationMountPolicy::default(),
-            fresh_clone_disabled: Arc::default(),
-            fresh_clone_probe: Arc::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            unsupported_clone_pairs: Arc::default(),
             source_path_continuity: false,
             direct_source_address: false,
             source: Arc::default(),
@@ -2806,19 +2814,29 @@ impl RootedFs {
     ) -> RootedFsError {
         match error {
             RootedFsError::Io(source) if mount.ambiguous_mutation(&source) => {
-                if let Some(admission) = &self.run_admission {
-                    admission.close();
-                }
-                if let Some(admission) = self.mutation_admission() {
-                    admission.close();
-                }
-                RootedFsError::NamespaceMutationUncertain {
-                    operation,
-                    path: self.root_path.join(path),
-                    source,
-                }
+                self.uncertain_namespace_mutation(path, operation, source)
             }
             other => other,
+        }
+    }
+
+    #[cfg(unix)]
+    fn uncertain_namespace_mutation(
+        &self,
+        path: &Path,
+        operation: &'static str,
+        source: std::io::Error,
+    ) -> RootedFsError {
+        if let Some(admission) = &self.run_admission {
+            admission.close();
+        }
+        if let Some(admission) = self.mutation_admission() {
+            admission.close();
+        }
+        RootedFsError::NamespaceMutationUncertain {
+            operation,
+            path: self.root_path.join(path),
+            source,
         }
     }
 

@@ -154,7 +154,10 @@ fn below_threshold_fresh_copy_uses_bytes_without_a_clone_hint() {
         use std::io::Seek;
         assert_eq!((&input).stream_position().unwrap(), size);
     }
-    assert!(!destination.fresh_clone_disabled.load(Ordering::Relaxed));
+    assert!(destination
+        .unsupported_clone_pairs
+        .iter()
+        .all(|slot| slot.get().is_none()));
     drop(input);
     let staged = fresh.into_staged().unwrap();
     assert_eq!(staged.file.metadata().unwrap().len(), size);
@@ -196,7 +199,10 @@ fn threshold_fresh_copy_clones_when_supported_and_copies_fallback_bytes() {
         if probe.is_ok() { 0 } else { size }
     );
     assert_eq!(
-        destination.fresh_clone_disabled.load(Ordering::Relaxed),
+        !destination
+            .unsupported_clone_pairs
+            .iter()
+            .all(|slot| slot.get().is_none()),
         probe.as_ref().is_err_and(clone_mount_unsupported),
     );
     drop(input);
@@ -342,4 +348,20 @@ fn native_apfs_clone_stage_closes_source_before_open_and_aborts_source_races() {
         assert_eq!(std::fs::read(&copied).unwrap(), content);
         assert_eq!(std::fs::read(&source_path).unwrap(), content);
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn clone_failure_hints_are_scoped_to_one_root_and_exact_device_pair() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let first = RootedFs::open_blocking(first_dir.path().into()).unwrap();
+    let second = RootedFs::open_blocking(second_dir.path().into()).unwrap();
+
+    first.remember_unsupported_clone_pair((22, 22));
+    second.remember_unsupported_clone_pair((11, 22));
+    assert!(first.clone_pair_unsupported((22, 22)));
+    assert!(!first.clone_pair_unsupported((11, 22)));
+    assert!(second.clone_pair_unsupported((11, 22)));
+    assert!(!second.clone_pair_unsupported((22, 22)));
 }

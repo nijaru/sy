@@ -108,32 +108,24 @@ impl FreshLocalFile {
 const MIN_CLONE_SIZE: u64 = 64 * 1024;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-type MountPair = (libc::dev_t, libc::dev_t);
+pub(super) type MountPair = (libc::dev_t, libc::dev_t);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-static UNSUPPORTED_CLONE_PAIRS: [std::sync::OnceLock<MountPair>; 8] =
-    [const { std::sync::OnceLock::new() }; 8];
+pub(super) type ClonePairHints = [std::sync::OnceLock<MountPair>; 8];
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl RootedFs {
     fn clone_pair_unsupported(&self, pair: MountPair) -> bool {
-        // This root's flag indicates that it has encountered an unsupported
-        // pair before. The exact pair, never the flag alone, decides fallback.
-        self.fresh_clone_disabled.load(Ordering::Relaxed)
-            && UNSUPPORTED_CLONE_PAIRS
-                .iter()
-                .any(|slot| slot.get() == Some(&pair))
+        self.unsupported_clone_pairs
+            .iter()
+            .any(|slot| slot.get() == Some(&pair))
     }
 
     fn remember_unsupported_clone_pair(&self, pair: MountPair) {
-        // Use the existing per-root gate only for best-effort cold updates.
-        // The hints carry no file custody or synchronization guarantees.
-        if let Ok(_guard) = self.fresh_clone_probe.try_lock() {
-            for slot in &UNSUPPORTED_CLONE_PAIRS {
-                if slot.get_or_init(|| pair) == &pair {
-                    self.fresh_clone_disabled.store(true, Ordering::Relaxed);
-                    break;
-                }
+        // Each destination root has a bounded history of exact device pairs.
+        for slot in self.unsupported_clone_pairs.iter() {
+            if slot.get_or_init(|| pair) == &pair {
+                break;
             }
         }
     }

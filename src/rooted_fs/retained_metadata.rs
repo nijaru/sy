@@ -13,10 +13,7 @@ impl RootedStagedFile {
             let before = stat_fd(original.as_raw_fd())?;
             self.validate_private_staging_blocking()?;
             let current = stat_fd(self.file.as_raw_fd())?;
-            let preserve_private_metadata = self.namespace.mount.enforces_private_permissions;
-            if preserve_private_metadata
-                && (before.st_uid != current.st_uid || before.st_gid != current.st_gid)
-            {
+            if before.st_uid != current.st_uid || before.st_gid != current.st_gid {
                 // SAFETY: the destination is our held private regular file;
                 // both IDs come directly from the observed original inode.
                 if unsafe { libc::fchown(self.file.as_raw_fd(), before.st_uid, before.st_gid) } != 0
@@ -26,17 +23,24 @@ impl RootedStagedFile {
             }
             // Explicit SOURCE fields supersede OLD defaults. Reading those
             // discarded fields can fail unnecessarily or exceed their budget.
-            if preserve_private_metadata && !overrides.xattrs {
+            let attrs = if overrides.xattrs {
+                None
+            } else {
                 let attrs = read_xattrs_from_file(original)?;
                 metadata::mirror_xattrs_fd(&self.file, &attrs)?;
-            }
-            if preserve_private_metadata && !overrides.acl {
+                Some(attrs)
+            };
+            // Linux exposes the NFSv4 ACL as a native xattr. The POSIX ACL
+            // setter can fail on these mounts or replace that ACL's mode bits.
+            let nfs4_acl = attrs
+                .as_ref()
+                .is_some_and(|attrs| attrs.iter().any(|(name, _)| name == "system.nfs4_acl"));
+            if !overrides.acl && !nfs4_acl {
                 copy_native_acl(original, &self.file)?;
             }
             apply_fd_metadata(
                 self.file.as_raw_fd(),
-                self.namespace
-                    .staged_mode(Some(before.st_mode as u32 & 0o7777)),
+                Some(before.st_mode as u32 & 0o7777),
                 Some(
                     Timestamp::new(
                         before.st_mtime,
@@ -46,6 +50,25 @@ impl RootedStagedFile {
                     .map_err(|_| RootedFsError::TimestampOutOfRange)?,
                 ),
             )?;
+            if let Some(attrs) = attrs {
+                for (name, value) in attrs {
+                    if !bounded_xattrs::value_matches(&self.file, &name, &value)? {
+                        return Err(std::io::Error::other(format!(
+                            "replacement cannot retain destination xattr {name:?}"
+                        ))
+                        .into());
+                    }
+                }
+            }
+            let retained = stat_fd(self.file.as_raw_fd())?;
+            if (retained.st_uid, retained.st_gid, retained.st_mode & 0o7777)
+                != (before.st_uid, before.st_gid, before.st_mode & 0o7777)
+            {
+                return Err(std::io::Error::other(
+                    "replacement cannot retain destination ownership and mode",
+                )
+                .into());
+            }
             if !staging::same_observation(&before, &stat_fd(original.as_raw_fd())?) {
                 return Err(RootedFsError::DestinationChanged(
                     self.namespace.destination_path.clone(),

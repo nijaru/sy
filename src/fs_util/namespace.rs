@@ -374,14 +374,31 @@ fn linux_casefolded(fd: BorrowedFd<'_>) -> std::io::Result<Option<bool>> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn mount_id(fd: BorrowedFd<'_>) -> io::Result<Option<u64>> {
+    statx_mount_id(fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn named_mount_id(
+    parent: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+) -> io::Result<Option<u64>> {
+    statx_mount_id(parent, name, libc::AT_SYMLINK_NOFOLLOW)
+}
+
+#[cfg(target_os = "linux")]
+fn statx_mount_id(
+    parent: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> io::Result<Option<u64>> {
     let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
-    // SAFETY: the held FD and empty path select the mount observed by this FD.
+    // SAFETY: the path and output buffer are valid for the duration of statx.
     if unsafe {
         libc::syscall(
             libc::SYS_statx,
-            fd.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            parent,
+            name.as_ptr(),
+            flags | libc::AT_STATX_DONT_SYNC,
             libc::STATX_MNT_ID,
             stat.as_mut_ptr(),
         )

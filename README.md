@@ -12,7 +12,7 @@ without attempting rsync wire compatibility.
 
 ## Install
 
-This README covers `sy` 0.5. Download the archive for your platform from
+This README describes the current checkout, including unreleased changes. Download the archive for your platform from
 [GitHub Releases](https://github.com/nijaru/sy/releases), or install from
 crates.io with stable Rust:
 
@@ -90,7 +90,12 @@ Run `sy --help` or see [man/sy.1](man/sy.1) for the complete flag reference.
 |------|-------------|
 | `-a, --archive` | Recurse and preserve permissions, timestamps, and symlinks (`-rlpt`) |
 | `-n, --dry-run` | Preview changes without applying them |
-| `-d, --delete` | Delete destination files not present in source |
+| `--delete` | Delete destination-only entries in scope |
+| `--max-delete <LIMIT>` | Cap mirror deletions by count or percentage. Default `50%`, use `0` to forbid deletions or `unlimited` to remove the cap |
+| `--backup` / `--backup-mode <MODE>` | Enable backups with the operand-free flag and choose `simple` or `numbered` |
+| `--modify-window <SECS>` | Allow this timestamp difference in the quick comparison. Default `0` |
+| `--no-perms`, `--no-times`, `--no-links` | Override permission, time, and symlink handling enabled by other flags, including `-a` and `-L` |
+| `--assume-exclusive-destination` | Allow compatible local destinations where `sy` cannot prove owner-only staging. Requires exclusive access to the destination mount for the run |
 | `-t, --preserve-times` | Preserve source modification times |
 | `-p, --preserve-permissions` | Preserve permission bits |
 | `-X, -A, -H, -F` | Preserve xattrs, ACLs (`acl` feature), hardlinks, BSD flags (macOS) |
@@ -111,7 +116,8 @@ may recopy files whose timestamps differ.
 mode and mtime. `sy -a src/ dest` copies just the contents and leaves the
 operator-selected destination root's metadata alone. With `--delete`, those
 same forms mirror `dest/src` or all of `dest`, respectively. Exclusions protect
-matching destination entries from deletion.
+matching destination entries from deletion. A source directory pruned by an
+ignore rule protects the matching destination name regardless of its type.
 
 Use `--dry-run --itemize-changes` before mirroring. For directory copies, the
 header gives the destination root for the listed paths. `.` refers to the
@@ -165,9 +171,9 @@ up staging; files already committed are not rolled back.
 
 SSH pulls support `--delete` (with source-ignore protection and `--max-delete`).
 `--remove-source-files` and `--copy-links` (`--links=follow`) are refused on
-pulls. Local copies and pushes can use either option, but not both when
-copying a directory: removing one source name could invalidate another
-file's followed link.
+pulls when enabled. `--no-links` overrides `-L`. Local copies and pushes
+can follow links or remove files when copying a directory. Combining the two
+can invalidate a different file’s followed link and is refused.
 
 Use `--delete` explicitly for mirror deletion. The former `-d` alias is
 rejected, and `--dirs` is the non-recursive directory option. The default
@@ -198,7 +204,10 @@ Filter precedence: `--filter` rules (in CLI order), then `--include` /
 `--include-from`, then `--exclude` / `--exclude-from` / `--exclude-vcs`, then
 `--exclude-template`, then `.syignore` in a local source directory. With
 `--gitignore`, the source scan prunes ignored entries before applying these
-filters, so `--include` cannot re-include a pruned entry. A local `.syignore`
+filters, so `--include` cannot re-include a pruned entry. Local verification
+prunes excluded special files before inspecting them. The v4.3 SSH source
+scan can still fail on a FIFO before the pull client applies an exclusion.
+A local `.syignore`
 that cannot be read or parsed stops the run, including previews. See
 [templates/README.md](templates/README.md) for reusable ignore templates.
 
@@ -245,7 +254,7 @@ SSH transfers are always BLAKE3-verified before the destination commit;
 | Hard links (`-H`) | Supported | Whole-group topology and metadata for local, SSH push, and SSH pull |
 | Symlinks | Supported | `--links=preserve`, `follow` (`-L`, local/push), `skip` |
 | Preservation (`-p`, `-t`, `-X`, `-A`, `-F`) | Supported | Unsupported combinations fail loudly instead of silently skipping |
-| Backups (`--backup`) | Supported | Overwrites and regular-file deletions; `--backup-dir` and `--suffix` |
+| Backups (`--backup`) | Supported | Overwrites and regular-file deletions with `--backup-mode`, `--backup-dir`, and `--suffix` |
 | Comparison & limits | Supported | `--checksum`, `--size-only`, `--update`, `--existing`, `--ignore-existing`, `--ignore-times`, `--bwlimit`, `--min-size`/`--max-size` |
 | Verification & JSON | Supported | `--verify=after` / `--verify=only`, `--itemize-changes`, `--json` |
 | Directory type transitions | Limited | A file or symlink can replace an empty directory in tree sync where native exchange is supported; nonempty directory replacement and directory-over-leaf are refused |
@@ -266,14 +275,9 @@ snapshots or whole-run rollback. Full contracts and release gates live in
   same-filesystem staging, checked against the expected destination identity,
   and swapped into place. Cancelling or losing an SSH session stops new commits,
   but an already-admitted commit or earlier published files are not rolled back.
-  A destination mount must support owner-only staging directories. Mounts that
-  force ownership or mode bits (for example, some NTFS-3G configurations) can
-  pass a read-only preview but refuse writes. On Linux FUSE, replacing or
-  deleting a hardlinked destination requires a verified surviving link within
-  the sync root. On macOS, `sy` refuses
-  volumes that report file permissions cannot be set (including the tested
-  FAT and exFAT drivers) during planning, even for dry runs. You can copy
-  *from* these volumes to a supported destination.
+  On mounts that defer unlink, replacing or deleting a hardlinked file can
+  require a verified surviving link inside the sync root. See the mounted
+  destination policy below.
 - **Concurrent writers**: Validation and rename are separate syscalls, not an
   atomic compare-and-swap. Files modified during a sync fail safely and can be
   retried on a later run.
@@ -293,6 +297,38 @@ snapshots or whole-run rollback. Full contracts and release gates live in
   retained examples at 32 per category (64 KiB shared budget) and truncating
   long error messages at 2 KiB. `--json` emits sampled `planning` events and
   encodes non-UTF-8 paths losslessly as `{"encoding":"unix_bytes","bytes":[...]}`.
+
+### Mounted destinations
+
+During planning, including dry runs, `sy` refuses destinations where it
+cannot establish private owner-only staging. This includes FAT32, exFAT,
+fixed-mode NTFS-3G, and NFS or SMB mounts whose permissions cannot establish
+private staging. Permission-enforcing NTFS mounts can qualify directly.
+These checks concern the destination. Read-only source copies can use
+supported mounts without this assertion.
+
+For local copies and SSH pulls, use `--assume-exclusive-destination` only
+while you control all access to the destination mount for the entire run.
+SSH push cannot convey this assertion to the destination. When using `-a`
+on a mount without proven private permissions, add `--no-perms` and omit
+explicit ACL (`-A`), xattr (`-X`), and BSD flag (`-F`) preservation.
+FAT32 and exFAT also require `--no-links` to skip symlinks and cannot
+preserve hardlinks. On macOS FAT32 and exFAT, exclude AppleDouble files
+with `--exclude='._*'` when mirroring. The filesystem can create these
+sidecars independently of the copy.
+
+```bash
+sy -a --no-perms --no-links --assume-exclusive-destination --exclude='._*' \
+  /source/ /Volumes/REMOVABLE/
+```
+
+FAT32 limits each file to 4 GiB minus one byte and compares mtimes at
+two-second resolution. FAT32, exFAT, and NTFS destinations enforce the
+mounted filesystem’s filename constraints. A leaf can replace an empty
+directory only on a mount qualified for exchange. NFS and SMB stages are
+written back before publication. When the result of a network mutation
+cannot be established, the run stops admitting destructive work and retains
+the remaining names for inspection.
 
 ## Benchmarks
 

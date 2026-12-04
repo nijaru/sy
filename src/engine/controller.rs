@@ -594,7 +594,8 @@ where
         if let Some((replaced_path, discarded_count)) = &mut active_replaced_dir {
             match item {
                 ReconcileItem::DestinationOnly(destination) => {
-                    let in_scope = delete_in_scope(&destination).await?;
+                    let in_scope =
+                        !destination.is_protected() && delete_in_scope(&destination).await?;
                     if !in_scope {
                         return Err(
                             ControllerError::CannotReplaceDirectoryWithProtectedDescendant {
@@ -635,6 +636,14 @@ where
                 if let Some(delete) = &mut delete {
                     delete.observe_source_only(&source).await?;
                 }
+                if source.is_protected() {
+                    if delete.is_some() {
+                        collision_detector
+                            .record(&destination_path, qualification)
+                            .await?;
+                    }
+                    continue;
+                }
                 if !plan_in_scope(&source) {
                     continue;
                 }
@@ -642,9 +651,6 @@ where
                     .record(&destination_path, qualification)
                     .await?;
                 if !policy.existing_only {
-                    policy.destination_mtime = qualification
-                        .qualify_output(&destination_path, source.kind, source.size)
-                        .await?;
                     if backups_enabled {
                         collision_detector
                             .record_source_claim(&destination_path)
@@ -664,13 +670,23 @@ where
                 source,
                 destination,
             } => {
-                let selected = plan_in_scope(&source);
+                let protected = source.is_protected() || destination.is_protected();
+                let selected = !source.is_protected() && plan_in_scope(&source);
+                if selected
+                    && destination.is_protected()
+                    && !policy.existing_only
+                    && !policy.ignore_existing
+                {
+                    qualification
+                        .qualify_output(&destination.path, source.kind, source.size)
+                        .await?;
+                }
                 if let Some(delete) = &mut delete {
                     // A pruned SOURCE directory still owns this name even if
                     // OLD is a regular file or a symlink. An out-of-scope
                     // matched OLD directory also protects all its descendants.
-                    let in_scope = (selected
-                        || !(source.is_directory() || destination.is_directory()))
+                    let in_scope = !protected
+                        && (selected || !(source.is_directory() || destination.is_directory()))
                         && delete_in_scope(&destination).await?;
                     delete.observe_matched(&destination, in_scope).await?;
                 }
@@ -684,13 +700,12 @@ where
                         .record_source_claim(&destination.path)
                         .await?;
                 }
-                if !selected {
+                if !selected || destination.is_protected() {
                     continue;
                 }
                 if !policy.ignore_existing {
-                    policy.destination_mtime = qualification
-                        .qualify_output(&destination.path, source.kind, source.size)
-                        .await?;
+                    policy.destination_mtime =
+                        qualification.destination_mtime(&destination.path).await?;
                 }
                 if source.is_directory() && destination.is_directory() {
                     collision_detector
@@ -708,7 +723,8 @@ where
             }
             ReconcileItem::DestinationOnly(destination) => {
                 if let Some(delete) = &mut delete {
-                    let in_scope = delete_in_scope(&destination).await?;
+                    let in_scope =
+                        !destination.is_protected() && delete_in_scope(&destination).await?;
                     if delete
                         .observe_destination_only(&destination, in_scope)
                         .await?
@@ -752,6 +768,18 @@ where
                 _ => {}
             }
         }
+        if matches!(
+            operation,
+            SyncOp::Create { .. }
+                | SyncOp::Update { .. }
+                | SyncOp::Replace { .. }
+                | SyncOp::Metadata { .. }
+        ) {
+            let source = operation.source();
+            qualification
+                .qualify_output(operation.path(), source.kind, source.size)
+                .await?;
+        }
         if let SyncOp::Replace {
             source,
             destination,
@@ -782,6 +810,9 @@ where
                         },
                     );
                 }
+                qualification
+                    .qualify_directory_replacement(&destination.path)
+                    .await?;
                 active_replaced_dir = Some((destination.path.clone(), 0));
             }
         }

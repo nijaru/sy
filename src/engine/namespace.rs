@@ -150,16 +150,30 @@ pub trait NamespaceQualification: Send + Sync {
         None
     }
     fn qualify<'a>(&'a self, parent: NamespaceParent) -> BoxFuture<'a, Result<NamespaceSemantics>>;
-    /// Validate a selected write against its held containing mount and return
-    /// that mount's timestamp projection for comparison.
+    fn destination_mtime<'a>(
+        &'a self,
+        _path: &'a RelativePath,
+    ) -> BoxFuture<'a, Result<super::planner::DestinationMtime>> {
+        Box::pin(async { Ok(super::planner::DestinationMtime::default()) })
+    }
+
+    /// Validate an operation that will publish a name or set metadata.
     fn qualify_output<'a>(
         &'a self,
         _path: &'a RelativePath,
         _kind: crate::engine::domain::EntryKind,
         _size: u64,
-    ) -> BoxFuture<'a, Result<super::planner::DestinationMtime>> {
-        Box::pin(async { Ok(super::planner::DestinationMtime::default()) })
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
+
+    fn qualify_directory_replacement<'a>(
+        &'a self,
+        _path: &'a RelativePath,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Bound the synthesized copy for a deletion backup before mutations.
     fn validate_delete_backup<'a>(
         &'a self,

@@ -1095,3 +1095,106 @@ async fn old_preserving_exchange_is_refused_before_mounted_replacement() {
     assert!(old.is_dir());
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
 }
+
+#[tokio::test]
+async fn nfs_replayed_stage_rename_requires_proof_before_cleanup() {
+    use crate::fs_util::namespace::{MountCapabilities, MountClass};
+
+    for (class, renamed) in [
+        (MountClass::Native, false),
+        (MountClass::Nfs, false),
+        (MountClass::Nfs, true),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let output = fixture.path().join("target");
+        let mut rooted = RootedFs::open(fixture.path().into()).await.unwrap();
+        let admission = Arc::new(PublicationAdmission::default());
+        rooted.bind_run_mutations(Arc::clone(&admission));
+        let mut staged = rooted
+            .begin_staged_path_blocking(Path::new("target"), ExpectedDestination::Absent)
+            .unwrap();
+        std::io::Write::write_all(staged.file_mut(), b"prepared").unwrap();
+        staged.prepare_publication_blocking().unwrap();
+        let private = fixture
+            .path()
+            .join(&staged.namespace.staging_dir_name)
+            .join(&staged.namespace.temp_name);
+        staged.namespace.mount = MountCapabilities::new(class, true, None);
+        if renamed {
+            std::fs::rename(&private, &output).unwrap();
+        }
+        let result = staged
+            .namespace
+            .reconcile_stage_rename_error(std::io::Error::from_raw_os_error(libc::ENOENT).into());
+        if renamed {
+            result.unwrap();
+            assert!(!admission.is_closed());
+            assert_eq!(std::fs::read(&output).unwrap(), b"prepared");
+            staged.namespace.disposition = NamespaceDisposition::Published;
+            staged.namespace.finish_commit_blocking(None).unwrap();
+        } else if class == MountClass::Nfs {
+            assert!(matches!(
+                result,
+                Err(RootedFsError::NamespaceMutationUncertain { .. })
+            ));
+            assert!(admission.is_closed());
+            drop(staged);
+            assert_eq!(std::fs::read(private).unwrap(), b"prepared");
+            assert!(!output.exists());
+        } else {
+            assert!(
+                matches!(result, Err(RootedFsError::Io(error)) if error.raw_os_error() == Some(libc::ENOENT))
+            );
+            assert!(!admission.is_closed());
+            staged.abort().unwrap();
+            assert!(!private.exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn metadata_isolation_retains_old_mode_and_xattrs_without_private_mount_permissions() {
+    use crate::fs_util::namespace::{MountCapabilities, MountClass};
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let output = fixture.path().join("target");
+    let alias = fixture.path().join("alias");
+    std::fs::write(&output, b"old bytes").unwrap();
+    std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o640)).unwrap();
+    xattr::set(&output, "user.sy-retained", b"old metadata").unwrap();
+    std::fs::hard_link(&output, &alias).unwrap();
+    let rooted = RootedFs::open(fixture.path().into()).await.unwrap();
+    let mut staged = rooted
+        .begin_staged_path_blocking(Path::new("target"), ExpectedDestination::SnapshotAtOpen)
+        .unwrap();
+    std::io::Write::write_all(staged.file_mut(), b"old bytes").unwrap();
+    staged.namespace.mount = MountCapabilities::new(MountClass::Nfs, false, None);
+    staged
+        .copy_retained_metadata_blocking(&File::open(&output).unwrap(), Default::default())
+        .unwrap();
+    staged
+        .apply_preservation_blocking(None, Some(Timestamp::new(42, 0).unwrap()), None, None)
+        .unwrap();
+    staged.commit().unwrap();
+    for file in [&output, &alias] {
+        assert_eq!(
+            std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            xattr::get(file, "user.sy-retained").unwrap().as_deref(),
+            Some(b"old metadata".as_slice())
+        );
+    }
+    assert_eq!(
+        filetime::FileTime::from_last_modification_time(&std::fs::metadata(&output).unwrap())
+            .unix_seconds(),
+        42
+    );
+    assert_ne!(
+        filetime::FileTime::from_last_modification_time(&std::fs::metadata(&alias).unwrap())
+            .unix_seconds(),
+        42
+    );
+}

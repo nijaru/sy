@@ -91,7 +91,7 @@ fn record(path: &[u8]) -> Record<'_> {
         nanoseconds: 0,
         mode: None,
         target: None,
-        identity: None,
+        identity: Identity::None,
         hardlink_group: None,
     }
 }

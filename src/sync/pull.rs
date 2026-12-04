@@ -154,7 +154,7 @@ pub(super) async fn run(
         }
     };
     stats.duration = started.elapsed();
-    finish_report(&ssh_run.reporter, &stats, timings.scan, timings.transfer);
+    finish_report(&ssh_run.reporter, &stats, timings.scan, timings.transfer)?;
     Ok(stats)
 }
 

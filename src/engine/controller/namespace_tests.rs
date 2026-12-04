@@ -300,3 +300,41 @@ async fn preorder_namespace_cache_reuses_root_and_bounds_recent_parents() {
         1
     );
 }
+
+#[tokio::test]
+async fn protected_artifacts_keep_candidate_ancestors_out_of_preview_and_delete_replay() {
+    use crate::engine::delete_plan::DeleteLimit;
+
+    let qualification = Qualification::new(
+        NamespaceSemantics::BYTE_EXACT,
+        NamespaceSemantics::BYTE_EXACT,
+    );
+    let mut plan = preflight_sync(
+        entries(vec![]),
+        entries(vec![
+            file("obsolete", 1),
+            Entry::directory(path("retained"), Timestamp::UNIX_EPOCH),
+            Entry::protected(path("retained/.sy-stage-123-4"), EntryKind::File),
+            Entry::directory(path("retained/fuse"), Timestamp::UNIX_EPOCH),
+            Entry::protected(path("retained/fuse/.fuse_hidden123"), EntryKind::File),
+            Entry::directory(path("retained/nfs"), Timestamp::UNIX_EPOCH),
+            Entry::protected(path("retained/nfs/.nfs123"), EntryKind::File),
+        ]),
+        ComparisonPolicy::default(),
+        Some(DeletePolicy {
+            limit: DeleteLimit::Unlimited,
+            force: false,
+        }),
+        crate::engine::namespace::NamespacePreflight::new(&qualification),
+        |_| true,
+    )
+    .await
+    .unwrap();
+    let deletion = plan.delete.as_mut().unwrap();
+    let action = deletion.next_action().await.unwrap().unwrap();
+    assert_eq!(action.path, path("obsolete"));
+    assert!(deletion.next_action().await.unwrap().is_none());
+    deletion.rewind_actions().await.unwrap();
+    let preview = preview_sync(plan, |_| {}).await.unwrap();
+    assert_eq!(preview.delete_candidates, 1);
+}

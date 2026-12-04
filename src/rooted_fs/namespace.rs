@@ -610,6 +610,11 @@ impl DestinationNamespace {
     }
 }
 
+fn output_parent(path: &RelativePath) -> NamespaceParent {
+    path.parent()
+        .map_or(NamespaceParent::Root, NamespaceParent::Directory)
+}
+
 impl NamespaceQualification for DestinationNamespace {
     fn uniform_semantics(&self) -> Option<NamespaceSemantics> {
         let c = self.owner.lock().ok()?;
@@ -626,21 +631,50 @@ impl NamespaceQualification for DestinationNamespace {
         Box::pin(async move { Ok(self.profile(parent).await?.semantics) })
     }
 
+    fn destination_mtime<'a>(
+        &'a self,
+        path: &'a RelativePath,
+    ) -> BoxFuture<'a, NamespaceResult<crate::engine::planner::DestinationMtime>> {
+        Box::pin(async move {
+            let mount = self.profile(output_parent(path)).await?.mount;
+            Ok(crate::engine::planner::DestinationMtime {
+                seconds: mount.mtime_granularity_secs,
+                nanoseconds: mount.mtime_granularity_nanos(),
+            })
+        })
+    }
+
+    fn qualify_directory_replacement<'a>(
+        &'a self,
+        path: &'a RelativePath,
+    ) -> BoxFuture<'a, NamespaceResult<()>> {
+        Box::pin(async move {
+            if !self
+                .profile(output_parent(path))
+                .await?
+                .mount
+                .supports_old_preserving_exchange
+            {
+                return Err(namespace_error(RootedFsError::MountExchangeUnsupported(
+                    path.as_path().to_owned(),
+                )));
+            }
+            Ok(())
+        })
+    }
+
     fn qualify_output<'a>(
         &'a self,
         path: &'a RelativePath,
         kind: EntryKind,
         size: u64,
-    ) -> BoxFuture<'a, NamespaceResult<crate::engine::planner::DestinationMtime>> {
+    ) -> BoxFuture<'a, NamespaceResult<()>> {
         Box::pin(async move {
-            let parent = path
-                .parent()
-                .map_or(NamespaceParent::Root, NamespaceParent::Directory);
             let name = path
                 .as_path()
                 .file_name()
                 .ok_or_else(|| namespace_error(invalid()))?;
-            let mount = self.profile(parent).await?.mount;
+            let mount = self.profile(output_parent(path)).await?.mount;
             self.mount_policy.validate_name(mount, name)?;
             if kind == EntryKind::File {
                 mount.validate_size(path.as_path(), size)?;
@@ -648,10 +682,7 @@ impl NamespaceQualification for DestinationNamespace {
                 return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
                     format!("destination mount cannot represent symlink {path}; use --no-links to skip symlinks")).into());
             }
-            Ok(crate::engine::planner::DestinationMtime {
-                seconds: mount.mtime_granularity_secs,
-                nanoseconds: mount.mtime_granularity_nanos(),
-            })
+            Ok(())
         })
     }
     fn validate_delete_backup<'a>(

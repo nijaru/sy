@@ -163,11 +163,34 @@ impl SyncEvent {
             result => result,
         }
     }
+}
 
-    fn report(&self) {
-        if let Err(error) = self.emit() {
-            tracing::error!(%error, "failed to emit sync event");
+#[derive(Default)]
+struct OutputError(std::sync::Mutex<Option<io::Error>>);
+
+impl OutputError {
+    fn report(&self, event: SyncEvent) {
+        self.write(|| event.emit());
+    }
+
+    fn write(&self, emit: impl FnOnce() -> io::Result<()>) {
+        let mut first = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if first.is_none() {
+            *first = emit()
+                .err()
+                .filter(|error| error.kind() != io::ErrorKind::BrokenPipe);
         }
+    }
+
+    fn take(&self) -> io::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map_or(Ok(()), Err)
     }
 }
 
@@ -202,6 +225,7 @@ pub struct SyncReporter {
     json: bool,
     quiet: bool,
     perf: bool,
+    output_error: std::sync::Arc<OutputError>,
 }
 
 impl SyncReporter {
@@ -212,6 +236,7 @@ impl SyncReporter {
             json,
             quiet: quiet || json,
             perf,
+            output_error: Default::default(),
         }
     }
 
@@ -231,6 +256,7 @@ impl SyncReporter {
         use crate::engine::reconcile::PlanningPhase;
         use std::time::{Duration, Instant};
         let json = self.json;
+        let output_error = self.output_error.clone();
         let human = self.perf && !self.quiet;
         let mut samples = [(0_u64, None::<Instant>); 3];
         move |phase, path| {
@@ -250,12 +276,11 @@ impl SyncReporter {
             }
             *last = Some(now);
             if json {
-                SyncEvent::Planning {
+                output_error.report(SyncEvent::Planning {
                     phase,
                     entries_seen: *seen,
                     path: path.to_path_buf(),
-                }
-                .report();
+                });
             } else {
                 eprintln!("{phase}: {seen} seen ({})", path.display());
             }
@@ -282,11 +307,10 @@ impl SyncReporter {
         diff: bool,
     ) {
         if self.json {
-            SyncEvent::Start {
+            self.output_error.report(SyncEvent::Start {
                 source: source.to_path_buf(),
                 destination: destination.to_path_buf(),
-            }
-            .report();
+            });
         } else if !self.quiet && *scope == crate::engine::domain::SyncScope::Tree {
             if self.itemize {
                 eprintln!("Itemized paths are relative to: {}", destination.display());
@@ -324,25 +348,23 @@ impl SyncReporter {
     pub fn created(&self, kind: ItemizeKind, path: &Path, size: u64, bytes: u64) {
         self.operation(ItemizeOp::Create, kind, path);
         if self.json {
-            SyncEvent::Create {
+            self.output_error.report(SyncEvent::Create {
                 path: path.to_path_buf(),
                 size,
                 bytes_transferred: bytes,
-            }
-            .report();
+            });
         }
     }
 
     pub fn updated(&self, kind: ItemizeKind, path: &Path, size: u64, bytes: u64, delta_used: bool) {
         self.operation(ItemizeOp::Update, kind, path);
         if self.json {
-            SyncEvent::Update {
+            self.output_error.report(SyncEvent::Update {
                 path: path.to_path_buf(),
                 size,
                 bytes_transferred: bytes,
                 delta_used,
-            }
-            .report();
+            });
         }
     }
 
@@ -354,32 +376,29 @@ impl SyncReporter {
         }
         eprintln!(".f........... {path}", path = path.display());
         if self.json {
-            SyncEvent::Skip {
+            self.output_error.report(SyncEvent::Skip {
                 path: path.to_path_buf(),
                 reason: reason.to_string(),
-            }
-            .report();
+            });
         }
     }
 
     pub fn deleted(&self, kind: ItemizeKind, path: &Path) {
         self.operation(ItemizeOp::Delete, kind, path);
         if self.json {
-            SyncEvent::Delete {
+            self.output_error.report(SyncEvent::Delete {
                 path: path.to_path_buf(),
-            }
-            .report();
+            });
         }
     }
 
     pub fn failed(&self, path: &Path, error: &str) {
         if self.json {
-            SyncEvent::Error {
+            self.output_error.report(SyncEvent::Error {
                 path: path.to_path_buf(),
                 error: error.to_string(),
                 terminal: None,
-            }
-            .report();
+            });
         }
     }
 
@@ -389,9 +408,9 @@ impl SyncReporter {
     /// Takes a `SummaryCounts` of primitives so callers from either compile of
     /// the module tree share this reporter without a cross-crate type
     /// dependency.
-    pub fn finish(&self, counts: &SummaryCounts, timings: SyncTimings) {
+    pub fn finish(&self, counts: &SummaryCounts, timings: SyncTimings) -> io::Result<()> {
         if self.json {
-            SyncEvent::Summary {
+            self.output_error.report(SyncEvent::Summary {
                 files_created: counts.files_created as usize,
                 files_updated: counts.files_updated as usize,
                 files_skipped: counts.files_skipped,
@@ -400,11 +419,10 @@ impl SyncReporter {
                 duration_secs: counts.duration_secs,
                 files_verified: counts.files_verified as usize,
                 verification_failures: counts.verification_failures,
-            }
-            .report();
+            });
         }
         if !self.perf {
-            return;
+            return self.output_error.take();
         }
         let total_secs = counts.duration_secs;
         let avg = if total_secs > 0.0 {
@@ -413,7 +431,7 @@ impl SyncReporter {
             0.0
         };
         if self.json {
-            SyncEvent::Performance {
+            self.output_error.report(SyncEvent::Performance {
                 total_duration_secs: total_secs,
                 scan_duration_secs: timings.scan.as_secs_f64(),
                 transfer_duration_secs: timings.transfer.as_secs_f64(),
@@ -422,11 +440,11 @@ impl SyncReporter {
                 files_updated: counts.files_updated,
                 files_deleted: counts.files_deleted as u64,
                 avg_transfer_speed: avg,
-            }
-            .report();
+            });
         } else if !self.quiet {
             eprintln!("{}", human_performance(total_secs, timings, avg));
         }
+        self.output_error.take()
     }
 }
 
@@ -442,6 +460,27 @@ fn human_performance(total_secs: f64, timings: SyncTimings, avg: f64) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_surfaces_the_first_non_broken_pipe_error() {
+        let reporter = SyncReporter::new(false, false, true, false);
+        reporter
+            .output_error
+            .write(|| Err(io::ErrorKind::BrokenPipe.into()));
+        reporter
+            .finish(&SummaryCounts::default(), SyncTimings::default())
+            .unwrap();
+        reporter
+            .output_error
+            .write(|| Err(io::Error::from_raw_os_error(libc::ENOSPC)));
+        reporter
+            .output_error
+            .write(|| Err(io::ErrorKind::PermissionDenied.into()));
+        let error = reporter
+            .finish(&SummaryCounts::default(), SyncTimings::default())
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    }
 
     #[test]
     fn itemize_field_matches_rsync_shape() {

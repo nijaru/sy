@@ -168,3 +168,36 @@ fn verify_only_reports_exact_totals_after_bounded_examples_without_writes() {
     assert!(text.contains("4 additional entries not shown"));
     assert_eq!(text.matches("3 additional entries not shown").count(), 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_only_prunes_excluded_fifos_before_inspection() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let destination = fixture.path().join("destination");
+    for root in [&source, &destination] {
+        std::fs::create_dir_all(root.join("excluded")).unwrap();
+        std::fs::write(root.join("keep"), b"equal").unwrap();
+        for path in [root.join("pipe"), root.join("excluded/pipe")] {
+            assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+        }
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_sy"))
+        .arg(source.join(""))
+        .arg(&destination)
+        .args([
+            "--verify=only",
+            "--json",
+            "--exclude=pipe",
+            "--exclude=/excluded/",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["files_matched"], 1);
+}

@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking:** Mirror deletion requires `--delete`. Use `--dirs` for
+  nonrecursive directory copies. `--max-delete=0` forbids deletion and
+  `--max-delete=unlimited` removes the ceiling.
+- **Breaking:** `--backup` is operand-free. Select simple or numbered
+  backups with `--backup-mode`.
+- Added `--modify-window` for size-and-mtime comparisons and
+  `--no-perms`, `--no-times`, and `--no-links` to override archive
+  defaults. `--no-links` also overrides `-L` on pulls.
+- Added `--assume-exclusive-destination` for compatible mounted local and
+  SSH pull destinations. FAT32, exFAT, fixed-mode NTFS-3G, NFS, and SMB are
+  qualified during preview and apply. Mount-specific filename, file-size,
+  timestamp, staging, and preservation limits apply.
+
+### Fixed
+
+- Protect pruned source names and retained filesystem staging artifacts
+  during mirror planning. Check directory exchange and file-size limits
+  before selected writes. Files skipped by comparison rules do not trigger
+  write-representability checks.
+- Verify the mount identity of cached Linux directory bindings. Retain old
+  metadata during timestamp-only inode replacement, and reconcile ambiguous
+  NFS rename replay against the held stage before allowing cleanup.
+- Apply explicit filters before inspecting excluded special files in local
+  verification. Tightened filter handling and ordered shutdown on interrupt.
+- Propagate NDJSON output errors and retain graceful handling of closed pipes.
+- Hardened v4.3 frame validation, request routing, and receive budgets without
+  changing the wire version. Restored the Windows compile gate.
+
+### Performance
+
+- Reduce local planning journal I/O, improve fresh-copy reflink fallback,
+  reduce pathname allocation in native calls, and reuse qualified directory
+  descriptors with bounded parallel preparation and finalization.
+- Reduce SSH frame and scratch I/O overhead and combine delta matches.
+  Bounded queues constrain resource use independently of requested concurrency.
+
 ## [0.5.1]
 
 ### Fixed

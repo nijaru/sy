@@ -979,3 +979,39 @@ fn wildcard_exclude_protects_destination_only_non_utf8_name_from_delete() {
     assert_eq!(fs::read(log).unwrap(), b"protected");
     assert!(!other.exists());
 }
+
+#[test]
+fn ignored_source_directory_protects_a_destination_file_in_preview_and_apply() {
+    for ignore in [".ignore", ".gitignore"] {
+        let (source, dest) = setup_test_dir();
+        fs::write(source.path().join(ignore), "cache/\n").unwrap();
+        fs::create_dir(source.path().join("cache")).unwrap();
+        fs::write(dest.path().join("cache"), "keep").unwrap();
+        fs::write(dest.path().join("obsolete"), "delete").unwrap();
+
+        let run = |preview| {
+            let mut command = Command::new(sy_bin());
+            command.arg(source.path().join("")).arg(dest.path()).args([
+                "--delete",
+                "--max-delete=unlimited",
+                "--itemize-changes",
+            ]);
+            if ignore == ".gitignore" {
+                command.arg("--gitignore");
+            }
+            if preview {
+                command.arg("--dry-run");
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{ignore}: {stderr}");
+            assert!(!stderr.contains("*deleting   cache"), "{stderr}");
+            assert!(stderr.contains("*deleting   obsolete"), "{stderr}");
+            assert_eq!(fs::read(dest.path().join("cache")).unwrap(), b"keep");
+        };
+        run(true);
+        assert!(dest.path().join("obsolete").exists());
+        run(false);
+        assert!(!dest.path().join("obsolete").exists());
+    }
+}

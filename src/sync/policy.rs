@@ -54,7 +54,7 @@ pub(crate) fn finish_report(
     stats: &SyncStats,
     scan: std::time::Duration,
     transfer: std::time::Duration,
-) {
+) -> Result<()> {
     reporter.finish(
         &sy::sync::output::SummaryCounts {
             files_created: stats.files_created,
@@ -67,7 +67,8 @@ pub(crate) fn finish_report(
             verification_failures: stats.verification_failures,
         },
         sy::sync::output::SyncTimings { scan, transfer },
-    );
+    )?;
+    Ok(())
 }
 
 pub(crate) struct SourceFilterSelection {

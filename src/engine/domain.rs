@@ -192,15 +192,22 @@ pub struct InvalidTimestamp {
 /// A local endpoint can derive them from stable stat fields; a remote endpoint
 /// can issue a server-side token and validate it again when opening a file.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct EntryIdentity([u8; 32]);
+pub struct EntryIdentity {
+    bytes: [u8; 32],
+    // Scan-only sentinel, disjoint from all endpoint-issued identities.
+    protected: bool,
+}
 
 impl EntryIdentity {
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+        Self {
+            bytes,
+            protected: false,
+        }
     }
 
     pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+        &self.bytes
     }
 }
 
@@ -272,6 +279,21 @@ impl Entry {
             identity: None,
             hardlink_group: None,
         }
+    }
+
+    /// A scan observation used only to protect a pruned name in reconciliation.
+    pub(crate) fn protected(path: RelativePath, kind: EntryKind) -> Self {
+        let mut entry = Self::file(path, 0, Timestamp::UNIX_EPOCH);
+        entry.kind = kind;
+        entry.identity = Some(EntryIdentity {
+            bytes: [0; 32],
+            protected: true,
+        });
+        entry
+    }
+
+    pub fn is_protected(&self) -> bool {
+        self.identity.is_some_and(|identity| identity.protected)
     }
 
     pub const fn is_file(&self) -> bool {

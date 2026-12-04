@@ -604,8 +604,15 @@ fn walk_tree_with_root(
             });
             #[cfg(not(unix))]
             let direct_kind = None;
-            let ((is_directory, is_special), metadata) = if let Some(kind) = direct_kind {
-                (kind, None)
+            let ((is_directory, is_special), is_symlink, metadata) = if let Some(kind) = direct_kind
+            {
+                #[cfg(unix)]
+                let symlink = direct_stat
+                    .as_ref()
+                    .is_some_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFLNK);
+                #[cfg(not(unix))]
+                let symlink = false;
+                (kind, symlink, None)
             } else if let Some(rooted) = rooted {
                 let metadata = rooted
                     .source_scan_metadata_blocking(&selected, request.follow_symlinks)
@@ -614,7 +621,7 @@ fn walk_tree_with_root(
                 let kind = mode_kind(metadata.mode);
                 #[cfg(not(unix))]
                 let kind = (metadata.is_dir, false);
-                (kind, None)
+                (kind, metadata.is_symlink, None)
             } else {
                 let metadata = entry_metadata(&absolute, request)?;
                 if scratch.matches(&absolute, &metadata, request.follow_symlinks)? {
@@ -630,12 +637,28 @@ fn walk_tree_with_root(
                     metadata.is_dir(),
                     !(metadata.is_file() || metadata.is_dir() || metadata.is_symlink()),
                 );
-                (kind, Some(metadata))
+                (kind, metadata.is_symlink(), Some(metadata))
             };
             if !request.include_git_dir && name == ".git" {
                 continue;
             }
             if dir_has_rules && scope.source_match(&relative, is_directory)? {
+                if rooted.is_some() {
+                    use crate::engine::domain::EntryKind;
+                    let kind = if is_directory {
+                        EntryKind::Directory
+                    } else if is_symlink {
+                        EntryKind::Symlink
+                    } else {
+                        EntryKind::File
+                    };
+                    if sender
+                        .blocking_send(Ok(Entry::protected(selected, kind)))
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
                 continue;
             }
             let excluded = filter.should_exclude(&relative, is_directory);

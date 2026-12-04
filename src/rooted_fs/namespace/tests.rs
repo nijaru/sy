@@ -691,3 +691,100 @@ async fn uniform_hint_requires_identical_inheriting_filesystem_profiles() {
         assert_eq!(proof.uniform_semantics(), None);
     }
 }
+
+async fn simulated_root_mount(
+    root: RootedFs,
+    class: crate::fs_util::namespace::MountClass,
+) -> DestinationNamespace {
+    let (_, proof) = root.with_namespace_qualification().await.unwrap();
+    let mut profile = proof.profile(NamespaceParent::Root).await.unwrap();
+    profile.mount = crate::fs_util::namespace::MountCapabilities::new(class, false, None);
+    proof
+        .planning_profiles
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()[0]
+        .1 = profile;
+    proof
+}
+
+fn fixture_entries(
+    entries: Vec<crate::engine::domain::Entry>,
+) -> crate::engine::reconcile::EntryStream {
+    crate::engine::reconcile::EntryStream::new(futures::stream::iter(entries.into_iter().map(Ok)))
+}
+
+#[tokio::test]
+async fn planning_refuses_directory_exchange_on_a_mount_without_the_capability() {
+    use crate::engine::{
+        controller::preflight_sync,
+        domain::{Entry, Timestamp},
+        namespace::NamespacePreflight,
+        planner::ComparisonPolicy,
+    };
+    use crate::fs_util::namespace::MountClass;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = RootedFs::open(fixture.path().into()).await.unwrap();
+    let proof = simulated_root_mount(root, MountClass::Exfat).await;
+    let Err(error) = preflight_sync(
+        fixture_entries(vec![Entry::file(rel("same"), 1, Timestamp::UNIX_EPOCH)]),
+        fixture_entries(vec![Entry::directory(rel("same"), Timestamp::UNIX_EPOCH)]),
+        ComparisonPolicy::default(),
+        None,
+        NamespacePreflight::new(&proof),
+        |_| true,
+    )
+    .await
+    else {
+        panic!("planning must refuse before preview or apply");
+    };
+    assert!(error.to_string().contains("exchange"), "{error}");
+}
+
+#[tokio::test]
+async fn fat32_write_preflight_runs_after_newer_and_ignore_existing_skips() {
+    use crate::engine::{
+        controller::{preflight_sync, preview_sync},
+        domain::{Entry, Timestamp},
+        namespace::NamespacePreflight,
+        planner::ComparisonPolicy,
+    };
+    use crate::fs_util::namespace::MountClass;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = RootedFs::open(fixture.path().into()).await.unwrap();
+    for (update_only, ignore_existing) in [(true, false), (false, true), (false, false)] {
+        let proof = simulated_root_mount(root.clone(), MountClass::Fat32).await;
+        let oversized = Entry::file(rel("large"), 1_u64 << 32, Timestamp::UNIX_EPOCH);
+        let existing = Entry::file(rel("large"), 3, Timestamp::new(100, 0).unwrap());
+        let selected = Entry::file(rel("other"), 4, Timestamp::UNIX_EPOCH);
+        let result = preflight_sync(
+            fixture_entries(vec![oversized, selected]),
+            fixture_entries(vec![existing]),
+            ComparisonPolicy {
+                update_only,
+                ignore_existing,
+                ..Default::default()
+            },
+            None,
+            NamespacePreflight::new(&proof),
+            |_| true,
+        )
+        .await;
+        if update_only || ignore_existing {
+            let preview = preview_sync(result.unwrap(), |_| {}).await.unwrap();
+            assert_eq!(preview.files_created, 1);
+            assert_eq!(preview.bytes_to_create, 4);
+            assert_eq!(preview.files_updated, 0);
+        } else {
+            let Err(error) = result else {
+                panic!("the selected oversized write must fail");
+            };
+            assert!(error.to_string().contains("FAT32"), "{error}");
+        }
+    }
+}

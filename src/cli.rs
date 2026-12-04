@@ -445,7 +445,7 @@ impl Cli {
                     // Both routes into Follow mode need the confined remote
                     // follow-walk design.
                     (
-                        self.copy_links || self.links == SymlinkMode::Follow,
+                        self.symlink_mode() == SymlinkMode::Follow,
                         "--copy-links/--links=follow",
                     ),
                 ];

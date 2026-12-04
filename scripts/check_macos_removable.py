@@ -161,6 +161,17 @@ def check_exclusive(sy, env, mount, scratch, local, format_name):
         require((destination / name).read_bytes() == expected,
                 f'{format_name}: {name} changed on repeat')
 
+    # The scan must report the retained artifact to mirror deletion and
+    # prune its contents, even when the parent is absent from SOURCE.
+    artifact = destination / 'obsolete' / '.sy-stage-123-4' / '._contents'
+    artifact.parent.mkdir(parents=True)
+    artifact.write_bytes(b'retained')
+    preview = applied(sy, env, '--dry-run', '--itemize-changes', *options, *route)
+    require(b'*deleting   obsolete' not in preview.stderr,
+            f'{format_name}: preview tried to delete a retained stage parent')
+    applied(sy, env, *options, *route)
+    require(artifact.read_bytes() == b'retained', f'{format_name}: retained stage was removed')
+
     (source / 'bad:name').write_bytes(b'illegal')
     check_refusal(sy, env, format_name, 'illegal filename',
                   (*options, *route), [mount], 'Windows-illegal filename')

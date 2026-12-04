@@ -302,13 +302,16 @@ impl SyncSession {
         let dest_endpoint =
             LocalEndpoint::new(dest.to_path_buf()).with_destination_authority(binding);
         let source_stream = match &self.scope {
-            SyncScope::Tree => source_authority.entries(source_request),
+            SyncScope::Tree => {
+                source_authority.filtered_entries(source_request, self.config.filter_engine.clone())
+            }
             SyncScope::SelectedLeaf { source, .. } => {
                 source_authority.selected_entries(source.clone(), source_request, false)
             }
         };
         let dest_stream = match (dest_endpoint.acquired_rooted_fs(), &self.scope) {
-            (Some(rooted), SyncScope::Tree) => rooted.entry_stream(destination_request),
+            (Some(rooted), SyncScope::Tree) => rooted
+                .protected_entry_stream(destination_request, self.config.filter_engine.clone()),
             (Some(rooted), SyncScope::SelectedLeaf { destination, .. }) => {
                 rooted.selected_entry_stream(destination.clone(), destination_request)
             }
@@ -349,6 +352,9 @@ impl SyncSession {
             while let Some(item) = reconciler.next().await? {
                 match item {
                     ReconcileItem::SourceOnly { source: entry, .. } => {
+                        if entry.is_protected() {
+                            continue;
+                        }
                         result.record_difference(
                             Difference::SourceOnly,
                             source,
@@ -356,7 +362,7 @@ impl SyncSession {
                         );
                     }
                     ReconcileItem::DestinationOnly(entry) => {
-                        if self.scope != SyncScope::Tree {
+                        if entry.is_protected() || self.scope != SyncScope::Tree {
                             continue;
                         }
                         let source = source_authority.clone();
@@ -391,6 +397,9 @@ impl SyncSession {
                         source: source_entry,
                         destination: dest_entry,
                     } => {
+                        if source_entry.is_protected() || dest_entry.is_protected() {
+                            continue;
+                        }
                         let relative = source_entry.path.as_path();
                         match entries_match(
                             &source_endpoint,
