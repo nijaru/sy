@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Report failures from parallel workers without repeating the preceding chain
   for each failure. Confirmed progress and unconfirmed publications are still
   reported.
+- Replace the yanked `pin-project-lite` lockfile version with 0.2.19, which
+  fixes an upstream soundness bug.
 
 ## [0.5.0]
 
