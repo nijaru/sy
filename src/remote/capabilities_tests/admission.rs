@@ -144,7 +144,10 @@ async fn server_refuses_unnegotiated_acl_operations_before_dispatch() {
                 .send(Frame::new(kind, flags, inbox.stream_id(), payload).unwrap())
                 .await
                 .unwrap();
-            let result = server.next_request().await;
+            let result = server.next_request().await.map_err(|error| match error {
+                RemoteSessionError::ReplyRequired { cause, .. } => *cause,
+                error => error,
+            });
             let refused = matches!(
                 result,
                 Err(RemoteSessionError::Transfer(

@@ -80,6 +80,12 @@ pub enum RemoteTransferError {
     #[error("remote file operation refused: {0}")]
     Peer(String),
 
+    #[error("publication of {path} committed, but required finalization failed: {detail}")]
+    PublishedButFinalizationFailed { path: RelativePath, detail: String },
+
+    #[error("peer reported a file publication error: {0}")]
+    PeerPublication(String),
+
     #[error("publication of {path} may have committed: peer did not confirm it")]
     PublicationUnconfirmed {
         path: RelativePath,
@@ -400,6 +406,52 @@ pub async fn request_file_transfer_with_stream_policy(
     .map(|(summary, proof, _)| (summary, proof))
 }
 
+// These are textual details in the existing v4.3 stream Error frame.
+const FILE_REFUSED: &str = "file publication refused: ";
+const FILE_COMMITTED: &str = "file publication committed: ";
+
+pub(super) fn file_refusal(detail: &str) -> String {
+    format!("{FILE_REFUSED}{detail}")
+}
+
+fn refusal_detail(detail: &str) -> &str {
+    detail.strip_prefix(FILE_REFUSED).unwrap_or(detail)
+}
+
+fn file_reply_error(
+    frame: &Frame,
+    publishing: Option<&RelativePath>,
+) -> Option<RemoteTransferError> {
+    let Some(path) = publishing else {
+        return crate::remote::router::stream_error(frame)
+            .map(|detail| RemoteTransferError::Peer(refusal_detail(&detail).into()));
+    };
+    let detail = crate::remote::router::error_detail(frame)?;
+    if frame.flags() == FrameFlags::FINAL {
+        if let Some(detail) = detail.strip_prefix(FILE_REFUSED) {
+            return Some(RemoteTransferError::Peer(detail.into()));
+        }
+    } else if let Some(detail) = detail.strip_prefix(FILE_COMMITTED) {
+        return Some(RemoteTransferError::PublishedButFinalizationFailed {
+            path: path.clone(),
+            detail: detail.into(),
+        });
+    }
+    // An older peer can send an unmarked Error|FINAL after publication.
+    Some(RemoteTransferError::PeerPublication(detail))
+}
+
+fn publication_reply_error(path: RelativePath, source: RemoteTransferError) -> RemoteTransferError {
+    match source {
+        RemoteTransferError::Peer(_)
+        | RemoteTransferError::PublishedButFinalizationFailed { .. } => source,
+        source => RemoteTransferError::PublicationUnconfirmed {
+            path,
+            source: Box::new(source),
+        },
+    }
+}
+
 /// A verified remote DEST stage. The bulk SOURCE producer has already joined;
 /// only same-stream destination publication control remains.
 #[must_use = "a ready destination must be published or aborted"]
@@ -465,16 +517,9 @@ impl PreparedRemoteFile {
         crate::endpoint::source_input::CopiedInput,
     )> {
         let stream_id = self.inbox.stream_id();
-        let ack = match receive_ack(&mut self.inbox, stream_id).await {
-            Ok(ack) => ack,
-            Err(source @ RemoteTransferError::Peer(_)) => return Err(source),
-            Err(source) => {
-                return Err(RemoteTransferError::PublicationUnconfirmed {
-                    path: self.path,
-                    source: Box::new(source),
-                })
-            }
-        };
+        let ack = receive_ack(&mut self.inbox, stream_id, &self.path)
+            .await
+            .map_err(|source| publication_reply_error(self.path.clone(), source))?;
         Ok((
             self.summary,
             crate::rooted_fs::PublishedFileProof {
@@ -495,7 +540,7 @@ impl PreparedRemoteFile {
                 Bytes::new(),
             )?)
             .await?;
-        receive_file_control(&mut self.inbox, stream, FrameKind::FileAborted, &[]).await?;
+        receive_file_control(&mut self.inbox, stream, FrameKind::FileAborted, &[], None).await?;
         Ok(())
     }
 }
@@ -509,9 +554,14 @@ impl SentRemoteFile {
         self.ready().await?.abort().await
     }
 
-    async fn ready(mut self) -> Result<PreparedRemoteFile> {
+    async fn ready(self) -> Result<PreparedRemoteFile> {
+        self.wait_ready(false).await
+    }
+
+    async fn wait_ready(mut self, publishing: bool) -> Result<PreparedRemoteFile> {
         let stream = self.0.inbox.stream_id();
-        receive_file_control(&mut self.0.inbox, stream, FrameKind::FileReady, &[]).await?;
+        let path = publishing.then_some(&self.0.path);
+        receive_file_control(&mut self.0.inbox, stream, FrameKind::FileReady, &[], path).await?;
         Ok(self.0)
     }
 
@@ -534,24 +584,17 @@ impl SentRemoteFile {
             )?)
             .await
         {
-            return Err(self
-                .0
-                .inbox
-                .take_peer_error()
-                .map_or_else(|| error.into(), RemoteTransferError::Peer));
+            return Err(self.0.inbox.take_peer_error().map_or_else(
+                || error.into(),
+                |detail| RemoteTransferError::Peer(refusal_detail(&detail).into()),
+            ));
         }
         // FIFO preserves verification before publication on the server, but
         // it may have consumed FilePublish even if FileReady never reached us.
         let path = self.0.path.clone();
-        self.ready()
+        self.wait_ready(true)
             .await
-            .map_err(|source| match source {
-                RemoteTransferError::Peer(_) => source,
-                source => RemoteTransferError::PublicationUnconfirmed {
-                    path,
-                    source: Box::new(source),
-                },
-            })?
+            .map_err(|source| publication_reply_error(path, source))?
             .receive_publication()
             .await
     }
@@ -805,8 +848,7 @@ fn early_stream_response(
     stream: StreamId,
 ) -> RemoteTransferError {
     match frame {
-        Some(frame) => crate::remote::router::stream_error(frame.frame())
-            .map(RemoteTransferError::Peer)
+        Some(frame) => file_reply_error(frame.frame(), None)
             .unwrap_or_else(|| RemoteTransferError::PrematureFetchFrame(frame.frame().kind())),
         None => RemoteTransferError::UnexpectedStreamEnd {
             stream_id: stream.get(),
@@ -987,8 +1029,12 @@ pub async fn serve_incoming_file_rooted(
     let ready = match ready {
         Ok(ready) => ready,
         Err(error) => {
-            sender
-                .flush_stream_error(stream_id, &error.to_string())
+            let _ = sender
+                .send_stream_error(
+                    stream_id,
+                    FrameFlags::FINAL,
+                    &file_refusal(&error.to_string()),
+                )
                 .await;
             return Err(error);
         }
@@ -996,6 +1042,8 @@ pub async fn serve_incoming_file_rooted(
     let (summary, publication) =
         publish_ready_reconstruction(ready, &mut inbox, sender, peer, group_scope).await?;
     if let Some(publication) = publication {
+        // Native work is complete even if the final flush is still pending.
+        inbox.retire_admission();
         sender
             .send(Frame::new(
                 FrameKind::Ack,
@@ -1033,6 +1081,7 @@ async fn publish_ready_reconstruction(
             stream_id,
             FrameKind::FilePublish,
             &[FrameKind::FileAbort, FrameKind::FileGroup],
+            None,
         )
         .await
     }
@@ -1053,6 +1102,7 @@ async fn publish_ready_reconstruction(
         tokio::task::spawn_blocking(move || ready.abort_blocking())
             .await
             .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))??;
+        inbox.retire_admission();
         sender
             .send(Frame::new(
                 FrameKind::FileAborted,
@@ -1095,9 +1145,16 @@ async fn publish_ready_reconstruction(
     match committed {
         Ok((summary, proof)) => Ok((summary, Some(proof))),
         Err(error) => {
-            sender
-                .flush_stream_error(stream_id, &error.to_string())
-                .await;
+            let (flags, detail) = match &error {
+                RemoteTransferError::PublishedButFinalizationFailed { detail, .. } => {
+                    (FrameFlags::empty(), format!("{FILE_COMMITTED}{detail}"))
+                }
+                RemoteTransferError::PublicationUnconfirmed { source, .. } => {
+                    (FrameFlags::empty(), source.to_string())
+                }
+                _ => (FrameFlags::FINAL, file_refusal(&error.to_string())),
+            };
+            let _ = sender.send_stream_error(stream_id, flags, &detail).await;
             Err(error)
         }
     }
@@ -1396,6 +1453,7 @@ async fn receive_file_control(
     stream_id: StreamId,
     expected: FrameKind,
     alternatives: &[FrameKind],
+    publishing: Option<&RelativePath>,
 ) -> Result<FrameKind> {
     let routed = inbox
         .recv()
@@ -1406,8 +1464,8 @@ async fn receive_file_control(
         })?;
     let frame = routed.frame();
     require_stream(frame, stream_id)?;
-    if let Some(error) = crate::remote::router::stream_error(frame) {
-        return Err(RemoteTransferError::Peer(error));
+    if let Some(error) = file_reply_error(frame, publishing) {
+        return Err(error);
     }
     require_empty_flags(frame)?;
     if frame.kind() != expected && !alternatives.contains(&frame.kind()) {
@@ -1426,9 +1484,10 @@ async fn receive_file_control(
     Ok(frame.kind())
 }
 
-pub(crate) async fn receive_ack(
+async fn receive_ack(
     inbox: &mut StreamInbox,
     stream_id: StreamId,
+    path: &RelativePath,
 ) -> Result<crate::protocol::WireFileAck> {
     let routed = inbox
         .recv()
@@ -1439,8 +1498,8 @@ pub(crate) async fn receive_ack(
         })?;
     let frame = routed.frame();
     require_stream(frame, stream_id)?;
-    if let Some(error) = crate::remote::router::stream_error(frame) {
-        return Err(RemoteTransferError::Peer(error));
+    if let Some(error) = file_reply_error(frame, Some(path)) {
+        return Err(error);
     }
     require_empty_flags(frame)?;
     if frame.kind() != FrameKind::Ack {

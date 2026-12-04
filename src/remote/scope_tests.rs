@@ -90,7 +90,12 @@ async fn reject(selected: &Path, operation: Operation, kind: FrameKind, payload:
         let error = server.await.unwrap().unwrap_err();
         if matches!(kind, FrameKind::FileBegin | FrameKind::FileFetchRequest | FrameKind::DeltaFetchRequest | FrameKind::Mutation) {
             let frame = response.unwrap().unwrap();
-            assert_eq!(crate::remote::router::stream_error(frame.frame()).as_deref(), Some(error.to_string().as_str()));
+            let detail = if kind == FrameKind::FileBegin {
+                crate::remote::transfer::file_refusal(&error.to_string())
+            } else {
+                error.to_string()
+            };
+            assert_eq!(crate::remote::router::stream_error(frame.frame()).as_deref(), Some(detail.as_str()));
         } else {
             assert!(!matches!(response, Ok(Some(_))), "{operation:?} {kind:?} emitted a response");
         }

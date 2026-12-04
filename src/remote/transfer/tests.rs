@@ -338,7 +338,11 @@ async fn file_ack_rejects_malformed_proofs_and_flags_on_the_router_path() {
             .send(Frame::new(FrameKind::Ack, flags, id, payload).unwrap())
             .await
             .unwrap();
-        assert!(receive_ack(&mut inbox, id).await.is_err());
+        assert!(
+            receive_ack(&mut inbox, id, &RelativePath::new("file").unwrap())
+                .await
+                .is_err()
+        );
     }
 }
 

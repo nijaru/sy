@@ -101,5 +101,6 @@ pub(super) async fn serve(
     })
     .await
     .map_err(|error| GroupError::Worker(error.to_string()))??;
+    inbox.retire_admission();
     send_result(sender, stream, WireGroupResult::Declarations(sealed)).await
 }

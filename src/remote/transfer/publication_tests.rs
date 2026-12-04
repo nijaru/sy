@@ -13,6 +13,13 @@ async fn capture() -> CapturedTransfer {
 }
 
 async fn capture_scoped(scope: Option<crate::protocol::ResolvedOperand>) -> CapturedTransfer {
+    capture_with_digest(scope, *blake3::hash(b"NEW").as_bytes()).await
+}
+
+async fn capture_with_digest(
+    scope: Option<crate::protocol::ResolvedOperand>,
+    digest: [u8; 32],
+) -> CapturedTransfer {
     let destination = tempfile::tempdir().unwrap();
     let target = destination.path().join("file");
     std::fs::write(&target, b"OLD").unwrap();
@@ -79,29 +86,28 @@ async fn capture_scoped(scope: Option<crate::protocol::ResolvedOperand>) -> Capt
             FrameKind::FileEnd,
             FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
             id,
-            WireFileEnd::new(3, *blake3::hash(b"NEW").as_bytes())
-                .encode()
-                .unwrap(),
+            WireFileEnd::new(3, digest).encode().unwrap(),
         )
         .unwrap(),
     ] {
         sender.send(frame).await.unwrap();
     }
-    let captured = inbox.recv().await.unwrap().unwrap();
-    assert_eq!(
-        std::fs::read(&target).unwrap(),
-        b"OLD",
-        "capture published before permission"
-    );
-    assert_eq!(
-        opened_identity(&std::fs::metadata(&target).unwrap()).unwrap(),
-        old_identity
-    );
-    assert_eq!(captured.frame().kind(), FrameKind::FileReady);
-    assert_eq!(captured.frame().stream_id(), id);
-    assert!(captured.frame().flags().is_empty());
-    assert!(captured.frame().payload().is_empty());
-    drop(captured);
+    if digest == *blake3::hash(b"NEW").as_bytes() {
+        let captured = inbox.recv().await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"OLD",
+            "capture published before permission"
+        );
+        assert_eq!(
+            opened_identity(&std::fs::metadata(&target).unwrap()).unwrap(),
+            old_identity
+        );
+        assert_eq!(captured.frame().kind(), FrameKind::FileReady);
+        assert_eq!(captured.frame().stream_id(), id);
+        assert!(captured.frame().flags().is_empty());
+        assert!(captured.frame().payload().is_empty());
+    }
     CapturedTransfer {
         destination,
         client,
@@ -337,7 +343,9 @@ async fn explicit_publication_completes_on_the_existing_saturated_stream() {
         )
         .await
         .unwrap();
-    let ack = receive_ack(&mut captured.inbox, id).await.unwrap();
+    let ack = receive_ack(&mut captured.inbox, id, &RelativePath::new("file").unwrap())
+        .await
+        .unwrap();
     let summary = captured.server.await.unwrap().unwrap();
     assert_eq!(summary.digest, *blake3::hash(b"NEW").as_bytes());
     let target = captured.destination.path().join("file");
@@ -449,23 +457,54 @@ async fn invalid_publication_controls_abort_private_capture() {
 }
 
 #[tokio::test]
-async fn sent_publication_without_acknowledgement_is_unconfirmed() {
-    let (client_io, mut peer) = tokio::io::duplex(4096);
-    let (read, write) = tokio::io::split(client_io);
-    let router =
-        FrameRouter::start(read, write, RouterRole::Client, RouterConfig::default()).unwrap();
-    let sender = router.sender();
-    let inbox = sender.open_stream().unwrap();
-    let id = inbox.stream_id();
-    let path = RelativePath::new("report").unwrap();
+async fn staged_digest_failure_reports_definite_refusal_with_native_cause() {
+    let mut captured = capture_with_digest(None, [0; 32]).await;
+    let path = RelativePath::new("file").unwrap();
+    let stream = captured.inbox.stream_id();
+    let refusal = receive_file_control(
+        &mut captured.inbox,
+        stream,
+        FrameKind::FileReady,
+        &[],
+        Some(&path),
+    )
+    .await
+    .unwrap_err();
+    let cause = captured.server.await.unwrap().unwrap_err();
+    assert!(matches!(cause, RemoteTransferError::DigestMismatch));
+    assert!(matches!(refusal, RemoteTransferError::Peer(detail) if detail == cause.to_string()));
+    assert_eq!(
+        std::fs::read(captured.destination.path().join("file")).unwrap(),
+        b"OLD"
+    );
+    assert_eq!(
+        std::fs::read_dir(captured.destination.path())
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn push_reports_post_publication_cleanup_failure_as_committed() {
+    let captured = capture().await;
+    let stage = std::fs::read_dir(captured.destination.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .expect("private stage is present during FileReady");
+    // The namespace owner can publish the file but cannot remove this entry.
+    let foreign = stage.join("foreign");
+    std::fs::write(&foreign, b"keep").unwrap();
+    let path = RelativePath::new("file").unwrap();
     let prepared = PreparedRemoteFile {
-        sender,
-        inbox,
+        sender: captured.client.sender(),
+        inbox: captured.inbox,
         path: path.clone(),
         summary: TransferSummary {
-            file_size: 0,
-            digest: *blake3::hash(b"").as_bytes(),
-            literal_bytes: 0,
+            file_size: 3,
+            digest: *blake3::hash(b"NEW").as_bytes(),
+            literal_bytes: 3,
             reused_bytes: 0,
         },
         copied_input: crate::endpoint::source_input::CopiedInput {
@@ -473,18 +512,87 @@ async fn sent_publication_without_acknowledgement_is_unconfirmed() {
                 version: None,
                 preservation: None,
             },
-            digest: [0; 32],
+            digest: *blake3::hash(b"NEW").as_bytes(),
         },
     };
-    let (result, ()) = tokio::join!(prepared.publish(), async {
-        let request = crate::protocol::read_frame(&mut peer).await.unwrap();
-        assert_eq!(request.kind(), FrameKind::FilePublish);
-        assert_eq!(request.stream_id(), id);
-        drop(peer);
-    });
-    assert!(
-        matches!(result, Err(RemoteTransferError::PublicationUnconfirmed { path: actual, .. }) if actual == path)
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(3), prepared.publish())
+        .await
+        .unwrap()
+        .unwrap_err();
+    let worker = captured.server.await.unwrap().unwrap_err();
+    assert!(matches!(
+        (reply, worker),
+        (
+            RemoteTransferError::PublishedButFinalizationFailed { path: remote, detail },
+            RemoteTransferError::PublishedButFinalizationFailed { path: local, detail: cause },
+        ) if remote == path && local == path && detail == cause && cause.contains("private staging cleanup failed")
+    ));
+    assert_eq!(
+        std::fs::read(captured.destination.path().join("file")).unwrap(),
+        b"NEW"
     );
+    assert_eq!(std::fs::read(foreign).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn publication_without_a_definite_result_is_unconfirmed() {
+    // An empty-flag error can report uncertainty explicitly. Older peers
+    // could use an unmarked Error|FINAL even after changing the destination.
+    for flags in [None, Some(FrameFlags::empty()), Some(FrameFlags::FINAL)] {
+        let (client_io, mut peer) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(client_io);
+        let router =
+            FrameRouter::start(read, write, RouterRole::Client, RouterConfig::default()).unwrap();
+        let sender = router.sender();
+        let inbox = sender.open_stream().unwrap();
+        let id = inbox.stream_id();
+        let path = RelativePath::new("report").unwrap();
+        let prepared = PreparedRemoteFile {
+            sender,
+            inbox,
+            path: path.clone(),
+            summary: TransferSummary {
+                file_size: 0,
+                digest: *blake3::hash(b"").as_bytes(),
+                literal_bytes: 0,
+                reused_bytes: 0,
+            },
+            copied_input: crate::endpoint::source_input::CopiedInput {
+                input: crate::endpoint::source_input::ClosedInput {
+                    version: None,
+                    preservation: None,
+                },
+                digest: [0; 32],
+            },
+        };
+        let (result, ()) = tokio::join!(prepared.publish(), async {
+            let request = crate::protocol::read_frame(&mut peer).await.unwrap();
+            assert_eq!(request.kind(), FrameKind::FilePublish);
+            assert_eq!(request.stream_id(), id);
+            if let Some(flags) = flags {
+                crate::protocol::write_frame(
+                    &mut peer,
+                    &Frame::new(FrameKind::Error, flags, id, "rename outcome uncertain").unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+            drop(peer);
+        });
+        let Err(RemoteTransferError::PublicationUnconfirmed {
+            path: actual,
+            source,
+        }) = result
+        else {
+            panic!("publication result was definite");
+        };
+        assert_eq!(actual, path);
+        if flags.is_some() {
+            assert!(
+                matches!(*source, RemoteTransferError::PeerPublication(ref detail) if detail == "rename outcome uncertain")
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -558,9 +666,13 @@ async fn staged_create_refusal_reaches_pipelined_publish() {
     })
     .await
     .unwrap();
-    let server_error = server_task.await.unwrap().to_string();
+    let server_error = server_task.await.unwrap();
+    assert!(matches!(
+        server_error,
+        RemoteTransferError::UnexpectedDestination { .. }
+    ));
     assert!(
-        matches!(result, Err(RemoteTransferError::Peer(ref detail)) if *detail == server_error),
+        matches!(result, Err(RemoteTransferError::Peer(ref detail)) if *detail == server_error.to_string()),
         "{result:?}"
     );
     assert_eq!(

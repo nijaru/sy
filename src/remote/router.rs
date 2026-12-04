@@ -2,7 +2,8 @@ mod idle;
 
 use self::idle::{Direction, Idle, Phase, Transport};
 use crate::protocol::{
-    read_frame_header, write_frame, Frame, FrameHeader, FrameKind, StreamId, MAX_FRAME_PAYLOAD,
+    read_frame_header, write_frame, Frame, FrameFlags, FrameHeader, FrameKind, StreamId,
+    MAX_FRAME_PAYLOAD,
 };
 use futures::FutureExt;
 use std::collections::HashMap;
@@ -269,12 +270,36 @@ enum StreamRoute {
     // The local owner failed before its fetch footer. Bytes already sent by
     // the peer can cross Cancel on the pipe while the session shuts down.
     AbandonedFetch,
+    DiscardRefused(RefusedStream),
 }
 
 struct Capacity {
     frames: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     quantum: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RefusedStream {
+    Group,
+    Push,
+}
+
+impl RefusedStream {
+    fn ends_at(self, kind: FrameKind, flags: FrameFlags) -> bool {
+        kind == FrameKind::Cancel
+            || match self {
+                Self::Group => {
+                    kind == FrameKind::GroupMembersEnd || flags.contains(FrameFlags::FINAL)
+                }
+                // FileEnd closes the bytes. An optimistic sender can already
+                // have its publication control in flight on the same stream.
+                Self::Push => matches!(
+                    kind,
+                    FrameKind::FilePublish | FrameKind::FileAbort | FrameKind::FileGroup
+                ),
+            }
+    }
 }
 
 type FramePermits = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
@@ -460,6 +485,19 @@ impl RouterSender {
 
     /// Send the v4.3 stream error before the caller tears down the session.
     pub(super) async fn flush_stream_error(&self, stream: StreamId, detail: &str) {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.send_stream_error(stream, FrameFlags::FINAL, detail),
+        )
+        .await;
+    }
+
+    pub(super) async fn send_stream_error(
+        &self,
+        stream: StreamId,
+        flags: FrameFlags,
+        detail: &str,
+    ) -> Result<(), SharedRouterError> {
         let detail: String = detail
             .chars()
             .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -468,14 +506,9 @@ impl RouterSender {
                 (*len <= MAX_STREAM_ERROR_BYTES).then_some(ch)
             })
             .collect();
-        let frame = Frame::new(
-            FrameKind::Error,
-            crate::protocol::FrameFlags::FINAL,
-            stream,
-            detail,
-        )
-        .expect("bounded stream error");
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.send(frame)).await;
+        let frame =
+            Frame::new(FrameKind::Error, flags, stream, detail).expect("bounded stream error");
+        self.send(frame).await
     }
 
     fn pong(&self, payload: bytes::Bytes) -> Result<(), SharedRouterError> {
@@ -495,6 +528,14 @@ impl RouterSender {
                 _byte_permit: bytes,
             },
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_outbound_completion(&self) -> OwnedSemaphorePermit {
+        let frames = &self.inner.outbound_completion.frames;
+        Arc::clone(frames)
+            .try_acquire_many_owned(frames.available_permits() as u32)
+            .unwrap()
     }
 
     pub(crate) fn check_active(&self) -> Result<(), SharedRouterError> {
@@ -532,11 +573,39 @@ pub struct StreamInbox {
     receiver: mpsc::UnboundedReceiver<RoutedFrame>,
     terminal: watch::Receiver<Option<Terminal>>,
     inner: Weak<RouterInner>,
+    admission: Option<OwnedSemaphorePermit>,
 }
 
 impl StreamInbox {
     pub const fn stream_id(&self) -> StreamId {
         self.stream_id
+    }
+
+    pub(super) fn set_admission(&mut self, permit: OwnedSemaphorePermit) {
+        self.admission = Some(permit);
+    }
+
+    pub(super) fn retire_admission(&mut self) {
+        self.admission.take();
+    }
+
+    pub(super) fn discard_refused(mut self, kind: RefusedStream) {
+        if let Some(inner) = self.inner.upgrade() {
+            debug_assert!(inner.role.peer_owns(self.stream_id));
+            if let Ok(mut streams) = inner.streams.lock() {
+                let mut ended = false;
+                while let Ok(routed) = self.receiver.try_recv() {
+                    ended |= kind.ends_at(routed.frame.kind(), routed.frame.flags());
+                }
+                if let Some(route) = streams.get_mut(&self.stream_id) {
+                    if ended {
+                        streams.remove(&self.stream_id);
+                    } else {
+                        *route = StreamRoute::DiscardRefused(kind);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn abandon_fetch(self) {
@@ -558,7 +627,7 @@ impl StreamInbox {
 
     fn take_error_frame(&mut self) -> Option<RoutedFrame> {
         while let Ok(frame) = self.receiver.try_recv() {
-            if is_stream_error(frame.frame()) {
+            if is_error_detail(frame.frame()) {
                 return Some(frame);
             }
         }
@@ -592,14 +661,18 @@ impl StreamInbox {
 
 const MAX_STREAM_ERROR_BYTES: usize = 2048;
 
-fn is_stream_error(frame: &Frame) -> bool {
-    frame.kind() == FrameKind::Error
-        && frame.flags() == crate::protocol::FrameFlags::FINAL
-        && frame.payload().len() <= MAX_STREAM_ERROR_BYTES
+fn is_error_detail(frame: &Frame) -> bool {
+    frame.kind() == FrameKind::Error && frame.payload().len() <= MAX_STREAM_ERROR_BYTES
+}
+
+pub(super) fn error_detail(frame: &Frame) -> Option<String> {
+    is_error_detail(frame).then(|| String::from_utf8_lossy(frame.payload()).into_owned())
 }
 
 pub(super) fn stream_error(frame: &Frame) -> Option<String> {
-    is_stream_error(frame).then(|| String::from_utf8_lossy(frame.payload()).into_owned())
+    (frame.flags() == FrameFlags::FINAL)
+        .then(|| error_detail(frame))
+        .flatten()
 }
 
 impl Drop for StreamInbox {
@@ -633,6 +706,11 @@ pub struct IncomingStreams {
 }
 
 impl IncomingStreams {
+    #[cfg(test)]
+    pub(super) fn has_queued_request(&self) -> bool {
+        !self.receiver.is_empty()
+    }
+
     pub async fn recv(&mut self) -> Result<Option<IncomingStream>, SharedRouterError> {
         tokio::select! {
             biased;
@@ -944,13 +1022,12 @@ where
                 }
                 return Ok(());
             };
-            if !pending
+            let follows_parked = pending
                 .frame
                 .as_ref()
-                .is_some_and(|frame| frame.stream_id() == header.stream_id)
-            {
-                validate_inbound_header(inner, header).map_err(Arc::new)?;
-            }
+                .is_some_and(|frame| frame.stream_id() == header.stream_id);
+            let refused =
+                validate_inbound_header(inner, header, follows_parked).map_err(Arc::new)?;
             if header.stream_id.is_control() {
                 if timed {
                     idle.phase(Phase::Control);
@@ -959,6 +1036,24 @@ where
                     .read_while_draining(inner, header.read_body(&mut reader))
                     .await?;
                 handle_control(sender, frame)?;
+                continue;
+            }
+            if let Some(refused) = refused {
+                if follows_parked {
+                    pending.discard_parked(inner)?;
+                }
+                header
+                    .discard_body(&mut reader)
+                    .await
+                    .map_err(RouterError::from)
+                    .map_err(Arc::new)?;
+                if refused.ends_at(header.kind, header.flags) {
+                    let mut streams = inner
+                        .streams
+                        .lock()
+                        .map_err(|_| Arc::new(RouterError::StatePoisoned))?;
+                    streams.remove(&header.stream_id);
+                }
                 continue;
             }
             if uses_completion_reserve(header.kind, header.payload_len) {
@@ -1034,6 +1129,16 @@ impl PendingInbound {
         let Some(frame) = &self.frame else {
             return Ok(());
         };
+        let refused = {
+            let streams = inner
+                .streams
+                .lock()
+                .map_err(|_| Arc::new(RouterError::StatePoisoned))?;
+            refused_route(&streams, frame.stream_id()).is_some()
+        };
+        if refused {
+            return self.discard_parked(inner);
+        }
         let capacity = inner.inbound.acquire(frame.payload().len(), "inbound");
         let permits = tokio::select! {
             biased;
@@ -1044,6 +1149,15 @@ impl PendingInbound {
         };
         let frame = self.frame.take().expect("pending bulk frame");
         route_inbound(inner, routed_frame(inner, frame, permits)).map_err(Arc::new)?;
+        for routed in self.following.drain(..) {
+            route_inbound(inner, routed).map_err(Arc::new)?;
+        }
+        Ok(())
+    }
+
+    fn discard_parked(&mut self, inner: &Arc<RouterInner>) -> Result<(), SharedRouterError> {
+        // Following frames may include the terminal frame for this route.
+        self.frame = None;
         for routed in self.following.drain(..) {
             route_inbound(inner, routed).map_err(Arc::new)?;
         }
@@ -1280,12 +1394,26 @@ async fn write_with_deadline<T>(
     }
 }
 
-fn validate_inbound_header(inner: &RouterInner, header: FrameHeader) -> Result<(), RouterError> {
+fn refused_route(
+    streams: &HashMap<StreamId, StreamRoute>,
+    stream: StreamId,
+) -> Option<RefusedStream> {
+    match streams.get(&stream) {
+        Some(StreamRoute::DiscardRefused(refused)) => Some(*refused),
+        _ => None,
+    }
+}
+
+fn validate_inbound_header(
+    inner: &RouterInner,
+    header: FrameHeader,
+    follows_parked: bool,
+) -> Result<Option<RefusedStream>, RouterError> {
     let stream_id = header.stream_id;
     let kind = header.kind;
     if stream_id.is_control() {
         return if matches!(kind, FrameKind::Ping | FrameKind::Pong | FrameKind::Error) {
-            Ok(())
+            Ok(None)
         } else {
             Err(RouterError::UnexpectedControl(kind))
         };
@@ -1297,8 +1425,8 @@ fn validate_inbound_header(inner: &RouterInner, header: FrameHeader) -> Result<(
     if inner.terminal.borrow().is_some() {
         return Err(RouterError::ShuttingDown);
     }
-    if streams.contains_key(&stream_id) {
-        return Ok(());
+    if follows_parked || streams.contains_key(&stream_id) {
+        return Ok(refused_route(&streams, stream_id));
     }
     if inner.role == RouterRole::Client || !inner.role.peer_owns(stream_id) {
         return Err(RouterError::InvalidPeerStreamId {
@@ -1312,7 +1440,8 @@ fn validate_inbound_header(inner: &RouterInner, header: FrameHeader) -> Result<(
             kind,
         });
     }
-    ensure_stream_capacity(inner, &streams)
+    ensure_stream_capacity(inner, &streams)?;
+    Ok(None)
 }
 
 fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), RouterError> {
@@ -1329,6 +1458,12 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
             StreamRoute::Deliver(sender) => sender
                 .send(routed)
                 .map_err(|_| RouterError::StreamClosed(stream_id.get())),
+            StreamRoute::DiscardRefused(kind) => {
+                if kind.ends_at(routed.frame.kind(), routed.frame.flags()) {
+                    streams.remove(&stream_id);
+                }
+                Ok(())
+            }
             StreamRoute::AbandonedFetch => match routed.frame.kind() {
                 FrameKind::DeltaFetchReady
                 | FrameKind::FileMetadata
@@ -1364,6 +1499,7 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
             receiver,
             terminal: inner.terminal.subscribe(),
             inner: Arc::downgrade(inner),
+            admission: None,
         };
         // Publication is serialized with termination. Never drop an inbox while
         // holding the registry lock: its Drop removes its registration.
@@ -1425,6 +1561,7 @@ fn register_stream(
         receiver,
         terminal: inner.terminal.subscribe(),
         inner: Arc::downgrade(inner),
+        admission: None,
     })
 }
 

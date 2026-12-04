@@ -205,7 +205,18 @@ async fn runtime_refuses_delta_without_negotiated_capability_or_source_role() {
                 crate::remote::runtime::ServerRemoteSession::accept(sr, sw, Default::default())
                     .await
                     .unwrap();
-            session.next_request().await.err().unwrap()
+            match session.next_request().await.err().unwrap() {
+                crate::remote::runtime::RemoteSessionError::ReplyRequired {
+                    stream, cause, ..
+                } => {
+                    session
+                        .sender()
+                        .flush_stream_error(stream, &cause.to_string())
+                        .await;
+                    *cause
+                }
+                error => error,
+            }
         });
         let mut capabilities = CapabilitySet::all();
         capabilities.remove(missing);

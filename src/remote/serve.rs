@@ -1,5 +1,5 @@
 use crate::remote::fetch::{decode_incoming_file_fetch, serve_decoded_file_fetch};
-use crate::remote::router::RouterConfig;
+use crate::remote::router::{RefusedStream, RouterConfig};
 use crate::remote::runtime::{
     IncomingRequest, RemoteSessionError, ServerAclHandler, ServerBsdFlagsHandler,
     ServerFileHandler, ServerHashHandler, ServerMetadataHandler, ServerMutationHandler,
@@ -63,9 +63,7 @@ struct NativeRequestHandlers {
     fetch: ServerFetchHandler,
     resolved: crate::protocol::ResolvedOperand,
     group_slot: std::sync::Arc<tokio::sync::Semaphore>,
-    group_waiter: std::sync::Arc<tokio::sync::Semaphore>,
     push_slots: std::sync::Arc<tokio::sync::Semaphore>,
-    push_waiters: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 /// Pull-session whole/delta source producer. The compression policy mirrors
@@ -158,6 +156,19 @@ async fn serve_requests(
                     Ok(None) => {
                         accepting = false;
                         Ok(())
+                    }
+                    Err(RemoteSessionError::ReplyRequired { stream, kind, cause }) => {
+                        let sender = session.sender();
+                        let detail = cause.to_string();
+                        let detail = if kind == crate::protocol::FrameKind::FileBegin {
+                            crate::remote::transfer::file_refusal(&detail)
+                        } else {
+                            detail
+                        };
+                        // Dequeue has completed. Handler joins cannot cancel the
+                        // reply while it waits for room in the writer queue.
+                        let _ = sender.send_stream_error(stream, crate::protocol::FrameFlags::FINAL, &detail).await;
+                        Err(ServeError::Session(*cause))
                     }
                     Err(error) => Err(ServeError::Session(error)),
                 }
@@ -286,11 +297,7 @@ impl RequestHandlers {
                     fetch: fetch_handler(session)?,
                     resolved: session.ready().resolved.clone(),
                     group_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-                    group_waiter: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
                     push_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
-                        session.push_file_window(),
-                    )),
-                    push_waiters: std::sync::Arc::new(tokio::sync::Semaphore::new(
                         session.push_file_window(),
                     )),
                 })
@@ -374,27 +381,25 @@ fn spawn_request(
             let native = handlers.native()?;
             let handler = native.file.clone();
             let sender = native.fetch.sender.clone();
-            let slots = native.push_slots.clone();
-            let waiters = native.push_waiters.clone();
+            let Ok(permit) = native.push_slots.clone().try_acquire_owned() else {
+                let stream = incoming.stream_id();
+                incoming.inbox.discard_refused(RefusedStream::Push);
+                tasks.spawn(async move {
+                    sender
+                        .send_stream_error(
+                            stream,
+                            crate::protocol::FrameFlags::FINAL,
+                            &crate::remote::transfer::file_refusal(
+                                "too many concurrent PUSH files",
+                            ),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())
+                });
+                return Ok(());
+            };
+            incoming.inbox.set_admission(permit);
             tasks.spawn(async move {
-                let _permit = match slots.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        let Ok(_waiting) = waiters.try_acquire_owned() else {
-                            let error = "too many concurrent PUSH files";
-                            incoming.first.release_capacity();
-                            sender.flush_stream_error(incoming.stream_id(), error).await;
-                            return Err(error.into());
-                        };
-                        // Idle openers cannot pin active reconstruction input.
-                        incoming.first.release_capacity();
-                        tokio::select! {
-                            biased;
-                            error = sender.closed() => return Err(error.to_string()),
-                            permit = slots.acquire_owned() => permit.map_err(|error| error.to_string())?,
-                        }
-                    }
-                };
                 handler
                     .serve(incoming)
                     .await
@@ -478,29 +483,24 @@ fn spawn_request(
             let native = handlers.native()?;
             let handler = native.fetch.clone();
             let resolved = native.resolved.clone();
-            let group_slot = native.group_slot.clone();
-            let group_waiter = native.group_waiter.clone();
+            let Ok(permit) = native.group_slot.clone().try_acquire_owned() else {
+                let stream = incoming.stream_id();
+                incoming.inbox.discard_refused(RefusedStream::Group);
+                tasks.spawn(async move {
+                    handler
+                        .sender
+                        .send_stream_error(
+                            stream,
+                            crate::protocol::FrameFlags::FINAL,
+                            "too many concurrent hardlink groups",
+                        )
+                        .await
+                        .map_err(|error| error.to_string())
+                });
+                return Ok(());
+            };
+            incoming.inbox.set_admission(permit);
             tasks.spawn(async move {
-                // Allow one successor during the terminal reply/cleanup race.
-                // Its opener cannot pin the receive budget of the active group.
-                let _permit = match group_slot.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        incoming.first.release_capacity();
-                        let Ok(waiting) = group_waiter.try_acquire_owned() else {
-                            let error = "too many concurrent hardlink groups";
-                            handler.sender.flush_stream_error(incoming.stream_id(), error).await;
-                            return Ok(());
-                        };
-                        let permit = tokio::select! {
-                            biased;
-                            error = handler.sender.closed() => return Err(error.to_string()),
-                            permit = group_slot.acquire_owned() => permit.map_err(|error| error.to_string())?,
-                        };
-                        drop(waiting);
-                        permit
-                    }
-                };
                 let result = match role {
                     crate::protocol::WireGroupRole::SourceCandidates => {
                         crate::remote::group::serve_source(
@@ -709,7 +709,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn next_group_waits_for_prior_admission_retirement() {
+    async fn refused_group_declarations_leave_active_group_capacity_and_session_intact() {
         use crate::protocol::{
             WireEntryKind, WireFileBasis, WireFileBegin, WireGroupMember, WireGroupOpen,
             WireGroupResult, WireGroupRole, WireGroupSeal,
@@ -725,6 +725,11 @@ mod tests {
             .await
             .unwrap()
             .remove(0);
+        let config = RouterConfig {
+            max_inbound_frames: 1,
+            max_inbound_bytes: crate::protocol::MAX_FRAME_PAYLOAD as u64,
+            ..RouterConfig::default()
+        };
         let (client_io, server_io) = tokio::io::duplex(4096);
         let (cr, cw) = tokio::io::split(client_io);
         let (sr, sw) = tokio::io::split(server_io);
@@ -739,20 +744,12 @@ mod tests {
                 },
                 RouterConfig::default()
             ),
-            ServerRemoteSession::accept(sr, sw, RouterConfig::default()),
+            ServerRemoteSession::accept(sr, sw, config),
         );
         let client = client.unwrap();
         let mut server = server.unwrap();
         crate::rooted_fs::test_source::scan(&server.scan_handler_rooted().unwrap()).await;
         let handlers = RequestHandlers::new(&server).unwrap();
-        let previous = handlers
-            .native()
-            .unwrap()
-            .group_slot
-            .clone()
-            .acquire_owned()
-            .await
-            .unwrap();
         let sender = client.sender();
         let mut inbox = sender.open_stream().unwrap();
         let stream = inbox.stream_id();
@@ -794,70 +791,344 @@ mod tests {
             count: 1,
             digest: *digest.finalize().as_bytes(),
         };
-        for (kind, payload) in [
-            (FrameKind::GroupMember, payload),
-            (FrameKind::GroupMembersEnd, seal.encode().unwrap()),
-        ] {
+        let mut tasks = JoinSet::new();
+        let request = server.next_request().await.unwrap().unwrap();
+        spawn_request(&mut tasks, &handlers, request).unwrap();
+
+        let mut excess = Vec::new();
+        for _ in 0..2 {
+            let inbox = sender.open_stream().unwrap();
             sender
-                .send(Frame::new(kind, FrameFlags::empty(), stream, payload).unwrap())
+                .send(
+                    Frame::new(
+                        FrameKind::GroupOpen,
+                        FrameFlags::empty(),
+                        inbox.stream_id(),
+                        opener.clone(),
+                    )
+                    .unwrap(),
+                )
                 .await
                 .unwrap();
+            let request = server.next_request().await.unwrap().unwrap();
+            spawn_request(&mut tasks, &handlers, request).unwrap();
+            excess.push(inbox);
         }
-        let request = server.next_request().await.unwrap().unwrap();
-        let mut tasks = JoinSet::new();
-        let spawned = spawn_request(&mut tasks, &handlers, request);
-        // Inspect the blocked next opener while the previous handler still
-        // owns its cleanup permit, then release before any assertion.
-        let early = if spawned.is_ok() {
-            tokio::time::timeout(Duration::from_millis(20), tasks.join_next()).await
-        } else {
-            Ok(None)
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for rejected in &mut excess {
+                let refusal = rejected.recv().await.unwrap().unwrap();
+                assert_eq!(
+                    crate::remote::router::stream_error(refusal.frame()).as_deref(),
+                    Some("too many concurrent hardlink groups"),
+                );
+            }
+
+            // More than the shared permit plus the router's one parked frame.
+            // All these declarations are legal to send without a GroupOpen ACK.
+            for _ in 0..3 {
+                for rejected in &excess {
+                    sender
+                        .send(
+                            Frame::new(
+                                FrameKind::GroupMember,
+                                FrameFlags::empty(),
+                                rejected.stream_id(),
+                                payload.clone(),
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            sender
+                .send(
+                    Frame::new(FrameKind::GroupMember, FrameFlags::empty(), stream, payload)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            for id in excess
+                .iter()
+                .map(|rejected| rejected.stream_id())
+                .chain([stream])
+            {
+                sender
+                    .send(
+                        Frame::new(
+                            FrameKind::GroupMembersEnd,
+                            FrameFlags::empty(),
+                            id,
+                            seal.encode().unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let declaration = inbox.recv().await.unwrap().unwrap();
+            assert_eq!(
+                WireGroupResult::decode(declaration.frame().payload()).unwrap(),
+                WireGroupResult::Declarations(seal)
+            );
+            while let Some(task) = tasks.join_next().await {
+                task.unwrap().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        server.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn excess_push_payload_cannot_starve_an_active_transfer() {
+        let root = tempfile::tempdir().unwrap();
+        let config = RouterConfig {
+            max_inbound_frames: 1,
+            max_inbound_bytes: crate::protocol::MAX_FRAME_PAYLOAD as u64,
+            ..RouterConfig::default()
         };
-        let mut excess = sender.open_stream().unwrap();
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (sr, sw) = tokio::io::split(server_io);
+        let (client, server) = tokio::join!(
+            ClientRemoteSession::connect(
+                cr,
+                cw,
+                crate::remote::operand::SessionQuery::Destination {
+                    path: root.path(),
+                    source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview: false,
+                    intent: Default::default(),
+                },
+                RouterConfig::default(),
+            ),
+            ServerRemoteSession::accept(sr, sw, config),
+        );
+        let client = client.unwrap();
+        let mut server = server.unwrap();
+        tokio::join!(
+            async {
+                let namespace = client
+                    .request_handle()
+                    .begin_namespace_qualification()
+                    .await
+                    .unwrap();
+                namespace
+                    .qualify(crate::engine::namespace::NamespaceParent::Root)
+                    .await
+                    .unwrap();
+                namespace.seal().await.unwrap();
+            },
+            async {
+                let Some(IncomingRequest::NamespaceBegin(incoming)) =
+                    server.next_request().await.unwrap()
+                else {
+                    panic!("missing namespace begin");
+                };
+                let (_, inbox) = crate::remote::namespace::decode_request(incoming).unwrap();
+                server.begin_namespace(inbox).await.unwrap();
+                let handler = server.namespace_handler().unwrap();
+                for _ in 0..2 {
+                    let Some(IncomingRequest::Namespace(incoming)) =
+                        server.next_request().await.unwrap()
+                    else {
+                        panic!("missing namespace request");
+                    };
+                    handler.serve(incoming).await.unwrap();
+                }
+            },
+        );
+        let mut handlers = RequestHandlers::new(&server).unwrap();
+        handlers.native.as_mut().unwrap().push_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut tasks = JoinSet::new();
+        let sender = client.sender();
+        let mut active = sender.open_stream().unwrap();
+        let mut refused = sender.open_stream().unwrap();
+        let active_id = active.stream_id();
+        let refused_id = refused.stream_id();
+        let send =
+            |id, kind, flags, payload| sender.send(Frame::new(kind, flags, id, payload).unwrap());
+        let data = bytes::Bytes::from_static(b"NEW");
+        let digest = *blake3::hash(&data).as_bytes();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for (id, path, size) in [(active_id, "active", 3), (refused_id, "refused", 9)] {
+                let begin = crate::protocol::WireFileBegin::whole(
+                    crate::remote::path::encode_relative_path(std::path::Path::new(path)).unwrap(),
+                    size,
+                );
+                send(
+                    id,
+                    FrameKind::FileBegin,
+                    FrameFlags::empty(),
+                    begin.encode().unwrap(),
+                )
+                .await
+                .unwrap();
+                let request = server.next_request().await.unwrap().unwrap();
+                spawn_request(&mut tasks, &handlers, request).unwrap();
+            }
+            for _ in 0..3 {
+                send(
+                    refused_id,
+                    FrameKind::Data,
+                    FrameFlags::empty(),
+                    data.clone(),
+                )
+                .await
+                .unwrap();
+            }
+            send(
+                active_id,
+                FrameKind::Data,
+                FrameFlags::empty(),
+                data.clone(),
+            )
+            .await
+            .unwrap();
+            for (id, size, digest) in [
+                (refused_id, 9, *blake3::hash(b"NEWNEWNEW").as_bytes()),
+                (active_id, 3, digest),
+            ] {
+                send(
+                    id,
+                    FrameKind::FileEnd,
+                    FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
+                    crate::protocol::WireFileEnd::new(size, digest)
+                        .encode()
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                // The v4.3 sender may pipeline Publish behind FileEnd.
+                send(
+                    id,
+                    FrameKind::FilePublish,
+                    FrameFlags::empty(),
+                    bytes::Bytes::new(),
+                )
+                .await
+                .unwrap();
+            }
+            let ready = active.recv().await.unwrap().unwrap();
+            assert_eq!(
+                ready.frame().kind(),
+                FrameKind::FileReady,
+                "{:?}",
+                ready.frame()
+            );
+            assert_eq!(
+                active.recv().await.unwrap().unwrap().frame().kind(),
+                FrameKind::Ack
+            );
+            let response = refused.recv().await.unwrap().unwrap();
+            assert_eq!(
+                crate::remote::router::stream_error(response.frame()).unwrap(),
+                crate::remote::transfer::file_refusal("too many concurrent PUSH files")
+            );
+            while let Some(task) = tasks.join_next().await {
+                task.unwrap().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(root.path().join("active")).unwrap(), data);
+        assert!(!root.path().join("refused").exists());
+        drop(client);
+        server.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dequeued_scope_refusal_survives_a_handler_join_with_a_full_writer_queue() {
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("chosen");
+        std::fs::write(&selected, b"OLD").unwrap();
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (sr, sw) = tokio::io::split(server_io);
+        let config = RouterConfig {
+            idle_timeout: None,
+            ..RouterConfig::default()
+        };
+        let (client, server) = tokio::join!(
+            ClientRemoteSession::connect(
+                cr,
+                cw,
+                crate::remote::operand::SessionQuery::Destination {
+                    path: &selected,
+                    source: crate::rooted_fs::operand::SourceShape::Leaf {
+                        name: crate::engine::domain::RelativePath::new("chosen").unwrap(),
+                    },
+                    preview: false,
+                    intent: Default::default(),
+                },
+                config,
+            ),
+            ServerRemoteSession::accept(sr, sw, config),
+        );
+        let client = client.unwrap();
+        let mut server = server.unwrap();
+        let permits = server.sender().hold_outbound_completion();
+        let sender = client.sender();
+        let mut inbox = sender.open_stream().unwrap();
+        let begin = crate::protocol::WireFileBegin::whole(
+            crate::remote::path::encode_relative_path(std::path::Path::new("sibling")).unwrap(),
+            0,
+        );
         sender
             .send(
                 Frame::new(
-                    FrameKind::GroupOpen,
+                    FrameKind::FileBegin,
                     FrameFlags::empty(),
-                    excess.stream_id(),
-                    opener,
+                    inbox.stream_id(),
+                    begin.encode().unwrap(),
                 )
                 .unwrap(),
             )
             .await
             .unwrap();
-        let request = server.next_request().await.unwrap().unwrap();
-        spawn_request(&mut tasks, &handlers, request).unwrap();
-        let refusal = tokio::time::timeout(Duration::from_secs(1), excess.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            crate::remote::router::stream_error(refusal.frame()).as_deref(),
-            Some("too many concurrent hardlink groups")
-        );
-        tasks.join_next().await.unwrap().unwrap().unwrap();
-        drop(previous);
-        spawned.unwrap();
-        assert!(
-            early.is_err(),
-            "next group must queue, not terminate the session"
-        );
-        let declaration = inbox.recv().await.unwrap().unwrap();
-        assert_eq!(
-            WireGroupResult::decode(declaration.frame().payload()).unwrap(),
-            WireGroupResult::Declarations(seal)
-        );
-        drop(declaration);
-        tokio::time::timeout(Duration::from_secs(5), tasks.join_next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        drop(client);
-        server.shutdown().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !server.has_queued_request() {
+                tokio::task::yield_now().await;
+            }
+            let mut tasks = JoinSet::new();
+            let (finish, wait) = tokio::sync::oneshot::channel();
+            let (finished, done) = tokio::sync::oneshot::channel();
+            tasks.spawn(async move {
+                wait.await.unwrap();
+                finished.send(()).unwrap();
+                Ok(())
+            });
+            let mut serving = std::pin::pin!(serve_requests(&mut server, &mut tasks, 2));
+            // The opener is ready and the only other arm is pending. This poll
+            // consumes the opener and then waits for outbound capacity.
+            assert!(futures::poll!(&mut serving).is_pending());
+            finish.send(()).unwrap();
+            done.await.unwrap();
+            assert!(futures::poll!(&mut serving).is_pending());
+            drop(permits);
+            let (result, response) = tokio::join!(serving, inbox.recv());
+            assert!(matches!(
+                result,
+                Err(ServeError::Session(RemoteSessionError::Scope(_)))
+            ));
+            let response = response.unwrap().unwrap();
+            let detail = crate::remote::router::stream_error(response.frame()).unwrap();
+            assert!(
+                detail.contains("selected operand scope mismatch for FileBegin"),
+                "{detail}"
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(selected).unwrap(), b"OLD");
+        assert!(!root.path().join("sibling").exists());
     }
 
     /// Saturate the real router with valid, unadmitted openers after two

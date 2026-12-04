@@ -13,7 +13,7 @@ use crate::protocol::{
 };
 use crate::remote::data::{DataChunk, DataDecoder};
 use crate::remote::router::{RoutedFrame, StreamInbox};
-use crate::rooted_fs::{RootedFs, RootedStagedFile};
+use crate::rooted_fs::{RootedFs, RootedFsError, RootedStagedFile};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -138,9 +138,38 @@ impl ReadyReconstruction {
         self,
         admission: &Arc<PublicationAdmission>,
     ) -> Result<(TransferSummary, crate::rooted_fs::PublishedFileProof)> {
+        let path = self.prepared.relative.clone();
         let (staged, summary, final_flags) = self.into_staged_blocking()?;
-        let published = staged.commit_with_admission(admission)?;
-        let proof = published.finalize_blocking(final_flags)?;
+        let committed_failure =
+            |error: RootedFsError| RemoteTransferError::PublishedButFinalizationFailed {
+                path: path.clone(),
+                detail: error.to_string(),
+            };
+        let published = staged
+            .commit_with_admission(admission)
+            .map_err(|error| match error {
+                RootedFsError::CommittedFinalizationFailed { .. }
+                | RootedFsError::CommittedParentChanged { .. }
+                | RootedFsError::CommittedCleanupPending { .. } => committed_failure(error),
+                RootedFsError::DestinationChanged(_)
+                | RootedFsError::NonEmptyDirectoryReplacement(_)
+                | RootedFsError::MountExchangeUnsupported(_)
+                | RootedFsError::RootChanged(_)
+                | RootedFsError::StagingEntryChanged(_)
+                | RootedFsError::StagingDirectoryChanged
+                | RootedFsError::CommitCancelled
+                | RootedFsError::CommitAdmissionExhausted
+                | RootedFsError::ReadOnlyRoot => error.into(),
+                // An unclassified filesystem error can be a failed or replayed
+                // publication syscall. Only proven pre-publication failures refuse.
+                _ => RemoteTransferError::PublicationUnconfirmed {
+                    path: path.clone(),
+                    source: Box::new(error.into()),
+                },
+            })?;
+        let proof = published
+            .finalize_blocking(final_flags)
+            .map_err(committed_failure)?;
         Ok((summary, proof))
     }
 }

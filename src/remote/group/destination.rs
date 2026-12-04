@@ -313,6 +313,7 @@ async fn declarations(
                     .take()
                     .ok_or(GroupError::Phase("missing prepared creator"))?;
                 joined(move || captured.abort_blocking().map_err(Into::into)).await?;
+                inbox.retire_admission();
                 send_result(sender, inbox.stream_id(), WireGroupResult::Aborted).await?;
                 return Ok(None);
             }
@@ -413,6 +414,7 @@ pub(super) async fn serve(
                 .take()
                 .ok_or(GroupError::Phase("destination ownership"))?;
             owner.abort().await?;
+            inbox.retire_admission();
             send_result(sender, stream, WireGroupResult::Aborted).await?;
             return Ok(());
         };
@@ -599,14 +601,22 @@ async fn publication_loop(
             }
         }
         let reply = reply?;
-        send_result(sender, stream, reply).await?;
-        if reply == WireGroupResult::Aborted && *published != 0 {
-            return Err(GroupError::Phase("group aborted after publication"));
-        }
-        if matches!(
+        let finished = matches!(
             reply,
             WireGroupResult::DestinationComplete { .. } | WireGroupResult::Aborted
-        ) {
+        );
+        let partial_abort = reply == WireGroupResult::Aborted && *published != 0;
+        if finished && !partial_abort {
+            if let Some(owner) = native.take() {
+                owner.abort().await?;
+            }
+            inbox.retire_admission();
+        }
+        send_result(sender, stream, reply).await?;
+        if partial_abort {
+            return Err(GroupError::Phase("group aborted after publication"));
+        }
+        if finished {
             return Ok(());
         }
     }

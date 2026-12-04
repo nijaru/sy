@@ -78,6 +78,14 @@ pub enum RemoteSessionError {
     #[error("remote request refused: {0}")]
     Peer(String),
 
+    #[error("{cause}")]
+    ReplyRequired {
+        stream: crate::protocol::StreamId,
+        kind: FrameKind,
+        #[source]
+        cause: Box<RemoteSessionError>,
+    },
+
     #[error("unsupported request opener: {0:?}")]
     UnsupportedRequest(FrameKind),
 
@@ -698,6 +706,11 @@ impl ServerRemoteSession {
         self.router.sender()
     }
 
+    #[cfg(test)]
+    pub(super) fn has_queued_request(&mut self) -> bool {
+        self.router.incoming().has_queued_request()
+    }
+
     pub fn scan_handler(&self) -> ServerScanHandler {
         ServerScanHandler {
             rooted: self.opened.rooted.clone(),
@@ -1040,6 +1053,8 @@ impl ServerRemoteSession {
         Ok(())
     }
 
+    /// Dequeue and validate atomically with respect to async cancellation.
+    /// A `ReplyRequired` error transfers ownership of the refusal to dispatch.
     pub async fn next_request(&mut self) -> Result<Option<IncomingRequest>> {
         let Some(incoming) = self.router.incoming().recv().await? else {
             return Ok(None);
@@ -1177,13 +1192,11 @@ impl ServerRemoteSession {
                     Ok(())
                 })();
                 if let Err(error) = admitted {
-                    let stream = incoming.stream_id();
-                    let mut incoming = incoming;
-                    incoming.first.release_capacity();
-                    self.sender()
-                        .flush_stream_error(stream, &error.to_string())
-                        .await;
-                    return Err(error);
+                    return Err(RemoteSessionError::ReplyRequired {
+                        stream: incoming.stream_id(),
+                        kind,
+                        cause: Box::new(error),
+                    });
                 }
                 Ok(Some(IncomingRequest::FileFetch(incoming)))
             }
@@ -1322,9 +1335,17 @@ impl ServerRemoteSession {
                         | IncomingRequest::FileFetch(_)
                         | IncomingRequest::Mutation(_)
                 ) {
-                    self.sender()
-                        .flush_stream_error(incoming.stream_id(), &error.to_string())
-                        .await;
+                    let stream = incoming.stream_id();
+                    if let Some(IncomingRequest::File(incoming)) = request {
+                        incoming
+                            .inbox
+                            .discard_refused(crate::remote::router::RefusedStream::Push);
+                    }
+                    return Err(RemoteSessionError::ReplyRequired {
+                        stream,
+                        kind,
+                        cause: Box::new(error),
+                    });
                 }
                 return Err(error);
             }

@@ -325,6 +325,17 @@ impl FrameHeader {
         Frame::new(self.kind, self.flags, self.stream_id, Bytes::from(payload))
     }
 
+    pub(crate) async fn discard_body<R: AsyncRead + Unpin>(self, reader: &mut R) -> Result<()> {
+        let mut remaining = self.payload_len;
+        let mut buffer = [0; 8192];
+        while remaining != 0 {
+            let chunk = remaining.min(buffer.len());
+            reader.read_exact(&mut buffer[..chunk]).await?;
+            remaining -= chunk;
+        }
+        Ok(())
+    }
+
     fn validate(self) -> Result<Self> {
         use FrameKind::*;
         let allowed = match self.kind {

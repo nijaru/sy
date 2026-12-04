@@ -287,7 +287,7 @@ async fn stdio_agent_exits_zero_on_clean_eof() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn constrained_agent_enforces_serial_push_even_when_the_peer_pipelines() {
+async fn constrained_agent_refuses_over_window_push_and_accepts_a_retry() {
     use sy::engine::namespace::NamespaceParent;
     use sy::protocol::{
         CapabilitySet, Frame, FrameFlags, FrameKind, RelativeWirePath, WireFileBegin, WireFileEnd,
@@ -364,11 +364,14 @@ async fn constrained_agent_enforces_serial_push_even_when_the_peer_pipelines() {
             FrameKind::FileReady
         );
         let mut second = open(b"second").await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), second.recv())
-                .await
-                .is_err()
-        );
+        let refusal = second.recv().await.unwrap().unwrap();
+        assert_eq!(refusal.frame().kind(), FrameKind::Error);
+        assert_eq!(refusal.frame().flags(), FrameFlags::FINAL);
+        assert!(refusal
+            .frame()
+            .payload()
+            .ends_with(b"too many concurrent PUSH files"));
+        drop(refusal);
 
         let publish = |stream| {
             let sender = sender.clone();
@@ -387,11 +390,16 @@ async fn constrained_agent_enforces_serial_push_even_when_the_peer_pipelines() {
                     .unwrap();
             }
         };
+        // A queued Publish for the refused stream must leave this session live.
+        publish(second.stream_id()).await;
+        drop(second);
         publish(first.stream_id()).await;
         assert_eq!(
             first.recv().await.unwrap().unwrap().frame().kind(),
             FrameKind::Ack
         );
+        assert!(!root.path().join("second").exists());
+        let mut second = open(b"second").await;
         assert_eq!(
             second.recv().await.unwrap().unwrap().frame().kind(),
             FrameKind::FileReady
