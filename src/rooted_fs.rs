@@ -1,5 +1,6 @@
 #[cfg(all(unix, feature = "acl"))]
 mod acl_state;
+pub(crate) mod dir_pins;
 mod directory;
 #[cfg(unix)]
 mod namespace;
@@ -1769,7 +1770,15 @@ impl RootedFs {
         relative: &RelativePath,
         private: bool,
     ) -> Result<EntryIdentity> {
-        self.create_directory_path_blocking(relative.as_path(), private)
+        #[cfg(unix)]
+        {
+            self.create_directory_pinned_blocking(relative, private, None)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (relative, private);
+            Err(RootedFsError::UnsupportedPlatform)
+        }
     }
 
     /// Link one root-relative path to an existing root-relative regular file
@@ -2548,66 +2557,77 @@ impl RootedFs {
     }
 
     #[cfg(unix)]
-    fn create_directory_path_blocking(
+    pub(crate) fn create_directory_pinned_blocking(
         &self,
-        relative: &Path,
+        path: &RelativePath,
         private: bool,
+        pins: Option<&dir_pins::DirPinCache>,
     ) -> Result<EntryIdentity> {
-        let gate = self.namespace_creation_gate()?;
-        let _creation = gate
+        self.require_writable()?;
+        // Other callers can overlap backup-directory acquisition, which still
+        // uses the catalogue gate. Local directory prep runs before that work.
+        let gate = if pins.is_none() {
+            self.namespace_creation_gate()?
+        } else {
+            None
+        };
+        let _gate = gate
             .as_ref()
             .map(|gate| gate.lock())
             .transpose()
             .map_err(|_| RootedFsError::NamespaceCatalogueTerminal)?;
-        let (parent, leaf) = self.open_parent_blocking(relative)?;
-        let leaf_c = component_cstring(&leaf)?;
-        self.require_writable()?;
-        self.namespace_predicts_absent(relative, parent.as_raw_fd())?;
-        self.verify_parent_binding_blocking(relative, &parent)?;
-        let _permit = self.admit_mutation_blocking()?;
-        self.verify_parent_binding_blocking(relative, &parent)?;
-        if private {
-            // Clear inherited ACLs while the directory is still empty. No
-            // child operation is admitted before this receipt reaches the engine.
-            let directory = create_private_destination_dir_at(self, parent.as_raw_fd(), &leaf)?;
-            self.verify_parent_binding_blocking(relative, &parent)?;
+        let relative = path.as_path();
+        self.with_directory_parent(path, pins, |parent, leaf| {
+            let leaf_c = component_cstring(leaf)?;
+            let _creation = dir_pins::creation_lock(parent.raw())?;
+            parent.verify(self, relative)?;
+            let catalogue = parent.catalogue_at(self, path);
+            catalogue.namespace_predicts_absent(Path::new(leaf), parent.raw())?;
+            let _permit = self.admit_mutation_blocking()?;
+            parent.verify(self, relative)?;
+            if private {
+                // Clear inherited ACLs while the directory is still empty. No
+                // child operation is admitted before this receipt reaches the engine.
+                let directory = create_private_destination_dir_at(self, parent.raw(), leaf)?;
+                parent.verify(self, relative)?;
+                let opened = identity_from_stat(&stat_fd(directory.as_raw_fd())?)
+                    .ok_or_else(|| RootedFsError::DestinationChanged(relative.to_path_buf()))?;
+                if identity_from_stat(&stat_at_no_follow(parent.raw(), leaf)?) != Some(opened) {
+                    return Err(RootedFsError::DestinationChanged(relative.to_path_buf()));
+                }
+                catalogue.advance_namespace_directory(
+                    Path::new(leaf),
+                    parent.raw(),
+                    directory.as_raw_fd(),
+                )?;
+                return Ok(opened);
+            }
+            let result = unsafe {
+                // SAFETY: `parent` remains open and `leaf_c` is a live single
+                // component. mkdirat creates only beneath the already-resolved
+                // parent; the process umask applies to the requested default mode.
+                libc::mkdirat(parent.raw(), leaf_c.as_ptr(), 0o777)
+            };
+            if result != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let created = stat_at_optional(parent.raw(), leaf)?
+                .and_then(|stat| identity_from_stat(&stat))
+                .ok_or_else(|| RootedFsError::DestinationChanged(relative.to_path_buf()))?;
+            let directory = open_dir_at(parent.raw(), leaf)?;
             let opened = identity_from_stat(&stat_fd(directory.as_raw_fd())?)
                 .ok_or_else(|| RootedFsError::DestinationChanged(relative.to_path_buf()))?;
-            if identity_from_stat(&stat_at_no_follow(parent.as_raw_fd(), &leaf)?) != Some(opened) {
+            if opened != created {
                 return Err(RootedFsError::DestinationChanged(relative.to_path_buf()));
             }
-            self.advance_namespace_directory(relative, parent.as_raw_fd(), directory.as_raw_fd())?;
-            return Ok(opened);
-        }
-        let result = unsafe {
-            // SAFETY: `parent` remains open and `leaf_c` is a live single
-            // component. mkdirat creates only beneath the already-resolved
-            // parent; the process umask applies to the requested default mode.
-            libc::mkdirat(parent.as_raw_fd(), leaf_c.as_ptr(), 0o777)
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let created = stat_at_optional(parent.as_raw_fd(), &leaf)?
-            .and_then(|stat| identity_from_stat(&stat))
-            .ok_or_else(|| RootedFsError::DestinationChanged(relative.to_path_buf()))?;
-        let directory = open_dir_at(parent.as_raw_fd(), &leaf)?;
-        let opened = identity_from_stat(&stat_fd(directory.as_raw_fd())?)
-            .ok_or_else(|| RootedFsError::DestinationChanged(relative.to_path_buf()))?;
-        if opened != created {
-            return Err(RootedFsError::DestinationChanged(relative.to_path_buf()));
-        }
-        self.advance_namespace_directory(relative, parent.as_raw_fd(), directory.as_raw_fd())?;
-        Ok(opened)
-    }
-
-    #[cfg(not(unix))]
-    fn create_directory_path_blocking(
-        &self,
-        _relative: &Path,
-        _private: bool,
-    ) -> Result<EntryIdentity> {
-        Err(RootedFsError::UnsupportedPlatform)
+            parent.verify(self, relative)?;
+            catalogue.advance_namespace_directory(
+                Path::new(leaf),
+                parent.raw(),
+                directory.as_raw_fd(),
+            )?;
+            Ok(opened)
+        })
     }
 
     #[cfg(unix)]

@@ -9,6 +9,7 @@ struct Finalizer {
     peak: AtomicUsize,
     finished: Mutex<Vec<RelativePath>>,
     fail: bool,
+    hold_unrelated: Option<tokio::sync::Notify>,
     fail_create: bool,
     cancelled: AtomicBool,
     created: Mutex<Vec<RelativePath>>,
@@ -66,6 +67,18 @@ impl SyncPlanExecutor for Finalizer {
         unreachable!()
     }
     async fn execute_finalize(&self, metadata: FinalizeMetadata) -> std::io::Result<()> {
+        if let Some(release) = &self.hold_unrelated {
+            if metadata.path.as_path().ends_with("hold") {
+                release.notified().await;
+            } else if metadata.path.as_path() == std::path::Path::new("root/a") {
+                assert!(self
+                    .finished
+                    .lock()
+                    .unwrap()
+                    .contains(&RelativePath::new("root/a/child").unwrap()));
+                release.notify_one();
+            }
+        }
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(active, Ordering::SeqCst);
         let slow = metadata.path.as_path().ends_with("slow");
@@ -142,6 +155,32 @@ async fn independent_finalizers_overlap_but_ancestors_wait_for_slow_children() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn parent_finalization_does_not_join_an_unrelated_active_branch() {
+    let execution = ControllerExecution {
+        executor: Arc::new(Finalizer {
+            hold_unrelated: Some(tokio::sync::Notify::new()),
+            ..Default::default()
+        }),
+        max_in_flight: NonZeroUsize::new(2).unwrap(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    let mut journal = FinalizeJournal::new().await.unwrap();
+    for name in ["root", "root/a", "root/a/child", "root/b/hold"] {
+        journal.append(&metadata(name)).await.unwrap();
+    }
+    let mut journal = journal.seal().await.unwrap();
+    let mut summary = SyncSummary::default();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        execution.finalize_directories(&mut journal, &mut summary),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(summary.finalized_metadata, 4);
 }
 
 #[tokio::test]
@@ -325,4 +364,107 @@ async fn create_failure_closes_admission_and_joins_admitted_slow_sibling() {
         .lock()
         .unwrap()
         .contains(&RelativePath::new("root/z").unwrap()));
+}
+
+#[cfg(unix)]
+#[test]
+fn deep_directory_metadata_with_normal_and_constrained_descriptors() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    const CONSTRAINED: &str = "SY_TEST_DEEP_DIRECTORY_FD_LIMIT";
+    let constrained = std::env::var_os(CONSTRAINED).is_some();
+    if constrained {
+        assert_eq!(
+            crate::resource::ProcessProfile::current(),
+            crate::resource::ProcessProfile::Constrained
+        );
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        for (branch, name) in ["a", "b", "c"].into_iter().enumerate() {
+            let mut path = std::path::PathBuf::from(name);
+            for depth in 0..14 {
+                std::fs::create_dir(source.path().join(&path)).unwrap();
+                let mode = if depth % 2 == 0 { 0o700 } else { 0o750 };
+                let time = filetime::FileTime::from_unix_time(1_650_000_000 + depth, branch as u32);
+                expected.push((path.clone(), mode, time));
+                path.push("child");
+            }
+            std::fs::write(
+                source.path().join(path.parent().unwrap()).join("file"),
+                b"data",
+            )
+            .unwrap();
+        }
+        for (path, mode, time) in &expected {
+            let path = source.path().join(path);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(*mode)).unwrap();
+            filetime::set_file_mtime(path, *time).unwrap();
+        }
+
+        let mut config = crate::sync::SyncConfig::test_default();
+        config.preserve.permissions = true;
+        config.preserve.times = true;
+        crate::sync::session::SyncSession::for_local_paths(
+            source.path(),
+            destination.path(),
+            true,
+            config,
+        )
+        .await
+        .unwrap()
+        .sync()
+        .await
+        .unwrap();
+        for (path, mode, time) in expected {
+            let actual = std::fs::metadata(destination.path().join(&path)).unwrap();
+            assert_eq!(actual.permissions().mode() & 0o7777, mode, "{path:?}");
+            assert_eq!(
+                filetime::FileTime::from_last_modification_time(&actual),
+                time,
+                "{path:?}"
+            );
+        }
+    });
+    drop(runtime);
+
+    if !constrained {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "engine::controller::finalize_tests::deep_directory_metadata_with_normal_and_constrained_descriptors",
+            ])
+            .env(CONSTRAINED, "1");
+        // SAFETY: The hook calls only resource-limit syscalls using a local
+        // output buffer. It does not allocate or take locks before exec.
+        unsafe {
+            child.pre_exec(|| {
+                let mut limits = std::mem::MaybeUninit::uninit();
+                if libc::getrlimit(libc::RLIMIT_NOFILE, limits.as_mut_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut limits = limits.assume_init();
+                limits.rlim_cur = limits.rlim_cur.min(32);
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let result = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }

@@ -161,6 +161,32 @@ impl RootedFs {
     ) -> Result<()> {
         #[cfg(unix)]
         {
+            self.finalize_directory_pinned_blocking(
+                path,
+                expected,
+                unix_mode,
+                modified,
+                preservation,
+                None,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, expected, unix_mode, modified, preservation);
+            Err(RootedFsError::UnsupportedPlatform)
+        }
+    }
+    #[cfg(unix)]
+    pub(crate) fn finalize_directory_pinned_blocking(
+        &self,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        unix_mode: Option<u32>,
+        modified: Option<Timestamp>,
+        preservation: &DirectoryPreservation,
+        pins: Option<&super::dir_pins::DirPinCache>,
+    ) -> Result<()> {
+        self.with_directory_parent(path, pins, |parent, leaf| {
             self.require_writable()?;
             let preservation = MetadataPreservation {
                 xattrs: preservation.xattrs.as_deref(),
@@ -169,10 +195,9 @@ impl RootedFs {
             };
             preservation.validate()?;
             let changed = || RootedFsError::DestinationChanged(path.as_path().to_path_buf());
-            let (parent, leaf) = self.open_parent_blocking(path.as_path())?;
-            let file = File::from(open_dir_at(parent.as_raw_fd(), &leaf)?);
+            let file = File::from(open_dir_at(parent.raw(), leaf)?);
             let held = stat_fd(file.as_raw_fd())?;
-            let named = stat_at_no_follow(parent.as_raw_fd(), &leaf)?;
+            let named = stat_at_no_follow(parent.raw(), leaf)?;
             if identity_from_stat(&held) != Some(expected)
                 || identity_from_stat(&named) != Some(expected)
                 || held.st_mode & libc::S_IFMT != libc::S_IFDIR
@@ -181,6 +206,7 @@ impl RootedFs {
                 return Err(changed());
             }
             self.verify_namespace_child(path.as_path(), file.as_raw_fd())?;
+            parent.verify(self, path.as_path())?;
             if preservation.basic_only() && unix_mode.is_none() && modified.is_none() {
                 // Empty basic finalization is observation work, not permission
                 // to mutate a directory or demand a full SOURCE data census.
@@ -190,6 +216,10 @@ impl RootedFs {
             let timestamp_only = preservation.basic_only() && unix_mode.is_none();
 
             let _permit = self.admit_mutation_blocking()?;
+            parent.verify(self, path.as_path())?;
+            if identity_from_stat(&stat_at_no_follow(parent.raw(), leaf)?) != Some(expected) {
+                return Err(changed());
+            }
 
             if timestamp_only {
                 // The native footprint is deliberately limited to the FD's
@@ -202,9 +232,10 @@ impl RootedFs {
             // chmod/ACL may change the mode included in directory tokens.
             // Revalidate the visible name against this held inode's new token,
             // never adopt the identity of a fresh pathname lookup.
+            parent.verify(self, path.as_path())?;
             let current = identity_from_stat(&stat_fd(file.as_raw_fd())?)
                 .ok_or_else(|| RootedFsError::DestinationChanged(path.as_path().to_path_buf()))?;
-            let named = stat_at_no_follow(parent.as_raw_fd(), &leaf)?;
+            let named = stat_at_no_follow(parent.raw(), leaf)?;
             if named.st_mode & libc::S_IFMT != libc::S_IFDIR
                 || identity_from_stat(&named) != Some(current)
             {
@@ -213,11 +244,6 @@ impl RootedFs {
                 ));
             }
             Ok(())
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (path, expected, unix_mode, modified, preservation);
-            Err(RootedFsError::UnsupportedPlatform)
-        }
+        })
     }
 }

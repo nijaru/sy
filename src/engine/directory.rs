@@ -200,6 +200,188 @@ fn finalize_update(
     })
 }
 
+// The coordinator owns this queue for a directory-only phase. Endpoint
+// placement and the executor's existing resource permits still govern each
+// job. Native jobs reuse OS workers without a spawn_blocking hop per entry.
+#[cfg(unix)]
+mod local_workers {
+    use super::*;
+    use crate::rooted_fs::{dir_pins::DirPinCache, RootedFsError};
+    use std::sync::{mpsc, Mutex};
+
+    type Job = Box<dyn FnOnce(&DirPinCache) + Send>;
+    struct Pool {
+        jobs: mpsc::SyncSender<Job>,
+        threads: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    pub(super) struct Phase {
+        window: usize,
+        pool: Mutex<Option<Pool>>,
+    }
+
+    tokio::task_local! {
+        pub(super) static PHASE: Arc<Phase>;
+    }
+
+    impl Phase {
+        pub(super) fn new(window: usize) -> Self {
+            Self {
+                window,
+                pool: Mutex::new(None),
+            }
+        }
+
+        fn start(&self) -> Pool {
+            let (jobs, receive) = mpsc::sync_channel::<Job>(self.window);
+            let receive = Arc::new(Mutex::new(receive));
+            let pins = Arc::new(DirPinCache::new());
+            let mut threads = Vec::new();
+            for _ in 0..self.window.min(4) {
+                let receive = Arc::clone(&receive);
+                let pins = Arc::clone(&pins);
+                let thread = std::thread::Builder::new()
+                    .name("sy-local-directory".into())
+                    .spawn(move || loop {
+                        let job = receive
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .recv();
+                        let Ok(job) = job else { break };
+                        job(&pins);
+                    });
+                let Ok(thread) = thread else { break };
+                threads.push(thread);
+            }
+            Pool { jobs, threads }
+        }
+
+        fn queue(&self, job: Job) -> std::result::Result<(), RootedFsError> {
+            self.pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(|| self.start())
+                .jobs
+                .try_send(job)
+                .map_err(|error| RootedFsError::Worker(format!("local directory queue: {error}")))
+        }
+
+        pub(super) async fn finish(&self) -> std::result::Result<(), RootedFsError> {
+            let pool = self
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(Pool { jobs, threads }) = pool {
+                drop(jobs);
+                tokio::task::spawn_blocking(move || {
+                    let mut panicked = false;
+                    for thread in threads {
+                        panicked |= thread.join().is_err();
+                    }
+                    if panicked {
+                        return Err(RootedFsError::Worker(
+                            "local directory worker panicked".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|error| RootedFsError::Worker(error.to_string()))??;
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) async fn run<T: Send + 'static>(
+        job: impl FnOnce(Option<&DirPinCache>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        use crate::resource::ProcessProfile;
+        if ProcessProfile::current() == ProcessProfile::Normal {
+            if let Ok(phase) = PHASE.try_with(Arc::clone) {
+                let (reply, receive) = tokio::sync::oneshot::channel();
+                phase.queue(Box::new(move |pins| {
+                    let result = job(Some(pins));
+                    if result.is_err() {
+                        pins.invalidate();
+                    }
+                    let _ = reply.send(result);
+                }))?;
+                return receive
+                    .await
+                    .map_err(|error| RootedFsError::Worker(error.to_string()))?;
+            }
+        }
+        tokio::task::spawn_blocking(move || job(None))
+            .await
+            .map_err(|error| RootedFsError::Worker(error.to_string()))?
+    }
+}
+
+pub(super) struct DirectoryPhase {
+    #[cfg(unix)]
+    workers: Arc<local_workers::Phase>,
+}
+
+impl DirectoryPhase {
+    pub(super) fn new(window: usize) -> Self {
+        #[cfg(not(unix))]
+        let _ = window;
+        Self {
+            #[cfg(unix)]
+            workers: Arc::new(local_workers::Phase::new(window)),
+        }
+    }
+
+    pub(super) fn scope<T, F: std::future::Future<Output = T>>(
+        &self,
+        future: F,
+    ) -> impl std::future::Future<Output = T> + use<T, F> {
+        #[cfg(unix)]
+        return local_workers::PHASE.scope(Arc::clone(&self.workers), future);
+        #[cfg(not(unix))]
+        future
+    }
+
+    pub(super) async fn finish(&self) -> std::result::Result<(), crate::rooted_fs::RootedFsError> {
+        #[cfg(unix)]
+        self.workers.finish().await?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn capture_local_directory(
+    source: &crate::rooted_fs::RootedFs,
+    path: &RelativePath,
+    expected: EntryIdentity,
+    request: CaptureRequest,
+    pins: Option<&crate::rooted_fs::dir_pins::DirPinCache>,
+) -> Result<crate::endpoint::source_metadata::CapturedMetadata> {
+    let (metadata, preservation, directory_acl) = source
+        .capture_source_directory_pinned_blocking(
+            path,
+            expected,
+            crate::rooted_fs::DirectoryPreservationRequest {
+                xattrs: request.preservation.xattrs,
+                acl: request.preservation.acl,
+                bsd_flags: request.flags,
+                acl_access: false,
+            },
+            pins,
+        )
+        .map_err(crate::endpoint::local::map_source_rooted_fs_error)?;
+    Ok(crate::endpoint::source_metadata::CapturedMetadata {
+        metadata,
+        preservation: crate::endpoint::io::Preservation {
+            xattrs: preservation.xattrs,
+            acl: preservation.acl,
+        },
+        flags: preservation.bsd_flags,
+        directory_acl,
+    })
+}
+
 /// Local directory operations share a native worker for closed SOURCE capture
 /// and destination publication. Connected roles retain the same phase helpers.
 pub(crate) async fn create(
@@ -210,40 +392,40 @@ pub(crate) async fn create(
     private: bool,
     options: DirectoryOptions,
 ) -> Result<EntryIdentity> {
+    #[cfg(unix)]
     if let (Source::Native(source), Destination::Native(destination)) = (&source, &destination) {
-        if !candidate.is_directory() || candidate.identity.is_none() {
-            return Err(DirectoryError::InvalidShape);
-        }
+        let expected = candidate
+            .identity
+            .filter(|_| candidate.is_directory())
+            .ok_or(DirectoryError::InvalidShape)?;
         // Validate requested final preservation before exposing working mode.
         Source::Native(source).validate_metadata(options.capture)?;
         Destination::Native(destination).validate_metadata(options.capture)?;
         let source = source.rooted();
         let destination = destination.rooted_fs(false).await?.as_ref().clone();
-        let candidate = candidate.clone();
+        let source_path = candidate.path.clone();
         let path = path.clone();
-        return tokio::task::spawn_blocking(move || {
+        return local_workers::run(move |pins| {
             let _work = options
                 .admission
                 .admit()
                 .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
-            let capture = crate::endpoint::source_metadata::CapturedMetadata::capture_blocking(
-                source,
-                candidate,
-                CaptureRequest::default().into(),
+            capture_local_directory(
+                &source,
+                &source_path,
+                expected,
+                CaptureRequest::default(),
+                pins,
             )?;
-            if !capture.metadata.is_dir {
-                return Err(DirectoryError::InvalidShape);
-            }
             destination.verify_root_path_blocking()?;
-            let identity = destination.create_directory_with_access_blocking(&path, private)?;
+            let identity = destination.create_directory_pinned_blocking(&path, private, pins)?;
             crate::endpoint::local::verify_committed_root(
                 &destination,
                 &destination.root_path().join(path.as_path()),
             )?;
             Ok(identity)
         })
-        .await
-        .map_err(|e| crate::rooted_fs::RootedFsError::Worker(e.to_string()))?;
+        .await;
     }
     prepare_create(source, destination, candidate, path, private, options)
         .await?
@@ -295,54 +477,55 @@ pub(crate) async fn finalize(
     metadata: FinalizeMetadata,
     options: DirectoryOptions,
 ) -> Result<()> {
+    #[cfg(unix)]
     if let (Source::Native(source), Destination::Native(destination)) = (&source, &destination) {
-        if !options.capture.preservation.xattrs
-            && !options.capture.preservation.acl
-            && !options.capture.flags
-        {
-            let expected = finalize_target(&metadata)?;
-            let source = source.rooted();
-            let destination = destination.rooted_fs(false).await?.as_ref().clone();
-            return tokio::task::spawn_blocking(move || {
-                let _work = options
-                    .admission
-                    .admit()
-                    .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
-                let captured = if metadata.preserve_source {
-                    let mut candidate =
-                        Entry::directory(metadata.source_path.clone(), Timestamp::UNIX_EPOCH);
-                    candidate.identity = Some(metadata.source_identity);
-                    let captured =
-                        crate::endpoint::source_metadata::CapturedMetadata::capture_blocking(
-                            source,
-                            candidate,
-                            CaptureRequest::default().into(),
-                        )?;
-                    if !captured.metadata.is_dir {
-                        return Err(DirectoryError::InvalidShape);
-                    }
-                    Some(captured)
-                } else {
-                    None
-                };
-                let update = finalize_update(&metadata, captured)?;
-                destination.verify_root_path_blocking()?;
-                destination.finalize_directory_blocking(
-                    &metadata.path,
-                    expected,
-                    update.unix_mode,
-                    update.modified,
-                    &crate::rooted_fs::DirectoryPreservation::default(),
-                )?;
-                crate::endpoint::local::verify_committed_root(
-                    &destination,
-                    &destination.root_path().join(metadata.path.as_path()),
-                )?;
-                Ok(())
-            })
-            .await
-            .map_err(|e| crate::rooted_fs::RootedFsError::Worker(e.to_string()))?;
-        }
+        let expected = finalize_target(&metadata)?;
+        let request = if metadata.preserve_source {
+            options.capture
+        } else {
+            CaptureRequest::default()
+        };
+        Source::Native(source).validate_metadata(request)?;
+        Destination::Native(destination).validate_metadata(request)?;
+        let source = source.rooted();
+        let destination = destination.rooted_fs(false).await?.as_ref().clone();
+        return local_workers::run(move |pins| {
+            let _work = options
+                .admission
+                .admit()
+                .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
+            let captured = if metadata.preserve_source {
+                Some(capture_local_directory(
+                    &source,
+                    &metadata.source_path,
+                    metadata.source_identity,
+                    request,
+                    pins,
+                )?)
+            } else {
+                None
+            };
+            let update = finalize_update(&metadata, captured)?;
+            destination.verify_root_path_blocking()?;
+            destination.finalize_directory_pinned_blocking(
+                &metadata.path,
+                expected,
+                update.unix_mode,
+                update.modified,
+                &crate::rooted_fs::DirectoryPreservation {
+                    xattrs: update.preservation.xattrs,
+                    acl: update.preservation.acl,
+                    bsd_flags: update.flags,
+                },
+                pins,
+            )?;
+            crate::endpoint::local::verify_committed_root(
+                &destination,
+                &destination.root_path().join(metadata.path.as_path()),
+            )?;
+            Ok(())
+        })
+        .await;
     }
     prepare_finalize(source, destination, metadata, options)
         .await?

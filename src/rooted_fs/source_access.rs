@@ -190,12 +190,36 @@ impl RootedFs {
         follow: bool,
         read: impl FnOnce(RawFd, &OsStr, &libc::stat) -> Result<T>,
     ) -> Result<T> {
+        self.with_source_follow_binding_in(path, follow, None, read)
+    }
+
+    fn with_source_follow_binding_in<T>(
+        &self,
+        path: &RelativePath,
+        follow: bool,
+        pin: Option<&super::dir_pins::DirPin>,
+        read: impl FnOnce(RawFd, &OsStr, &libc::stat) -> Result<T>,
+    ) -> Result<T> {
         self.check_source_run()?;
         self.verify_source_root_path_blocking()?;
-        let (mut parent, mut name) = self
-            .open_parent_blocking(path.as_path())
-            .map_err(|error| source_read_race(error, path.as_path()))?;
-        let mut stat = stat_at_no_follow(parent.as_raw_fd(), &name)
+        let (mut parent, mut name) = match pin {
+            Some(_) => (
+                None,
+                path.as_path()
+                    .file_name()
+                    .ok_or(RootedFsError::InvalidRelativePath)?
+                    .to_owned(),
+            ),
+            None => {
+                let (fd, name) = self
+                    .open_parent_blocking(path.as_path())
+                    .map_err(|error| source_read_race(error, path.as_path()))?;
+                (Some(fd), name)
+            }
+        };
+        let pinned_fd = pin.map_or(self.root_fd.as_raw_fd(), |pin| pin.raw());
+        let mut parent_raw = parent.as_ref().map_or(pinned_fd, |fd| fd.as_raw_fd());
+        let mut stat = stat_at_no_follow(parent_raw, &name)
             .map_err(|error| source_read_race(error, path.as_path()))?;
         if follow && stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
             if let Some(selected) = self
@@ -205,14 +229,15 @@ impl RootedFs {
                 .filter(|selected| path.as_path() == Path::new(&selected.name))
             {
                 if NativeObservation::from_stat(&stat)? != selected.named
-                    || target_at(parent.as_raw_fd(), &name)?.as_os_str().as_bytes()
+                    || target_at(parent_raw, &name)?.as_os_str().as_bytes()
                         != selected.target.as_os_str().as_bytes()
                 {
                     return Err(self.changed_source_read(path));
                 }
-                parent = selected.parent.try_clone()?;
+                parent = Some(selected.parent.try_clone()?);
+                parent_raw = parent.as_ref().map_or(pinned_fd, |fd| fd.as_raw_fd());
                 name = selected.leaf.clone();
-                stat = stat_at_no_follow(parent.as_raw_fd(), &name)?;
+                stat = stat_at_no_follow(parent_raw, &name)?;
                 let selected_name = component_cstring(&selected.name)?;
                 let mut current = MaybeUninit::<libc::stat>::zeroed();
                 // SAFETY: held root, live selected name and writable stat. This
@@ -240,17 +265,20 @@ impl RootedFs {
                 let mut relative = path.as_path().to_path_buf();
                 for hop in 0..40 {
                     let before = NativeObservation::from_stat(&stat)?;
-                    let target = target_at(parent.as_raw_fd(), &name)?;
-                    if NativeObservation::from_stat(&stat_at_no_follow(parent.as_raw_fd(), &name)?)?
+                    let target = target_at(parent_raw, &name)?;
+                    if NativeObservation::from_stat(&stat_at_no_follow(parent_raw, &name)?)?
                         != before
                     {
                         return Err(self.changed_source_read(path));
                     }
                     relative = self.confined_link_path(&relative, &target)?;
-                    (parent, name) = self
+                    let (fd, target_name) = self
                         .open_follow_parent(&relative, path.as_path())
                         .map_err(|error| source_read_race(error, path.as_path()))?;
-                    stat = stat_at_no_follow(parent.as_raw_fd(), &name)
+                    parent_raw = fd.as_raw_fd();
+                    parent = Some(fd);
+                    name = target_name;
+                    stat = stat_at_no_follow(parent_raw, &name)
                         .map_err(|error| source_read_race(error, path.as_path()))?;
                     if stat.st_mode & libc::S_IFMT != libc::S_IFLNK {
                         break;
@@ -268,12 +296,13 @@ impl RootedFs {
                 }
             }
         }
+        let parent_raw = parent.as_ref().map_or(pinned_fd, |fd| fd.as_raw_fd());
         let before = NativeObservation::from_stat(&stat)?;
         #[cfg(test)]
         self.pause_mutation(PublicationPausePoint::AfterSourceValidation);
-        let value = read(parent.as_raw_fd(), &name, &stat)?;
+        let value = read(parent_raw, &name, &stat)?;
         let after = NativeObservation::from_stat(
-            &stat_at_no_follow(parent.as_raw_fd(), &name)
+            &stat_at_no_follow(parent_raw, &name)
                 .map_err(|error| source_read_race(error, path.as_path()))?,
         )?;
         if if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
@@ -282,6 +311,10 @@ impl RootedFs {
             before != after
         } {
             return Err(self.changed_source_read(path));
+        }
+        if let Some(pin) = pin {
+            pin.verify(self)
+                .map_err(|error| self.source_directory_pin_error(path, error))?;
         }
         self.verify_source_root_path_blocking()?;
         Ok(value)
@@ -518,9 +551,63 @@ impl RootedFs {
         super::DirectoryPreservation,
         Option<[u8; 32]>,
     )> {
+        self.capture_source_directory_in(path, expected, request, None)
+    }
+
+    fn source_directory_pin_error(
+        &self,
+        path: &RelativePath,
+        error: RootedFsError,
+    ) -> RootedFsError {
+        match source_read_race(error, path.as_path()) {
+            RootedFsError::DestinationChanged(_) | RootedFsError::SourceBindingChanged(_) => {
+                self.changed_source_read(path)
+            }
+            error => error,
+        }
+    }
+
+    pub(crate) fn capture_source_directory_pinned_blocking(
+        &self,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        request: super::DirectoryPreservationRequest,
+        pins: Option<&super::dir_pins::DirPinCache>,
+    ) -> Result<(
+        crate::endpoint::FileMetadata,
+        super::DirectoryPreservation,
+        Option<[u8; 32]>,
+    )> {
+        let Some(pins) = pins else {
+            return self.capture_source_directory_in(path, expected, request, None);
+        };
+        let result = (|| {
+            self.verify_source_root_path_blocking()?;
+            let pin = pins
+                .get(self, path, true)
+                .map_err(|error| self.source_directory_pin_error(path, error))?;
+            self.capture_source_directory_in(path, expected, request, pin.as_deref())
+        })();
+        if result.is_err() {
+            pins.invalidate();
+        }
+        result
+    }
+
+    fn capture_source_directory_in(
+        &self,
+        path: &RelativePath,
+        expected: EntryIdentity,
+        request: super::DirectoryPreservationRequest,
+        pin: Option<&super::dir_pins::DirPin>,
+    ) -> Result<(
+        crate::endpoint::FileMetadata,
+        super::DirectoryPreservation,
+        Option<[u8; 32]>,
+    )> {
         let changed = || RootedFsError::SourceBindingChanged(path.as_path().to_path_buf());
         let (metadata, version, file, flags) =
-            self.with_source_follow_binding(path, true, |parent, name, stat| {
+            self.with_source_follow_binding_in(path, true, pin, |parent, name, stat| {
                 if stat.st_mode & libc::S_IFMT != libc::S_IFDIR
                     || crate::endpoint::source_identity::stat_identity(stat, EntryKind::Directory)
                         != Some(expected)
@@ -598,7 +685,7 @@ impl RootedFs {
         if !staging::same_observation(&opening, &stat_fd(file.as_raw_fd())?) {
             return Err(changed());
         }
-        self.with_source_follow_binding(path, true, |_, _, stat| {
+        self.with_source_follow_binding_in(path, true, pin, |_, _, stat| {
             if NativeObservation::from_stat(stat)? != version
                 || NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)? != version
             {
