@@ -141,7 +141,7 @@ def check_exclusive(sy, env, mount, scratch, local, format_name):
     check_refusal(sy, env, format_name, 'unrepresentable symlink',
                   (*common, *route), [mount], '--no-links')
     options = (*common, '--no-links', '--delete', '--max-delete=unlimited', '--backup',
-               '--exclude=*~', '--verify=after')
+               '--exclude=*~', '--exclude=._*', '--verify=after')
     applied(sy, env, *options, *route)
     for name, expected in payloads.items():
         require((destination / name).read_bytes() == expected, f'{format_name}: {name}')
