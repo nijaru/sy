@@ -22,6 +22,16 @@ fn source_error_mapping_preserves_native_io_kind_and_destination_role() {
     );
 }
 
+#[test]
+fn staging_identity_changes_are_not_mapped_to_destination_conflicts() {
+    use sy::rooted_fs::RootedFsError;
+    let path = PathBuf::from("file");
+    let error = map_rooted_fs_error(RootedFsError::StagingEntryChanged(path.clone()));
+    assert!(matches!(error, SyncError::Io(error)
+        if matches!(error.get_ref().and_then(|cause| cause.downcast_ref::<RootedFsError>()),
+            Some(RootedFsError::StagingEntryChanged(changed)) if changed == &path)));
+}
+
 #[tokio::test]
 async fn absent_staged_timestamp_does_not_replace_native_observation() {
     let root = tempfile::tempdir().unwrap();

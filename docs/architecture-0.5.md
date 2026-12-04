@@ -51,8 +51,10 @@ The contract is observational file synchronization:
   Do not claim atomic compare-and-swap from separate stat and rename syscalls.
 - Reject obvious self-sync and overlapping operands when endpoint identities
   are comparable. For ordinary local copies, check roots at setup and validate
-  the specific source and destination bindings used by each operation. Do not
-  replay the source operand history, scan mounts, or perform a source-wide
+  the specific source and destination bindings used by each operation. At
+  setup, protect the local source operand's lookup dependencies, including
+  intermediate symlink hops inside the effective destination or backup root.
+  Do not replay that lookup history, scan mounts, or perform a source-wide
   check to authorize each destination write. Do not claim to detect every
   overlapping view created by bind mounts or remote aliases. Different SSH
   names do not prove different filesystems.
@@ -235,6 +237,9 @@ atomically per name, not as an atomic group; report each confirmed publication
 and any partial group failure. A failed group prevents source removal.
 
 Keep stages on the destination filesystem, in an owned private namespace.
+On macOS, refuse FAT and exFAT write scopes, even in sync preview: these
+drivers can change a staged file's identity after creation and synthesize
+permission bits. Read-only source use is separate.
 Use exclusive file creation and actual descriptors. Apply ordinary binding and
 expected-destination checks at publication. Staging privacy assumes no hostile
 same-user interference; do not invent creator proofs that the OS did not supply.

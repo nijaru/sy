@@ -38,13 +38,22 @@ impl DirectoryNamespace {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DirectoryUse {
+    Observe,
+    Destination,
+}
+
 #[cfg(unix)]
 pub(crate) fn directory_semantics(fd: BorrowedFd<'_>) -> std::io::Result<NamespaceSemantics> {
-    Ok(qualify_directory(fd)?.semantics)
+    Ok(qualify_directory(fd, DirectoryUse::Observe)?.semantics)
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn qualify_directory(fd: BorrowedFd<'_>) -> std::io::Result<DirectoryNamespace> {
+pub(crate) fn qualify_directory(
+    fd: BorrowedFd<'_>,
+    _usage: DirectoryUse,
+) -> std::io::Result<DirectoryNamespace> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: live FD and writable native output buffer.
     if unsafe { libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
@@ -117,14 +126,49 @@ fn linux_casefolded(fd: BorrowedFd<'_>) -> std::io::Result<Option<bool>> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn qualify_directory(fd: BorrowedFd<'_>) -> std::io::Result<DirectoryNamespace> {
+fn directory_statfs(fd: BorrowedFd<'_>) -> std::io::Result<libc::statfs> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: live FD and writable native output buffer.
     if unsafe { libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: reserved fields were zeroed; fstatfs initialized the result fields.
-    let stat = unsafe { stat.assume_init() };
+    Ok(unsafe { stat.assume_init() })
+}
+
+#[cfg(target_os = "macos")]
+fn check_staging_filesystem(stat: &libc::statfs) -> std::io::Result<()> {
+    let name = stat.f_fstypename.map(|byte| byte as u8);
+    // The macOS FAT drivers can synthesize permissions and change the inode
+    // of a still-open newly created file after its first write. Do not let
+    // those volumes acquire staging custody, even if mkdir(0700) looks valid.
+    let filesystem = if name.starts_with(b"exfat\0") {
+        "exFAT"
+    } else if name.starts_with(b"msdos\0") {
+        "MS-DOS FAT"
+    } else {
+        return Ok(());
+    };
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("{filesystem} destinations on macOS do not support safe private staging"),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn require_staging_filesystem(fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    check_staging_filesystem(&directory_statfs(fd)?)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn qualify_directory(
+    fd: BorrowedFd<'_>,
+    usage: DirectoryUse,
+) -> std::io::Result<DirectoryNamespace> {
+    let stat = directory_statfs(fd)?;
+    if matches!(usage, DirectoryUse::Destination) {
+        check_staging_filesystem(&stat)?;
+    }
     #[repr(C)]
     struct Buffer {
         length: u32,
@@ -218,7 +262,10 @@ pub(crate) fn qualify_directory(fd: BorrowedFd<'_>) -> std::io::Result<Directory
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-pub(crate) fn qualify_directory(_fd: BorrowedFd<'_>) -> std::io::Result<DirectoryNamespace> {
+pub(crate) fn qualify_directory(
+    _fd: BorrowedFd<'_>,
+    _usage: DirectoryUse,
+) -> std::io::Result<DirectoryNamespace> {
     Ok(DirectoryNamespace {
         semantics: NamespaceSemantics::UNSPECIFIED,
         filesystem: [0; 3],

@@ -6,6 +6,8 @@ use crate::path::requires_directory;
 
 mod copied;
 #[cfg(unix)]
+mod lookup;
+#[cfg(unix)]
 mod pending;
 
 pub(crate) use copied::CopiedRootMetadata;
@@ -28,6 +30,22 @@ pub struct BoundSource {
 pub enum DestinationRoot {
     Present(RootedFs),
     Pending(PendingRoot),
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum LocalWrite {
+    Copy { follow: bool },
+    BackupSlot { follow: bool },
+}
+
+#[cfg(unix)]
+impl LocalWrite {
+    fn follows_lookup(self) -> bool {
+        match self {
+            Self::Copy { follow } | Self::BackupSlot { follow } => follow,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -155,7 +173,11 @@ impl DestinationRoot {
         tokio::task::spawn_blocking(move || {
             let rooted = source.rooted();
             rooted.verify_root_path_blocking()?;
-            destination.reject_local_overlap_blocking(&rooted, &scope, follow)?;
+            destination.reject_local_overlap_blocking(
+                &rooted,
+                &scope,
+                LocalWrite::Copy { follow },
+            )?;
             let anchor = match &mut destination {
                 Self::Present(rooted) => rooted,
                 Self::Pending(pending) => &mut pending.ancestor,
@@ -189,6 +211,32 @@ impl DestinationRoot {
         self
     }
 
+    /// A suffix backup can retire a distinct hardlink name for the followed
+    /// data inode, but must not replace a link used to reach the source.
+    #[cfg(unix)]
+    pub async fn reject_local_backup_slot_overlap(
+        &self,
+        source: &crate::endpoint::source_root::SourceRoot,
+        selected: RelativePath,
+        backup: RelativePath,
+        follow: bool,
+    ) -> Result<()> {
+        let destination = self.clone();
+        let source = source.rooted();
+        tokio::task::spawn_blocking(move || {
+            destination.reject_local_overlap_blocking(
+                &source,
+                &crate::engine::domain::SyncScope::SelectedLeaf {
+                    source: selected,
+                    destination: backup,
+                },
+                LocalWrite::BackupSlot { follow },
+            )
+        })
+        .await
+        .map_err(|error| RootedFsError::Worker(error.to_string()))?
+    }
+
     /// Explicit backup directories protect the entire source scope, including
     /// selected leaves. Called before backups or destination writes are admitted.
     #[cfg(unix)]
@@ -206,7 +254,7 @@ impl DestinationRoot {
                 return destination.reject_local_overlap_blocking(
                     &source,
                     &crate::engine::domain::SyncScope::Tree,
-                    follow,
+                    LocalWrite::Copy { follow },
                 );
             };
             let named = std::fs::canonicalize(source.root_path())?.join(selected.as_path());
@@ -236,9 +284,12 @@ impl DestinationRoot {
                     }
                 }
             }
-            destination.reject_operator_overlap_blocking(&source, &target, false)?;
-            source.verify_root_path_blocking()?;
-            Ok(())
+            destination.reject_operator_overlap_blocking(
+                &source,
+                &target,
+                None,
+                follow.then_some(&selected),
+            )
         })
         .await
         .map_err(|error| RootedFsError::Worker(error.to_string()))?
@@ -265,20 +316,22 @@ impl DestinationRoot {
         &self,
         source: &RootedFs,
         scope: &crate::engine::domain::SyncScope,
-        follow: bool,
+        write: LocalWrite,
     ) -> Result<()> {
         use crate::engine::domain::SyncScope;
         use std::os::unix::fs::MetadataExt;
         let destination = self.local_address_blocking()?;
         let source_root = std::fs::canonicalize(source.root_path())?;
-        let (source_path, target) = match scope {
-            SyncScope::Tree => (source_root, destination.clone()),
+        let (source_path, target, destination_leaf, followed_source_leaf) = match scope {
+            SyncScope::Tree => (source_root, destination, None, None),
             SyncScope::SelectedLeaf {
                 source: name,
                 destination: output,
             } => (
                 source_root.join(name.as_path()),
                 destination.join(output.as_path()),
+                Some(output),
+                write.follows_lookup().then_some(name),
             ),
         };
         let refused = || RootedFsError::OverlappingLocalRoots(target.clone());
@@ -288,7 +341,7 @@ impl DestinationRoot {
         {
             return Err(refused());
         }
-        let source_stat = if follow {
+        let source_stat = if matches!(write, LocalWrite::Copy { follow: true }) {
             std::fs::metadata(&source_path)?
         } else {
             std::fs::symlink_metadata(&source_path)?
@@ -320,10 +373,9 @@ impl DestinationRoot {
         self.reject_operator_overlap_blocking(
             source,
             &target,
-            matches!(scope, SyncScope::Tree) && (!follow || requires_directory(source.root_path())),
-        )?;
-        source.verify_root_path_blocking()?;
-        Ok(())
+            destination_leaf,
+            followed_source_leaf,
+        )
     }
 
     #[cfg(unix)]
@@ -331,32 +383,47 @@ impl DestinationRoot {
         &self,
         source: &RootedFs,
         destination: &Path,
-        reject_root_link: bool,
+        destination_leaf: Option<&RelativePath>,
+        followed_source_leaf: Option<&RelativePath>,
     ) -> Result<()> {
-        // A logical operator prefix may live in DEST even if a link redirects
-        // SOURCE outside it. Refuse that view up front. Ancestor aliases such as
-        // macOS /var -> /private/var remain valid outside the destination scope.
-        let address = std::path::absolute(source.root_path())?;
-        let mut prefix = PathBuf::new();
-        for component in address.components() {
-            prefix.push(component.as_os_str());
-            if std::fs::symlink_metadata(&prefix)?.file_type().is_symlink() {
-                if reject_root_link && prefix == address {
-                    return Err(RootedFsError::OverlappingLocalRoots(
-                        destination.to_path_buf(),
-                    ));
-                }
-                let parent = std::fs::canonicalize(parent(&prefix))?;
-                let resolved = std::fs::canonicalize(&prefix)?;
-                if parent.starts_with(destination) || resolved.starts_with(destination) {
-                    return Err(RootedFsError::OverlappingLocalRoots(
-                        destination.to_path_buf(),
-                    ));
-                }
+        use std::os::unix::fs::MetadataExt;
+
+        // A canonical path alone hides intermediate link hops. Protect the
+        // actual source lookup from the effective destination write scope,
+        // including aliases on a volume with case or normalization folding.
+        let destination_binding = if let Self::Present(rooted) = self {
+            let fd = rooted.root_fd.as_raw_fd();
+            match destination_leaf {
+                // Only treat a selected destination name as an identity-based
+                // alias for a lookup link. Leaf/data overlap was checked above.
+                Some(name) => stat_at_optional(fd, name.as_path().as_os_str())?
+                    .filter(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFLNK),
+                None => Some(stat_fd(fd)?),
             }
+        } else {
+            None
+        };
+        #[allow(clippy::unnecessary_cast)] // dev_t and ino_t widths differ across Unix.
+        let destination_binding =
+            destination_binding.map(|stat| (stat.st_dev as u64, stat.st_ino as u64));
+        let inspect = |path: &Path, stat: &std::fs::Metadata| {
+            if path.starts_with(destination)
+                || ((destination_leaf.is_none() || stat.is_symlink())
+                    && Some((stat.dev(), stat.ino())) == destination_binding)
+            {
+                return Err(RootedFsError::OverlappingLocalRoots(
+                    destination.to_path_buf(),
+                ));
+            }
+            Ok(())
+        };
+        let resolved = lookup::inspect_operator_lookup(source.root_path(), inspect)?;
+        verify_root_path_identity(&resolved, source.root_fd.as_raw_fd())?;
+        if let Some(name) = followed_source_leaf {
+            let operator_leaf = source.root_path().join(name.as_path());
+            lookup::inspect_operator_lookup(&operator_leaf, inspect)?;
         }
-        source.verify_root_path_blocking()?;
-        Ok(())
+        source.verify_root_path_blocking()
     }
 
     pub async fn acquire(self) -> Result<RootedFs> {

@@ -35,6 +35,13 @@ fn create_private_dir_at(
     retained: bool,
 ) -> Result<OwnedFd> {
     let name = component_cstring(component)?;
+    // Also guard native callers without a destination catalogue, and check
+    // the mount of the actual staging parent rather than assuming the root's.
+    #[cfg(target_os = "macos")]
+    crate::fs_util::namespace::require_staging_filesystem(
+        // SAFETY: the caller holds parent for the duration of the query.
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(parent) },
+    )?;
     let result = unsafe {
         // SAFETY: `parent` is a held directory descriptor and `name` is a live
         // single component. The directory is created beneath that descriptor.

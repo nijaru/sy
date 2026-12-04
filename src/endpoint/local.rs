@@ -380,8 +380,7 @@ pub(crate) fn map_rooted_fs_error(error: sy::rooted_fs::RootedFsError) -> SyncEr
         sy::rooted_fs::RootedFsError::SourceBindingChanged(path) => {
             SyncError::SourceChanged { path }
         }
-        sy::rooted_fs::RootedFsError::DestinationChanged(path)
-        | sy::rooted_fs::RootedFsError::StagingEntryChanged(path) => {
+        sy::rooted_fs::RootedFsError::DestinationChanged(path) => {
             SyncError::DestinationChanged { path }
         }
         sy::rooted_fs::RootedFsError::CommittedCleanupPending { path, reason } => {

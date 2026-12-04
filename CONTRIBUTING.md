@@ -66,6 +66,21 @@ shared memory and task caps. It
 verifies the applied limits, copied files, and absence of OOM kills. It
 does not require OpenSSH or establish a minimum RAM requirement.
 
+### macOS removable-filesystem check
+
+On macOS with Python 3 and `hdiutil`, exercise FAT and exFAT destination
+refusal before release:
+
+```sh
+cargo build --locked --release --bin sy
+python3 scripts/check_macos_removable.py --sy-binary target/release/sy
+```
+
+This creates disposable disk images and checks preview and apply through local
+copy and process-pipe PUSH/PULL, including a missing root and external backup.
+It also checks that the same volumes can still be used as sources. It does not
+use OpenSSH or touch a mounted user drive.
+
 ## Changes
 
 Add observable-contract tests for behavior changes. Keep old destinations intact

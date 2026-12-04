@@ -251,8 +251,10 @@ snapshots or whole-run rollback. Full contracts and release gates live in
   but an already-admitted commit or earlier published files are not rolled back.
   A destination mount must support owner-only staging directories. Mounts that
   force ownership or mode bits (for example, some NTFS-3G configurations) can
-  pass a read-only preview but refuse writes. Use a destination that honors
-  private directory ownership and permissions.
+  pass a read-only preview but refuse writes. On macOS, `sy` rejects FAT
+  and exFAT destinations during sync planning, including dry runs: the drivers
+  can change a newly created file's identity while it is still open. You can
+  copy *from* these volumes to a supported destination.
 - **Concurrent writers**: Validation and rename are separate syscalls, not an
   atomic compare-and-swap. Files modified during a sync fail safely and can be
   retried on a later run.

@@ -164,13 +164,11 @@ async fn run_with_authorities(
                 .await
                 .map_err(map_io)?;
             authority
-                .qualify_local_copy(
+                .reject_local_backup_slot_overlap(
                     &source_authority,
-                    &SyncScope::SelectedLeaf {
-                        source: source.clone(),
-                        destination: backup,
-                    },
-                    false,
+                    source.clone(),
+                    backup,
+                    config.preserve.symlink_mode == SymlinkMode::Follow,
                 )
                 .await
                 .map_err(map_io)?;

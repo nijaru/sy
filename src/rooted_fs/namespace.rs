@@ -5,7 +5,7 @@ use crate::engine::namespace::{
     Folding, NamespaceParent, NamespacePreflightError, NamespaceQualification, NamespaceSemantics,
     Result as NamespaceResult,
 };
-use crate::fs_util::namespace::{qualify_directory, DirectoryNamespace};
+use crate::fs_util::namespace::{qualify_directory, DirectoryNamespace, DirectoryUse};
 use crate::scratch_index::ScratchIndex;
 use futures::future::BoxFuture;
 use std::collections::VecDeque;
@@ -152,7 +152,10 @@ impl Record {
             return Err(invalid());
         }
         // SAFETY: caller retains the live directory for this synchronous query.
-        let profile = qualify_directory(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) })?;
+        let profile = qualify_directory(
+            unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
+            DirectoryUse::Destination,
+        )?;
         Ok(Self {
             parent,
             name,
@@ -191,7 +194,10 @@ impl Record {
             return Ok(());
         }
         // SAFETY: caller retains the live directory for this synchronous query.
-        let profile = qualify_directory(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) })?;
+        let profile = qualify_directory(
+            unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
+            DirectoryUse::Destination,
+        )?;
         if self.profile != profile {
             return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
         }
