@@ -5,8 +5,8 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 // Path length prefix, u64 size, identity and five preservation booleans.
-const MAX_HASH_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 10 + 32 + 5;
-const MAX_HASH_RESULT_BYTES: usize = 10 + 4 * 32;
+pub(super) const MAX_HASH_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 10 + 32 + 5;
+pub(super) const MAX_HASH_RESULT_BYTES: usize = 10 + 4 * 32;
 
 pub const HASH_DIGEST_LEN: usize = 32;
 pub const HASH_IDENTITY_LEN: usize = 32;

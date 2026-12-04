@@ -66,6 +66,8 @@ pub(crate) enum GroupError {
         operation: Box<GroupError>,
         cleanup: Box<GroupError>,
     },
+    #[error("remote source hardlink group failed: {0}")]
+    PeerSource(String),
     #[error("remote destination hardlink group failed: {0}")]
     PeerDestination(String),
     #[error("invalid group stream phase: {0}")]

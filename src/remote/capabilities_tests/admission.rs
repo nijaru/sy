@@ -27,8 +27,9 @@ async fn without_acls(
     )
     .unwrap();
     send_control(&mut client, FrameKind::ClientHello, hello.encode().unwrap()).await;
-    let response = read_frame(&mut client).await.unwrap();
-    expect_control(&response, FrameKind::ServerHello).unwrap();
+    let response = read_handshake_frame(&mut client, FrameKind::ServerHello)
+        .await
+        .unwrap();
     let response = ServerHello::decode(response.payload()).unwrap();
     let open = SessionOpen {
         operation,
@@ -44,8 +45,9 @@ async fn without_acls(
         intent: Default::default(),
     };
     send_control(&mut client, FrameKind::SessionOpen, open.encode().unwrap()).await;
-    let ready = read_frame(&mut client).await.unwrap();
-    expect_control(&ready, FrameKind::SessionReady).unwrap();
+    let ready = read_handshake_frame(&mut client, FrameKind::SessionReady)
+        .await
+        .unwrap();
     let ready = SessionReady::decode(ready.payload()).unwrap();
     ready.validate_for(&open).unwrap();
     assert!(!ready.capabilities.contains(CapabilitySet::ACL));

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 // A tag, option tags, a bounded mode and a pair of timestamp varints.
-const MAX_COPIED_ROOT_BYTES: usize = 24;
+pub(super) const MAX_COPIED_ROOT_BYTES: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum CopiedRootRequest {

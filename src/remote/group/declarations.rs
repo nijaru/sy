@@ -25,10 +25,20 @@ pub(super) struct Declarations {
     digest: blake3::Hasher,
     seal: Option<WireGroupSeal>,
     healthy: bool,
+    reservation: crate::remote::scratch::ScratchReservation,
 }
 
 impl Declarations {
+    #[cfg(test)]
     pub(super) fn new() -> Result<Self, DeclarationError> {
+        Self::with_reservation(
+            std::sync::Arc::new(crate::remote::scratch::ScratchQuota::default()).reserve(),
+        )
+    }
+
+    pub(super) fn with_reservation(
+        reservation: crate::remote::scratch::ScratchReservation,
+    ) -> Result<Self, DeclarationError> {
         Ok(Self {
             file: tempfile::tempfile()?,
             paths: DiskRadix::new()?,
@@ -37,6 +47,7 @@ impl Declarations {
             digest: blake3::Hasher::new(),
             seal: None,
             healthy: true,
+            reservation,
         })
     }
 
@@ -54,6 +65,9 @@ impl Declarations {
         let payload = member.encode()?;
         let length = u32::try_from(payload.len())
             .map_err(|_| DeclarationError::Invalid("record too large"))?;
+        // The on-disk radix index adds at most one 41-byte leaf and one
+        // 19-byte branch to each length-prefixed, checksummed record.
+        self.reservation.grow(4 + u64::from(length) + 32 + 60)?;
         let record_digest = blake3::hash(&payload);
         self.file.seek(SeekFrom::Start(self.end))?;
         self.file.write_all(&length.to_be_bytes())?;

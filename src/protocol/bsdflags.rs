@@ -3,7 +3,7 @@ use super::Result;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-const MAX_FLAGS_CONTROL_BYTES: usize = 5;
+pub(super) const MAX_FLAGS_CONTROL_BYTES: usize = 5;
 
 /// Opaque native BSD flags returned by an observed source read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

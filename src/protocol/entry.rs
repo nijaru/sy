@@ -9,7 +9,7 @@ use serde::{
 const IDENTITY_BYTES: usize = 32;
 // The largest valid shape is a symlink with a maximal path and target,
 // full scalar widths, mode and identity, but no hardlink group.
-const MAX_ENTRY_CONTROL_BYTES: usize = 2 * MAX_WIRE_PATH_BYTES + 73;
+pub(super) const MAX_ENTRY_CONTROL_BYTES: usize = 2 * MAX_WIRE_PATH_BYTES + 73;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WireEntryKind {

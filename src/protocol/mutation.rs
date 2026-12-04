@@ -7,7 +7,7 @@ use crate::rooted_fs::DirectoryAccess;
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize};
 
-const MAX_MUTATION_CONTROL_BYTES: usize = 2 * MAX_WIRE_PATH_BYTES + 56;
+pub(super) const MAX_MUTATION_CONTROL_BYTES: usize = 2 * MAX_WIRE_PATH_BYTES + 56;
 const MAX_MUTATION_RESULT_BYTES: usize = 34;
 
 /// One root-confined destination operation. Its action owns exactly the fields

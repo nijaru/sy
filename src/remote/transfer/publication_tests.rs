@@ -424,22 +424,8 @@ async fn invalid_publication_controls_abort_private_capture() {
             .unwrap();
         let error = captured.server.await.unwrap().unwrap_err();
         if kind == FrameKind::FileGroup {
-            if !flags.is_empty() {
-                assert!(matches!(
-                    error,
-                    RemoteTransferError::FrameFlags {
-                        kind: FrameKind::FileGroup,
-                        ..
-                    }
-                ));
-            } else if nonempty_payload {
-                assert!(matches!(
-                    error,
-                    RemoteTransferError::Protocol(ProtocolError::InvalidField {
-                        field: "file_control",
-                        ..
-                    })
-                ));
+            if !flags.is_empty() || nonempty_payload {
+                assert!(matches!(error, RemoteTransferError::Router(_)), "{error:?}");
             } else {
                 assert!(matches!(
                     error,
@@ -521,5 +507,64 @@ async fn transport_loss_after_capture_joins_cleanup_without_publication() {
             .unwrap()
             .count(),
         1
+    );
+}
+
+#[tokio::test]
+async fn staged_create_refusal_reaches_pipelined_publish() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("file"), b"new").unwrap();
+    std::fs::write(destination.path().join("file"), b"old").unwrap();
+    let source_root = crate::endpoint::source_root::SourceRoot::open(source.path().into())
+        .await
+        .unwrap();
+    let entry =
+        futures::TryStreamExt::try_collect::<Vec<_>>(source_root.entries(Default::default()))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+    let rooted = RootedFs::open(destination.path().into()).await.unwrap();
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, sw) = tokio::io::split(server_io);
+    let client = FrameRouter::start(cr, cw, RouterRole::Client, RouterConfig::default()).unwrap();
+    let mut server =
+        FrameRouter::start(sr, sw, RouterRole::Server, RouterConfig::default()).unwrap();
+    let peer = crate::protocol::Platform::current().os;
+    let server_task = tokio::spawn(async move {
+        let incoming = server.incoming().recv().await.unwrap().unwrap();
+        let error =
+            serve_incoming_file_rooted(rooted, incoming, &server.sender(), peer, None, false)
+                .await
+                .unwrap_err();
+        let _ = server.shutdown().await;
+        error
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        send_file_transfer(
+            &client.sender(),
+            source_root,
+            entry,
+            TransferDestination::create(RelativePath::new("file").unwrap()),
+            TransferMetadata::default(),
+            peer,
+            TransferStreamPolicy::default(),
+        )
+        .await?
+        .publish()
+        .await
+    })
+    .await
+    .unwrap();
+    let server_error = server_task.await.unwrap().to_string();
+    assert!(
+        matches!(result, Err(RemoteTransferError::Peer(ref detail)) if *detail == server_error),
+        "{result:?}"
+    );
+    assert_eq!(
+        std::fs::read(destination.path().join("file")).unwrap(),
+        b"old"
     );
 }

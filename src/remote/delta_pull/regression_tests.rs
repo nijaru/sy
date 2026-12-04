@@ -234,7 +234,15 @@ async fn readiness_is_exact_and_cannot_be_an_ack_or_a_data_phase_message() {
                 }
                 write_frame(&mut sw, &ready).await.unwrap();
             }
-            let cancelled = read_frame(&mut sr).await.unwrap();
+            let cancelled = read_frame(&mut sr).await;
+            if matches!(case, "flags" | "payload") {
+                assert!(matches!(
+                    cancelled,
+                    Err(crate::protocol::ProtocolError::CleanEof)
+                ));
+                return;
+            }
+            let cancelled = cancelled.unwrap();
             assert_eq!(
                 cancelled.kind(),
                 FrameKind::Cancel,

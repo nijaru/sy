@@ -244,7 +244,8 @@ async fn malformed_link_capture_cannot_start_destination_effects_or_source_compl
             panic!("expected a SOURCE capture refusal: {case}");
         };
         match case {
-            "kind" | "ack-flags" => assert!(matches!(error, RemoteMetadataError::InvalidAck)),
+            "kind" => assert!(matches!(error, RemoteMetadataError::InvalidAck)),
+            "ack-flags" => assert!(matches!(error, RemoteMetadataError::Router(_))),
             "nul" => assert!(matches!(
                 error,
                 RemoteMetadataError::Path(crate::remote::path::RemotePathError::PathContainsNul)

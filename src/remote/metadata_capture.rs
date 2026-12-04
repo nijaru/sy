@@ -339,7 +339,21 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if matches!(case, "ack-flags" | "kind") {
+            if case == "ack-flags" {
+                assert!(
+                    matches!(
+                        result,
+                        Err(ExecutionError::Metadata(
+                            crate::engine::metadata::MetadataError::Source(
+                                crate::endpoint::source::SourceError::Session(
+                                    RemoteSessionError::Metadata(RemoteMetadataError::Router(_))
+                                )
+                            )
+                        ))
+                    ),
+                    "{case}: {result:?}"
+                );
+            } else if case == "kind" {
                 assert!(
                     matches!(
                         result,

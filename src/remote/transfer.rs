@@ -77,6 +77,9 @@ pub enum RemoteTransferError {
     #[error(transparent)]
     Io(#[from] io::Error),
 
+    #[error("remote file operation refused: {0}")]
+    Peer(String),
+
     #[error("publication of {path} may have committed: peer did not confirm it")]
     PublicationUnconfirmed {
         path: RelativePath,
@@ -464,6 +467,7 @@ impl PreparedRemoteFile {
         let stream_id = self.inbox.stream_id();
         let ack = match receive_ack(&mut self.inbox, stream_id).await {
             Ok(ack) => ack,
+            Err(source @ RemoteTransferError::Peer(_)) => return Err(source),
             Err(source) => {
                 return Err(RemoteTransferError::PublicationUnconfirmed {
                     path: self.path,
@@ -512,14 +516,15 @@ impl SentRemoteFile {
     }
 
     pub(crate) async fn publish(
-        self,
+        mut self,
     ) -> Result<(
         TransferSummary,
         crate::rooted_fs::PublishedFileProof,
         crate::endpoint::source_input::CopiedInput,
     )> {
         let stream = self.0.inbox.stream_id();
-        self.0
+        if let Err(error) = self
+            .0
             .sender
             .send(Frame::new(
                 FrameKind::FilePublish,
@@ -527,15 +532,25 @@ impl SentRemoteFile {
                 stream,
                 Bytes::new(),
             )?)
-            .await?;
+            .await
+        {
+            return Err(self
+                .0
+                .inbox
+                .take_peer_error()
+                .map_or_else(|| error.into(), RemoteTransferError::Peer));
+        }
         // FIFO preserves verification before publication on the server, but
         // it may have consumed FilePublish even if FileReady never reached us.
         let path = self.0.path.clone();
         self.ready()
             .await
-            .map_err(|source| RemoteTransferError::PublicationUnconfirmed {
-                path,
-                source: Box::new(source),
+            .map_err(|source| match source {
+                RemoteTransferError::Peer(_) => source,
+                source => RemoteTransferError::PublicationUnconfirmed {
+                    path,
+                    source: Box::new(source),
+                },
             })?
             .receive_publication()
             .await
@@ -615,7 +630,6 @@ async fn send_captured_file_transfer(
     let preservation_request = stream_policy.preservation;
     let compression = stream_policy.compression;
     let intent = metadata.intent;
-    let small_allowed = !sender.payload_is_limited();
     let (source, preservation, payload, published_path, basis_index, expected_size) =
         tokio::task::spawn_blocking(move || {
             let capture = capture()?;
@@ -637,8 +651,7 @@ async fn send_captured_file_transfer(
                 )?
                 .with_bsd_flags(flags);
             let payload = begin.encode()?;
-            let source = if small_allowed
-                && destination.delta_index.is_none()
+            let source = if destination.delta_index.is_none()
                 && expected_size <= MAX_TRANSFER_DATA_SIZE as u64
             {
                 let (item, summary, closed) =
@@ -679,17 +692,19 @@ async fn send_captured_file_transfer(
         Ok(inbox)
     }
     .await;
-    let (inbox, summary, closed) = match source {
+    let (mut inbox, summary, closed) = match source {
         SourcePayload::Small(item, summary, closed) => {
-            let inbox = begun?;
+            let mut inbox = begun?;
             if let Some(item) = item {
-                send_producer_item(sender, inbox.stream_id(), item).await?;
+                let stream = inbox.stream_id();
+                send_while_observing_refusal(&mut inbox, send_producer_item(sender, stream, item))
+                    .await?;
             }
             (inbox, summary, closed)
         }
         SourcePayload::Streaming(source) => {
             // Failed admission still releases the native owner on joined work.
-            let (source, inbox) = tokio::task::spawn_blocking(move || {
+            let (source, mut inbox) = tokio::task::spawn_blocking(move || {
                 let inbox = begun?;
                 Ok::<_, RemoteTransferError>((source, inbox))
             })
@@ -705,53 +720,63 @@ async fn send_captured_file_transfer(
                     compression,
                 )
             });
-            let (summary, closed) =
-                send_produced_file(sender, inbox.stream_id(), producer_rx, producer).await?;
+            let (summary, closed) = send_produced_file_controlled(
+                sender,
+                inbox.stream_id(),
+                producer_rx,
+                producer,
+                Some(&mut inbox),
+            )
+            .await?;
             (inbox, summary, closed)
         }
     };
     let stream_id = inbox.stream_id();
-    // Requested preservation shares the DATA owner and private transfer stream.
-    if let Some(xattrs) = &metadata.xattrs {
-        let entries = xattrs
-            .iter()
-            .map(|(name, value)| {
-                crate::protocol::WireXattr::new(
-                    crate::remote::xattr::name_bytes(name),
-                    value.clone(),
-                )
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let payload = crate::protocol::WireXattrResult::new(entries)?;
+    send_while_observing_refusal(&mut inbox, async {
+        // Requested preservation shares the DATA owner and private transfer stream.
+        if let Some(xattrs) = &metadata.xattrs {
+            let entries = xattrs
+                .iter()
+                .map(|(name, value)| {
+                    crate::protocol::WireXattr::new(
+                        crate::remote::xattr::name_bytes(name),
+                        value.clone(),
+                    )
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let payload = crate::protocol::WireXattrResult::new(entries)?;
+            sender
+                .send(Frame::new(
+                    FrameKind::FileXattrs,
+                    FrameFlags::empty(),
+                    stream_id,
+                    payload.encode()?,
+                )?)
+                .await?;
+        }
+        if let Some(acls) = &metadata.acls {
+            let payload = crate::protocol::WireAcl::new(acls.clone())?;
+            sender
+                .send(Frame::new(
+                    FrameKind::FileAcls,
+                    FrameFlags::empty(),
+                    stream_id,
+                    payload.encode()?,
+                )?)
+                .await?;
+        }
+        // Every SOURCE owner is closed before emitting FileEnd.
         sender
             .send(Frame::new(
-                FrameKind::FileXattrs,
-                FrameFlags::empty(),
+                FrameKind::FileEnd,
+                FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
                 stream_id,
-                payload.encode()?,
+                WireFileEnd::new(summary.file_size, summary.digest).encode()?,
             )?)
             .await?;
-    }
-    if let Some(acls) = &metadata.acls {
-        let payload = crate::protocol::WireAcl::new(acls.clone())?;
-        sender
-            .send(Frame::new(
-                FrameKind::FileAcls,
-                FrameFlags::empty(),
-                stream_id,
-                payload.encode()?,
-            )?)
-            .await?;
-    }
-    // Every SOURCE owner is closed before emitting FileEnd.
-    sender
-        .send(Frame::new(
-            FrameKind::FileEnd,
-            FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
-            stream_id,
-            WireFileEnd::new(summary.file_size, summary.digest).encode()?,
-        )?)
-        .await?;
+        Ok(())
+    })
+    .await?;
     Ok(SentRemoteFile(PreparedRemoteFile {
         sender: sender.clone(),
         inbox,
@@ -764,9 +789,35 @@ async fn send_captured_file_transfer(
     }))
 }
 
+async fn send_while_observing_refusal(
+    inbox: &mut StreamInbox,
+    send: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        result = inbox.recv() => Err(early_stream_response(result?, inbox.stream_id())),
+        result = send => result,
+    }
+}
+
+fn early_stream_response(
+    frame: Option<crate::remote::router::RoutedFrame>,
+    stream: StreamId,
+) -> RemoteTransferError {
+    match frame {
+        Some(frame) => crate::remote::router::stream_error(frame.frame())
+            .map(RemoteTransferError::Peer)
+            .unwrap_or_else(|| RemoteTransferError::PrematureFetchFrame(frame.frame().kind())),
+        None => RemoteTransferError::UnexpectedStreamEnd {
+            stream_id: stream.get(),
+        },
+    }
+}
+
 /// Own the bounded producer queue and join its blocking worker on every send
 /// outcome. Closing the receiver before joining wakes a backpressured producer
 /// when the transport fails instead of leaving it detached.
+#[cfg(test)]
 pub(super) async fn send_produced_file<T>(
     sender: &RouterSender,
     stream_id: StreamId,
@@ -787,16 +838,15 @@ pub(super) async fn send_produced_file_controlled<T>(
 ) -> Result<T> {
     let sent: Result<()> = tokio::select! {
         biased;
-        error = sender.closed() => Err(RemoteTransferError::Router(error)),
         result = async {
             match control {
                 Some(inbox) => {
-                    let frame = inbox.recv().await?.ok_or(RemoteTransferError::UnexpectedStreamEnd { stream_id: stream_id.get() })?;
-                    Err(RemoteTransferError::PrematureFetchFrame(frame.frame().kind()))
+                    Err(early_stream_response(inbox.recv().await?, stream_id))
                 }
                 None => std::future::pending::<Result<()>>().await,
             }
         } => result,
+        error = sender.closed() => Err(RemoteTransferError::Router(error)),
         result = async {
             while let Some(item) = producer_rx.recv().await {
                 send_producer_item(sender, stream_id, item).await?;
@@ -811,7 +861,9 @@ pub(super) async fn send_produced_file_controlled<T>(
         .and_then(std::convert::identity);
     match (sent, produced) {
         (Ok(()), produced) => produced,
-        (Err(operation), Ok(_)) => Err(operation),
+        (Err(operation @ RemoteTransferError::Peer(_)), _) | (Err(operation), Ok(_)) => {
+            Err(operation)
+        }
         (Err(operation), Err(producer)) => Err(RemoteTransferError::SendAndProducerFailed {
             operation: Box::new(operation),
             producer: Box::new(producer),
@@ -881,7 +933,7 @@ pub(super) fn capture_small_source(
     let item = if bytes.is_empty() {
         None
     } else {
-        Some(LiteralEncoder::new(compression.as_ref(), expected_size)?.encode(Bytes::from(bytes))?)
+        Some(LiteralEncoder::new(compression.as_ref(), expected_size).encode(Bytes::from(bytes))?)
     };
     let closed = source.finish()?;
     Ok((item, summary, closed))
@@ -924,12 +976,23 @@ pub async fn serve_incoming_file_rooted(
 ) -> Result<TransferSummary> {
     let IncomingStream { first, mut inbox } = incoming;
     let stream_id = inbox.stream_id();
-    let (begin, relative) = decode_reconstruction_begin(first.frame(), stream_id, peer)?;
-    drop(first);
-
-    let mut receiver =
-        ReconstructionReceiver::start_rooted(rooted, relative, begin, acls_supported);
-    let ready = receiver.receive(&mut inbox, require_file_end_flags).await?;
+    let ready = async {
+        let (begin, relative) = decode_reconstruction_begin(first.frame(), stream_id, peer)?;
+        drop(first);
+        let mut receiver =
+            ReconstructionReceiver::start_rooted(rooted, relative, begin, acls_supported);
+        receiver.receive(&mut inbox, require_file_end_flags).await
+    }
+    .await;
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            sender
+                .flush_stream_error(stream_id, &error.to_string())
+                .await;
+            return Err(error);
+        }
+    };
     let (summary, publication) =
         publish_ready_reconstruction(ready, &mut inbox, sender, peer, group_scope).await?;
     if let Some(publication) = publication {
@@ -1026,10 +1089,18 @@ async fn publish_ready_reconstruction(
             .map_err(|error| RemoteTransferError::Group(Box::new(error)));
     }
     let admission = sender.publication_admission();
-    tokio::task::spawn_blocking(move || ready.commit_blocking(&admission))
+    let committed = tokio::task::spawn_blocking(move || ready.commit_blocking(&admission))
         .await
-        .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))?
-        .map(|(summary, proof)| (summary, Some(proof)))
+        .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))?;
+    match committed {
+        Ok((summary, proof)) => Ok((summary, Some(proof))),
+        Err(error) => {
+            sender
+                .flush_stream_error(stream_id, &error.to_string())
+                .await;
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1073,7 +1144,7 @@ fn produce_file(
 ) -> Result<TransferSummary> {
     let mut file = file;
     let summary = if let Some(basis) = basis {
-        let mut encoder = LiteralEncoder::new(compression.as_ref(), expected_size)?;
+        let mut encoder = LiteralEncoder::new(compression.as_ref(), expected_size);
         let send = |item| {
             sender.blocking_send(item).map_err(|_| {
                 io::Error::new(io::ErrorKind::BrokenPipe, "file transfer consumer closed")
@@ -1140,7 +1211,7 @@ pub(crate) fn produce_whole(
     let mut hasher = blake3::Hasher::new();
     let mut file_size = 0_u64;
 
-    let mut encoder = LiteralEncoder::new(compression, expected_size)?;
+    let mut encoder = LiteralEncoder::new(compression, expected_size);
 
     loop {
         let read = loop {
@@ -1187,6 +1258,7 @@ struct AutoCompression {
 /// context per admitted producer. Every chunk remains independently decodable.
 struct LiteralEncoder {
     compressor: Option<zstd::bulk::Compressor<'static>>,
+    enabled: bool,
     auto: Option<AutoCompression>,
 }
 
@@ -1194,29 +1266,28 @@ impl LiteralEncoder {
     fn new(
         policy: Option<&crate::engine::compression::CompressionPolicy>,
         expected_size: u64,
-    ) -> Result<Self> {
-        use crate::engine::compression::{CompressionChoice, CompressionPolicy, ZSTD_FAST_LEVEL};
-        Ok(Self {
-            compressor: policy
-                .map(|_| zstd::bulk::Compressor::new(ZSTD_FAST_LEVEL))
-                .transpose()?,
+    ) -> Self {
+        use crate::engine::compression::{CompressionChoice, CompressionPolicy};
+        Self {
+            compressor: None,
+            enabled: policy.is_some(),
             auto: (policy == Some(&CompressionPolicy::Auto)).then_some(AutoCompression {
                 decision: CompressionChoice::None,
                 until_sample: 0,
                 window_bytes: expected_size
                     .min(u64::from(AUTO_SAMPLE_LITERALS) * MAX_TRANSFER_DATA_SIZE as u64),
             }),
-        })
+        }
     }
 
     fn encode(&mut self, bytes: Bytes) -> Result<ProducerItem> {
         use crate::engine::compression::{
             choose_for_min_elapsed, ByteRate, CompressionChoice, CompressionSample,
-            CompressionTiming, DEFAULT_LINK_RATE_BYTES_PER_SEC,
+            CompressionTiming, DEFAULT_LINK_RATE_BYTES_PER_SEC, ZSTD_FAST_LEVEL,
         };
-        let Some(compressor) = &mut self.compressor else {
+        if !self.enabled || (self.auto.is_some() && bytes.len() < 512) {
             return Ok(ProducerItem::Data(bytes));
-        };
+        }
         let sample_now = if let Some(auto) = &mut self.auto {
             if auto.until_sample == 0 {
                 auto.until_sample = AUTO_SAMPLE_LITERALS - 1;
@@ -1231,7 +1302,14 @@ impl LiteralEncoder {
         } else {
             false
         };
-        let compressed = compressor.compress(&bytes)?;
+        if self.compressor.is_none() {
+            self.compressor = Some(zstd::bulk::Compressor::new(ZSTD_FAST_LEVEL)?);
+        }
+        let compressed = self
+            .compressor
+            .as_mut()
+            .expect("initialized above")
+            .compress(&bytes)?;
         if let Some(auto) = self.auto.as_mut().filter(|_| sample_now) {
             let sample = CompressionSample::new(bytes.len() as u64, compressed.len() as u64)
                 .expect("literal is nonempty");
@@ -1328,6 +1406,9 @@ async fn receive_file_control(
         })?;
     let frame = routed.frame();
     require_stream(frame, stream_id)?;
+    if let Some(error) = crate::remote::router::stream_error(frame) {
+        return Err(RemoteTransferError::Peer(error));
+    }
     require_empty_flags(frame)?;
     if frame.kind() != expected && !alternatives.contains(&frame.kind()) {
         return Err(RemoteTransferError::UnexpectedFrame {
@@ -1358,6 +1439,9 @@ pub(crate) async fn receive_ack(
         })?;
     let frame = routed.frame();
     require_stream(frame, stream_id)?;
+    if let Some(error) = crate::remote::router::stream_error(frame) {
+        return Err(RemoteTransferError::Peer(error));
+    }
     require_empty_flags(frame)?;
     if frame.kind() != FrameKind::Ack {
         return Err(RemoteTransferError::UnexpectedFrame {

@@ -26,6 +26,8 @@ pub enum NamespaceRpcError {
     Qualification(#[from] crate::engine::namespace::NamespacePreflightError),
     #[error("namespace router failed: {0}")]
     Router(#[from] SharedRouterError),
+    #[error("remote namespace request refused: {0}")]
+    Peer(String),
     #[error("namespace stream ended before {0:?}")]
     MissingFrame(FrameKind),
 }
@@ -191,14 +193,18 @@ struct UniformCache {
     parents: Vec<crate::protocol::RelativeWirePath>,
     bytes: usize,
     spool: Option<tokio::fs::File>,
+    reservation: Option<super::scratch::ScratchReservation>,
     spool_bytes: u64,
     batches: u64,
 }
 
 impl UniformCache {
-    async fn spill(&mut self) -> Result<()> {
+    async fn spill(&mut self, sender: &RouterSender) -> Result<()> {
         let payload =
             WireNamespaceRequest::QualifyUniform(std::mem::take(&mut self.parents)).encode()?;
+        self.reservation
+            .get_or_insert_with(|| sender.reserve_scratch())
+            .grow(payload.len() as u64 + 4)?;
         if self.spool.is_none() {
             let file = tokio::task::spawn_blocking(tempfile::tempfile)
                 .await
@@ -282,6 +288,7 @@ impl RemoteNamespaceQualification {
             cache.bytes = 0;
         }
         cache.spool.take();
+        cache.reservation.take();
         cache.batches = 0;
         cache.spool_bytes = 0;
         Ok(())
@@ -326,7 +333,7 @@ impl NamespaceQualification for RemoteNamespaceQualification {
                         if cache.parents.len() == 64
                             || cache.bytes + bytes > crate::protocol::MAX_WIRE_PATH_BYTES
                         {
-                            cache.spill().await?;
+                            cache.spill(&self.sender).await?;
                         }
                         cache.bytes += bytes;
                         cache.parents.push(path);
@@ -423,6 +430,9 @@ async fn request(
         )?)
         .await?;
     let frame = receive(&mut inbox, FrameKind::NamespaceResult).await?;
+    if let Some(error) = super::router::stream_error(frame.frame()) {
+        return Err(NamespaceRpcError::Peer(error));
+    }
     require_frame(
         frame.frame(),
         id,

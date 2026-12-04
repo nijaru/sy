@@ -210,11 +210,11 @@ impl Frame {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FrameHeader {
-    payload_len: usize,
-    kind: FrameKind,
-    flags: FrameFlags,
-    stream_id: StreamId,
+pub(crate) struct FrameHeader {
+    pub(crate) payload_len: usize,
+    pub(crate) kind: FrameKind,
+    pub(crate) flags: FrameFlags,
+    pub(crate) stream_id: StreamId,
 }
 
 impl FrameHeader {
@@ -233,12 +233,13 @@ impl FrameHeader {
         let stream_id = StreamId::new(u32::from_be_bytes([
             bytes[8], bytes[9], bytes[10], bytes[11],
         ]));
-        Ok(Self {
+        Self {
             payload_len,
             kind,
             flags,
             stream_id,
-        })
+        }
+        .validate()
     }
     fn encode(self) -> Result<[u8; HEADER_LEN]> {
         validate_payload_len(self.payload_len)?;
@@ -293,9 +294,18 @@ pub async fn read_frame_or_eof<R>(reader: &mut R) -> Result<ReadFrame>
 where
     R: AsyncRead + Unpin,
 {
+    match read_frame_header(reader).await? {
+        Some(header) => Ok(ReadFrame::Frame(header.read_body(reader).await?)),
+        None => Ok(ReadFrame::CleanEof),
+    }
+}
+
+pub(crate) async fn read_frame_header<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<FrameHeader>> {
     let mut header = [0_u8; HEADER_LEN];
     match read_exact_or_eof(reader, &mut header).await? {
-        EofAt::Clean => return Ok(ReadFrame::CleanEof),
+        EofAt::Clean => return Ok(None),
         EofAt::Byte(byte) => {
             let error = std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -305,15 +315,84 @@ where
         }
         EofAt::Complete => {}
     }
-    let header = FrameHeader::decode(header)?;
-    let mut payload = vec![0_u8; header.payload_len];
-    reader.read_exact(&mut payload).await?;
-    Ok(ReadFrame::Frame(Frame::new(
-        header.kind,
-        header.flags,
-        header.stream_id,
-        Bytes::from(payload),
-    )?))
+    FrameHeader::decode(header).map(Some)
+}
+
+impl FrameHeader {
+    pub(crate) async fn read_body<R: AsyncRead + Unpin>(self, reader: &mut R) -> Result<Frame> {
+        let mut payload = vec![0_u8; self.payload_len];
+        reader.read_exact(&mut payload).await?;
+        Frame::new(self.kind, self.flags, self.stream_id, Bytes::from(payload))
+    }
+
+    fn validate(self) -> Result<Self> {
+        use FrameKind::*;
+        let allowed = match self.kind {
+            Data => FrameFlags::COMPRESSED,
+            EntryEnd | SignatureEnd => FrameFlags::ACK_REQUIRED,
+            Error | SourceIgnoreRequest | NamespaceRequest => FrameFlags::FINAL,
+            FileEnd | Metadata | Mutation | HashRequest | HashResult | XattrRequest
+            | XattrResult | AclRequest | AclResult | BsdFlagsRequest | BsdFlagsResult
+            | SourceIgnoreResult | NamespaceResult | CopiedRoot | AcquireRoot => {
+                FrameFlags::FINAL | FrameFlags::ACK_REQUIRED
+            }
+            _ => FrameFlags::empty(),
+        };
+        if !allowed.contains(self.flags) || (self.stream_id.is_control() && !self.flags.is_empty())
+        {
+            return Err(ProtocolError::InvalidMessage(
+                "flags are invalid for frame kind or stream",
+            ));
+        }
+        let max = match self.kind {
+            ClientHello | ServerHello => super::handshake::MAX_HELLO_BYTES,
+            SessionOpen | SessionReady => super::session::MAX_SESSION_BYTES,
+            Entry => super::entry::MAX_ENTRY_CONTROL_BYTES,
+            SignatureRequest => super::signature::MAX_SIGNATURE_REQUEST_BYTES,
+            Signature => super::signature::MAX_SIGNATURE_BYTES,
+            SignatureEnd => super::signature::MAX_SIGNATURE_END_BYTES,
+            FileBegin => super::transfer::MAX_FILE_BEGIN_BYTES,
+            Data => super::MAX_TRANSFER_DATA_SIZE,
+            DeltaCopy => super::transfer::MAX_DELTA_COPY_BYTES,
+            FileEnd => super::transfer::MAX_FILE_END_BYTES,
+            ScanRequest => super::scan::MAX_SCAN_BYTES,
+            Mutation => super::mutation::MAX_MUTATION_CONTROL_BYTES,
+            HashRequest => super::hash::MAX_HASH_REQUEST_BYTES,
+            HashResult => super::hash::MAX_HASH_RESULT_BYTES,
+            FileFetchRequest => super::fetch::MAX_FILE_FETCH_BYTES,
+            DeltaFetchRequest => super::fetch::MAX_DELTA_FETCH_BYTES,
+            XattrRequest | AclRequest | BsdFlagsRequest => {
+                super::source_metadata::MAX_SOURCE_METADATA_BYTES
+            }
+            AcquireRoot => super::MAX_WIRE_PATH_BYTES,
+            XattrResult | FileXattrs => super::xattr::MAX_XATTR_CONTROL_BYTES,
+            AclResult | FileAcls => super::acl::MAX_ACL_CONTROL_BYTES,
+            BsdFlagsResult => super::bsdflags::MAX_FLAGS_CONTROL_BYTES,
+            GroupOpen => super::group::MAX_GROUP_OPEN_BYTES,
+            GroupMember => super::WireGroupMember::MAX_ENCODED_BYTES,
+            GroupMembersEnd => super::group::MAX_GROUP_SEAL_BYTES,
+            GroupStep => super::group::MAX_GROUP_STEP_BYTES,
+            GroupResult => super::group::MAX_GROUP_RESULT_BYTES,
+            SourceIgnoreRequest => super::source_ignore::MAX_SOURCE_IGNORE_BYTES,
+            SourceIgnoreResult => 1,
+            NamespaceRequest => super::namespace::MAX_NAMESPACE_REQUEST_BYTES,
+            NamespaceResult => super::namespace::MAX_NAMESPACE_RESULT_BYTES,
+            FileMetadata => super::file_metadata::MAX_FILE_METADATA_BYTES,
+            CopiedRoot => super::copied_root::MAX_COPIED_ROOT_BYTES,
+            EntryEnd | Cancel | DeltaFetchReady | FileReady | FilePublish | FileAbort
+            | FileAborted | FileGroup => 0,
+            // Metadata and Ack also carry the directory and metadata-capture
+            // messages. Control ping/pong has historically echoed arbitrary bytes.
+            Metadata | Ack | Error | Ping | Pong => MAX_FRAME_PAYLOAD,
+        };
+        if self.payload_len > max {
+            return Err(ProtocolError::PayloadTooLarge {
+                len: self.payload_len,
+                max,
+            });
+        }
+        Ok(self)
+    }
 }
 
 /// How much of a fixed-length read completed before the stream ended.
@@ -371,7 +450,7 @@ mod tests {
         let (mut writer, mut reader) = tokio::io::duplex(4096);
         let frame = Frame::new(
             FrameKind::Data,
-            FrameFlags::FINAL,
+            FrameFlags::COMPRESSED,
             StreamId::new(42),
             Bytes::from_static(b"payload"),
         )
@@ -391,6 +470,36 @@ mod tests {
         writer.write_all(&header).await.unwrap();
         let error = read_frame(&mut reader).await.unwrap_err();
         assert!(matches!(error, ProtocolError::PayloadTooLarge { .. }));
+    }
+
+    #[tokio::test]
+    async fn kind_specific_payload_and_flag_limits_are_checked_at_the_header() {
+        for (kind, len, flags) in [
+            (
+                FrameKind::Data,
+                super::super::MAX_TRANSFER_DATA_SIZE + 1,
+                FrameFlags::empty(),
+            ),
+            (FrameKind::FilePublish, 1, FrameFlags::empty()),
+            (FrameKind::Data, 1, FrameFlags::ACK_REQUIRED),
+        ] {
+            let (mut writer, mut reader) = tokio::io::duplex(HEADER_LEN);
+            let header = FrameHeader {
+                payload_len: len,
+                kind,
+                flags,
+                stream_id: StreamId::new(1),
+            };
+            writer.write_all(&header.encode().unwrap()).await.unwrap();
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(&mut reader))
+                    .await
+                    .unwrap();
+            assert!(matches!(
+                result,
+                Err(ProtocolError::PayloadTooLarge { .. } | ProtocolError::InvalidMessage(_))
+            ));
+        }
     }
 
     #[test]

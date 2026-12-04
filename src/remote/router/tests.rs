@@ -1,5 +1,5 @@
 use super::*;
-use crate::protocol::FrameFlags;
+use crate::protocol::{read_frame_or_eof, FrameFlags, ReadFrame};
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -73,7 +73,7 @@ async fn terminal_admission_closure_is_not_a_second_reader_failure() {
         let mut encoded = Vec::new();
         write_frame(
             &mut encoded,
-            &frame(FrameKind::Data, StreamId::new(2), b"data"),
+            &frame(FrameKind::Data, StreamId::new(1), b"data"),
         )
         .await
         .unwrap();
@@ -89,7 +89,9 @@ async fn terminal_admission_closure_is_not_a_second_reader_failure() {
             RouterConfig::default(),
         )
         .unwrap();
-        assert!(sender_tx.send(router.sender()).is_ok());
+        let sender_handle = router.sender();
+        let _inbox = sender_handle.open_stream().unwrap();
+        assert!(sender_tx.send(sender_handle).is_ok());
         let error = router.finish().await.unwrap_err();
         if fail_read {
             assert!(matches!(*error, RouterError::Protocol(_)), "{error:?}");
@@ -114,7 +116,7 @@ async fn ack_flush_completion_survives_peer_eof() {
             reader,
             GatedFlush {
                 writer,
-                release: release_rx,
+                release: Some(release_rx),
                 fail: ending == "flush failure",
             },
             RouterRole::Server,
@@ -190,7 +192,7 @@ async fn ack_flush_completion_survives_peer_eof() {
 
 struct GatedFlush<W> {
     writer: W,
-    release: oneshot::Receiver<()>,
+    release: Option<oneshot::Receiver<()>>,
     fail: bool,
 }
 
@@ -208,7 +210,10 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GatedFlush<W> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         use std::future::Future;
-        std::task::ready!(std::pin::Pin::new(&mut self.release).poll(cx)).unwrap();
+        if let Some(release) = &mut self.release {
+            std::task::ready!(std::pin::Pin::new(release).poll(cx)).unwrap();
+            self.release = None;
+        }
         if self.fail {
             std::task::Poll::Ready(Err(std::io::Error::other("injected flush failure")))
         } else {
@@ -1202,4 +1207,180 @@ async fn data_frames_are_paced_by_payload_limit() {
     .expect("control frames must bypass the payload limiter")
     .unwrap();
     assert_eq!(control.kind(), FrameKind::Ack);
+}
+
+#[tokio::test]
+async fn inbound_completion_and_eof_pass_a_saturated_bulk_budget() {
+    let (router_io, peer_io) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(router_io);
+    let (_peer_reader, mut peer_writer) = tokio::io::split(peer_io);
+    let router = FrameRouter::start(
+        reader,
+        writer,
+        RouterRole::Client,
+        RouterConfig {
+            max_inbound_frames: 1,
+            ..RouterConfig::default()
+        },
+    )
+    .unwrap();
+    let sender = router.sender();
+    let mut bulk = sender.open_stream().unwrap();
+    let mut completing = sender.open_stream().unwrap();
+    write_frame(
+        &mut peer_writer,
+        &frame(FrameKind::Data, bulk.stream_id(), b"held"),
+    )
+    .await
+    .unwrap();
+    let held = bulk.recv().await.unwrap().unwrap();
+    write_frame(
+        &mut peer_writer,
+        &frame(FrameKind::Data, bulk.stream_id(), b"parked"),
+    )
+    .await
+    .unwrap();
+    write_frame(
+        &mut peer_writer,
+        &frame(FrameKind::Ack, completing.stream_id(), b"ok"),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert_eq!(
+            completing.recv().await.unwrap().unwrap().frame().kind(),
+            FrameKind::Ack
+        );
+        peer_writer.shutdown().await.unwrap();
+        let error = sender.closed().await;
+        assert!(
+            matches!(*error, RouterError::CapacityExhausted("inbound at EOF")),
+            "{error}"
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(held.frame().payload(), &Bytes::from_static(b"held"));
+}
+
+#[tokio::test]
+async fn pong_does_not_wait_for_bulk_admission_or_prevent_eof() {
+    let (router_io, peer_io) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(router_io);
+    let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_io);
+    let (release, gate) = oneshot::channel();
+    let mut router = FrameRouter::start(
+        reader,
+        GatedFlush {
+            writer,
+            release: Some(gate),
+            fail: false,
+        },
+        RouterRole::Client,
+        RouterConfig {
+            max_outbound_frames: 1,
+            ..RouterConfig::default()
+        },
+    )
+    .unwrap();
+    let sender = router.sender();
+    let stream = sender.open_stream().unwrap();
+    sender
+        .send(frame(FrameKind::Data, stream.stream_id(), b"bulk"))
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::protocol::read_frame(&mut peer_reader)
+            .await
+            .unwrap()
+            .kind(),
+        FrameKind::Data
+    );
+    assert_eq!(sender.inner.outbound.frames.available_permits(), 0);
+    write_frame(
+        &mut peer_writer,
+        &frame(FrameKind::Ping, StreamId::CONTROL, b"ping"),
+    )
+    .await
+    .unwrap();
+    peer_writer.shutdown().await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(1), sender.closed())
+        .await
+        .unwrap();
+    assert!(matches!(*error, RouterError::TransportEof));
+    release.send(()).unwrap();
+    let pong = crate::protocol::read_frame(&mut peer_reader).await.unwrap();
+    assert_eq!(pong.kind(), FrameKind::Pong);
+    assert_eq!(pong.payload(), &Bytes::from_static(b"ping"));
+    router.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn client_rejects_server_opener_at_header_without_waiting_for_payload() {
+    let (reader, mut peer) = tokio::io::duplex(64);
+    let router = FrameRouter::start(
+        reader,
+        tokio::io::sink(),
+        RouterRole::Client,
+        RouterConfig::default(),
+    )
+    .unwrap();
+    let mut encoded = Vec::new();
+    write_frame(
+        &mut encoded,
+        &frame(FrameKind::ScanRequest, StreamId::new(2), b"body"),
+    )
+    .await
+    .unwrap();
+    peer.write_all(&encoded[..12]).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(1), router.sender().closed())
+        .await
+        .unwrap();
+    assert!(matches!(
+        *error,
+        RouterError::InvalidPeerStreamId {
+            role: RouterRole::Client,
+            stream_id: 2
+        }
+    ));
+}
+
+#[tokio::test]
+async fn pong_bypasses_a_waiting_bandwidth_reservation() {
+    let (router_io, peer_io) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(router_io);
+    let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_io);
+    let mut router = FrameRouter::start(
+        reader,
+        writer,
+        RouterRole::Client,
+        RouterConfig {
+            max_outbound_frames: 1,
+            outbound_payload_limit: NonZeroU64::new(1),
+            ..RouterConfig::default()
+        },
+    )
+    .unwrap();
+    let sender = router.sender();
+    let inbox = sender.open_stream().unwrap();
+    sender
+        .send(frame(FrameKind::Data, inbox.stream_id(), &[0; 1024]))
+        .await
+        .unwrap();
+    write_frame(
+        &mut peer_writer,
+        &frame(FrameKind::Ping, StreamId::CONTROL, b"ping"),
+    )
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(1),
+        crate::protocol::read_frame(&mut peer_reader),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply.kind(), FrameKind::Pong);
+    router.shutdown().await.unwrap();
 }

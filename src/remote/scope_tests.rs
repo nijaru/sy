@@ -86,8 +86,14 @@ async fn reject(selected: &Path, operation: Operation, kind: FrameKind, payload:
             .unwrap();
         // No scan entries, bytes, signatures, metadata or mutation ACK can be
         // emitted: authorization fails before a producer/worker is admitted.
-        assert!(!matches!(inbox.recv().await, Ok(Some(_))), "{operation:?} {kind:?} emitted a response");
+        let response = inbox.recv().await;
         let error = server.await.unwrap().unwrap_err();
+        if matches!(kind, FrameKind::FileBegin | FrameKind::FileFetchRequest | FrameKind::DeltaFetchRequest | FrameKind::Mutation) {
+            let frame = response.unwrap().unwrap();
+            assert_eq!(crate::remote::router::stream_error(frame.frame()).as_deref(), Some(error.to_string().as_str()));
+        } else {
+            assert!(!matches!(response, Ok(Some(_))), "{operation:?} {kind:?} emitted a response");
+        }
         assert!(matches!(error,
             ServeError::Session(RemoteSessionError::Scope(ScopeError::ScopeMismatch { kind: actual, .. })) if actual == kind),
             "unexpected refusal: {error}");

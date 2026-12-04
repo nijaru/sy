@@ -199,12 +199,17 @@ impl BasisIndex {
             return CandidateMatch::LiteralFallback;
         }
         let strong = strong_signature(slices);
-        for &candidate in candidates {
+        let key = (size, strong);
+        let mut remaining = candidates.as_slice();
+        while let Some(candidate) = remaining.get(remaining.len() / 2) {
             if !work.compare() {
                 return CandidateMatch::LiteralFallback;
             }
-            if candidate.size as usize == size && candidate.strong == strong {
-                return CandidateMatch::Block(candidate);
+            let middle = remaining.len() / 2;
+            match (candidate.size as usize, candidate.strong).cmp(&key) {
+                std::cmp::Ordering::Less => remaining = &remaining[middle + 1..],
+                std::cmp::Ordering::Greater => remaining = &remaining[..middle],
+                std::cmp::Ordering::Equal => return CandidateMatch::Block(*candidate),
             }
         }
         CandidateMatch::Miss
@@ -337,7 +342,9 @@ where
         )
     })?;
     let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, reader);
-    let first = read_up_to(&mut reader, block_size)?;
+    let mut first = vec![0; block_size];
+    let read = read_up_to(&mut reader, &mut first)?;
+    first.truncate(read);
     work.read(first.len())?;
     let mut emitter = DeltaEmitter::new(&mut sink);
 
@@ -345,7 +352,7 @@ where
         return emitter.finish();
     }
     if first.len() < block_size {
-        emit_final_slice(first, basis, &mut emitter, work)?;
+        emit_final_slice(&first, basis, &mut emitter, work)?;
         return emitter.finish();
     }
 
@@ -356,16 +363,15 @@ where
         match basis.find_match(weak.digest(), window.slices(), work) {
             CandidateMatch::Block(block) => {
                 emitter.copy_slices(basis.offset(block)?, block.size, window.slices())?;
-                let next = read_up_to(&mut reader, block_size)?;
-                work.read(next.len())?;
-                if next.is_empty() {
+                let read = window.refill(&mut reader)?;
+                work.read(read)?;
+                if read == 0 {
                     return emitter.finish();
                 }
-                if next.len() < block_size {
-                    emit_final_slice(next, basis, &mut emitter, work)?;
+                if read < block_size {
+                    emit_final_slice(&window.as_contiguous()[..read], basis, &mut emitter, work)?;
                     return emitter.finish();
                 }
-                window = RollingWindow::new(next);
                 weak = WeakChecksum::from_block(window.as_contiguous());
                 continue;
             }
@@ -389,7 +395,7 @@ where
 }
 
 fn emit_final_slice<F>(
-    bytes: Vec<u8>,
+    bytes: &[u8],
     basis: &BasisIndex,
     emitter: &mut DeltaEmitter<'_, F>,
     work: &mut MatchWork,
@@ -397,11 +403,9 @@ fn emit_final_slice<F>(
 where
     F: FnMut(DeltaOp) -> std::result::Result<(), BoxError>,
 {
-    match basis.find_match(WeakChecksum::hash(&bytes), (&bytes, &[]), work) {
-        CandidateMatch::Block(block) => {
-            emitter.copy_slice(basis.offset(block)?, block.size, &bytes)
-        }
-        CandidateMatch::Miss | CandidateMatch::LiteralFallback => emitter.literal_slice(&bytes),
+    match basis.find_match(WeakChecksum::hash(bytes), (bytes, &[]), work) {
+        CandidateMatch::Block(block) => emitter.copy_slice(basis.offset(block)?, block.size, bytes),
+        CandidateMatch::Miss | CandidateMatch::LiteralFallback => emitter.literal_slice(bytes),
     }
 }
 
@@ -426,10 +430,9 @@ where
     }
 }
 
-fn read_up_to<R: Read>(reader: &mut R, target: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = vec![0_u8; target];
+fn read_up_to<R: Read>(reader: &mut R, bytes: &mut [u8]) -> io::Result<usize> {
     let mut read = 0_usize;
-    while read < target {
+    while read < bytes.len() {
         match reader.read(&mut bytes[read..]) {
             Ok(0) => break,
             Ok(count) => read += count,
@@ -437,8 +440,7 @@ fn read_up_to<R: Read>(reader: &mut R, target: usize) -> io::Result<Vec<u8>> {
             Err(error) => return Err(error),
         }
     }
-    bytes.truncate(read);
-    Ok(bytes)
+    Ok(read)
 }
 
 fn read_byte<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<u8>> {
@@ -470,6 +472,11 @@ impl RollingWindow {
     fn new(bytes: Vec<u8>) -> Self {
         debug_assert!(!bytes.is_empty());
         Self { bytes, head: 0 }
+    }
+
+    fn refill(&mut self, reader: &mut impl Read) -> io::Result<usize> {
+        self.head = 0;
+        read_up_to(reader, &mut self.bytes)
     }
 
     fn as_contiguous(&self) -> &[u8] {

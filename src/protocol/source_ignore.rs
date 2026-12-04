@@ -5,7 +5,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 // A three-byte path length and two booleans.
-const MAX_SOURCE_IGNORE_BYTES: usize = MAX_WIRE_PATH_BYTES + 5;
+pub(super) const MAX_SOURCE_IGNORE_BYTES: usize = MAX_WIRE_PATH_BYTES + 5;
 
 /// Queries ignore policy under the remote source's held root, not destination
 /// policy. The path uses the source's physical name, including for selected leaves.

@@ -6,7 +6,7 @@ use std::fmt;
 
 const MAX_BUILD_ID_BYTES: usize = 128;
 // Four u16 varints, one u64 varint, two platform bytes and a string length.
-const MAX_HELLO_BYTES: usize = MAX_BUILD_ID_BYTES + 12 + 10 + 2 + 2;
+pub(super) const MAX_HELLO_BYTES: usize = MAX_BUILD_ID_BYTES + 12 + 10 + 2 + 2;
 
 #[derive(Serialize, Deserialize)]
 struct EncodedClientHello<'a> {

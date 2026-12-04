@@ -189,6 +189,9 @@ pub(crate) async fn prepare_delta(
                 stream_id: stream_id.get(),
             })?;
         let frame = ready.frame();
+        if let Some(error) = crate::remote::router::stream_error(frame) {
+            return Err(RemoteTransferError::Peer(error));
+        }
         if frame.kind() != FrameKind::DeltaFetchReady {
             return Err(RemoteTransferError::PrematureFetchFrame(frame.kind()));
         }

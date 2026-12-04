@@ -11,9 +11,9 @@ use crate::endpoint::io::Preservation;
 use crate::endpoint::ExpectedDestination;
 use crate::engine::domain::{EntryIdentity, EntryKind, RelativePath, Timestamp};
 use crate::protocol::{
-    Frame, FrameFlags, FrameKind, PlatformOs, ResolvedOperand, StreamId, WireAcl, WireEntryKind,
-    WireFileBegin, WireGroupMember, WireGroupOpen, WireGroupResult, WireGroupRole, WireGroupSeal,
-    WireGroupStep, WireXattrResult,
+    FrameKind, PlatformOs, ResolvedOperand, StreamId, WireAcl, WireEntryKind, WireFileBegin,
+    WireGroupMember, WireGroupOpen, WireGroupResult, WireGroupRole, WireGroupSeal, WireGroupStep,
+    WireXattrResult,
 };
 use crate::remote::path::decode_relative_path;
 use crate::remote::router::{IncomingStream, RouterSender, StreamInbox};
@@ -284,7 +284,9 @@ async fn declarations(
     resolved: &ResolvedOperand,
     ready: &mut Option<crate::remote::transfer::population::ReadyReconstruction>,
 ) -> Result<Option<(Declarations, WireGroupSeal)>> {
-    let mut declarations = joined(|| Declarations::new().map_err(Into::into)).await?;
+    let reservation = sender.reserve_scratch();
+    let mut declarations =
+        joined(move || Declarations::with_reservation(reservation).map_err(Into::into)).await?;
     loop {
         let routed = next_frame(inbox).await?;
         match routed.frame().kind() {
@@ -460,13 +462,7 @@ pub(super) async fn serve(
 /// waiting for a publication reply must not lose the cause to orderly EOF.
 async fn report_failure(sender: &RouterSender, stream: StreamId, result: Result<()>) -> Result<()> {
     if let Err(error) = &result {
-        let detail = super::error_text(&error.to_string());
-        if let Ok(frame) = Frame::new(FrameKind::Error, FrameFlags::FINAL, stream, detail) {
-            // A stuck peer must not delay teardown indefinitely. Transport
-            // loss or timeout does not replace the original operation error.
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(2), sender.send(frame)).await;
-        }
+        sender.flush_stream_error(stream, &error.to_string()).await;
     }
     result
 }

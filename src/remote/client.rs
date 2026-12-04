@@ -301,6 +301,9 @@ impl ClientRemoteHandle {
             ))
         })?;
         let frame = routed.frame();
+        if let Some(error) = crate::remote::router::stream_error(frame) {
+            return Err(RemoteSessionError::Peer(error));
+        }
         if frame.kind() != FrameKind::Ack || !frame.flags().is_empty() {
             return Err(crate::remote::RemoteError::Protocol(
                 crate::protocol::ProtocolError::InvalidMessage(

@@ -1044,7 +1044,11 @@ async fn selected_remote_files_bind_original_source_and_actual_destination() {
         std::fs::write(&source, b"first bytes").unwrap();
         // Either sibling would fail a tree scan. Selected work must never
         // enumerate either namespace or authorize sibling deletion.
-        let _socket = std::os::unix::net::UnixListener::bind(source_dir.join("socket")).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(source_dir.join("unsupported"))
+            .status()
+            .unwrap()
+            .success());
         let unreadable = source_dir.join("unreadable");
         std::fs::create_dir(&unreadable).unwrap();
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o0)).unwrap();

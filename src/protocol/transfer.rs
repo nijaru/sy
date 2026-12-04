@@ -11,9 +11,9 @@ pub const MAX_DELTA_COPY_SIZE: u32 = 1024 * 1024;
 
 const MAX_FILE_ACK_BYTES: usize = 32;
 // Path prefix, size, optional basis, mode, timestamp and BSD flags.
-const MAX_FILE_BEGIN_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 10 + 43 + 6 + 16 + 6;
-const MAX_DELTA_COPY_BYTES: usize = 10 + 3;
-const MAX_FILE_END_BYTES: usize = 10 + TRANSFER_DIGEST_LEN;
+pub(super) const MAX_FILE_BEGIN_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 10 + 43 + 6 + 16 + 6;
+pub(super) const MAX_DELTA_COPY_BYTES: usize = 10 + 3;
+pub(super) const MAX_FILE_END_BYTES: usize = 10 + TRANSFER_DIGEST_LEN;
 
 /// Successful file publication ACK: identity of the original held staged inode
 /// after publication, cleanup and required finalization. Fixed size and typed.

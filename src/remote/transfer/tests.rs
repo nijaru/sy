@@ -45,12 +45,20 @@ fn basis_index(data: &[u8], block_size: usize) -> BasisIndex {
 fn auto_compression_reconsiders_raw_and_compressed_windows() {
     use crate::engine::compression::CompressionPolicy;
 
-    // Input shorter than a zstd header must be sent raw; a full repeated
-    // chunk is large enough for the model to choose compression.
-    let raw = Bytes::from_static(b"raw");
+    let tiny = Bytes::from_static(b"raw");
     let repeat = Bytes::from(vec![b'x'; MAX_TRANSFER_DATA_SIZE]);
-    let mut encoder = LiteralEncoder::new(Some(&CompressionPolicy::Auto), u64::MAX).unwrap();
+    let raw = Bytes::from(
+        (0..(MAX_TRANSFER_DATA_SIZE / 32) as u64)
+            .flat_map(|i| *blake3::hash(&i.to_le_bytes()).as_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let mut encoder = LiteralEncoder::new(Some(&CompressionPolicy::Auto), u64::MAX);
 
+    assert!(matches!(
+        encoder.encode(tiny.clone()).unwrap(),
+        ProducerItem::Data(_)
+    ));
+    assert!(encoder.compressor.is_none());
     assert!(matches!(
         encoder.encode(raw.clone()).unwrap(),
         ProducerItem::Data(_)
@@ -69,6 +77,10 @@ fn auto_compression_reconsiders_raw_and_compressed_windows() {
         repeat
     );
     for _ in 1..AUTO_SAMPLE_LITERALS {
+        assert!(matches!(
+            encoder.encode(tiny.clone()).unwrap(),
+            ProducerItem::Data(_)
+        ));
         assert!(matches!(
             encoder.encode(raw.clone()).unwrap(),
             ProducerItem::Data(_)
@@ -336,7 +348,6 @@ async fn rejected_receive_drains_staging_without_waiting_for_another_frame() {
     for (flags, payload) in [
         (FrameFlags::COMPRESSED, Bytes::from(compressed)),
         (FrameFlags::COMPRESSED, Bytes::from_static(b"invalid zstd")),
-        (FrameFlags::FINAL, Bytes::from_static(b"invalid flags")),
     ] {
         let root = tempfile::TempDir::new().unwrap();
         std::fs::write(root.path().join("file"), b"old").unwrap();
@@ -820,15 +831,12 @@ async fn terminal_state_fences_file_end_unless_publication_was_admitted() {
         let (tx, rx) = mpsc::channel(2);
         let worker =
             tokio::task::spawn_blocking(move || reconstruct_file(prepared, begin, rx, &admission));
-        tx.send(ReconstructionOp::Data(DataChunk::Plain(
-            Bytes::from_static(b"new"),
-        )))
-        .await
-        .unwrap();
-        tx.send(ReconstructionOp::End(WireFileEnd::new(
-            3,
-            *blake3::hash(b"new").as_bytes(),
-        )))
+        tx.send(ReconstructionOp::Data(DataChunk::Plain(Bytes::from_static(b"new"))).into())
+            .await
+            .unwrap();
+        tx.send(
+            ReconstructionOp::End(WireFileEnd::new(3, *blake3::hash(b"new").as_bytes())).into(),
+        )
         .await
         .unwrap();
         drop(tx);
@@ -929,19 +937,19 @@ async fn reconstruction_opens_basis_only_for_copy_and_keeps_original_expectation
         .with_metadata(Some(0o600), None)
         .unwrap();
         let (tx, rx) = mpsc::channel(2);
-        tx.send(if literal {
-            ReconstructionOp::Data(DataChunk::Plain(Bytes::from_static(bytes)))
-        } else {
-            ReconstructionOp::Copy(WireDeltaCopy::new(0, 3).unwrap())
-        })
+        tx.send(
+            if literal {
+                ReconstructionOp::Data(DataChunk::Plain(Bytes::from_static(bytes)))
+            } else {
+                ReconstructionOp::Copy(WireDeltaCopy::new(0, 3).unwrap())
+            }
+            .into(),
+        )
         .await
         .unwrap();
-        tx.send(ReconstructionOp::End(WireFileEnd::new(
-            3,
-            *blake3::hash(bytes).as_bytes(),
-        )))
-        .await
-        .unwrap();
+        tx.send(ReconstructionOp::End(WireFileEnd::new(3, *blake3::hash(bytes).as_bytes())).into())
+            .await
+            .unwrap();
         drop(tx);
         let result = tokio::task::spawn_blocking(move || {
             reconstruct_file(
@@ -1017,12 +1025,10 @@ async fn bad_digest_drops_stage_and_preserves_destination() {
     let worker = tokio::task::spawn_blocking(move || {
         population::populate_reconstruction(prepared, begin, rx)
     });
-    tx.send(ReconstructionOp::Data(DataChunk::Plain(
-        Bytes::from_static(b"new"),
-    )))
-    .await
-    .unwrap();
-    tx.send(ReconstructionOp::End(WireFileEnd::new(3, [0; 32])))
+    tx.send(ReconstructionOp::Data(DataChunk::Plain(Bytes::from_static(b"new"))).into())
+        .await
+        .unwrap();
+    tx.send(ReconstructionOp::End(WireFileEnd::new(3, [0; 32])).into())
         .await
         .unwrap();
     drop(tx);
@@ -1120,22 +1126,17 @@ async fn destination_replaced_before_commit_refuses() {
             &std::sync::Arc::new(crate::endpoint::publication::PublicationAdmission::default()),
         )
     });
-    tx.send(ReconstructionOp::Data(DataChunk::Plain(
-        Bytes::from_static(b"new"),
-    )))
-    .await
-    .unwrap();
+    tx.send(ReconstructionOp::Data(DataChunk::Plain(Bytes::from_static(b"new"))).into())
+        .await
+        .unwrap();
 
     // A concurrent writer replaces the destination while bytes are staged.
     std::fs::write(root.path().join("file"), b"RACED").unwrap();
 
     let digest = blake3::hash(b"new");
-    tx.send(ReconstructionOp::End(WireFileEnd::new(
-        3,
-        *digest.as_bytes(),
-    )))
-    .await
-    .unwrap();
+    tx.send(ReconstructionOp::End(WireFileEnd::new(3, *digest.as_bytes())).into())
+        .await
+        .unwrap();
     drop(tx);
 
     assert!(matches!(
@@ -1183,21 +1184,16 @@ async fn staged_preservation_applies_before_commit() {
             &std::sync::Arc::new(crate::endpoint::publication::PublicationAdmission::default()),
         )
     });
-    tx.send(ReconstructionOp::Data(DataChunk::Plain(
-        Bytes::from_static(b"new"),
-    )))
-    .await
-    .unwrap();
-    tx.send(ReconstructionOp::Xattrs(source_xattrs))
+    tx.send(ReconstructionOp::Data(DataChunk::Plain(Bytes::from_static(b"new"))).into())
+        .await
+        .unwrap();
+    tx.send(ReconstructionOp::Xattrs(source_xattrs).into())
         .await
         .unwrap();
     let digest = blake3::hash(b"new");
-    tx.send(ReconstructionOp::End(WireFileEnd::new(
-        3,
-        *digest.as_bytes(),
-    )))
-    .await
-    .unwrap();
+    tx.send(ReconstructionOp::End(WireFileEnd::new(3, *digest.as_bytes())).into())
+        .await
+        .unwrap();
     drop(tx);
 
     worker.await.unwrap().unwrap();
@@ -1235,21 +1231,16 @@ async fn preservation_failure_aborts_reconstruction() {
     let worker = tokio::task::spawn_blocking(move || {
         population::populate_reconstruction(prepared, begin, rx)
     });
-    tx.send(ReconstructionOp::Data(DataChunk::Plain(
-        Bytes::from_static(b"new"),
-    )))
-    .await
-    .unwrap();
-    tx.send(ReconstructionOp::Acls("not an acl entry".to_string()))
+    tx.send(ReconstructionOp::Data(DataChunk::Plain(Bytes::from_static(b"new"))).into())
+        .await
+        .unwrap();
+    tx.send(ReconstructionOp::Acls("not an acl entry".to_string()).into())
         .await
         .unwrap();
     let digest = blake3::hash(b"new");
-    tx.send(ReconstructionOp::End(WireFileEnd::new(
-        3,
-        *digest.as_bytes(),
-    )))
-    .await
-    .unwrap();
+    tx.send(ReconstructionOp::End(WireFileEnd::new(3, *digest.as_bytes())).into())
+        .await
+        .unwrap();
     drop(tx);
 
     assert!(matches!(
@@ -1297,18 +1288,13 @@ async fn type_transition_with_matching_expectation_commits() {
             &std::sync::Arc::new(crate::endpoint::publication::PublicationAdmission::default()),
         )
     });
-    tx.send(ReconstructionOp::Data(DataChunk::Plain(
-        Bytes::from_static(b"new"),
-    )))
-    .await
-    .unwrap();
+    tx.send(ReconstructionOp::Data(DataChunk::Plain(Bytes::from_static(b"new"))).into())
+        .await
+        .unwrap();
     let digest = blake3::hash(b"new");
-    tx.send(ReconstructionOp::End(WireFileEnd::new(
-        3,
-        *digest.as_bytes(),
-    )))
-    .await
-    .unwrap();
+    tx.send(ReconstructionOp::End(WireFileEnd::new(3, *digest.as_bytes())).into())
+        .await
+        .unwrap();
     drop(tx);
 
     worker.await.unwrap().unwrap();

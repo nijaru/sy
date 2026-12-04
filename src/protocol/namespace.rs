@@ -5,8 +5,8 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 // Request variant, directory-parent variant, and a three-byte path length.
-const MAX_NAMESPACE_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 5;
-const MAX_NAMESPACE_RESULT_BYTES: usize = 3;
+pub(super) const MAX_NAMESPACE_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 5;
+pub(super) const MAX_NAMESPACE_RESULT_BYTES: usize = 3;
 
 /// One name-comparison axis reported for a containing destination parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

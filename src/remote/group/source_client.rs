@@ -91,6 +91,9 @@ impl CandidateDeclarations {
             .await?
             .ok_or(GroupError::Phase("source reply missing"))?;
         let frame = routed.frame();
+        if let Some(error) = crate::remote::router::stream_error(frame) {
+            return Err(GroupError::PeerSource(error));
+        }
         if frame.kind() != FrameKind::GroupResult || !frame.flags().is_empty() {
             return Err(GroupError::Phase("source reply frame"));
         }

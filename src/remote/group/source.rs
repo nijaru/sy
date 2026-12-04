@@ -34,9 +34,11 @@ pub(super) async fn serve(
         return Err(GroupError::Phase("invalid source candidate role"));
     }
     drop(first);
-    let mut declarations = tokio::task::spawn_blocking(Declarations::new)
-        .await
-        .map_err(|error| GroupError::Worker(error.to_string()))??;
+    let reservation = sender.reserve_scratch();
+    let mut declarations =
+        tokio::task::spawn_blocking(move || Declarations::with_reservation(reservation))
+            .await
+            .map_err(|error| GroupError::Worker(error.to_string()))??;
     let sealed = loop {
         let routed = next_frame(&mut inbox).await?;
         let frame = routed.frame();

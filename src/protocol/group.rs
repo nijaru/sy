@@ -8,10 +8,10 @@ use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-const MAX_GROUP_OPEN_BYTES: usize = MAX_WIRE_PATH_BYTES + 63;
-const MAX_GROUP_SEAL_BYTES: usize = 42;
-const MAX_GROUP_STEP_BYTES: usize = 43;
-const MAX_GROUP_RESULT_BYTES: usize = 75;
+pub(super) const MAX_GROUP_OPEN_BYTES: usize = MAX_WIRE_PATH_BYTES + 63;
+pub(super) const MAX_GROUP_SEAL_BYTES: usize = 42;
+pub(super) const MAX_GROUP_STEP_BYTES: usize = 43;
+pub(super) const MAX_GROUP_RESULT_BYTES: usize = 75;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireGroupRole {

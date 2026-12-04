@@ -19,6 +19,7 @@ pub mod preservation;
 pub mod router;
 pub mod runtime;
 pub mod scan;
+mod scratch;
 pub mod serve;
 pub mod signature;
 pub(crate) mod source_file;
@@ -31,10 +32,12 @@ pub mod transfer;
 pub mod xattr;
 
 use crate::endpoint::Capabilities as EndpointCapabilities;
+#[cfg(test)]
+use crate::protocol::read_frame;
 use crate::protocol::{
-    negotiate_version, read_frame, write_frame, CapabilitySet, ClientHello, Frame, FrameKind,
-    Operation, Platform, PlatformOs, ProtocolError, ServerHello, SessionIntent, SessionOpen,
-    SessionReady, VersionRange, WirePath, SUPPORTED_VERSIONS,
+    negotiate_version, write_frame, CapabilitySet, ClientHello, Frame, FrameKind, Operation,
+    Platform, PlatformOs, ProtocolError, ServerHello, SessionIntent, SessionOpen, SessionReady,
+    VersionRange, WirePath, SUPPORTED_VERSIONS,
 };
 use crate::rooted_fs::{RootedFs, RootedFsError};
 use std::ffi::OsString;
@@ -100,6 +103,7 @@ enum SessionRoot {
 #[derive(Debug, Clone)]
 struct OpenedServerSession {
     client: ClientHello,
+    serial_file_window: bool,
     operation: Operation,
     intent: SessionIntent,
     root: PathBuf,
@@ -129,8 +133,7 @@ where
     write_frame(writer, &frame).await?;
     writer.flush().await?;
 
-    let frame = read_frame(reader).await?;
-    expect_control(&frame, FrameKind::ServerHello)?;
+    let frame = read_handshake_frame(reader, FrameKind::ServerHello).await?;
     let server = ServerHello::decode(frame.payload())?;
     negotiate_version(versions, VersionRange::exact(server.version))?;
 
@@ -144,8 +147,7 @@ where
     write_frame(writer, &frame).await?;
     writer.flush().await?;
 
-    let frame = read_frame(reader).await?;
-    expect_control(&frame, FrameKind::SessionReady)?;
+    let frame = read_handshake_frame(reader, FrameKind::SessionReady).await?;
     let ready = SessionReady::decode(frame.payload())?;
     ready.validate_for(&open)?;
     if !negotiated_capabilities(&hello, &server).contains(ready.capabilities) {
@@ -171,8 +173,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let frame = read_frame(reader).await?;
-    expect_control(&frame, FrameKind::ClientHello)?;
+    let frame = read_handshake_frame(reader, FrameKind::ClientHello).await?;
     let client = ClientHello::decode(frame.payload())?;
 
     let version = negotiate_version(client.versions, SUPPORTED_VERSIONS)?;
@@ -185,8 +186,7 @@ where
     write_frame(writer, &frame).await?;
     writer.flush().await?;
 
-    let frame = read_frame(reader).await?;
-    expect_control(&frame, FrameKind::SessionOpen)?;
+    let frame = read_handshake_frame(reader, FrameKind::SessionOpen).await?;
     let open = SessionOpen::decode(frame.payload())?;
     let capabilities = negotiated_capabilities(&client, &server);
     validate_session_intent(
@@ -260,6 +260,9 @@ where
 
     Ok(OpenedServerSession {
         client,
+        serial_file_window: server
+            .capabilities
+            .contains(CapabilitySet::SERIAL_FILE_WINDOW),
         operation: open.operation,
         intent: open.intent,
         root,
@@ -282,26 +285,32 @@ pub(crate) fn validate_session_intent(
     Ok(())
 }
 
-fn expect_control(frame: &Frame, expected: FrameKind) -> Result<()> {
-    if frame.kind() != expected {
+async fn read_handshake_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    expected: FrameKind,
+) -> Result<Frame> {
+    let header = crate::protocol::read_frame_header(reader)
+        .await?
+        .ok_or(ProtocolError::CleanEof)?;
+    if header.kind != expected {
         return Err(RemoteError::UnexpectedFrame {
             expected,
-            actual: frame.kind(),
+            actual: header.kind,
         });
     }
-    if !frame.stream_id().is_control() {
+    if !header.stream_id.is_control() {
         return Err(RemoteError::NonControlFrame {
-            kind: frame.kind(),
-            stream_id: frame.stream_id().get(),
+            kind: header.kind,
+            stream_id: header.stream_id.get(),
         });
     }
-    if !frame.flags().is_empty() {
+    if !header.flags.is_empty() {
         return Err(RemoteError::ControlFlags {
-            kind: frame.kind(),
-            flags: frame.flags().bits(),
+            kind: header.kind,
+            flags: header.flags.bits(),
         });
     }
-    Ok(())
+    Ok(header.read_body(reader).await?)
 }
 
 fn process_capabilities() -> CapabilitySet {

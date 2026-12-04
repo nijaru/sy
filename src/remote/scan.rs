@@ -354,6 +354,7 @@ async fn capture_entry_stream(
     require_data_stream(stream_id)?;
     ensure_compatible_path_encoding(peer)?;
     let mut capture = crate::engine::discovery::EntryCapture::new();
+    let mut reservation = sender.reserve_scratch();
     loop {
         let routed = inbox
             .recv()
@@ -368,6 +369,9 @@ async fn capture_entry_stream(
             FrameKind::Entry => {
                 require_empty_flags(frame)?;
                 // Validate untrusted payloads before acknowledging capture.
+                // Allow for the native record envelope and transcoding of
+                // path bytes while charging each captured entry incrementally.
+                reservation.grow(2 * frame.payload().len() as u64 + 128)?;
                 let entry = wire_to_entry(WireEntry::decode(frame.payload())?, peer)?;
                 drop(routed);
                 capture.append(&entry).await?;
@@ -388,7 +392,10 @@ async fn capture_entry_stream(
                         bytes::Bytes::new(),
                     )?)
                     .await?;
-                return Ok(entries);
+                return Ok(entries.filter_map(move |entry| {
+                    let _hold = &reservation;
+                    std::future::ready(Some(entry))
+                }));
             }
             actual => {
                 return Err(RemoteScanError::UnexpectedFrame {

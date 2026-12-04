@@ -136,7 +136,7 @@ async fn coalesced_frames_retain_backpressure_until_flush_and_cancel_cleanly() {
         sender.send(frame.clone()).await.unwrap();
     }
     reached.notified().await;
-    assert_eq!(sender.inner.outbound_frames.available_permits(), 0);
+    assert_eq!(sender.inner.outbound.frames.available_permits(), 0);
     let mut waiting = Box::pin(sender.send(frame));
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting)
@@ -149,5 +149,47 @@ async fn coalesced_frames_retain_backpressure_until_flush_and_cancel_cleanly() {
         RouterError::PeerError
     ));
     router.shutdown().await.unwrap();
-    assert_eq!(sender.inner.outbound_frames.available_permits(), 4);
+    assert_eq!(sender.inner.outbound.frames.available_permits(), 4);
+}
+
+#[tokio::test]
+async fn paced_writer_flushes_ready_batch_before_waiting_for_tokens() {
+    let output = Arc::new(Mutex::new(Output::default()));
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let (reader, _peer) = tokio::io::duplex(64);
+    let mut router = FrameRouter::start(
+        reader,
+        RecordingWriter {
+            output: output.clone(),
+            blocked: Arc::new(AtomicBool::new(false)),
+            reached: reached.clone(),
+        },
+        RouterRole::Client,
+        RouterConfig {
+            outbound_payload_limit: NonZeroU64::new(1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sender = router.sender();
+    let inbox = sender.open_stream().unwrap();
+    for bytes in [512, 512, 1024] {
+        sender
+            .send(
+                Frame::new(
+                    FrameKind::Data,
+                    crate::protocol::FrameFlags::empty(),
+                    inbox.stream_id(),
+                    vec![0; bytes],
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), reached.notified())
+        .await
+        .unwrap();
+    assert_eq!(output.lock().unwrap().flushes[0], 1024 + 2 * 12);
+    router.shutdown().await.unwrap();
 }

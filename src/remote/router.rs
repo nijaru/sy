@@ -2,8 +2,9 @@ mod idle;
 
 use self::idle::{Direction, Idle, Phase, Transport};
 use crate::protocol::{
-    read_frame_or_eof, write_frame, Frame, FrameKind, ReadFrame, StreamId, MAX_FRAME_PAYLOAD,
+    read_frame_header, write_frame, Frame, FrameHeader, FrameKind, StreamId, MAX_FRAME_PAYLOAD,
 };
+use futures::FutureExt;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU64;
@@ -16,6 +17,11 @@ use tokio::task::JoinHandle;
 const BYTE_QUANTUM: u64 = 64 * 1024;
 const COALESCE_BYTES: usize = 256 * 1024;
 const COALESCE_FRAMES: usize = 32;
+const MIN_COMPLETION_FRAMES: usize = 64;
+const COMPLETION_QUANTUM: u64 = 4 * 1024;
+const COMPLETION_BYTES: u64 = 4 * 1024 * 1024;
+const CONTROL_FRAMES: usize = 8;
+const ADMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouterRole {
@@ -56,8 +62,8 @@ pub struct RouterConfig {
     /// burst, matching the legacy limiter. Only Data incurs pacing; other
     /// frames have no additional delay but retain serialized queue order.
     pub outbound_payload_limit: Option<NonZeroU64>,
-    /// Optional I/O idle deadline (`--timeout`), covering reads, writes and
-    /// admission/control-response backpressure. `None` disables it.
+    /// Optional I/O idle deadline (`--timeout`) for reads and writes.
+    /// Exhausted inbound admission also has a bounded stall deadline.
     pub idle_timeout: Option<std::time::Duration>,
 }
 
@@ -159,7 +165,7 @@ pub enum RouterError {
     #[error("stream {0} was closed while the peer was still sending frames")]
     StreamClosed(u32),
 
-    #[error("peer attempted to open stream {stream_id} from the local {role:?} id namespace")]
+    #[error("peer cannot open stream {stream_id} on a {role:?} router")]
     InvalidPeerStreamId { role: RouterRole, stream_id: u32 },
 
     #[error("peer attempted to open stream {stream_id} with non-opening frame {kind:?}")]
@@ -167,6 +173,9 @@ pub enum RouterError {
 
     #[error("incoming stream acceptor is closed")]
     IncomingClosed,
+
+    #[error("frame router {0} capacity was exhausted")]
+    CapacityExhausted(&'static str),
 
     #[error("frame router writer is closed")]
     WriterClosed,
@@ -211,7 +220,7 @@ struct OutboundFrame {
 /// even though individual stream inboxes use unbounded channels internally.
 pub struct RoutedFrame {
     frame: Frame,
-    _frame_permit: OwnedSemaphorePermit,
+    _frame_permit: Option<OwnedSemaphorePermit>,
     _byte_permit: Option<OwnedSemaphorePermit>,
     // Drop after releasing the permits: admission can now move forward.
     _released: ReleasedCapacity,
@@ -230,6 +239,15 @@ impl Drop for ReleasedCapacity {
 impl RoutedFrame {
     pub const fn frame(&self) -> &Frame {
         &self.frame
+    }
+
+    pub(super) fn release_capacity(&mut self) {
+        self._frame_permit.take();
+        self._byte_permit.take();
+        drop(std::mem::replace(
+            &mut self._released,
+            ReleasedCapacity(None),
+        ));
     }
 
     pub(super) fn pacing(&self, until: tokio::time::Instant) -> Option<idle::Pacing> {
@@ -253,6 +271,77 @@ enum StreamRoute {
     AbandonedFetch,
 }
 
+struct Capacity {
+    frames: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    quantum: u64,
+}
+
+type FramePermits = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+
+impl Capacity {
+    fn new(frames: usize, bytes: u32, quantum: u64) -> Self {
+        Self {
+            frames: Arc::new(Semaphore::new(frames)),
+            bytes: Arc::new(Semaphore::new(bytes as usize)),
+            quantum,
+        }
+    }
+
+    fn completion(config: RouterConfig) -> Self {
+        Self::new(
+            (config.max_active_streams as usize).max(MIN_COMPLETION_FRAMES),
+            (COMPLETION_BYTES / COMPLETION_QUANTUM) as u32,
+            COMPLETION_QUANTUM,
+        )
+    }
+
+    fn units(&self, payload_len: usize) -> u32 {
+        // Headers cap payloads at 1 MiB.
+        (payload_len as u64).div_ceil(self.quantum) as u32
+    }
+
+    fn try_acquire(&self, payload_len: usize) -> Option<FramePermits> {
+        let frame = Arc::clone(&self.frames).try_acquire_owned().ok()?;
+        let units = self.units(payload_len);
+        let bytes = if units == 0 {
+            None
+        } else {
+            Some(Arc::clone(&self.bytes).try_acquire_many_owned(units).ok()?)
+        };
+        Some((frame, bytes))
+    }
+
+    async fn acquire(
+        &self,
+        payload_len: usize,
+        direction: &'static str,
+    ) -> Result<FramePermits, RouterError> {
+        let closed = |_| RouterError::BudgetClosed { direction };
+        let frame = Arc::clone(&self.frames)
+            .acquire_owned()
+            .await
+            .map_err(closed)?;
+        let units = self.units(payload_len);
+        let bytes = if units == 0 {
+            None
+        } else {
+            Some(
+                Arc::clone(&self.bytes)
+                    .acquire_many_owned(units)
+                    .await
+                    .map_err(closed)?,
+            )
+        };
+        Ok((frame, bytes))
+    }
+
+    fn close(&self) {
+        self.frames.close();
+        self.bytes.close();
+    }
+}
+
 struct RouterInner {
     // This lock serializes registry/admission changes with terminal publication.
     streams: Mutex<HashMap<StreamId, StreamRoute>>,
@@ -260,11 +349,13 @@ struct RouterInner {
     closing: watch::Sender<bool>,
     publication: Arc<crate::endpoint::publication::PublicationAdmission>,
     incoming_tx: mpsc::UnboundedSender<IncomingStream>,
-    inbound_frames: Arc<Semaphore>,
-    inbound_bytes: Arc<Semaphore>,
-    outbound_frames: Arc<Semaphore>,
-    outbound_bytes: Arc<Semaphore>,
-    idle: Option<Arc<Idle>>,
+    inbound: Capacity,
+    inbound_completion: Capacity,
+    outbound: Capacity,
+    outbound_completion: Capacity,
+    control: Capacity,
+    scratch: Arc<super::scratch::ScratchQuota>,
+    idle: Arc<Idle>,
     config: RouterConfig,
     role: RouterRole,
     next_stream_id: AtomicU32,
@@ -274,14 +365,15 @@ struct RouterInner {
 pub struct RouterSender {
     inner: Arc<RouterInner>,
     outbound_tx: mpsc::UnboundedSender<OutboundFrame>,
+    control_tx: mpsc::UnboundedSender<OutboundFrame>,
 }
 
 impl RouterSender {
     /// Allocate and register a locally initiated non-zero stream.
     ///
-    /// Client-initiated streams are odd and server-initiated streams are even.
-    /// Registration happens before the caller can send the opening frame, so a
-    /// fast peer response cannot race ahead of the inbox.
+    /// The wire assigns odd IDs to clients and even IDs to servers. v4.3 only
+    /// admits client request openers. Registration precedes the opening frame
+    /// so a fast peer response cannot race ahead of the inbox.
     #[allow(deprecated)]
     pub fn open_stream(&self) -> Result<StreamInbox, SharedRouterError> {
         let raw = self
@@ -307,16 +399,17 @@ impl RouterSender {
     pub async fn send(&self, frame: Frame) -> Result<(), SharedRouterError> {
         let mut terminal = self.inner.terminal.subscribe();
         self.check_active()?;
+        let (capacity, queue) = if frame.stream_id().is_control() {
+            (&self.inner.control, &self.control_tx)
+        } else if uses_completion_reserve(frame.kind(), frame.payload().len()) {
+            (&self.inner.outbound_completion, &self.outbound_tx)
+        } else {
+            (&self.inner.outbound, &self.outbound_tx)
+        };
         let (frame_permit, byte_permit) = tokio::select! {
             biased;
             state = terminated(&mut terminal) => return Err(state.error()),
-            capacity = acquire_capacity(
-                Arc::clone(&self.inner.outbound_frames),
-                Arc::clone(&self.inner.outbound_bytes),
-                frame.payload().len(),
-                self.inner.config.max_outbound_bytes,
-                "outbound",
-            ) => capacity.map_err(Arc::new)?,
+            capacity = capacity.acquire(frame.payload().len(), "outbound") => capacity.map_err(Arc::new)?,
         };
         let (written, completion) = if matches!(
             frame.kind(),
@@ -333,17 +426,7 @@ impl RouterSender {
             _frame_permit: frame_permit,
             _byte_permit: byte_permit,
         };
-        {
-            let _streams = self
-                .inner
-                .streams
-                .lock()
-                .map_err(|_| Arc::new(RouterError::StatePoisoned))?;
-            self.check_active()?;
-            self.outbound_tx
-                .send(queued)
-                .map_err(|_| Arc::new(RouterError::WriterClosed))?;
-        }
+        self.enqueue(queue, queued)?;
         if let Some(completion) = completion {
             tokio::select! {
                 biased;
@@ -359,12 +442,61 @@ impl RouterSender {
         Ok(())
     }
 
-    /// Small SOURCE capture bypasses streaming only when no pacing is requested.
-    pub(crate) fn payload_is_limited(&self) -> bool {
-        self.inner.config.outbound_payload_limit.is_some()
+    fn enqueue(
+        &self,
+        queue: &mpsc::UnboundedSender<OutboundFrame>,
+        queued: OutboundFrame,
+    ) -> Result<(), SharedRouterError> {
+        let _streams = self
+            .inner
+            .streams
+            .lock()
+            .map_err(|_| Arc::new(RouterError::StatePoisoned))?;
+        self.check_active()?;
+        queue
+            .send(queued)
+            .map_err(|_| Arc::new(RouterError::WriterClosed))
     }
 
-    /// A point-in-time cancellation check, not a commit lock or rollback guarantee.
+    /// Send the v4.3 stream error before the caller tears down the session.
+    pub(super) async fn flush_stream_error(&self, stream: StreamId, detail: &str) {
+        let detail: String = detail
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .scan(0, |len, ch| {
+                *len += ch.len_utf8();
+                (*len <= MAX_STREAM_ERROR_BYTES).then_some(ch)
+            })
+            .collect();
+        let frame = Frame::new(
+            FrameKind::Error,
+            crate::protocol::FrameFlags::FINAL,
+            stream,
+            detail,
+        )
+        .expect("bounded stream error");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.send(frame)).await;
+    }
+
+    fn pong(&self, payload: bytes::Bytes) -> Result<(), SharedRouterError> {
+        let (frame, bytes) = self
+            .inner
+            .control
+            .try_acquire(payload.len())
+            .ok_or_else(|| Arc::new(RouterError::CapacityExhausted("Pong response")))?;
+        self.enqueue(
+            &self.control_tx,
+            OutboundFrame {
+                frame: Frame::control(FrameKind::Pong, payload)
+                    .map_err(RouterError::from)
+                    .map_err(Arc::new)?,
+                written: None,
+                _frame_permit: frame,
+                _byte_permit: bytes,
+            },
+        )
+    }
+
     pub(crate) fn check_active(&self) -> Result<(), SharedRouterError> {
         match self.inner.terminal.borrow().as_ref() {
             Some(state) => Err(state.error()),
@@ -377,6 +509,10 @@ impl RouterSender {
     pub(crate) async fn closed(&self) -> SharedRouterError {
         let mut terminal = self.inner.terminal.subscribe();
         terminated(&mut terminal).await.error()
+    }
+
+    pub(super) fn reserve_scratch(&self) -> super::scratch::ScratchReservation {
+        self.inner.scratch.reserve()
     }
 
     pub(crate) fn publication_admission(
@@ -420,6 +556,20 @@ impl StreamInbox {
         terminated(&mut self.terminal.clone()).await.error()
     }
 
+    fn take_error_frame(&mut self) -> Option<RoutedFrame> {
+        while let Ok(frame) = self.receiver.try_recv() {
+            if is_stream_error(frame.frame()) {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
+    pub(super) fn take_peer_error(&mut self) -> Option<String> {
+        self.take_error_frame()
+            .and_then(|frame| stream_error(frame.frame()))
+    }
+
     pub async fn recv(&mut self) -> Result<Option<RoutedFrame>, SharedRouterError> {
         tokio::select! {
             biased;
@@ -427,8 +577,7 @@ impl StreamInbox {
                 self.receiver.close();
                 match state {
                     Terminal::Failed(error) => {
-                        while self.receiver.try_recv().is_ok() {}
-                        Err(error)
+                        self.take_error_frame().map_or(Err(error), |frame| Ok(Some(frame)))
                     }
                     // A peer may exit immediately after flushing its final Ack.
                     // Retain those already received responses, but never admit
@@ -439,6 +588,18 @@ impl StreamInbox {
             frame = self.receiver.recv() => Ok(frame),
         }
     }
+}
+
+const MAX_STREAM_ERROR_BYTES: usize = 2048;
+
+fn is_stream_error(frame: &Frame) -> bool {
+    frame.kind() == FrameKind::Error
+        && frame.flags() == crate::protocol::FrameFlags::FINAL
+        && frame.payload().len() <= MAX_STREAM_ERROR_BYTES
+}
+
+pub(super) fn stream_error(frame: &Frame) -> Option<String> {
+    is_stream_error(frame).then(|| String::from_utf8_lossy(frame.payload()).into_owned())
 }
 
 impl Drop for StreamInbox {
@@ -588,6 +749,7 @@ impl FrameRouter {
         let outbound_byte_units = byte_units(config.max_outbound_bytes, "outbound")?;
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
         let (terminal_tx, terminal_rx) = watch::channel(None);
         let (closing, closing_rx) = watch::channel(false);
         let inner = Arc::new(RouterInner {
@@ -596,11 +758,25 @@ impl FrameRouter {
             closing,
             publication: Arc::new(crate::endpoint::publication::PublicationAdmission::default()),
             incoming_tx,
-            inbound_frames: Arc::new(Semaphore::new(config.max_inbound_frames as usize)),
-            inbound_bytes: Arc::new(Semaphore::new(inbound_byte_units as usize)),
-            outbound_frames: Arc::new(Semaphore::new(config.max_outbound_frames as usize)),
-            outbound_bytes: Arc::new(Semaphore::new(outbound_byte_units as usize)),
-            idle: config.idle_timeout.map(Idle::new),
+            inbound: Capacity::new(
+                config.max_inbound_frames as usize,
+                inbound_byte_units,
+                BYTE_QUANTUM,
+            ),
+            inbound_completion: Capacity::completion(config),
+            outbound: Capacity::new(
+                config.max_outbound_frames as usize,
+                outbound_byte_units,
+                BYTE_QUANTUM,
+            ),
+            outbound_completion: Capacity::completion(config),
+            control: Capacity::new(
+                CONTROL_FRAMES,
+                CONTROL_FRAMES as u32 * (MAX_FRAME_PAYLOAD as u64 / BYTE_QUANTUM) as u32,
+                BYTE_QUANTUM,
+            ),
+            scratch: Arc::default(),
+            idle: Idle::new(config.idle_timeout.unwrap_or(ADMISSION_TIMEOUT)),
             config,
             role,
             next_stream_id: AtomicU32::new(role.first_local_stream()),
@@ -608,6 +784,7 @@ impl FrameRouter {
         let sender = RouterSender {
             inner: Arc::clone(&inner),
             outbound_tx,
+            control_tx,
         };
         let reader_sender = sender.clone();
         let reader_terminal = terminal_rx.clone();
@@ -636,7 +813,10 @@ impl FrameRouter {
             let mut lifetime = writer_lifetime;
             let result = writer_loop(
                 writer,
-                outbound_rx,
+                WriterQueues {
+                    ordered: outbound_rx,
+                    control: control_rx,
+                },
                 &writer_inner,
                 writer_terminal,
                 closing_rx,
@@ -739,109 +919,212 @@ where
     R: AsyncRead + Unpin,
 {
     let inner = &sender.inner;
-    let idle = inner.idle.as_deref();
+    let timed = inner.config.idle_timeout.is_some();
+    let idle = &inner.idle;
     let mut reader = Transport {
         io: reader,
-        idle: inner.idle.clone(),
+        idle: timed.then(|| inner.idle.clone()),
     };
-    loop {
-        if let Some(idle) = idle {
-            idle.phase(Phase::Boundary);
-        }
-        // The decoder validates the hard payload cap before allocation. Memory
-        // stays bounded by retained queue permits plus this one in-progress frame.
-        // Include budget waits and control responses in the deadline: otherwise
-        // an unconsumed stream can prevent both timeout and EOF observation.
-        let receive = async {
-            let frame = match read_frame_or_eof(&mut reader)
-                .await
-                .map_err(RouterError::from)
-                .map_err(Arc::new)?
-            {
-                ReadFrame::CleanEof => return Ok::<_, SharedRouterError>(false),
-                ReadFrame::Frame(frame) => frame,
+    let receive = async {
+        // One unadmitted bulk frame allows us to read EOF and bounded
+        // completion/control traffic while the regular budget is full.
+        let mut pending = PendingInbound::default();
+        loop {
+            if pending.frame.is_some() {
+                idle.phase(Phase::Admission);
+            } else if timed {
+                idle.phase(Phase::Boundary);
+            }
+            let header = pending
+                .read_while_draining(inner, read_frame_header(&mut reader))
+                .await?;
+            let Some(header) = header else {
+                if pending.frame.is_some() {
+                    return Err(Arc::new(RouterError::CapacityExhausted("inbound at EOF")));
+                }
+                return Ok(());
             };
-            if frame.stream_id().is_control() {
-                if let Some(idle) = idle {
+            if !pending
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.stream_id() == header.stream_id)
+            {
+                validate_inbound_header(inner, header).map_err(Arc::new)?;
+            }
+            if header.stream_id.is_control() {
+                if timed {
                     idle.phase(Phase::Control);
                 }
-                handle_control(sender, frame).await?;
-                return Ok(true);
+                let frame = pending
+                    .read_while_draining(inner, header.read_body(&mut reader))
+                    .await?;
+                handle_control(sender, frame)?;
+                continue;
             }
-            if let Some(idle) = idle {
+            if uses_completion_reserve(header.kind, header.payload_len) {
+                let permits = inner
+                    .inbound_completion
+                    .try_acquire(header.payload_len)
+                    .ok_or_else(|| {
+                        Arc::new(RouterError::CapacityExhausted("inbound completion"))
+                    })?;
+                let frame = pending
+                    .read_while_draining(inner, header.read_body(&mut reader))
+                    .await?;
+                let routed = routed_frame(inner, frame, permits);
+                if pending
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.stream_id() == header.stream_id)
+                {
+                    // Preserve the order of a stream whose preceding data is
+                    // parked. Other streams can complete independently.
+                    pending.following.push(routed);
+                } else {
+                    route_inbound(inner, routed).map_err(Arc::new)?;
+                }
+                continue;
+            }
+            // A second bulk frame has to wait at its header. The peer can
+            // send arbitrary bulk before EOF, so bound this wait even when
+            // --timeout is disabled.
+            if pending.frame.is_some() {
                 idle.phase(Phase::Admission);
+                pending.drain(inner).await?;
             }
-            let (frame_permit, byte_permit) = acquire_capacity(
-                Arc::clone(&inner.inbound_frames),
-                Arc::clone(&inner.inbound_bytes),
-                frame.payload().len(),
-                inner.config.max_inbound_bytes,
-                "inbound",
-            )
-            .await
-            .map_err(Arc::new)?;
-            route_inbound(
-                inner,
-                RoutedFrame {
-                    frame,
-                    _frame_permit: frame_permit,
-                    _byte_permit: byte_permit,
-                    _released: ReleasedCapacity(inner.idle.clone()),
-                },
-            )
-            .map_err(Arc::new)?;
-            Ok(true)
-        };
-        let result = tokio::select! {
-            biased;
-            _ = terminated(&mut terminal) => return Ok(()),
-            result = receive => result,
-            () = Idle::read_expired(idle) => return Err(Arc::new(RouterError::IdleTimeoutExceeded)),
-        };
-        match result {
-            Ok(true) => {}
-            Ok(false) => {
-                publish_terminal(inner, Terminal::Eof);
-                return Ok(());
+            let permits = inner.inbound.try_acquire(header.payload_len);
+            let frame = header
+                .read_body(&mut reader)
+                .await
+                .map_err(RouterError::from)
+                .map_err(Arc::new)?;
+            if let Some(permits) = permits {
+                route_inbound(inner, routed_frame(inner, frame, permits)).map_err(Arc::new)?;
+            } else {
+                pending.frame = Some(frame);
             }
-            Err(error)
-                if matches!(
-                    *error,
-                    RouterError::BudgetClosed { .. } | RouterError::ShuttingDown
-                ) && terminal.borrow().is_some() =>
-            {
-                // Terminal publication can close admission while this poll
-                // is in progress. That is cancellation, not a new I/O error.
-                return Ok(());
-            }
-            Err(error) => return Err(error),
         }
+    };
+    tokio::select! {
+        biased;
+        _ = terminated(&mut terminal) => Ok(()),
+        result = receive => {
+            match result {
+                Ok(()) => {
+                    publish_terminal(inner, Terminal::Eof);
+                    Ok(())
+                }
+                Err(error) if matches!(*error, RouterError::ShuttingDown | RouterError::BudgetClosed { .. })
+                    && terminal.borrow().is_some() => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+        () = Idle::read_expired(timed.then_some(idle.as_ref())) => Err(Arc::new(RouterError::IdleTimeoutExceeded)),
     }
 }
 
-async fn handle_control(sender: &RouterSender, frame: Frame) -> Result<(), SharedRouterError> {
-    if !frame.flags().is_empty() {
-        return Err(Arc::new(RouterError::UnexpectedControl(frame.kind())));
-    }
-    match frame.kind() {
-        FrameKind::Ping => {
-            sender
-                .send(
-                    Frame::control(FrameKind::Pong, frame.into_payload())
-                        .map_err(RouterError::from)
-                        .map_err(Arc::new)?,
-                )
-                .await
+#[derive(Default)]
+struct PendingInbound {
+    frame: Option<Frame>,
+    following: Vec<RoutedFrame>,
+}
+
+impl PendingInbound {
+    async fn drain(&mut self, inner: &Arc<RouterInner>) -> Result<(), SharedRouterError> {
+        let Some(frame) = &self.frame else {
+            return Ok(());
+        };
+        let capacity = inner.inbound.acquire(frame.payload().len(), "inbound");
+        let permits = tokio::select! {
+            biased;
+            permits = capacity => permits.map_err(Arc::new)?,
+            () = Idle::read_expired(Some(&inner.idle)), if inner.config.idle_timeout.is_none() => {
+                return Err(Arc::new(RouterError::CapacityExhausted("inbound")));
+            }
+        };
+        let frame = self.frame.take().expect("pending bulk frame");
+        route_inbound(inner, routed_frame(inner, frame, permits)).map_err(Arc::new)?;
+        for routed in self.following.drain(..) {
+            route_inbound(inner, routed).map_err(Arc::new)?;
         }
+        Ok(())
+    }
+
+    async fn read_while_draining<T>(
+        &mut self,
+        inner: &Arc<RouterInner>,
+        read: impl std::future::Future<Output = crate::protocol::Result<T>>,
+    ) -> Result<T, SharedRouterError> {
+        let mut read = std::pin::pin!(read);
+        tokio::select! {
+            biased;
+            result = self.drain(inner), if self.frame.is_some() => {
+                result?;
+                read.await
+            }
+            result = &mut read => result,
+        }
+        .map_err(RouterError::from)
+        .map_err(Arc::new)
+    }
+}
+
+fn routed_frame(inner: &RouterInner, frame: Frame, (count, bytes): FramePermits) -> RoutedFrame {
+    RoutedFrame {
+        frame,
+        _frame_permit: Some(count),
+        _byte_permit: bytes,
+        _released: ReleasedCapacity(Some(inner.idle.clone())),
+    }
+}
+
+fn uses_completion_reserve(kind: FrameKind, payload_len: usize) -> bool {
+    // Metadata capture reuses Ack for potentially large data results.
+    // Keep those on the bulk budget so they cannot consume the control reserve.
+    if kind == FrameKind::Ack && payload_len > COMPLETION_QUANTUM as usize {
+        return false;
+    }
+    matches!(
+        kind,
+        FrameKind::Ack
+            | FrameKind::Error
+            | FrameKind::Cancel
+            | FrameKind::EntryEnd
+            | FrameKind::SignatureEnd
+            | FrameKind::FileEnd
+            | FrameKind::FileReady
+            | FrameKind::FilePublish
+            | FrameKind::FileAbort
+            | FrameKind::FileAborted
+            | FrameKind::FileGroup
+            | FrameKind::GroupMembersEnd
+            | FrameKind::GroupResult
+            | FrameKind::GroupStep
+            | FrameKind::DeltaFetchReady
+            | FrameKind::HashResult
+            | FrameKind::NamespaceResult
+            | FrameKind::SourceIgnoreResult
+            | FrameKind::BsdFlagsResult
+    )
+}
+
+fn handle_control(sender: &RouterSender, frame: Frame) -> Result<(), SharedRouterError> {
+    match frame.kind() {
+        FrameKind::Ping => sender.pong(frame.into_payload()),
         FrameKind::Pong => Ok(()),
         FrameKind::Error => Err(Arc::new(RouterError::PeerError)),
         kind => Err(Arc::new(RouterError::UnexpectedControl(kind))),
     }
 }
 
+struct WriterQueues {
+    ordered: mpsc::UnboundedReceiver<OutboundFrame>,
+    control: mpsc::UnboundedReceiver<OutboundFrame>,
+}
+
 async fn writer_loop<W>(
     writer: W,
-    mut receiver: mpsc::UnboundedReceiver<OutboundFrame>,
+    mut queues: WriterQueues,
     inner: &Arc<RouterInner>,
     mut terminal: watch::Receiver<Option<Terminal>>,
     mut closing: watch::Receiver<bool>,
@@ -851,12 +1134,12 @@ where
     W: AsyncWrite + Unpin,
 {
     let limiter = payload_limit.map(crate::sync::ratelimit::RateLimiter::new);
-    let idle = inner.idle.as_deref();
+    let idle = inner.config.idle_timeout.map(|_| inner.idle.as_ref());
     let mut writer = tokio::io::BufWriter::with_capacity(
         COALESCE_BYTES,
         Transport {
             io: writer,
-            idle: inner.idle.clone(),
+            idle: idle.map(|_| inner.idle.clone()),
         },
     );
     let mut pending = None;
@@ -865,7 +1148,8 @@ where
         let eof = matches!(terminal.borrow().as_ref(), Some(Terminal::Eof));
         let draining = *closing.borrow_and_update() || eof;
         if draining {
-            receiver.close();
+            queues.ordered.close();
+            queues.control.close();
         }
         let queued = tokio::select! {
             biased;
@@ -874,10 +1158,11 @@ where
                 Terminal::Eof => continue,
             },
             _ = closing.changed(), if !draining => continue,
+            Some(pong) = queues.control.recv() => Some(pong),
             queued = async {
                 match pending.take() {
                     Some(queued) => Some(queued),
-                    None => receiver.recv().await,
+                    None => queues.ordered.recv().await,
                 }
             } => queued,
         };
@@ -891,44 +1176,52 @@ where
                 }) => result,
             };
         };
-        // Retain every permit and completion until the entire batch flushes.
-        // Paced output keeps the original per-frame flush boundary: buffering
-        // must never defer already-paced bytes until a later token deadline.
-        let mut bytes = queued.frame.payload().len() + 12;
-        batch.push(queued);
-        if limiter.is_none() {
-            while batch.len() < COALESCE_FRAMES && bytes < COALESCE_BYTES {
-                let Ok(next) = receiver.try_recv() else { break };
-                let size = next.frame.payload().len() + 12;
-                if size > COALESCE_BYTES - bytes {
-                    pending = Some(next);
-                    break;
-                }
-                bytes += size;
-                batch.push(next);
-            }
-        }
         let result = tokio::select! {
             biased;
             _ = failed(&mut terminal) => return Ok(()),
             result = async {
-                if let (Some(limiter), FrameKind::Data) = (&limiter, batch[0].frame.kind()) {
-                    // A paced batch contains exactly one frame. Its reservation
-                    // is not transport I/O and cannot use up the write deadline.
-                    limiter.pace_with_wait(batch[0].frame.payload().len() as u64, |until| {
-                        inner.idle.as_ref().map(|idle| idle.pace(Direction::Outbound, until))
-                    }).await.map_err(crate::protocol::ProtocolError::from)
-                        .map_err(RouterError::from).map_err(Arc::new)?;
-                }
-                write_with_deadline(idle, async {
-                    for queued in &batch {
-                        write_frame(&mut writer, &queued.frame).await
+                let mut bytes = 0;
+                let mut next = queued;
+                loop {
+                    if let (Some(limiter), FrameKind::Data) = (&limiter, next.frame.kind()) {
+                        let mut pace = std::pin::pin!(limiter.pace_with_wait(next.frame.payload().len() as u64, |until| {
+                            idle.map(|_| inner.idle.pace(Direction::Outbound, until))
+                        }));
+                        let paced = match pace.as_mut().now_or_never() {
+                            Some(ready) => ready,
+                            None => {
+                                // The outstanding reservation owns this frame.
+                                // Release already paced bytes before its timer.
+                                flush_batch(&mut writer, idle, &mut batch).await?;
+                                bytes = 0;
+                                loop {
+                                    tokio::select! {
+                                        biased;
+                                        result = &mut pace => break result,
+                                        Some(pong) = queues.control.recv() => {
+                                            batch.push(pong);
+                                            flush_batch(&mut writer, idle, &mut batch).await?;
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        paced.map_err(crate::protocol::ProtocolError::from)
                             .map_err(RouterError::from).map_err(Arc::new)?;
                     }
-                    // Flush even non-Ack traffic before waiting for more frames.
-                    writer.flush().await.map_err(crate::protocol::ProtocolError::from)
-                        .map_err(RouterError::from).map_err(Arc::new)
-                }).await
+                    bytes += next.frame.payload().len() + 12;
+                    batch.push(next);
+                    if batch.len() == COALESCE_FRAMES || bytes >= COALESCE_BYTES {
+                        break;
+                    }
+                    let Some(candidate) = pending.take().or_else(|| queues.ordered.try_recv().ok()) else { break };
+                    if candidate.frame.payload().len() + 12 > COALESCE_BYTES - bytes {
+                        pending = Some(candidate);
+                        break;
+                    }
+                    next = candidate;
+                }
+                flush_batch(&mut writer, idle, &mut batch).await
             } => result,
         };
         if let Err(error) = result {
@@ -937,14 +1230,40 @@ where
             publish_terminal(inner, Terminal::Failed(Arc::clone(&error)));
             return Err(error);
         }
-        for mut queued in batch.drain(..) {
-            if let Some(written) = queued.written.take() {
-                let _ = written.send(());
-            }
-        }
         // Cancellation may interrupt a partial frame or flush. We always drop
         // the transport on that path; it must never resume writing another frame.
     }
+}
+
+async fn flush_batch(
+    writer: &mut (impl AsyncWrite + Unpin),
+    idle: Option<&Idle>,
+    batch: &mut Vec<OutboundFrame>,
+) -> Result<(), SharedRouterError> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    write_with_deadline(idle, async {
+        for queued in &*batch {
+            write_frame(writer, &queued.frame)
+                .await
+                .map_err(RouterError::from)
+                .map_err(Arc::new)?;
+        }
+        writer
+            .flush()
+            .await
+            .map_err(crate::protocol::ProtocolError::from)
+            .map_err(RouterError::from)
+            .map_err(Arc::new)
+    })
+    .await?;
+    for mut queued in batch.drain(..) {
+        if let Some(written) = queued.written.take() {
+            let _ = written.send(());
+        }
+    }
+    Ok(())
 }
 
 async fn write_with_deadline<T>(
@@ -959,6 +1278,41 @@ async fn write_with_deadline<T>(
         result = write => result,
         () = Idle::write_expired(idle) => Err(Arc::new(RouterError::IdleTimeoutExceeded)),
     }
+}
+
+fn validate_inbound_header(inner: &RouterInner, header: FrameHeader) -> Result<(), RouterError> {
+    let stream_id = header.stream_id;
+    let kind = header.kind;
+    if stream_id.is_control() {
+        return if matches!(kind, FrameKind::Ping | FrameKind::Pong | FrameKind::Error) {
+            Ok(())
+        } else {
+            Err(RouterError::UnexpectedControl(kind))
+        };
+    }
+    let streams = inner
+        .streams
+        .lock()
+        .map_err(|_| RouterError::StatePoisoned)?;
+    if inner.terminal.borrow().is_some() {
+        return Err(RouterError::ShuttingDown);
+    }
+    if streams.contains_key(&stream_id) {
+        return Ok(());
+    }
+    if inner.role == RouterRole::Client || !inner.role.peer_owns(stream_id) {
+        return Err(RouterError::InvalidPeerStreamId {
+            role: inner.role,
+            stream_id: stream_id.get(),
+        });
+    }
+    if !is_stream_opening_kind(kind) {
+        return Err(RouterError::InvalidStreamOpen {
+            stream_id: stream_id.get(),
+            kind,
+        });
+    }
+    ensure_stream_capacity(inner, &streams)
 }
 
 fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), RouterError> {
@@ -990,7 +1344,7 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
             },
         }
     } else {
-        if !inner.role.peer_owns(stream_id) {
+        if inner.role == RouterRole::Client || !inner.role.peer_owns(stream_id) {
             return Err(RouterError::InvalidPeerStreamId {
                 role: inner.role,
                 stream_id: stream_id.get(),
@@ -1097,10 +1451,11 @@ fn publish_terminal(inner: &Arc<RouterInner>, state: Terminal) {
             *terminal = Some(Terminal::Failed(Arc::new(RouterError::StatePoisoned)));
             true
         });
-        inner.inbound_frames.close();
-        inner.inbound_bytes.close();
-        inner.outbound_frames.close();
-        inner.outbound_bytes.close();
+        inner.inbound.close();
+        inner.inbound_completion.close();
+        inner.outbound.close();
+        inner.outbound_completion.close();
+        inner.control.close();
         return;
     };
     let changed = inner
@@ -1113,10 +1468,11 @@ fn publish_terminal(inner: &Arc<RouterInner>, state: Terminal) {
             }
         });
     if changed {
-        inner.inbound_frames.close();
-        inner.inbound_bytes.close();
-        inner.outbound_frames.close();
-        inner.outbound_bytes.close();
+        inner.inbound.close();
+        inner.inbound_completion.close();
+        inner.outbound.close();
+        inner.outbound_completion.close();
+        inner.control.close();
         streams.clear();
     }
 }
@@ -1159,49 +1515,6 @@ fn byte_units(bytes: u64, direction: &'static str) -> Result<u32, RouterError> {
         bytes,
         quantum: BYTE_QUANTUM,
     })
-}
-
-fn frame_byte_units(bytes: usize) -> u32 {
-    if bytes == 0 {
-        0
-    } else {
-        // A protocol frame is capped at 1 MiB, so this conversion cannot exceed
-        // u32 on any supported target.
-        (bytes as u64).div_ceil(BYTE_QUANTUM) as u32
-    }
-}
-
-async fn acquire_capacity(
-    frames: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
-    payload_len: usize,
-    byte_budget: u64,
-    direction: &'static str,
-) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>), RouterError> {
-    if payload_len as u64 > byte_budget {
-        return Err(RouterError::ByteBudgetTooSmall {
-            direction,
-            budget: byte_budget,
-            minimum: payload_len as u64,
-        });
-    }
-
-    let frame_permit = frames
-        .acquire_owned()
-        .await
-        .map_err(|_| RouterError::BudgetClosed { direction })?;
-    let units = frame_byte_units(payload_len);
-    let byte_permit = if units == 0 {
-        None
-    } else {
-        Some(
-            bytes
-                .acquire_many_owned(units)
-                .await
-                .map_err(|_| RouterError::BudgetClosed { direction })?,
-        )
-    };
-    Ok((frame_permit, byte_permit))
 }
 
 #[cfg(test)]

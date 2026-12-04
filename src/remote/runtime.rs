@@ -75,6 +75,9 @@ pub enum RemoteSessionError {
     #[error("frame router failed: {0}")]
     Router(SharedRouterError),
 
+    #[error("remote request refused: {0}")]
+    Peer(String),
+
     #[error("unsupported request opener: {0:?}")]
     UnsupportedRequest(FrameKind),
 
@@ -602,7 +605,7 @@ impl ServerBsdFlagsHandler {
 
 pub struct CopiedRootCommand {
     request: crate::protocol::copied_root::CopiedRootRequest,
-    inbox: crate::remote::router::StreamInbox,
+    pub(super) inbox: crate::remote::router::StreamInbox,
 }
 
 enum CopiedDestinationPhase {
@@ -624,7 +627,13 @@ impl ServerRemoteSession {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let mut opened = server_handshake(&mut reader, &mut writer).await?;
+        let maximum = std::time::Duration::from_secs(15);
+        let deadline = config
+            .idle_timeout
+            .map_or(maximum, |timeout| timeout.min(maximum));
+        let mut opened = tokio::time::timeout(deadline, server_handshake(&mut reader, &mut writer))
+            .await
+            .map_err(|_| RemoteSessionError::HandshakeTimeout)??;
         if opened.operation != Operation::Pull {
             let mut destination = match opened.rooted {
                 SessionRoot::Present(rooted) => {
@@ -781,6 +790,14 @@ impl ServerRemoteSession {
             sender: self.router.sender(),
             peer: self.opened.client.platform.os,
         })
+    }
+
+    pub(super) fn push_file_window(&self) -> usize {
+        if self.opened.serial_file_window {
+            1
+        } else {
+            128
+        }
     }
 
     pub fn file_handler(&self) -> Result<ServerFileHandler> {
@@ -1117,39 +1134,56 @@ impl ServerRemoteSession {
             FrameKind::FileFetchRequest | FrameKind::DeltaFetchRequest
                 if self.opened.operation == Operation::Pull =>
             {
-                let request = if kind == FrameKind::DeltaFetchRequest {
-                    if !self
-                        .opened
-                        .ready
-                        .capabilities
-                        .contains(CapabilitySet::DELTA_PULL | CapabilitySet::BLAKE3)
-                    {
-                        return Err(RemoteTransferError::PreservationUnavailable {
-                            feature: "delta PULL",
+                let admitted: Result<()> = (|| {
+                    let request = if kind == FrameKind::DeltaFetchRequest {
+                        if !self
+                            .opened
+                            .ready
+                            .capabilities
+                            .contains(CapabilitySet::DELTA_PULL | CapabilitySet::BLAKE3)
+                        {
+                            return Err(RemoteTransferError::PreservationUnavailable {
+                                feature: "delta PULL",
+                            }
+                            .into());
                         }
-                        .into());
-                    }
-                    crate::protocol::WireDeltaFetchRequest::decode(incoming.first.frame().payload())
+                        crate::protocol::WireDeltaFetchRequest::decode(
+                            incoming.first.frame().payload(),
+                        )
                         .map_err(crate::remote::RemoteError::from)?
                         .source
-                } else {
-                    crate::protocol::WireFileFetchRequest::decode(incoming.first.frame().payload())
+                    } else {
+                        crate::protocol::WireFileFetchRequest::decode(
+                            incoming.first.frame().payload(),
+                        )
                         .map_err(crate::remote::RemoteError::from)?
-                };
-                if request.compression() != crate::protocol::WireFetchCompression::None
-                    && !self.opened.ready.capabilities.contains(CapabilitySet::ZSTD)
-                {
-                    return Err(RemoteSessionError::PeerLacksZstd);
-                }
-                for (requested, capability, name) in [
-                    (request.preserve_xattrs(), CapabilitySet::XATTR, "xattrs"),
-                    (request.preserve_acls(), CapabilitySet::ACL, "ACLs"),
-                ] {
-                    if requested && !self.opened.ready.capabilities.contains(capability) {
-                        return Err(
-                            RemoteTransferError::PreservationUnavailable { feature: name }.into(),
-                        );
+                    };
+                    if request.compression() != crate::protocol::WireFetchCompression::None
+                        && !self.opened.ready.capabilities.contains(CapabilitySet::ZSTD)
+                    {
+                        return Err(RemoteSessionError::PeerLacksZstd);
                     }
+                    for (requested, capability, name) in [
+                        (request.preserve_xattrs(), CapabilitySet::XATTR, "xattrs"),
+                        (request.preserve_acls(), CapabilitySet::ACL, "ACLs"),
+                    ] {
+                        if requested && !self.opened.ready.capabilities.contains(capability) {
+                            return Err(RemoteTransferError::PreservationUnavailable {
+                                feature: name,
+                            }
+                            .into());
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = admitted {
+                    let stream = incoming.stream_id();
+                    let mut incoming = incoming;
+                    incoming.first.release_capacity();
+                    self.sender()
+                        .flush_stream_error(stream, &error.to_string())
+                        .await;
+                    return Err(error);
                 }
                 Ok(Some(IncomingRequest::FileFetch(incoming)))
             }
@@ -1274,12 +1308,26 @@ impl ServerRemoteSession {
                 | IncomingRequest::NamespaceBegin(incoming)
                 | IncomingRequest::Namespace(incoming) => incoming,
             };
-            scope::authorize(
+            let admitted = scope::authorize(
                 &self.opened.ready.resolved,
                 incoming.first.frame(),
                 self.opened.client.platform.os,
-            )?;
-            self.require_acl_capability(incoming.first.frame())?;
+            )
+            .map_err(RemoteSessionError::from)
+            .and_then(|()| self.require_acl_capability(incoming.first.frame()));
+            if let Err(error) = admitted {
+                if matches!(
+                    requested,
+                    IncomingRequest::File(_)
+                        | IncomingRequest::FileFetch(_)
+                        | IncomingRequest::Mutation(_)
+                ) {
+                    self.sender()
+                        .flush_stream_error(incoming.stream_id(), &error.to_string())
+                        .await;
+                }
+                return Err(error);
+            }
         }
         Ok(request)
     }

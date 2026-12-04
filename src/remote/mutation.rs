@@ -25,6 +25,9 @@ pub enum RemoteMutationError {
     #[error(transparent)]
     RootedFs(#[from] RootedFsError),
 
+    #[error("remote namespace mutation failed: {0}")]
+    Peer(String),
+
     #[error("namespace mutation worker failed: {0}")]
     Worker(String),
 
@@ -241,7 +244,10 @@ pub async fn serve_incoming_mutation_rooted(
     peer: PlatformOs,
 ) -> Result<()> {
     ensure_compatible_path_encoding(peer)?;
-    let IncomingStream { first, inbox: _ } = incoming;
+    let IncomingStream {
+        first,
+        inbox: _inbox,
+    } = incoming;
     let stream_id = first.frame().stream_id();
     let frame = first.frame();
     require_stream(frame, stream_id)?;
@@ -254,6 +260,7 @@ pub async fn serve_incoming_mutation_rooted(
     }
 
     let mutation = WireMutation::decode(frame.payload())?;
+    let backup = mutation.copy_source().is_some();
     drop(first);
     let result = tokio::task::spawn_blocking(move || {
         let (path, action) = mutation.into_parts();
@@ -261,7 +268,19 @@ pub async fn serve_incoming_mutation_rooted(
         apply_mutation(&rooted, relative, action, peer)
     })
     .await
-    .map_err(|error| RemoteMutationError::Worker(error.to_string()))??;
+    .map_err(|error| RemoteMutationError::Worker(error.to_string()))
+    .and_then(std::convert::identity);
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            if backup {
+                sender
+                    .flush_stream_error(stream_id, &error.to_string())
+                    .await;
+            }
+            return Err(error);
+        }
+    };
     let payload = result.encode()?;
 
     sender
@@ -381,6 +400,9 @@ async fn receive_ack(inbox: &mut StreamInbox, stream_id: StreamId) -> Result<Wir
         })?;
     let frame = routed.frame();
     require_stream(frame, stream_id)?;
+    if let Some(error) = crate::remote::router::stream_error(frame) {
+        return Err(RemoteMutationError::Peer(error));
+    }
     if frame.kind() != FrameKind::Ack || !frame.flags().is_empty() {
         return Err(RemoteMutationError::InvalidAck);
     }
@@ -805,6 +827,8 @@ mod tests {
             let mut client = FrameRouter::start(cr, cw, RouterRole::Client, config).unwrap();
             let mut server = FrameRouter::start(sr, sw, RouterRole::Server, config).unwrap();
             let (release, released) = tokio::sync::oneshot::channel();
+            let bad_header =
+                !flags.is_empty() || (kind == FrameKind::FileReady && !payload.is_empty());
             let task = tokio::spawn(async move {
                 let incoming = server.incoming().recv().await.unwrap().unwrap();
                 let frame = incoming.first.frame();
@@ -838,8 +862,13 @@ mod tests {
             .unwrap();
             release.send(()).unwrap();
             task.await.unwrap();
-            client.shutdown().await.unwrap();
-            if valid {
+            let _ = client.shutdown().await;
+            if bad_header {
+                assert!(
+                    matches!(result, Err(RemoteMutationError::Router(_))),
+                    "{result:?}"
+                );
+            } else if valid {
                 assert_eq!(result.unwrap(), [9; 32]);
             } else if kind != FrameKind::Ack || !flags.is_empty() || wrong_operation {
                 assert!(
@@ -923,7 +952,9 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let error = result.unwrap().unwrap_err();
-            if kind != FrameKind::Ack || !flags.is_empty() || payload == [2, 2] || payload == [3] {
+            if !flags.is_empty() || (kind == FrameKind::FileReady && !payload.is_empty()) {
+                assert!(matches!(error, RemoteMutationError::Router(_)), "{error:?}");
+            } else if kind != FrameKind::Ack || payload == [2, 2] || payload == [3] {
                 assert!(
                     matches!(error, RemoteMutationError::InvalidAck),
                     "{error:?}"
@@ -1000,4 +1031,42 @@ mod tests {
             RemoteMutationError::RootedFs(RootedFsError::DestinationChanged(_))
         ));
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn backup_refusal_is_flushed_with_the_native_error() {
+    use crate::remote::router::{FrameRouter, RouterConfig, RouterRole};
+
+    let root = tempfile::tempdir().unwrap();
+    let rooted = RootedFs::open(root.path().into()).await.unwrap();
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, sw) = tokio::io::split(server_io);
+    let client = FrameRouter::start(cr, cw, RouterRole::Client, RouterConfig::default()).unwrap();
+    let mut server =
+        FrameRouter::start(sr, sw, RouterRole::Server, RouterConfig::default()).unwrap();
+    let peer = crate::protocol::Platform::current().os;
+    let server = tokio::spawn(async move {
+        let incoming = server.incoming().recv().await.unwrap().unwrap();
+        let error = serve_incoming_mutation_rooted(rooted, incoming, &server.sender(), peer)
+            .await
+            .unwrap_err();
+        server.shutdown().await.unwrap();
+        error
+    });
+    let result = request_copy_file(
+        &client.sender(),
+        &RelativePath::new("missing").unwrap(),
+        &RelativePath::new("backup").unwrap(),
+        EntryIdentity::from_bytes([1; 32]),
+        peer,
+    )
+    .await;
+    let error = server.await.unwrap().to_string();
+    assert!(
+        matches!(result, Err(RemoteMutationError::Peer(ref detail)) if *detail == error),
+        "{result:?}"
+    );
+    assert!(!root.path().join("backup").exists());
 }

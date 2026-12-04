@@ -38,6 +38,7 @@ pub use frame::{
     read_frame, read_frame_or_eof, write_frame, Frame, FrameFlags, FrameKind, ReadFrame, StreamId,
     MAX_FRAME_PAYLOAD,
 };
+pub(crate) use frame::{read_frame_header, FrameHeader};
 pub use group::{
     WireGroupMember, WireGroupOpen, WireGroupResult, WireGroupRole, WireGroupSeal, WireGroupStep,
 };

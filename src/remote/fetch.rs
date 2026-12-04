@@ -13,7 +13,7 @@ use crate::protocol::{
     Frame, FrameFlags, FrameKind, PlatformOs, StreamId, WireAcl, WireAclResult,
     WireFetchCompression, WireFileEnd, WireFileFetchRequest, WireXattr, WireXattrResult,
 };
-use crate::remote::data::DataChunk;
+use crate::remote::data::{DataChunk, DataDecoder};
 use crate::remote::path::{decode_relative_path, ensure_compatible_path_encoding};
 use crate::remote::router::{IncomingStream, RouterSender, StreamInbox};
 use crate::remote::source_file::SourceFile;
@@ -179,6 +179,9 @@ pub(crate) async fn receive_metadata(
             stream_id: inbox.stream_id().get(),
         })?;
     let frame = routed.frame();
+    if let Some(error) = crate::remote::router::stream_error(frame) {
+        return Err(RemoteTransferError::Peer(error));
+    }
     if frame.kind() != FrameKind::FileMetadata {
         return Err(RemoteTransferError::UnexpectedFrame {
             expected: FrameKind::FileMetadata,
@@ -241,6 +244,7 @@ pub(crate) async fn receive_payload(
     let mut hasher = blake3::Hasher::new();
     let mut file_size = 0_u64;
     let mut data_started = false;
+    let mut decoder = DataDecoder::default();
     let mut xattrs: Option<Vec<(OsString, Vec<u8>)>> = None;
     let mut acl: Option<String> = None;
     loop {
@@ -302,7 +306,7 @@ pub(crate) async fn receive_payload(
             }
             FrameKind::Data => {
                 data_started = true;
-                let bytes = DataChunk::from_frame(frame)?.decode().await?;
+                let bytes = decoder.decode(DataChunk::from_frame(frame)?)?;
                 file_size = file_size
                     .checked_add(
                         u64::try_from(bytes.len())
@@ -515,7 +519,7 @@ pub(crate) async fn serve_decoded_file_fetch(
 ) -> std::result::Result<TransferSummary, RemoteTransferError> {
     let stream_id = inbox.stream_id();
     // Invalid requests also release their held root on the joined worker.
-    let (source, preservation, metadata, request, delta) = tokio::task::spawn_blocking(move || {
+    let captured = tokio::task::spawn_blocking(move || {
         let DecodedFileFetch {
             request,
             relative,
@@ -560,7 +564,17 @@ pub(crate) async fn serve_decoded_file_fetch(
         Ok::<_, RemoteTransferError>((source, preservation, metadata, request, delta))
     })
     .await
-    .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))??;
+    .map_err(|error| RemoteTransferError::ProducerJoin(error.to_string()))
+    .and_then(std::convert::identity);
+    let (source, preservation, metadata, request, delta) = match captured {
+        Ok(captured) => captured,
+        Err(error) => {
+            sender
+                .flush_stream_error(stream_id, &error.to_string())
+                .await;
+            return Err(error);
+        }
+    };
     let expected_size = request.file_size();
     // The client selects compression; ZSTD was negotiated at handshake.
     let compression = fetch_compression(request.compression());
@@ -935,8 +949,8 @@ mod tests {
             assert!(abort.to_string().contains("injected abort failure"));
             match (case, *operation) {
                 ("missing" | "duplicate", RemoteTransferError::UnexpectedFrame { .. })
-                | ("flags", RemoteTransferError::FrameFlags { .. })
-                | ("oversized" | "missing mode", RemoteTransferError::Protocol(_))
+                | ("flags" | "oversized", RemoteTransferError::Router(_))
+                | ("missing mode", RemoteTransferError::Protocol(_))
                 | (
                     "size",
                     RemoteTransferError::SourceChanged {
@@ -1453,8 +1467,7 @@ mod tests {
                 assert_eq!(frame.kind(), FrameKind::Data);
                 let decoded = DataChunk::from_frame(&frame)
                     .unwrap()
-                    .decode()
-                    .await
+                    .decode_blocking()
                     .unwrap();
                 assert!(decoded.len() <= MAX_TRANSFER_DATA_SIZE);
                 let compressed = frame.flags().contains(FrameFlags::COMPRESSED);

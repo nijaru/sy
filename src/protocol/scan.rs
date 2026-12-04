@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 // One scope tag, seven booleans, an Option tag plus a five-byte u32,
 // and the selected path's three-byte length prefix.
-const MAX_SCAN_BYTES: usize = MAX_WIRE_PATH_BYTES + 17;
+pub(super) const MAX_SCAN_BYTES: usize = MAX_WIRE_PATH_BYTES + 17;
 
 /// Physical namespace queried by a scan. Entry names use the sender's native
 /// path encoding; the endpoint validates exactly one relative component.

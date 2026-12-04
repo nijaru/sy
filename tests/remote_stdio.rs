@@ -284,3 +284,128 @@ async fn stdio_agent_exits_zero_on_clean_eof() {
         "agent must exit 0 on clean EOF at a frame boundary, got {status}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn constrained_agent_enforces_serial_push_even_when_the_peer_pipelines() {
+    use sy::engine::namespace::NamespaceParent;
+    use sy::protocol::{
+        CapabilitySet, Frame, FrameFlags, FrameKind, RelativeWirePath, WireFileBegin, WireFileEnd,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "ulimit -n 128 || exit 92; exec \"$1\" __serve", "sh"])
+        .arg(sy_bin())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut session = ClientRemoteSession::connect(
+            child.stdout.take().unwrap(),
+            child.stdin.take().unwrap(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: root.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                intent: Default::default(),
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert!(session
+            .server()
+            .capabilities
+            .contains(CapabilitySet::SERIAL_FILE_WINDOW));
+        let namespace = session
+            .request_handle()
+            .begin_namespace_qualification()
+            .await
+            .unwrap();
+        namespace.qualify(NamespaceParent::Root).await.unwrap();
+        namespace.seal().await.unwrap();
+        let sender = session.sender();
+
+        let open = |name: &'static [u8]| {
+            let sender = sender.clone();
+            async move {
+                let inbox = sender.open_stream().unwrap();
+                let stream = inbox.stream_id();
+                let path = RelativeWirePath::from_components([name]).unwrap();
+                let begin = WireFileBegin::whole(path, 0);
+                let end = WireFileEnd::new(0, *blake3::hash(b"").as_bytes());
+                for frame in [
+                    Frame::new(
+                        FrameKind::FileBegin,
+                        FrameFlags::empty(),
+                        stream,
+                        begin.encode().unwrap(),
+                    )
+                    .unwrap(),
+                    Frame::new(
+                        FrameKind::FileEnd,
+                        FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
+                        stream,
+                        end.encode().unwrap(),
+                    )
+                    .unwrap(),
+                ] {
+                    sender.send(frame).await.unwrap();
+                }
+                inbox
+            }
+        };
+        let mut first = open(b"first").await;
+        assert_eq!(
+            first.recv().await.unwrap().unwrap().frame().kind(),
+            FrameKind::FileReady
+        );
+        let mut second = open(b"second").await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), second.recv())
+                .await
+                .is_err()
+        );
+
+        let publish = |stream| {
+            let sender = sender.clone();
+            async move {
+                sender
+                    .send(
+                        Frame::new(
+                            FrameKind::FilePublish,
+                            FrameFlags::empty(),
+                            stream,
+                            bytes::Bytes::new(),
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        publish(first.stream_id()).await;
+        assert_eq!(
+            first.recv().await.unwrap().unwrap().frame().kind(),
+            FrameKind::Ack
+        );
+        assert_eq!(
+            second.recv().await.unwrap().unwrap().frame().kind(),
+            FrameKind::FileReady
+        );
+        publish(second.stream_id()).await;
+        assert_eq!(
+            second.recv().await.unwrap().unwrap().frame().kind(),
+            FrameKind::Ack
+        );
+        session.finish().await.unwrap();
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+    assert!(root.path().join("first").is_file());
+    assert!(root.path().join("second").is_file());
+}

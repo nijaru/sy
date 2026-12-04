@@ -11,8 +11,8 @@ use crate::engine::work::TransferSummary;
 use crate::protocol::{
     Frame, FrameKind, ProtocolError, WireDeltaCopy, WireFileBasis, WireFileBegin, WireFileEnd,
 };
-use crate::remote::data::DataChunk;
-use crate::remote::router::StreamInbox;
+use crate::remote::data::{DataChunk, DataDecoder};
+use crate::remote::router::{RoutedFrame, StreamInbox};
 use crate::rooted_fs::{RootedFs, RootedStagedFile};
 use std::ffi::OsString;
 use std::fs::File;
@@ -30,6 +30,18 @@ pub(super) enum ReconstructionOp {
     Xattrs(Vec<(OsString, Vec<u8>)>),
     Acls(String),
     End(WireFileEnd),
+}
+
+pub(super) struct QueuedReconstruction {
+    op: ReconstructionOp,
+    _routed: Option<RoutedFrame>,
+}
+
+#[cfg(test)]
+impl From<ReconstructionOp> for QueuedReconstruction {
+    fn from(op: ReconstructionOp) -> Self {
+        Self { op, _routed: None }
+    }
 }
 
 pub(in crate::remote) struct PreparedReconstruction {
@@ -284,7 +296,7 @@ struct ReceivePreservation {
 /// handlers, as for other native workers, rather than aborting their tasks.
 pub(in crate::remote) struct ReconstructionReceiver {
     begin: WireFileBegin,
-    sender: Option<mpsc::Sender<ReconstructionOp>>,
+    sender: Option<mpsc::Sender<QueuedReconstruction>>,
     worker: Option<JoinHandle<Result<ReadyReconstruction>>>,
     cleanup: Option<JoinHandle<Result<()>>>,
     preservation: ReceivePreservation,
@@ -437,7 +449,7 @@ impl ReconstructionReceiver {
 async fn receive_reconstruction(
     inbox: &mut StreamInbox,
     begin: &WireFileBegin,
-    reconstruction_tx: &mpsc::Sender<ReconstructionOp>,
+    reconstruction_tx: &mpsc::Sender<QueuedReconstruction>,
     preservation: ReceivePreservation,
     rate_limiter: Option<&crate::sync::ratelimit::RateLimiter>,
     validate_end: impl Fn(&Frame) -> Result<()>,
@@ -449,6 +461,7 @@ async fn receive_reconstruction(
     // PULL sends its requested preservation before operations. PUSH captures
     // SOURCE preservation after byte production and sends it before FileEnd.
     let mut data_started = false;
+    let mut decoder = DataDecoder::default();
     loop {
         let routed = inbox
             .recv()
@@ -463,7 +476,7 @@ async fn receive_reconstruction(
                 data_started = true;
                 let chunk = DataChunk::from_frame(frame)?;
                 ReconstructionOp::Data(if rate_limiter.is_some() {
-                    DataChunk::Plain(chunk.decode().await?)
+                    DataChunk::Plain(decoder.decode(chunk)?)
                 } else {
                     chunk
                 })
@@ -549,10 +562,12 @@ async fn receive_reconstruction(
         }
         let is_end = matches!(op, ReconstructionOp::End(_));
         reconstruction_tx
-            .send(op)
+            .send(QueuedReconstruction {
+                op,
+                _routed: Some(routed),
+            })
             .await
             .map_err(|_| RemoteTransferError::ReconstructionStopped)?;
-        drop(routed);
         if is_end {
             return Ok(());
         }
@@ -562,7 +577,7 @@ async fn receive_reconstruction(
 pub(super) fn populate_reconstruction(
     mut prepared: PreparedReconstruction,
     begin: WireFileBegin,
-    mut receiver: mpsc::Receiver<ReconstructionOp>,
+    mut receiver: mpsc::Receiver<QueuedReconstruction>,
 ) -> Result<ReadyReconstruction> {
     let mut hasher = blake3::Hasher::new();
     let mut file_size = 0_u64;
@@ -572,10 +587,13 @@ pub(super) fn populate_reconstruction(
     let mut xattrs = preservation.xattrs;
     let mut acls = preservation.acl;
 
-    while let Some(op) = receiver.blocking_recv() {
+    let mut decoder = DataDecoder::default();
+    while let Some(QueuedReconstruction { op, _routed }) = receiver.blocking_recv() {
+        // _routed keeps router memory charged through the write, including
+        // each item still waiting in the blocking writer's queue.
         match op {
             ReconstructionOp::Data(chunk) => {
-                let bytes = chunk.decode_blocking()?;
+                let bytes = decoder.decode(chunk)?;
                 file_size = checked_output_size(file_size, bytes.len(), begin.file_size())?;
                 prepared.staged.file_mut().write_all(&bytes)?;
                 hasher.update(&bytes);
@@ -671,7 +689,7 @@ pub(super) fn populate_reconstruction(
 pub(super) fn reconstruct_file(
     prepared: PreparedReconstruction,
     begin: WireFileBegin,
-    receiver: mpsc::Receiver<ReconstructionOp>,
+    receiver: mpsc::Receiver<QueuedReconstruction>,
     admission: &Arc<PublicationAdmission>,
 ) -> Result<(TransferSummary, crate::rooted_fs::PublishedFileProof)> {
     populate_reconstruction(prepared, begin, receiver)?.commit_blocking(admission)
@@ -704,4 +722,98 @@ fn copy_basis_range(
         remaining -= take;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::super::require_file_end_flags;
+    use super::*;
+    use crate::protocol::FrameFlags;
+    use crate::remote::path::encode_relative_path;
+    use crate::remote::router::{FrameRouter, IncomingStream, RouterConfig, RouterRole};
+    use std::path::Path;
+
+    #[tokio::test]
+    async fn queued_reconstruction_retains_inbound_byte_admission() {
+        let (router_io, mut peer) = tokio::io::duplex(2 * crate::protocol::MAX_FRAME_PAYLOAD);
+        let (reader, writer) = tokio::io::split(router_io);
+        let mut router = FrameRouter::start(
+            reader,
+            writer,
+            RouterRole::Server,
+            RouterConfig {
+                max_inbound_bytes: crate::protocol::MAX_FRAME_PAYLOAD as u64,
+                ..RouterConfig::default()
+            },
+        )
+        .unwrap();
+        let stream = crate::protocol::StreamId::new(1);
+        let begin = WireFileBegin::whole(
+            encode_relative_path(Path::new("file")).unwrap(),
+            (5 * crate::protocol::MAX_TRANSFER_DATA_SIZE) as u64,
+        );
+        crate::protocol::write_frame(
+            &mut peer,
+            &Frame::new(
+                FrameKind::FileBegin,
+                FrameFlags::empty(),
+                stream,
+                begin.encode().unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let IncomingStream { first, mut inbox } = router.incoming().recv().await.unwrap().unwrap();
+        drop(first);
+
+        let data = Frame::new(
+            FrameKind::Data,
+            FrameFlags::empty(),
+            stream,
+            vec![0; crate::protocol::MAX_TRANSFER_DATA_SIZE],
+        )
+        .unwrap();
+        for _ in 0..5 {
+            crate::protocol::write_frame(&mut peer, &data)
+                .await
+                .unwrap();
+        }
+        let (tx, mut rx) = mpsc::channel(RECONSTRUCTION_QUEUE_DEPTH);
+        let receive = receive_reconstruction(
+            &mut inbox,
+            &begin,
+            &tx,
+            ReceivePreservation {
+                captured: false,
+                pull: None,
+                acls_supported: false,
+            },
+            None,
+            require_file_end_flags,
+        );
+        let mut receive = std::pin::pin!(receive);
+        let mut held = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while held.len() < 4 {
+                tokio::select! {
+                    result = &mut receive => panic!("missing file footer: {result:?}"),
+                    op = rx.recv() => held.push(op.unwrap()),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::select! {
+            result = &mut receive => panic!("unexpected receive completion: {result:?}"),
+            _ = rx.recv() => panic!("fifth chunk bypassed the exhausted byte budget"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        drop(held.pop());
+        tokio::select! {
+            result = &mut receive => panic!("unexpected receive completion: {result:?}"),
+            op = rx.recv() => assert!(op.is_some()),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => panic!("released byte capacity was not reused"),
+        }
+    }
 }

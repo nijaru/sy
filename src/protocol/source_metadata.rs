@@ -5,7 +5,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 // A three-byte path length, one entry-kind tag and the fixed observation identity.
-const MAX_SOURCE_METADATA_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 1 + 32;
+pub(super) const MAX_SOURCE_METADATA_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 1 + 32;
 
 /// Source-only authority. Destination preservation belongs to `WireMetadata`
 /// or directory finalization; there is no standalone path-based write request.

@@ -30,6 +30,12 @@ pub enum SshCompletionError {
     Interrupted,
     #[error("OpenSSH exited unsuccessfully after the protocol operation: {0}")]
     ExitStatus(ExitStatus),
+    #[error("{handshake:#}; OpenSSH exited during handshake: {status}")]
+    HandshakeExit {
+        #[source]
+        handshake: anyhow::Error,
+        status: ExitStatus,
+    },
     #[error("OpenSSH session completion exceeded its shutdown deadline")]
     Timeout,
     #[error("OpenSSH session cleanup exceeded its shutdown deadline")]
@@ -117,8 +123,22 @@ impl SshRemoteSession {
         match connection {
             Ok(remote) => Ok(Self { child, remote }),
             Err(error) => {
-                // Preserve the handshake failure or interrupt, not the exit
-                // caused by our own termination.
+                if !matches!(
+                    error.downcast_ref::<SshCompletionError>(),
+                    Some(SshCompletionError::Interrupted)
+                ) {
+                    // EOF commonly precedes waitpid readiness by a few polls.
+                    // Report a natural exit before sending a cleanup signal.
+                    if let Ok(Ok(status)) =
+                        tokio::time::timeout(Duration::from_millis(200), child.wait()).await
+                    {
+                        return Err(SshCompletionError::HandshakeExit {
+                            handshake: error,
+                            status,
+                        }
+                        .into());
+                    }
+                }
                 Err(match terminate_child(&mut child).await {
                     Ok(()) => error,
                     Err(secondary) => SshCompletionError::Multiple {
@@ -334,6 +354,31 @@ mod tests {
         assert!(message.contains("remote PATH"));
         let pid = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
         assert_process_gone(pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handshake_failure_reports_natural_exit_status() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "exit 42"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let error = SshRemoteSession::connect_command(
+            command,
+            SessionQuery::Source {
+                path: std::path::Path::new("."),
+                contents: true,
+                intent: Default::default(),
+            },
+            RouterConfig::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(error.downcast_ref::<SshCompletionError>(),
+            Some(SshCompletionError::HandshakeExit { status, .. }) if status.code() == Some(42)));
+        assert!(error.to_string().contains("SSH handshake failed"));
     }
 
     #[cfg(unix)]

@@ -6,9 +6,9 @@ use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 // Path prefix, size, identity, three preservation booleans and compression.
-const MAX_FILE_FETCH_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 10 + 32 + 3 + 1;
+pub(super) const MAX_FILE_FETCH_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 10 + 32 + 3 + 1;
 // Conservatively budget a full u64 scalar for the (also semantically bounded) basis size.
-const MAX_DELTA_FETCH_BYTES: usize = MAX_FILE_FETCH_BYTES + 3 + 10 + 32;
+pub(super) const MAX_DELTA_FETCH_BYTES: usize = MAX_FILE_FETCH_BYTES + 3 + 10 + 32;
 
 /// Identity length shared with the transfer path basis (`FileBegin`).
 pub const FETCH_IDENTITY_LEN: usize = TRANSFER_BASIS_IDENTITY_LEN;

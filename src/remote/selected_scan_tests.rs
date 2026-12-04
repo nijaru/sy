@@ -152,8 +152,11 @@ async fn selected_scan_never_walks_siblings_and_preserves_opaque_names_and_targe
     std::fs::write(root.path().join("directory/child"), b"must not enumerate").unwrap();
     // A whole-tree scan plus filtering cannot succeed: this socket is an
     // unsupported native entry, and an unreadable directory also blocks descent.
-    let _socket =
-        std::os::unix::net::UnixListener::bind(root.path().join("a-unsupported")).unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(root.path().join("a-unsupported"))
+        .status()
+        .unwrap()
+        .success());
     std::fs::create_dir(root.path().join("b-unreadable")).unwrap();
     std::fs::set_permissions(
         root.path().join("b-unreadable"),
@@ -420,7 +423,11 @@ async fn selected_scan_rejects_native_paths_before_absent_or_present_producers()
 async fn selected_scan_retains_typed_policy_and_native_failures() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("leaf"), b"leaf").unwrap();
-    let _socket = std::os::unix::net::UnixListener::bind(root.path().join("socket")).unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(root.path().join("socket"))
+        .status()
+        .unwrap()
+        .success());
     let (client, mut server) = sessions(root.path(), Operation::Pull).await;
     for (name, request) in [
         (

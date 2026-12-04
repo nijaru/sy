@@ -40,8 +40,9 @@ async fn server_does_not_negotiate_incompatible_acl_principals() {
         )
         .unwrap();
         send_control(&mut client, FrameKind::ClientHello, hello.encode().unwrap()).await;
-        let response = read_frame(&mut client).await.unwrap();
-        expect_control(&response, FrameKind::ServerHello).unwrap();
+        let response = read_handshake_frame(&mut client, FrameKind::ServerHello)
+            .await
+            .unwrap();
         let response = ServerHello::decode(response.payload()).unwrap();
         let open = SessionOpen {
             operation,
@@ -57,8 +58,9 @@ async fn server_does_not_negotiate_incompatible_acl_principals() {
             intent: Default::default(),
         };
         send_control(&mut client, FrameKind::SessionOpen, open.encode().unwrap()).await;
-        let ready = read_frame(&mut client).await.unwrap();
-        expect_control(&ready, FrameKind::SessionReady).unwrap();
+        let ready = read_handshake_frame(&mut client, FrameKind::SessionReady)
+            .await
+            .unwrap();
         let ready = SessionReady::decode(ready.payload()).unwrap();
         let opened = server.await.unwrap().unwrap();
         ready.validate_for(&open).unwrap();
@@ -149,8 +151,9 @@ async fn client_with_ready(operation: Operation, case: ReadyCase) -> Result<Clie
     let (mut client_reader, mut client_writer) = tokio::io::split(client_io);
     let (mut reader, mut writer) = tokio::io::split(server_io);
     let server = tokio::spawn(async move {
-        let frame = read_frame(&mut reader).await.unwrap();
-        expect_control(&frame, FrameKind::ClientHello).unwrap();
+        let frame = read_handshake_frame(&mut reader, FrameKind::ClientHello)
+            .await
+            .unwrap();
         let hello = ClientHello::decode(frame.payload()).unwrap();
         let mut capabilities = hello.capabilities;
         let (platform, ready_capabilities) = match case {
@@ -183,8 +186,9 @@ async fn client_with_ready(operation: Operation, case: ReadyCase) -> Result<Clie
             response.encode().unwrap(),
         )
         .await;
-        let frame = read_frame(&mut reader).await.unwrap();
-        expect_control(&frame, FrameKind::SessionOpen).unwrap();
+        let frame = read_handshake_frame(&mut reader, FrameKind::SessionOpen)
+            .await
+            .unwrap();
         let open = SessionOpen::decode(frame.payload()).unwrap();
         assert_eq!(open.operation, operation);
         let mut ready = SessionReady::new(ready_capabilities, 0);

@@ -28,28 +28,36 @@ impl DataChunk {
         }
     }
 
-    /// Run codec work on a blocking worker, never on a Tokio worker thread.
+    #[cfg(test)]
     pub(super) fn decode_blocking(self) -> Result<Bytes> {
-        match self {
-            Self::Plain(bytes) => Ok(bytes),
-            Self::Zstd(bytes) => {
-                // The wire cap bounds encoded bytes, not decompressed bytes.
-                // Bound the output allocation before invoking the native codec;
-                // checking the file size after decode_all would be too late.
-                let decoded = zstd::bulk::decompress(&bytes, MAX_TRANSFER_DATA_SIZE)
-                    .map_err(|error| RemoteTransferError::Decompression(error.to_string()))?;
-                Ok(WireData::new(decoded)?.into_bytes())
-            }
-        }
+        DataDecoder::default().decode(self)
     }
+}
 
-    pub(super) async fn decode(self) -> Result<Bytes> {
-        match self {
-            Self::Plain(bytes) => Ok(bytes),
-            compressed => tokio::task::spawn_blocking(move || compressed.decode_blocking())
-                .await
-                .map_err(|error| RemoteTransferError::Decompression(error.to_string()))?,
+/// Each file reuses one lazily allocated decoder. Both input and output are
+/// capped at one chunk, including when decoding inline with asynchronous I/O.
+#[derive(Default)]
+pub(super) struct DataDecoder(Option<zstd::bulk::Decompressor<'static>>);
+
+impl DataDecoder {
+    pub(super) fn decode(&mut self, chunk: DataChunk) -> Result<Bytes> {
+        let bytes = match chunk {
+            DataChunk::Plain(bytes) => return Ok(bytes),
+            DataChunk::Zstd(bytes) => bytes,
+        };
+        if self.0.is_none() {
+            self.0 = Some(
+                zstd::bulk::Decompressor::new()
+                    .map_err(|error| RemoteTransferError::Decompression(error.to_string()))?,
+            );
         }
+        let decoded = self
+            .0
+            .as_mut()
+            .expect("initialized above")
+            .decompress(&bytes, MAX_TRANSFER_DATA_SIZE)
+            .map_err(|error| RemoteTransferError::Decompression(error.to_string()))?;
+        Ok(WireData::new(decoded)?.into_bytes())
     }
 }
 

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 // Ready dominates the budget: two bounded paths (three-byte length prefixes),
 // two u64 varints and six tags. Open has four operand tags and five intent
 // booleans, so its maximum is smaller even with both paths present.
-const MAX_SESSION_BYTES: usize = 2 * (MAX_WIRE_PATH_BYTES + 3) + 26;
+pub(super) const MAX_SESSION_BYTES: usize = 2 * (MAX_WIRE_PATH_BYTES + 3) + 26;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {

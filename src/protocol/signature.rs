@@ -4,9 +4,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize};
 
 // Valid block sizes need at most three Postcard varint bytes.
-const MAX_SIGNATURE_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 3 + 32;
-const MAX_SIGNATURE_BYTES: usize = 10 + 3 + 5 + STRONG_SIGNATURE_LEN;
-const MAX_SIGNATURE_END_BYTES: usize = 10 + 10 + BASIS_IDENTITY_LEN;
+pub(super) const MAX_SIGNATURE_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 3 + 3 + 32;
+pub(super) const MAX_SIGNATURE_BYTES: usize = 10 + 3 + 5 + STRONG_SIGNATURE_LEN;
+pub(super) const MAX_SIGNATURE_END_BYTES: usize = 10 + 10 + BASIS_IDENTITY_LEN;
 
 pub const MIN_SIGNATURE_BLOCK_SIZE: u32 = 4 * 1024;
 pub const MAX_SIGNATURE_BLOCK_SIZE: u32 = 1024 * 1024;
