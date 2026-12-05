@@ -289,6 +289,7 @@ mod tests {
             WireNamespaceRequest::QualifyBackup(WireNamespaceParent::Directory(parent.clone())),
             WireNamespaceRequest::ValidateBackupAddress(parent),
             WireNamespaceRequest::Seal,
+            WireNamespaceRequest::CheckCopiedRootCreate,
         ] {
             let encoded = request.encode().unwrap();
             assert_eq!(WireNamespaceRequest::decode(&encoded).unwrap(), request);
@@ -300,7 +301,7 @@ mod tests {
             assert!(WireNamespaceRequest::decode(&trailing).is_err());
         }
         // Unknown request and parent variants, and an empty native component.
-        for payload in [&[8][..], &[3], &[1, 2], &[1, 1, 4, 0, 1, 0, 0]] {
+        for payload in [&[9][..], &[3], &[1, 2], &[1, 1, 4, 0, 1, 0, 0]] {
             assert!(WireNamespaceRequest::decode(payload).is_err());
         }
     }
@@ -394,7 +395,8 @@ mod tests {
                 assert!(postcard::from_bytes::<WireNamespaceResult>(&reply).is_err());
             }
         }
-        for tag in 8_u32..=255 {
+        assert!(WireNamespaceResult::decode(&[8]).is_err());
+        for tag in 9_u32..=255 {
             let payload = postcard::to_allocvec(&tag).unwrap();
             assert!(WireNamespaceResult::decode(&payload).is_err());
             assert!(WireNamespaceRequest::decode(&payload).is_err());
