@@ -390,6 +390,7 @@ impl SyncSession {
                     ReconcileItem::Matched {
                         source: source_entry,
                         destination: dest_entry,
+                        ..
                     } => {
                         if source_entry.is_protected() || dest_entry.is_protected() {
                             continue;

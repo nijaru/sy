@@ -258,6 +258,7 @@ SSH transfers are always BLAKE3-verified before the destination commit;
 | Backups (`--backup`) | Supported | Overwrites and regular-file deletions with `--backup-mode`, `--backup-dir`, and `--suffix` |
 | Comparison & limits | Supported | `--checksum`, `--size-only`, `--update`, `--existing`, `--ignore-existing`, `--ignore-times`, `--bwlimit`, `--min-size`/`--max-size` |
 | Verification & JSON | Supported | `--verify=after` / `--verify=only`, `--itemize-changes`, `--json` |
+| Destination name spelling | Limited | Local and SSH pull trees can respell unchanged single-link files on APFS; see limits below |
 | Directory type transitions | Limited | A file or symlink can replace an empty directory in tree sync where native exchange is supported; nonempty directory replacement and directory-over-leaf are refused |
 | Windows sync | Not supported | Compile-checked only |
 | Bidirectional sync / watch / hooks | Removed | One-way, one-shot tool in 0.5 |
@@ -298,6 +299,26 @@ snapshots or whole-run rollback. Full contracts and release gates live in
   retained examples at 32 per category (64 KiB shared budget) and truncating
   long error messages at 2 KiB. `--json` emits sampled `planning` events and
   encodes non-UTF-8 paths losslessly as `{"encoding":"unix_bytes","bytes":[...]}`.
+
+### Destination name spelling
+
+On macOS APFS, a local or SSH pull tree sync can change an existing file's case
+or Unicode normalization to match the source. Both names must resolve to the
+same single-link regular file under identically spelled parent directories.
+`-ni` previews `old -> new`; `-i` reports it after success. No file bytes are
+copied for a spelling-only change, and `--delete` does not count the old name.
+
+This does not respell directories, selected operands, or names on an SSH push.
+The APFS tree check refuses a spelling change that also needs a file update,
+backup, extended metadata, hardlink preservation, or source removal. It also
+refuses when literal-name proof exceeds its work budget. The check matches only
+names visible in the source scan; it does not infer aliases for names omitted
+by source ignore rules.
+
+If a direct rename does not change the spelling, `sy` may move the file through
+a `.sy-respell-*` sibling using no-replace renames. A crash or uncertain failure
+can leave the file there. Inspect and recover it before rerunning; tree sync to
+the native macOS destination refuses to proceed past such a recovery name.
 
 ### Mounted destinations
 

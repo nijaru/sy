@@ -22,7 +22,8 @@ impl GroupIntent {
 }
 pub(super) fn validate_member(member: &SyncOp, first: &Entry) -> Result<(), super::GroupError> {
     let source = member.source();
-    if !source.is_file()
+    if matches!(member, SyncOp::Respell { .. })
+        || !source.is_file()
         || source.identity.is_none()
         || source.identity != first.identity
         || source.hardlink_group.is_none()
@@ -41,6 +42,7 @@ pub(crate) fn destination(operation: &SyncOp) -> Option<&Entry> {
         SyncOp::Update { destination, .. }
         | SyncOp::Replace { destination, .. }
         | SyncOp::Metadata { destination, .. }
+        | SyncOp::Respell { destination, .. }
         | SyncOp::Unchanged { destination, .. } => Some(destination),
     }
 }

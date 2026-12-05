@@ -221,7 +221,14 @@ async fn run_with_authorities(
                 .map_err(map_io)?;
         }
     }
-    let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref());
+    let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref())
+        .with_tree_spelling(
+            !config.remove_source_files
+                && !config.preserve.hardlinks
+                && !config.preserve.xattrs
+                && !config.preserve.acls
+                && !config.preserve.flags,
+        );
     if let Some((policy, root)) = &backup_namespace {
         preflight = preflight.with_backup(sy::engine::namespace::BackupNamespace {
             policy,

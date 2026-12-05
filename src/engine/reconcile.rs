@@ -3,6 +3,9 @@ use futures::StreamExt;
 use std::error::Error as StdError;
 use std::fmt;
 
+mod spelling;
+use spelling::SpellingMatches;
+
 pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 pub use super::entry_stream::EntryStream;
 
@@ -43,6 +46,12 @@ pub enum EngineError {
         destination_error: BoxError,
     },
 
+    #[error("destination spelling preflight failed: {source}")]
+    Spelling {
+        #[source]
+        source: BoxError,
+    },
+
     #[error("engine invariant violated: {0}")]
     Invariant(&'static str),
 }
@@ -56,6 +65,8 @@ pub enum ReconcileItem {
     Matched {
         source: Entry,
         destination: Entry,
+        /// The source basename supplies the desired spelling in this tree match.
+        respell: bool,
     },
     DestinationOnly(Entry),
 }
@@ -75,6 +86,11 @@ impl OrderedInput {
             previous: None,
             selected,
         }
+    }
+
+    fn replay(&mut self, replay: EntryStream) {
+        self.previous = None;
+        self.stream.replace_with_replay(replay);
     }
 
     async fn next(&mut self) -> Result<Option<Entry>, EngineError> {
@@ -136,6 +152,7 @@ pub struct OrderedReconciler {
     scope: SyncScope,
     observe: Option<Observer>,
     stream_local_metadata: bool,
+    spelling: Option<SpellingMatches>,
 }
 
 impl OrderedReconciler {
@@ -161,6 +178,7 @@ impl OrderedReconciler {
             scope,
             observe: None,
             stream_local_metadata: false,
+            spelling: None,
         }
     }
 
@@ -186,7 +204,24 @@ impl OrderedReconciler {
         }
     }
 
-    pub(crate) async fn capture_inputs(&mut self, needs_content: bool) -> Result<(), EngineError> {
+    pub(crate) async fn capture_inputs(
+        &mut self,
+        needs_content: bool,
+        qualification: &dyn super::namespace::NamespaceQualification,
+        watch_replay: impl FnOnce(EntryStream) -> EntryStream,
+    ) -> Result<(), EngineError> {
+        if !self.is_selected_leaf() && qualification.checks_tree_spelling() {
+            self.stream_local_metadata = false;
+            self.spelling = SpellingMatches::prepare(
+                &mut self.source,
+                &mut self.destination,
+                qualification,
+                &mut self.observe,
+                watch_replay,
+            )
+            .await?;
+            return Ok(());
+        }
         if self.stream_local_metadata && !needs_content {
             return Ok(());
         }
@@ -227,7 +262,7 @@ impl OrderedReconciler {
 
         match (self.source_head.as_ref(), self.destination_head.as_ref()) {
             (None, None) => Ok(None),
-            (Some(_), None) => Ok(self.take_source_only()),
+            (Some(_), None) => self.take_source(),
             (None, Some(_)) => Ok(self
                 .destination_head
                 .take()
@@ -238,7 +273,7 @@ impl OrderedReconciler {
                 } else {
                     source.path.cmp(&destination.path)
                 } {
-                    std::cmp::Ordering::Less => Ok(self.take_source_only()),
+                    std::cmp::Ordering::Less => self.take_source(),
                     std::cmp::Ordering::Greater => Ok(self
                         .destination_head
                         .take()
@@ -254,6 +289,7 @@ impl OrderedReconciler {
                         Ok(Some(ReconcileItem::Matched {
                             source,
                             destination,
+                            respell: false,
                         }))
                     }
                 }
@@ -261,17 +297,27 @@ impl OrderedReconciler {
         }
     }
 
-    fn take_source_only(&mut self) -> Option<ReconcileItem> {
-        self.source_head.take().map(|source| {
-            let destination_path = match &self.scope {
-                SyncScope::Tree => source.path.clone(),
-                SyncScope::SelectedLeaf { destination, .. } => destination.clone(),
-            };
-            ReconcileItem::SourceOnly {
-                source,
-                destination_path,
+    fn take_source(&mut self) -> Result<Option<ReconcileItem>, EngineError> {
+        let source = self.source_head.take().ok_or(EngineError::Invariant(
+            "source head disappeared during reconciliation",
+        ))?;
+        if let Some(spelling) = &mut self.spelling {
+            if let Some(destination) = spelling.paired_old(&source) {
+                return Ok(Some(ReconcileItem::Matched {
+                    source,
+                    destination,
+                    respell: true,
+                }));
             }
-        })
+        }
+        let destination_path = match &self.scope {
+            SyncScope::Tree => source.path.clone(),
+            SyncScope::SelectedLeaf { destination, .. } => destination.clone(),
+        };
+        Ok(Some(ReconcileItem::SourceOnly {
+            source,
+            destination_path,
+        }))
     }
 
     /// Stop both queues before awaiting either worker, including on early errors.
@@ -312,7 +358,16 @@ impl OrderedReconciler {
             self.source_finished = self.source_head.is_none();
         }
         if self.destination_head.is_none() && !self.destination_finished {
-            self.destination_head = self.destination.next().await?;
+            loop {
+                self.destination_head = self.destination.next().await?;
+                if let (Some(spelling), Some(entry)) = (&mut self.spelling, &self.destination_head)
+                {
+                    if spelling.suppress_old(entry) {
+                        continue;
+                    }
+                }
+                break;
+            }
             if let (true, Some(observe), Some(entry)) = (
                 self.stream_local_metadata,
                 &mut self.observe,
@@ -359,7 +414,7 @@ mod tests {
         ));
         assert!(matches!(
             reconciler.next().await.unwrap(),
-            Some(ReconcileItem::Matched { source, destination })
+            Some(ReconcileItem::Matched { source, destination, respell: false })
                 if source.path.as_path() == std::path::Path::new("c")
                     && destination.path.as_path() == std::path::Path::new("c")
         ));
@@ -386,7 +441,7 @@ mod tests {
             scope.clone(),
         );
         assert!(
-            matches!(matched.next().await.unwrap(), Some(ReconcileItem::Matched { source, destination }) if source.path.as_path() == std::path::Path::new("original") && destination.path.as_path() == std::path::Path::new("renamed"))
+            matches!(matched.next().await.unwrap(), Some(ReconcileItem::Matched { source, destination, respell: false }) if source.path.as_path() == std::path::Path::new("original") && destination.path.as_path() == std::path::Path::new("renamed"))
         );
         assert!(matched.next().await.unwrap().is_none());
         let mut missing =

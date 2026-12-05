@@ -54,10 +54,13 @@ impl EntryStream {
             capture.append(&entry).await?;
             observe(&entry);
         }
-        let mut replay = capture.seal().await?;
+        self.replace_with_replay(capture.seal().await?);
+        Ok(())
+    }
+
+    pub(super) fn replace_with_replay(&mut self, mut replay: Self) {
         replay.interrupt = self.interrupt.take();
         *self = replay;
-        Ok(())
     }
 
     pub(crate) fn spawn_blocking(

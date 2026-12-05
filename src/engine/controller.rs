@@ -108,6 +108,12 @@ pub enum ControllerError {
     #[error("invalid directory preparation receipt for {0}")]
     InvalidDirectoryReceipt(RelativePath),
 
+    #[error("cannot respell '{observed}' as '{desired}': only unchanged single-link regular files without backup, extended metadata, hardlink preservation or source removal are supported")]
+    UnsupportedRespell {
+        observed: RelativePath,
+        desired: RelativePath,
+    },
+
     #[error("content comparison was not supplied for {0}")]
     UnsupportedContentComparison(RelativePath),
 
@@ -323,8 +329,8 @@ impl std::fmt::Debug for SyncPlan {
 /// Complete the source/destination merge without mutating either endpoint and
 /// spool semantic planner output plus any exact delete plan to disk.
 ///
-/// `delete_in_scope` is evaluated only when deletion is enabled. Keeping scope
-/// policy at this boundary lets excluded destination subtrees protect candidate
+/// `delete_in_scope` also protects a literal OLD during spelling convergence.
+/// Keeping scope policy here lets excluded destination subtrees protect candidate
 /// ancestors while the engine retains ownership of exact counting and replay.
 /// `qualification` owns the original containing-directory observations for
 /// namespace rules; it is sealed only after collision proof and scan drain.
@@ -354,8 +360,8 @@ pub async fn preflight_sync(
 /// `plan_in_scope` is evaluated for every source-backed entry. Entries outside
 /// semantic scope remain visible to deletion tracking, so a selection rule can
 /// suppress transfer work without making existing destination content appear
-/// source-absent. `delete_in_scope` continues to define which destination entries
-/// may participate in deletion.
+/// source-absent. `delete_in_scope` defines which destination entries are in
+/// scope for deletion or a change to their literal spelling.
 pub async fn preflight_sync_scoped(
     source: EntryStream,
     destination: EntryStream,
@@ -520,12 +526,16 @@ where
         comparison: policy,
         delete: delete_policy,
         retain_unchanged_leaves,
-        ..
+        stop,
     } = options;
-    reconciler
-        .capture_inputs(policy.mode == crate::engine::planner::ComparisonMode::Checksum)
-        .await?;
     let qualification = namespace.destination;
+    reconciler
+        .capture_inputs(
+            policy.mode == crate::engine::planner::ComparisonMode::Checksum,
+            qualification,
+            |replay| stop.watch(replay),
+        )
+        .await?;
     let mut journal = PlanJournal::buffered();
     let mut finalize = FinalizeJournal::new().await?;
     let execution_policy = ExecutionPolicy {
@@ -563,6 +573,11 @@ where
             ReconcileItem::SourceOnly {
                 destination_path, ..
             } => destination_path,
+            ReconcileItem::Matched {
+                source,
+                respell: true,
+                ..
+            } => &source.path,
             ReconcileItem::Matched { destination, .. } => &destination.path,
             ReconcileItem::DestinationOnly(destination) => &destination.path,
         };
@@ -628,6 +643,7 @@ where
 
         let mut policy = policy;
         let mut pending_dir_finalize: Option<FinalizeMetadata> = None;
+        let mut respell_to = None;
         let decision = match item {
             ReconcileItem::SourceOnly {
                 source,
@@ -669,8 +685,11 @@ where
             ReconcileItem::Matched {
                 source,
                 destination,
+                respell,
             } => {
-                let protected = source.is_protected() || destination.is_protected();
+                let old_protected = destination.is_protected()
+                    || (respell && !delete_in_scope(&destination).await?);
+                let protected = source.is_protected() || old_protected;
                 let selected = !source.is_protected() && plan_in_scope(&source);
                 if selected
                     && destination.is_protected()
@@ -685,23 +704,35 @@ where
                     // A pruned SOURCE directory still owns this name even if
                     // OLD is a regular file or a symlink. An out-of-scope
                     // matched OLD directory also protects all its descendants.
+                    let mut logical;
+                    let tracked = if respell {
+                        logical = destination.clone();
+                        logical.path = source.path.clone();
+                        &logical
+                    } else {
+                        &destination
+                    };
                     let in_scope = !protected
                         && (selected || !(source.is_directory() || destination.is_directory()))
-                        && delete_in_scope(&destination).await?;
-                    delete.observe_matched(&destination, in_scope).await?;
+                        && delete_in_scope(tracked).await?;
+                    delete.observe_matched(tracked, in_scope).await?;
                 }
-                // Kept destination names still constrain selected siblings even
-                // when their matched SOURCE is outside semantic work scope.
-                collision_detector
-                    .record(&destination.path, qualification)
-                    .await?;
-                if backups_enabled {
+                if !respell || !selected || old_protected {
+                    // Kept destination names still constrain selected siblings.
                     collision_detector
-                        .record_source_claim(&destination.path)
+                        .record(&destination.path, qualification)
                         .await?;
+                    if backups_enabled {
+                        collision_detector
+                            .record_source_claim(&destination.path)
+                            .await?;
+                    }
                 }
-                if !selected || destination.is_protected() {
+                if !selected || old_protected {
                     continue;
+                }
+                if respell {
+                    respell_to = Some((source.path.clone(), destination.path.clone()));
                 }
                 if !policy.ignore_existing {
                     policy.destination_mtime =
@@ -728,7 +759,6 @@ where
                     if delete
                         .observe_destination_only(&destination, in_scope)
                         .await?
-                        && !clean_dirs.is_empty()
                     {
                         for (dir_op, dir_meta) in clean_dirs.drain(..) {
                             has_directory_operations = true;
@@ -754,6 +784,49 @@ where
                 let contents_equal = compare_content(source.clone(), destination.clone()).await?;
                 finish_content_comparison(source, destination, contents_equal, policy)
             }
+        };
+        let operation = if let Some((desired_path, observed)) = respell_to {
+            match operation {
+                SyncOp::Skip { .. } => {
+                    collision_detector.record(&observed, qualification).await?;
+                    if backups_enabled {
+                        collision_detector.record_source_claim(&observed).await?;
+                    }
+                    operation
+                }
+                SyncOp::Unchanged {
+                    source,
+                    destination,
+                    ..
+                } if namespace.allow_pure_respells
+                    && !backups_enabled
+                    && source.is_file()
+                    && destination.is_file() =>
+                {
+                    qualification
+                        .qualify_output(&desired_path, source.kind, source.size)
+                        .await?;
+                    qualification
+                        .qualify_namespace_write(&destination.path)
+                        .await?;
+                    collision_detector
+                        .record(&desired_path, qualification)
+                        .await?;
+                    SyncOp::Respell {
+                        source,
+                        destination,
+                        desired_path,
+                    }
+                }
+                _ => {
+                    return Err(ControllerError::UnsupportedRespell {
+                        observed,
+                        desired: desired_path,
+                    })
+                }
+            }
+        } else {
+            operation
         };
         if backups_enabled {
             match &operation {
@@ -1533,6 +1606,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                         continue;
                     }
                 }
+                let respell = matches!(operation, SyncOp::Respell { .. });
                 let unchanged = matches!(operation, SyncOp::Unchanged { .. });
                 let removal_candidate = match &operation {
                     SyncOp::Unchanged {
@@ -1604,8 +1678,15 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                     }
                     continue;
                 }
+                // The literal proof brackets a stable parent view. Drain our
+                // own sibling work before it; external changes still fail closed.
+                if respell {
+                    while !workers.is_empty() {
+                        collect_one::<E>(&mut workers, &mut summary).await?;
+                    }
+                }
                 // Keep unchanged-entry preservation/receipt work ordered.
-                if unchanged {
+                if unchanged || respell {
                     let result = self
                         .executor
                         .execute(main)
@@ -2145,6 +2226,9 @@ fn record_transfer(summary: &mut SyncSummary, transfer: TransferSummary) -> Resu
 
 fn record_preview_operation(preview: &mut SyncPreview, operation: &SyncOp) -> Result<()> {
     match operation {
+        SyncOp::Respell { .. } => {
+            preview.files_updated = checked_add(preview.files_updated, 1, "preview respelling")?;
+        }
         SyncOp::Create { source, .. } => match source.kind {
             EntryKind::File => {
                 preview.files_created =
@@ -2189,6 +2273,9 @@ fn record_preview_operation(preview: &mut SyncPreview, operation: &SyncOp) -> Re
 
 fn record_semantic_operation(summary: &mut SyncSummary, operation: &SyncOp) -> Result<()> {
     match operation {
+        SyncOp::Respell { .. } => {
+            summary.files_updated = checked_add(summary.files_updated, 1, "respelling")?;
+        }
         SyncOp::Create { source, .. } => match source.kind {
             EntryKind::File => {
                 summary.files_created = checked_add(summary.files_created, 1, "created file")?;

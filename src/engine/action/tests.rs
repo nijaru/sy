@@ -73,6 +73,48 @@ fn validation_rejects_a_destination_observation_for_another_name() {
 }
 
 #[test]
+fn respell_lowers_to_metadata_work_at_distinct_sibling_paths() {
+    let source = file("source/wanted", 1, 0o600);
+    let destination = file("target/Wanted", 1, 0o600);
+    for (desired, valid) in [
+        ("target/wanted", true),
+        ("target/Wanted", false),
+        ("other/wanted", false),
+    ] {
+        let desired_path = path(desired);
+        let op = SyncOp::Respell {
+            source: source.clone(),
+            destination: destination.clone(),
+            desired_path: desired_path.clone(),
+        };
+        assert_eq!(op.path(), &destination.path);
+        let work = WorkLocation::Native
+            .lower(
+                op,
+                ExecutionPolicy {
+                    preserve_permissions: true,
+                    preserve_times: true,
+                },
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(work.resources().metadata_ops, 1);
+        assert_eq!(work.resources().active_files, 0);
+        let action = work.into_action();
+        assert_eq!(
+            action,
+            Action::Respell {
+                old_path: destination.path.clone(),
+                desired_path,
+                expected: destination.identity.unwrap(),
+            },
+        );
+        assert_eq!(action.validate().is_ok(), valid);
+    }
+}
+
+#[test]
 fn mapped_directory_actions_retain_distinct_source_and_destination_addresses() {
     let op = SyncOp::Create {
         source: directory("source", 0o755),

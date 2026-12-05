@@ -44,6 +44,74 @@ fn config(limit: DeleteLimit) -> SyncConfig {
     config
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn pull_respells_a_native_leaf_and_counts_only_the_real_extra() {
+    use std::os::unix::fs::MetadataExt;
+    let source = TempDir::new().unwrap();
+    let destination = TempDir::new().unwrap();
+    for root in [&source, &destination] {
+        std::fs::create_dir(root.path().join("parent")).unwrap();
+    }
+    let old = destination.path().join("parent/FILE");
+    let desired = destination.path().join("parent/file");
+    let stale = destination.path().join("parent/stale");
+    std::fs::write(&old, b"same bytes").unwrap();
+    if !desired.exists() {
+        eprintln!("fixture volume is case-sensitive");
+        return;
+    }
+    let inode = std::fs::metadata(&old).unwrap().ino();
+    std::fs::write(source.path().join("parent/file"), b"same bytes").unwrap();
+    let mut config = config(DeleteLimit::Count(1));
+    config.comparison.checksum = true;
+    let mut protected = config.clone();
+    protected.filter_engine.add_exclude("FILE").unwrap();
+    for deletion in [protected.delete.clone(), crate::sync::DeleteMode::Disabled] {
+        protected.delete = deletion;
+        let (client, server) = session(source.path()).await;
+        let stats = execute_with_handle(
+            source.path(),
+            destination.path(),
+            client.request_handle(),
+            &protected,
+            ScanOptions::default(),
+        )
+        .await;
+        drop(client);
+        server.await.unwrap().unwrap();
+        assert_eq!(stats.unwrap().files_updated, 0);
+        assert!(std::fs::read_dir(destination.path().join("parent"))
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == "FILE"));
+    }
+    std::fs::write(&stale, b"genuine extra").unwrap();
+    for preview in [true, false] {
+        config.dry_run = preview;
+        let (client, server) = session(source.path()).await;
+        let stats = execute_with_handle(
+            source.path(),
+            destination.path(),
+            client.request_handle(),
+            &config,
+            ScanOptions::default(),
+        )
+        .await;
+        drop(client);
+        server.await.unwrap().unwrap();
+        let stats = stats.unwrap();
+        assert_eq!(stats.files_updated, 1);
+        assert_eq!(stats.files_deleted, 1);
+        assert_eq!(stats.bytes_transferred, 0);
+        assert_eq!(stale.exists(), preview);
+        let name = if preview { "FILE" } else { "file" };
+        assert!(std::fs::read_dir(destination.path().join("parent"))
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == name));
+        assert_eq!(std::fs::metadata(&desired).unwrap().ino(), inode);
+    }
+}
+
 #[tokio::test]
 async fn pull_delete_protects_remote_rules_vcs_and_ancestors() {
     let source = TempDir::new().unwrap();

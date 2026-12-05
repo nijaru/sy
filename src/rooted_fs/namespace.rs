@@ -619,6 +619,82 @@ fn output_parent(path: &RelativePath) -> NamespaceParent {
 }
 
 impl NamespaceQualification for DestinationNamespace {
+    fn checks_tree_spelling(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn lookup_tree_spelling<'a>(
+        &'a self,
+        path: &'a RelativePath,
+    ) -> BoxFuture<'a, NamespaceResult<Option<EntryIdentity>>> {
+        let path = self.prefix.join(path.as_path());
+        let owner = Arc::clone(&self.owner);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut catalogue = owner.lock().map_err(|_| invalid())?;
+                catalogue.operation(|c| {
+                    let parent = path.parent().ok_or_else(invalid)?;
+                    let Some(original) = c.get(key(parent))? else {
+                        // A protected or out-of-scope parent was not scanned.
+                        // Do not adopt it by looking up its spelling now.
+                        return Ok(None);
+                    };
+                    if original.observed.is_none() || original.profile.semantics.is_byte_exact() {
+                        return Ok(None);
+                    }
+                    let (_, held) = c.walk(parent, false)?;
+                    let held = held.ok_or_else(invalid)?;
+                    let name = path.file_name().ok_or_else(invalid)?;
+                    let Some(stat) = stat_at_optional(held.as_raw_fd(), name)? else {
+                        return Ok(None);
+                    };
+                    identity_from_stat(&stat)
+                        .map(Some)
+                        .ok_or(RootedFsError::DestinationChanged(path))
+                })
+            })
+            .await
+            .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
+            .map_err(namespace_error)
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prove_tree_spelling<'a>(
+        &'a self,
+        old: &'a crate::engine::domain::Entry,
+        desired: &'a RelativePath,
+    ) -> BoxFuture<'a, NamespaceResult<()>> {
+        let observed = self.prefix.join(old.path.as_path());
+        let desired = self.prefix.join(desired.as_path());
+        let expected = old.identity;
+        let owner = Arc::clone(&self.owner);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut catalogue = owner.lock().map_err(|_| invalid())?;
+                catalogue.operation(|c| {
+                    let (parent, old_name, desired_name) = spelling_names(&observed, &desired)?;
+                    let (record, held) = c.walk(parent, false)?;
+                    let held = held.ok_or_else(invalid)?;
+                    qualify_spelling_pair(held.as_fd(), record.profile, old_name, desired_name)?;
+                    let expected = expected
+                        .ok_or_else(|| RootedFsError::DestinationChanged(observed.clone()))?;
+                    super::spelling::prove_native_spelling(
+                        held.as_fd(),
+                        old_name,
+                        desired_name,
+                        expected,
+                    )?;
+                    record.verify(held.as_raw_fd(), parent)
+                })
+            })
+            .await
+            .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
+            .map_err(namespace_error)
+        })
+    }
+
     fn uniform_wire_mount(&self) -> Option<crate::protocol::WireMountCapabilities> {
         let catalogue = self.owner.lock().ok()?;
         catalogue
@@ -730,6 +806,22 @@ impl NamespaceQualification for DestinationNamespace {
         size: u64,
     ) -> BoxFuture<'a, NamespaceResult<()>> {
         Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            if path
+                .as_path()
+                .file_name()
+                .is_some_and(crate::engine::namespace::is_respell_recovery)
+            {
+                return Err(namespace_error(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "destination output uses a reserved respelling recovery name: {path}"
+                        ),
+                    )
+                    .into(),
+                ));
+            }
             let mount = self.profile(output_parent(path)).await?.mount;
             self.mount_policy.validate_output(mount, path, kind, size)?;
             Ok(())
@@ -905,7 +997,74 @@ pub(super) enum QualifiedDirectory {
     Open(OwnedFd),
 }
 
+#[cfg(target_os = "macos")]
+fn spelling_names<'a>(
+    old: &'a Path,
+    desired: &'a Path,
+) -> Result<(&'a Path, &'a OsStr, &'a OsStr)> {
+    let parent = old.parent().ok_or(RootedFsError::InvalidRelativePath)?;
+    if desired.parent() != Some(parent) {
+        return Err(RootedFsError::InvalidRelativePath);
+    }
+    Ok((
+        parent,
+        old.file_name().ok_or(RootedFsError::InvalidRelativePath)?,
+        desired
+            .file_name()
+            .ok_or(RootedFsError::InvalidRelativePath)?,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn qualify_spelling_pair(
+    parent: BorrowedFd<'_>,
+    profile: DirectoryNamespace,
+    old: &OsStr,
+    desired: &OsStr,
+) -> Result<()> {
+    if profile.mount.enforces_private_permissions
+        && crate::fs_util::namespace::is_apfs(parent)?
+        && profile.semantics.explains_apfs_spelling(old, desired)
+    {
+        return Ok(());
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, format!(
+        "unqualified native spelling change {old:?} -> {desired:?}; only qualified APFS aliases are supported"
+    )).into())
+}
+
 impl RootedFs {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn respell_file_blocking(
+        &self,
+        old: &RelativePath,
+        desired: &RelativePath,
+        expected: EntryIdentity,
+    ) -> Result<()> {
+        self.require_namespace_sealed()?;
+        let (parent, old_name, desired_name) = spelling_names(old.as_path(), desired.as_path())?;
+        let gate = self
+            .namespace_creation_gate()?
+            .ok_or(RootedFsError::NamespaceUnsealed)?;
+        let _gate = gate.lock().map_err(|_| invalid())?;
+        let held = self
+            .open_qualified_namespace_directory(parent)?
+            .ok_or(RootedFsError::NamespaceUnsealed)?;
+        let profile = qualify_directory(held.as_fd(), DirectoryUse::Destination)?;
+        qualify_spelling_pair(held.as_fd(), profile, old_name, desired_name)?;
+        self.verify_namespace_directory(parent, held.as_raw_fd())?;
+        super::spelling::respell_native(held.as_fd(), old_name, desired_name, expected, || {
+            self.verify_namespace_directory(parent, held.as_raw_fd())?;
+            self.admit_mutation_blocking()
+        })?;
+        self.verify_namespace_directory(parent, held.as_raw_fd())
+            .map_err(|e| RootedFsError::NamespaceMutationUncertain {
+                operation: "native respelling (after rename)",
+                path: desired.as_path().to_path_buf(),
+                source: std::io::Error::other(e),
+            })
+    }
+
     pub(super) fn destination_mount(fd: &impl AsFd) -> Result<MountCapabilities> {
         Ok(mount_capabilities(fd.as_fd())?)
     }

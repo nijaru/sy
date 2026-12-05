@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter}
 const BUFFER_BYTES: usize = 64 * 1024;
 const RESIDENT_BYTES: usize = 256 * 1024;
 const MAX_PATH_BYTES: usize = 128 * 1024;
-const MAX_RECORD_BYTES: usize = 2 * MAX_PATH_BYTES + 256;
+pub(super) const MAX_RECORD_BYTES: usize = 2 * MAX_PATH_BYTES + 256;
 const HEADER_BYTES: u64 = 4 + 32;
 const SPECIAL_RECORD: u32 = 1 << 31;
 
@@ -77,7 +77,7 @@ fn check_path(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn encode(entry: &Entry) -> io::Result<Vec<u8>> {
+pub(super) fn encode(entry: &Entry) -> io::Result<Vec<u8>> {
     let path = native_path::encode(entry.path.as_path().as_os_str());
     check_path(entry.path.as_path(), &path)?;
     let target = entry
@@ -113,7 +113,7 @@ fn encode(entry: &Entry) -> io::Result<Vec<u8>> {
     .map_err(|_| invalid("cannot encode discovery record"))
 }
 
-fn decode(payload: &[u8]) -> io::Result<Entry> {
+pub(super) fn decode(payload: &[u8]) -> io::Result<Entry> {
     let (record, remaining) = postcard::take_from_bytes::<Record<'_>>(payload)
         .map_err(|_| invalid("invalid discovery record"))?;
     if !remaining.is_empty() {

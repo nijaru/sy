@@ -434,6 +434,20 @@ impl SyncExecutor {
                     })?;
                 Ok(WorkResult::Metadata)
             }
+            Action::Respell {
+                old_path,
+                desired_path,
+                expected,
+            } => {
+                self.endpoints
+                    .destination()
+                    .respell_file(&old_path, &desired_path, expected)
+                    .await?;
+                if let Some(reporter) = &self.reporter {
+                    reporter.respelled(old_path.as_path(), desired_path.as_path());
+                }
+                Ok(WorkResult::Metadata)
+            }
             Action::ApplyMetadata {
                 source,
                 mut destination,
