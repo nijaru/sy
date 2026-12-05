@@ -156,7 +156,8 @@ impl DestinationRoot {
             }
             Self::Pending(mut pending) => {
                 let prefix: PathBuf = pending.missing.iter().collect();
-                let (ancestor, proof) = pending.ancestor.with_namespace_prefix(prefix).await?;
+                let (ancestor, mut proof) = pending.ancestor.with_namespace_prefix(prefix).await?;
+                proof.pending_copied_root = pending.copied;
                 pending.ancestor = ancestor;
                 Ok((Self::Pending(pending), proof))
             }

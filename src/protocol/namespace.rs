@@ -76,19 +76,22 @@ pub enum WireNamespaceRequest {
     /// Bounded registration of parents whose collision rules came from a
     /// uniform hint. These still enter native custody before seal.
     QualifyUniform(#[serde(deserialize_with = "decode_parents")] Vec<RelativeWirePath>),
-    CheckParentWrite(RelativeWirePath),
+    /// Paths identify the containing directories that need namespace writes.
+    CheckParentsWrite(#[serde(deserialize_with = "decode_parents")] Vec<RelativeWirePath>),
     BackupInputSize(RelativeWirePath, [u8; 32]),
+    CheckCopiedRootCreate,
 }
 
 impl WireNamespaceRequest {
     pub fn encode(&self) -> Result<Bytes> {
-        if let Self::QualifyUniform(paths) = self {
-            if paths.len() > 64
+        if let Self::QualifyUniform(paths) | Self::CheckParentsWrite(paths) = self {
+            if paths.is_empty()
+                || paths.len() > 64
                 || paths
                     .iter()
                     .map(|p| p.as_encoded().len() + 3)
                     .sum::<usize>()
-                    > MAX_WIRE_PATH_BYTES
+                    > MAX_WIRE_PATH_BYTES + 3
             {
                 return Err(super::ProtocolError::InvalidMessage(
                     "namespace parents exceed budget",
@@ -111,7 +114,7 @@ pub enum WireNamespaceResult {
     BackupAddressValidated,
     QualifiedUniform(WireNamespaceSemantics, WireMountCapabilities),
     UniformRegistered,
-    ParentWritable,
+    ParentsWritable,
     BackupSize(u64),
 }
 
@@ -145,13 +148,16 @@ fn decode_parents<'de, D: serde::Deserializer<'de>>(
             let mut total = 0usize;
             while let Some(bytes) = seq.next_element::<&[u8]>()? {
                 total = total.saturating_add(bytes.len() + 3);
-                if paths.len() == 64 || total > MAX_WIRE_PATH_BYTES {
+                if paths.len() == 64 || total > MAX_WIRE_PATH_BYTES + 3 {
                     return Err(serde::de::Error::custom("namespace parents exceed budget"));
                 }
                 paths.push(
                     RelativeWirePath::decode(Bytes::copy_from_slice(bytes))
                         .map_err(serde::de::Error::custom)?,
                 );
+            }
+            if paths.is_empty() {
+                return Err(serde::de::Error::custom("empty namespace parent batch"));
             }
             Ok(paths)
         }
@@ -424,29 +430,30 @@ mod tests {
     }
 
     #[test]
-    fn uniform_registrations_have_strict_count_byte_and_path_bounds() {
-        let path = RelativeWirePath::from_components([b"dir"]).unwrap();
-        let request = WireNamespaceRequest::QualifyUniform(vec![path.clone(); 64]);
-        let encoded = request.encode().unwrap();
-        assert_eq!(WireNamespaceRequest::decode(&encoded).unwrap(), request);
-        assert!(WireNamespaceRequest::QualifyUniform(vec![path.clone(); 65])
-            .encode()
-            .is_err());
-        for payload in [
-            postcard::to_allocvec(&(5_u32, vec![path; 65])).unwrap(),
-            postcard::to_allocvec(&(5_u32, usize::MAX)).unwrap(),
-            postcard::to_allocvec(&(5_u32, vec![b"".as_slice()])).unwrap(),
+    fn parent_batches_have_strict_count_byte_and_path_bounds() {
+        for (tag, make_request) in [
+            (5_u32, WireNamespaceRequest::QualifyUniform as fn(_) -> _),
+            (6_u32, WireNamespaceRequest::CheckParentsWrite as fn(_) -> _),
         ] {
-            assert!(WireNamespaceRequest::decode(&payload).is_err());
+            let path = RelativeWirePath::from_components([b"dir"]).unwrap();
+            let request: WireNamespaceRequest = make_request(vec![path.clone(); 64]);
+            let encoded = request.encode().unwrap();
+            assert_eq!(WireNamespaceRequest::decode(&encoded).unwrap(), request);
+            assert!(make_request(vec![path.clone(); 65]).encode().is_err());
+            assert!(make_request(vec![]).encode().is_err());
+            let large = RelativeWirePath::from_components([vec![b'a'; 32 * 1024]]).unwrap();
+            let oversized = vec![large; 4];
+            assert!(make_request(oversized.clone()).encode().is_err());
+            for payload in [
+                postcard::to_allocvec(&(tag, vec![path; 65])).unwrap(),
+                postcard::to_allocvec(&(tag, 0_usize)).unwrap(),
+                postcard::to_allocvec(&(tag, usize::MAX)).unwrap(),
+                postcard::to_allocvec(&(tag, vec![b"".as_slice()])).unwrap(),
+                postcard::to_allocvec(&(tag, oversized)).unwrap(),
+            ] {
+                assert!(WireNamespaceRequest::decode(&payload).is_err());
+            }
         }
-        let large = RelativeWirePath::from_components([vec![b'a'; 32 * 1024]]).unwrap();
-        let paths = vec![large; 4];
-        assert!(WireNamespaceRequest::QualifyUniform(paths.clone())
-            .encode()
-            .is_err());
-        assert!(
-            WireNamespaceRequest::decode(&postcard::to_allocvec(&(5_u32, paths)).unwrap()).is_err()
-        );
     }
 
     #[test]

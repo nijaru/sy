@@ -69,7 +69,8 @@ pub(crate) fn authorize(
         }
         FrameKind::NamespaceRequest => {
             return match crate::protocol::WireNamespaceRequest::decode(payload)? {
-                crate::protocol::WireNamespaceRequest::QualifyUniform(_) => {
+                crate::protocol::WireNamespaceRequest::QualifyUniform(_)
+                | crate::protocol::WireNamespaceRequest::CheckCopiedRootCreate => {
                     Err(mismatch(RequestedScope::Tree))
                 }
                 // COPY backup destinations already have explicit root-confined
@@ -82,8 +83,10 @@ pub(crate) fn authorize(
                 | crate::protocol::WireNamespaceRequest::Qualify(
                     crate::protocol::WireNamespaceParent::Root,
                 ) => Ok(()),
-                crate::protocol::WireNamespaceRequest::CheckParentWrite(path)
-                | crate::protocol::WireNamespaceRequest::BackupInputSize(path, _) => {
+                crate::protocol::WireNamespaceRequest::CheckParentsWrite(paths) => {
+                    paths.into_iter().try_for_each(require_selected)
+                }
+                crate::protocol::WireNamespaceRequest::BackupInputSize(path, _) => {
                     require_selected(path)
                 }
                 crate::protocol::WireNamespaceRequest::Qualify(

@@ -34,6 +34,7 @@ pub struct DestinationNamespace {
     owner: Shared,
     prefix: PathBuf,
     mount_policy: DestinationMountPolicy,
+    pub(super) pending_copied_root: bool,
     planning_profiles: Option<PlanningProfiles>,
 }
 impl std::fmt::Debug for DestinationNamespace {
@@ -253,6 +254,13 @@ pub(super) struct Catalogue {
     writable_parent: Option<PathBuf>,
     uniform: Option<DirectoryNamespace>,
 }
+#[derive(Clone, Copy)]
+enum WalkCheck {
+    Binding,
+    Literal,
+    WriteParent,
+}
+
 impl Catalogue {
     fn new(
         anchor: Arc<OwnedFd>,
@@ -416,7 +424,7 @@ impl Catalogue {
         path: &Path,
         capture: bool,
     ) -> Result<(Record, Option<OwnedFd>)> {
-        self.walk_from_checked(base, held, path, capture, false)
+        self.walk_from_checked(base, held, path, capture, WalkCheck::Binding)
     }
     fn walk_from_checked(
         &mut self,
@@ -424,7 +432,7 @@ impl Catalogue {
         held: &OwnedFd,
         path: &Path,
         capture: bool,
-        literal: bool,
+        check: WalkCheck,
     ) -> Result<(Record, Option<OwnedFd>)> {
         bounded(base)?;
         bounded(path)?;
@@ -438,7 +446,7 @@ impl Catalogue {
                 return Err(RootedFsError::InvalidRelativePath);
             };
             let parent_key = key(&prefix);
-            if literal {
+            if matches!(check, WalkCheck::Literal) {
                 if let Some(parent) = &fd {
                     verify_literal_name(parent.as_raw_fd(), name, &prefix.join(name))?;
                 }
@@ -494,8 +502,20 @@ impl Catalogue {
                 self.mount_policy.validate(next.profile.mount, &prefix)?;
                 self.insert(k, &next)?;
             }
+            if matches!(check, WalkCheck::WriteParent) && child.is_none() {
+                if let Some(parent) = &fd {
+                    // The first mkdir will change this last existing parent,
+                    // not the predicted directory addressed by the plan.
+                    check_write_access(parent.as_raw_fd(), prefix.parent().ok_or_else(invalid)?)?;
+                }
+            }
             record = next;
             fd = child;
+        }
+        if matches!(check, WalkCheck::WriteParent) {
+            if let Some(parent) = &fd {
+                check_write_access(parent.as_raw_fd(), &prefix)?;
+            }
         }
         Ok((record, fd))
     }
@@ -506,7 +526,8 @@ impl Catalogue {
         bounded(path)?;
         let parent_path = path.parent().ok_or(RootedFsError::InvalidRelativePath)?;
         let name = path.file_name().ok_or(RootedFsError::InvalidRelativePath)?;
-        let (record, parent) = self.walk_from_checked(base, held, parent_path, false, true)?;
+        let (record, parent) =
+            self.walk_from_checked(base, held, parent_path, false, WalkCheck::Literal)?;
         self.mount_policy
             .validate_name(record.profile.mount, name)?;
         if let Some(parent) = parent {
@@ -565,6 +586,17 @@ impl Catalogue {
     }
 }
 
+fn check_write_access(fd: RawFd, path: &Path) -> Result<()> {
+    directory::require_namespace_write_access(
+        fd,
+        if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        },
+    )
+}
+
 fn observed_open_error(error: RootedFsError, path: &Path) -> RootedFsError {
     match error {
         RootedFsError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -575,6 +607,38 @@ fn observed_open_error(error: RootedFsError, path: &Path) -> RootedFsError {
 }
 
 impl DestinationNamespace {
+    async fn check_parent_writable(&self, parent: PathBuf) -> NamespaceResult<()> {
+        let owner = Arc::clone(&self.owner);
+        if owner
+            .lock()
+            .map_err(|_| namespace_error(invalid()))?
+            .writable_parent
+            .as_ref()
+            == Some(&parent)
+        {
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(move || {
+            let mut catalogue = owner.lock().map_err(|_| invalid())?;
+            catalogue.operation(|catalogue| {
+                let anchor = Arc::clone(&catalogue.anchor);
+                catalogue.walk_from_checked(
+                    Path::new(""),
+                    &anchor,
+                    &parent,
+                    true,
+                    WalkCheck::WriteParent,
+                )?;
+                // This is a planning observation, not mutation authority.
+                catalogue.writable_parent = Some(parent);
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
+        .map_err(namespace_error)
+    }
+
     async fn profile(&self, parent: NamespaceParent) -> NamespaceResult<DirectoryNamespace> {
         let path = match parent {
             NamespaceParent::Root => self.prefix.clone(),
@@ -663,6 +727,15 @@ impl NamespaceQualification for DestinationNamespace {
         })
     }
 
+    fn qualify_copied_root_create(&self) -> BoxFuture<'_, NamespaceResult<()>> {
+        Box::pin(async move {
+            if self.pending_copied_root {
+                self.check_parent_writable(self.prefix.clone()).await?;
+            }
+            Ok(())
+        })
+    }
+
     fn qualify_namespace_write<'a>(
         &'a self,
         path: &'a RelativePath,
@@ -672,35 +745,7 @@ impl NamespaceQualification for DestinationNamespace {
                 Some(parent) => self.prefix.join(parent.as_path()),
                 None => self.prefix.clone(),
             };
-            let owner = Arc::clone(&self.owner);
-            if owner
-                .lock()
-                .map_err(|_| namespace_error(invalid()))?
-                .writable_parent
-                .as_ref()
-                == Some(&parent)
-            {
-                return Ok(());
-            }
-            tokio::task::spawn_blocking(move || {
-                let mut catalogue = owner.lock().map_err(|_| invalid())?;
-                catalogue.operation(|catalogue| {
-                    let label = if parent.as_os_str().is_empty() {
-                        Path::new(".")
-                    } else {
-                        &parent
-                    };
-                    if let Some(directory) = catalogue.walk(&parent, true)?.1 {
-                        directory::require_namespace_write_access(directory.as_raw_fd(), label)?;
-                    }
-                    // This is a planning observation, not mutation authority.
-                    catalogue.writable_parent = Some(parent);
-                    Ok(())
-                })
-            })
-            .await
-            .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
-            .map_err(namespace_error)
+            self.check_parent_writable(parent).await
         })
     }
 
@@ -1007,6 +1052,7 @@ impl RootedFs {
                     owner,
                     prefix,
                     mount_policy,
+                    pending_copied_root: false,
                     planning_profiles,
                 },
             ))

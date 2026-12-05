@@ -151,6 +151,101 @@ async fn retained_directory_mode_must_be_safe_before_writing_children() {
 }
 
 #[tokio::test]
+async fn push_checks_late_unwritable_parent_before_effects() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let src = fixture.path().join("source");
+    let dst = fixture.path().join("destination");
+    for n in 0..70 {
+        let dir = format!("dir{n:02}");
+        std::fs::create_dir_all(src.join(&dir)).unwrap();
+        std::fs::create_dir_all(dst.join(&dir)).unwrap();
+        std::fs::write(src.join(dir).join("new"), b"bytes").unwrap();
+    }
+    let last = dst.join("dir69");
+    std::fs::set_permissions(&last, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Root can bypass this fixture's DAC restrictions.
+    if std::fs::File::create(last.join("probe")).is_ok() {
+        return;
+    }
+    let source = operand("push", "pull", &src, true);
+    let destination = operand("push", "push", &dst, false);
+    for flags in [&["--dry-run"][..], &[][..]] {
+        let output = run_copy(&source, &destination, flags, &search_path).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("not writable"),
+            "{stderr}"
+        );
+        for directory in std::fs::read_dir(&dst).unwrap() {
+            assert!(std::fs::read_dir(directory.unwrap().path())
+                .unwrap()
+                .next()
+                .is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn push_checks_unwritable_ancestor_of_pending_root() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let src = fixture.path().join("source");
+    let fixed = fixture.path().join("fixed");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("new"), b"bytes").unwrap();
+    std::fs::create_dir(&fixed).unwrap();
+    std::fs::set_permissions(&fixed, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::File::create(fixed.join("probe")).is_ok() {
+        return;
+    }
+    for contents in [false, true] {
+        let source = operand("push", "pull", &src, contents);
+        let destination = operand("push", "push", &fixed.join("missing/dst"), true);
+        for flags in [&["--dry-run"][..], &[][..]] {
+            let output = run_copy(&source, &destination, flags, &search_path).await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && stderr.contains("not writable"),
+                "{stderr}"
+            );
+            assert!(!fixed.join("missing").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn empty_copied_root_checks_first_mkdir_before_apply() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let src = fixture.path().join("empty");
+    let fixed = fixture.path().join("fixed");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&fixed).unwrap();
+    std::fs::set_permissions(&fixed, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::File::create(fixed.join("probe")).is_ok() {
+        return;
+    }
+    for direction in ["local", "push", "pull"] {
+        let source = operand(direction, "pull", &src, false);
+        let contents = operand(direction, "pull", &src, true);
+        let destination = operand(direction, "push", &fixed.join("missing"), true);
+        for flags in [&["--dry-run"][..], &[][..]] {
+            let output = run_copy(&source, &destination, flags, &search_path).await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && stderr.contains("not writable"),
+                "{direction}: {stderr}"
+            );
+            assert!(!fixed.join("missing").exists());
+        }
+        super::copy(&source, &destination, &["--existing"], &search_path).await;
+        super::copy(&contents, &destination, &[], &search_path).await;
+        assert!(!fixed.join("missing").exists());
+    }
+}
+
+#[tokio::test]
 async fn unrelated_retained_directory_does_not_block_a_copy() {
     for direction in ["local", "push", "pull"] {
         let fixture = tempfile::tempdir().unwrap();

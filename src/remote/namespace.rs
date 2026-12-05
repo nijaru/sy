@@ -119,16 +119,22 @@ impl NamespaceHandler {
                 }
                 WireNamespaceResult::UniformRegistered
             }
+            WireNamespaceRequest::CheckCopiedRootCreate => {
+                self.authority.qualify_copied_root_create().await?;
+                WireNamespaceResult::ParentsWritable
+            }
             WireNamespaceRequest::ValidateBackupAddress(path) => {
                 let path = decode_relative_path(path, self.peer)?;
                 self.authority.qualify_namespace_write(&path).await?;
                 self.authority.validate_backup_address(path).await?;
                 WireNamespaceResult::BackupAddressValidated
             }
-            WireNamespaceRequest::CheckParentWrite(path) => {
-                let path = decode_relative_path(path, self.peer)?;
-                self.authority.qualify_namespace_write(&path).await?;
-                WireNamespaceResult::ParentWritable
+            WireNamespaceRequest::CheckParentsWrite(paths) => {
+                for path in paths {
+                    let path = decode_relative_path(path, self.peer)?;
+                    self.authority.qualify_namespace_write(&path).await?;
+                }
+                WireNamespaceResult::ParentsWritable
             }
             WireNamespaceRequest::BackupInputSize(path, identity) => {
                 let path = decode_relative_path(path, self.peer)?;
@@ -215,8 +221,8 @@ pub(super) async fn begin(
         peer,
         backup: false,
         selected_leaf,
-        uniform: tokio::sync::Mutex::new(UniformCache::default()),
-        writable_parent: tokio::sync::Mutex::new(None),
+        pending_copied_root: false,
+        planning: tokio::sync::Mutex::new(PlanningCache::default()),
         #[cfg(unix)]
         mount_policy: Default::default(),
     })
@@ -229,28 +235,58 @@ pub(super) struct RemoteNamespaceQualification {
     peer: PlatformOs,
     backup: bool,
     selected_leaf: bool,
-    uniform: tokio::sync::Mutex<UniformCache>,
-    writable_parent: tokio::sync::Mutex<Option<NamespaceParent>>,
+    pending_copied_root: bool,
+    planning: tokio::sync::Mutex<PlanningCache>,
     #[cfg(unix)]
     mount_policy: crate::rooted_fs::DestinationMountPolicy,
 }
 
 #[derive(Default)]
-struct UniformCache {
+struct PlanningCache {
     profile: Option<(NamespaceSemantics, WireMountCapabilities)>,
     recent: Option<(NamespaceParent, (NamespaceSemantics, WireMountCapabilities))>,
-    parents: Vec<crate::protocol::RelativeWirePath>,
-    bytes: usize,
+    writable_parent: Option<NamespaceParent>,
+    uniform: ParentBatch,
+    writable: ParentBatch,
     spool: Option<tokio::fs::File>,
     reservation: Option<super::scratch::ScratchReservation>,
     spool_bytes: u64,
     batches: u64,
 }
 
-impl UniformCache {
-    async fn spill(&mut self, sender: &RouterSender) -> Result<()> {
-        let payload =
-            WireNamespaceRequest::QualifyUniform(std::mem::take(&mut self.parents)).encode()?;
+#[derive(Default)]
+struct ParentBatch {
+    paths: Vec<crate::protocol::RelativeWirePath>,
+    bytes: usize,
+}
+
+impl ParentBatch {
+    fn push(
+        &mut self,
+        path: crate::protocol::RelativeWirePath,
+    ) -> Option<Vec<crate::protocol::RelativeWirePath>> {
+        let bytes = path.as_encoded().len() + 3;
+        let full = if self.paths.len() == 64
+            || self.bytes + bytes > crate::protocol::MAX_WIRE_PATH_BYTES + 3
+        {
+            self.take()
+        } else {
+            None
+        };
+        self.bytes += bytes;
+        self.paths.push(path);
+        full
+    }
+
+    fn take(&mut self) -> Option<Vec<crate::protocol::RelativeWirePath>> {
+        self.bytes = 0;
+        (!self.paths.is_empty()).then(|| std::mem::take(&mut self.paths))
+    }
+}
+
+impl PlanningCache {
+    async fn spill(&mut self, sender: &RouterSender, batch: WireNamespaceRequest) -> Result<()> {
+        let payload = batch.encode()?;
         self.reservation
             .get_or_insert_with(|| sender.reserve_scratch())
             .grow(payload.len() as u64 + 4)?;
@@ -279,16 +315,29 @@ impl UniformCache {
             .ok_or(ProtocolError::InvalidMessage(
                 "namespace batch count overflow",
             ))?;
-        self.bytes = 0;
         Ok(())
     }
 }
 
 impl RemoteNamespaceQualification {
-    async fn flush_uniform(&self, cache: &mut UniformCache) -> Result<()> {
-        // Qualification itself never waits for network registration. Wide
-        // trees spill bounded batches locally; seal replays them before the
-        // native verification RPC, retaining authority for absent parents too.
+    async fn send_parent_batch(&self, batch: WireNamespaceRequest) -> Result<()> {
+        let expected = match &batch {
+            WireNamespaceRequest::QualifyUniform(_) => WireNamespaceResult::UniformRegistered,
+            WireNamespaceRequest::CheckParentsWrite(_) => WireNamespaceResult::ParentsWritable,
+            _ => return Err(ProtocolError::InvalidMessage("invalid namespace spool batch").into()),
+        };
+        if request(&self.sender, batch).await? != expected {
+            return Err(ProtocolError::InvalidMessage(
+                "namespace registration got wrong-phase reply",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    async fn flush_parents(&self, cache: &mut PlanningCache) -> Result<()> {
+        // These checks need to complete before seal, not before processing the
+        // next entry. Wide trees spill both kinds of batches to one file.
         if let Some(file) = &mut cache.spool {
             file.flush().await?;
             if file.metadata().await?.len() != cache.spool_bytes {
@@ -306,35 +355,21 @@ impl RemoteNamespaceQualification {
                 }
                 let mut payload = vec![0; length];
                 file.read_exact(&mut payload).await?;
-                let batch = WireNamespaceRequest::decode(&payload)?;
-                if !matches!(batch, WireNamespaceRequest::QualifyUniform(_)) {
-                    return Err(
-                        ProtocolError::InvalidMessage("invalid namespace spool batch").into(),
-                    );
-                }
-                if request(&self.sender, batch).await? != WireNamespaceResult::UniformRegistered {
-                    return Err(ProtocolError::InvalidMessage(
-                        "namespace registration got wrong-phase reply",
-                    )
-                    .into());
-                }
+                self.send_parent_batch(WireNamespaceRequest::decode(&payload)?)
+                    .await?;
                 consumed += length as u64 + 4;
             }
             if consumed != cache.spool_bytes {
                 return Err(ProtocolError::InvalidMessage("namespace spool count changed").into());
             }
         }
-        if !cache.parents.is_empty() {
-            let parents = std::mem::take(&mut cache.parents);
-            if request(&self.sender, WireNamespaceRequest::QualifyUniform(parents)).await?
-                != WireNamespaceResult::UniformRegistered
-            {
-                return Err(ProtocolError::InvalidMessage(
-                    "namespace registration got wrong-phase reply",
-                )
-                .into());
-            }
-            cache.bytes = 0;
+        if let Some(parents) = cache.uniform.take() {
+            self.send_parent_batch(WireNamespaceRequest::QualifyUniform(parents))
+                .await?;
+        }
+        if let Some(paths) = cache.writable.take() {
+            self.send_parent_batch(WireNamespaceRequest::CheckParentsWrite(paths))
+                .await?;
         }
         cache.spool.take();
         cache.reservation.take();
@@ -350,14 +385,19 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
         peer,
         backup: true,
         selected_leaf: false,
-        uniform: tokio::sync::Mutex::new(UniformCache::default()),
-        writable_parent: tokio::sync::Mutex::new(None),
+        pending_copied_root: false,
+        planning: tokio::sync::Mutex::new(PlanningCache::default()),
         #[cfg(unix)]
         mount_policy: Default::default(),
     }
 }
 
 impl RemoteNamespaceQualification {
+    pub(super) fn with_pending_copied_root(mut self, pending_copied_root: bool) -> Self {
+        self.pending_copied_root = pending_copied_root;
+        self
+    }
+
     #[cfg(unix)]
     pub(super) fn with_mount_policy(
         mut self,
@@ -386,7 +426,7 @@ impl RemoteNamespaceQualification {
                 WireNamespaceParent::Directory(encode_relative_path(path.as_path())?)
             }
         };
-        let mut cache = self.uniform.lock().await;
+        let mut cache = self.planning.lock().await;
         if let Some((previous, profile)) = &cache.recent {
             if *previous == native_parent {
                 return Ok(*profile);
@@ -394,14 +434,11 @@ impl RemoteNamespaceQualification {
         }
         if let Some(profile) = cache.profile {
             if let WireNamespaceParent::Directory(path) = parent {
-                let bytes = path.as_encoded().len() + 3;
-                if cache.parents.len() == 64
-                    || cache.bytes + bytes > crate::protocol::MAX_WIRE_PATH_BYTES
-                {
-                    cache.spill(&self.sender).await?;
+                if let Some(full) = cache.uniform.push(path) {
+                    cache
+                        .spill(&self.sender, WireNamespaceRequest::QualifyUniform(full))
+                        .await?;
                 }
-                cache.bytes += bytes;
-                cache.parents.push(path);
             }
             cache.recent = Some((native_parent, profile));
             return Ok(profile);
@@ -510,26 +547,48 @@ impl NamespaceQualification for RemoteNamespaceQualification {
         })
     }
 
+    fn qualify_copied_root_create(&self) -> BoxFuture<'_, PreflightResult<()>> {
+        Box::pin(async move {
+            if self.pending_copied_root {
+                let result = request(&self.sender, WireNamespaceRequest::CheckCopiedRootCreate)
+                    .await
+                    .map_err(qualification_error)?;
+                if result != WireNamespaceResult::ParentsWritable {
+                    return Err(qualification_error(
+                        ProtocolError::InvalidMessage(
+                            "copied root write check got wrong-phase reply",
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn qualify_namespace_write<'a>(
         &'a self,
         path: &'a RelativePath,
     ) -> BoxFuture<'a, PreflightResult<()>> {
         Box::pin(async move {
             let parent = output_parent(path);
-            let mut previous = self.writable_parent.lock().await;
-            if previous.as_ref() != Some(&parent) {
+            let mut cache = self.planning.lock().await;
+            if cache.writable_parent.as_ref() != Some(&parent) {
                 let path = encode_relative_path(path.as_path())
                     .map_err(|e| qualification_error(e.into()))?;
-                let reply = request(&self.sender, WireNamespaceRequest::CheckParentWrite(path))
-                    .await
-                    .map_err(qualification_error)?;
-                if reply != WireNamespaceResult::ParentWritable {
-                    return Err(qualification_error(
-                        ProtocolError::InvalidMessage("parent write check got wrong-phase reply")
-                            .into(),
-                    ));
+                // An explicit idle deadline bounds each native check, not
+                // the sum of several individually progressing checks.
+                if self.sender.has_idle_timeout() {
+                    self.send_parent_batch(WireNamespaceRequest::CheckParentsWrite(vec![path]))
+                        .await
+                        .map_err(qualification_error)?;
+                } else if let Some(full) = cache.writable.push(path) {
+                    cache
+                        .spill(&self.sender, WireNamespaceRequest::CheckParentsWrite(full))
+                        .await
+                        .map_err(qualification_error)?;
                 }
-                *previous = Some(parent);
+                cache.writable_parent = Some(parent);
             }
             Ok(())
         })
@@ -557,6 +616,12 @@ impl NamespaceQualification for RemoteNamespaceQualification {
         input: &'a crate::engine::delete_plan::DeleteAction,
     ) -> BoxFuture<'a, PreflightResult<u64>> {
         Box::pin(async move {
+            // The native backup check reads through a registered input parent.
+            // Unlike ordinary writes, it needs that authority before sealing.
+            let mut cache = self.planning.lock().await;
+            self.flush_parents(&mut cache)
+                .await
+                .map_err(qualification_error)?;
             let path = encode_relative_path(input.path.as_path())
                 .map_err(|e| qualification_error(e.into()))?;
             let identity = input
@@ -606,8 +671,8 @@ impl NamespaceQualification for RemoteNamespaceQualification {
     fn seal(&self) -> futures::future::BoxFuture<'_, crate::engine::namespace::Result<()>> {
         Box::pin(async move {
             let result = async {
-                let mut cache = self.uniform.lock().await;
-                self.flush_uniform(&mut cache).await?;
+                let mut cache = self.planning.lock().await;
+                self.flush_parents(&mut cache).await?;
                 match request(&self.sender, WireNamespaceRequest::Seal).await {
                     Ok(WireNamespaceResult::Sealed) => Ok(()),
                     Ok(_) => Err(ProtocolError::InvalidMessage(
@@ -694,6 +759,7 @@ mod tests {
         uniform: bool,
         seals: AtomicUsize,
         parents: std::sync::Mutex<Vec<NamespaceParent>>,
+        writes: AtomicUsize,
         backups: AtomicUsize,
     }
     impl NamespaceQualification for Authority {
@@ -726,6 +792,15 @@ mod tests {
                 Ok(profile)
             })
         }
+        fn qualify_namespace_write<'a>(
+            &'a self,
+            _: &'a crate::engine::domain::RelativePath,
+        ) -> BoxFuture<'a, PreflightResult<()>> {
+            Box::pin(async {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
         fn validate_backup_address(
             &self,
             _: crate::engine::domain::RelativePath,
@@ -737,6 +812,8 @@ mod tests {
         }
         fn seal(&self) -> futures::future::BoxFuture<'_, crate::engine::namespace::Result<()>> {
             Box::pin(async {
+                // One immediate backup check plus the 96 batched write checks.
+                assert_eq!(self.writes.load(Ordering::SeqCst), 97);
                 self.seals.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             })
@@ -744,7 +821,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uniform_hint_eliminates_individual_directory_rpcs_but_registers_and_seals() {
+    async fn parent_profiles_and_writes_are_batched_before_seal() {
         use crate::remote::router::{FrameRouter, RouterConfig, RouterRole};
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             for uniform in [false, true] {
@@ -761,11 +838,14 @@ mod tests {
                     uniform,
                     seals: AtomicUsize::new(0),
                     parents: Default::default(),
+                    writes: AtomicUsize::new(0),
                     backups: AtomicUsize::new(0),
                 });
                 let native = authority.clone();
                 let directory_rpcs = Arc::new(AtomicUsize::new(0));
+                let write_rpcs = Arc::new(AtomicUsize::new(0));
                 let count = directory_rpcs.clone();
+                let writes = write_rpcs.clone();
                 let server_task = tokio::spawn(async move {
                     let handler = NamespaceHandler {
                         authority: native,
@@ -782,6 +862,9 @@ mod tests {
                             WireNamespaceRequest::Qualify(WireNamespaceParent::Directory(_))
                         ) {
                             count.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if matches!(request, WireNamespaceRequest::CheckParentsWrite(_)) {
+                            writes.fetch_add(1, Ordering::SeqCst);
                         }
                         if request == WireNamespaceRequest::Begin {
                             let (_, inbox) = decode_request(incoming).unwrap();
@@ -835,6 +918,12 @@ mod tests {
                         .is_err());
                 }
                 for n in 0..96 {
+                    for file in ["first", "second"] {
+                        let path =
+                            crate::engine::domain::RelativePath::new(format!("dir{n}/{file}"))
+                                .unwrap();
+                        namespace.qualify_namespace_write(&path).await.unwrap();
+                    }
                     let profile = namespace
                         .qualify(NamespaceParent::Directory(
                             crate::engine::domain::RelativePath::new(format!("dir{n}")).unwrap(),
@@ -857,6 +946,7 @@ mod tests {
                         "uniform qualification sent registration before seal"
                     );
                 }
+                assert_eq!(write_rpcs.load(Ordering::SeqCst), 0);
                 // Local guards must run before consulting the cached hint.
                 namespace.selected_leaf = true;
                 assert!(namespace
@@ -882,6 +972,7 @@ mod tests {
                     if uniform { 0 } else { 96 }
                 );
                 assert_eq!(authority.parents.lock().unwrap().len(), 97);
+                assert_eq!(write_rpcs.load(Ordering::SeqCst), 2);
                 assert_eq!(authority.seals.load(Ordering::SeqCst), 1);
                 assert_eq!(authority.backups.load(Ordering::SeqCst), 1);
                 drop(namespace);

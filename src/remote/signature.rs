@@ -19,6 +19,10 @@ use tokio::sync::mpsc;
 
 const TARGET_SIGNATURE_BLOCKS: u64 = 4096;
 const PRODUCER_QUEUE_DEPTH: usize = 2;
+// Large blocks must not leave a busy basis reader silent until 512 records
+// accumulate. Small blocks still use full batches on ordinary local storage.
+const MAX_BATCH_BASIS_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BATCH_AGE: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub type BoxSignatureError = Box<dyn StdError + Send + Sync + 'static>;
 pub type SignatureStream =
@@ -341,12 +345,24 @@ pub(crate) fn produce_reader_signatures(
     expected_size: u64,
     sender: mpsc::Sender<SignatureBatch>,
 ) -> std::result::Result<(u64, u64), SignatureProducerError> {
+    produce_signature_batches(file, block_size, expected_size, sender, MAX_BATCH_AGE)
+}
+
+fn produce_signature_batches(
+    file: &mut impl Read,
+    block_size: SignatureBlockSize,
+    expected_size: u64,
+    sender: mpsc::Sender<SignatureBatch>,
+    max_age: std::time::Duration,
+) -> std::result::Result<(u64, u64), SignatureProducerError> {
     let mut file = file.take(expected_size);
     let block_size = block_size.get() as usize;
     let mut buffer = vec![0_u8; block_size];
     let mut file_size = 0_u64;
     let mut block_count = 0_u64;
     let mut batch = bytes::BytesMut::with_capacity(MAX_SIGNATURE_BATCH_BYTES);
+    let mut batch_started = std::time::Instant::now();
+    let mut batch_basis_bytes = 0;
 
     loop {
         let mut read = 0_usize;
@@ -375,10 +391,16 @@ pub(crate) fn produce_reader_signatures(
         })?;
         batch.extend_from_slice(&weak.to_le_bytes());
         batch.extend_from_slice(&strong);
-        if batch.len() == MAX_SIGNATURE_BATCH_BYTES {
+        batch_basis_bytes += read;
+        if batch.len() == MAX_SIGNATURE_BATCH_BYTES
+            || batch_basis_bytes >= MAX_BATCH_BASIS_BYTES
+            || batch_started.elapsed() >= max_age
+        {
             sender
                 .blocking_send(SignatureBatch::decode(batch.split().freeze())?)
                 .map_err(|_| SignatureProducerError::ConsumerClosed)?;
+            batch_basis_bytes = 0;
+            batch_started = std::time::Instant::now();
         }
 
         file_size = file_size
@@ -717,17 +739,24 @@ mod tests {
 
     #[tokio::test]
     async fn signature_producer_has_exact_v5_wire_size_for_full_short_and_empty_bases() {
-        for (size, expected_lengths) in [
-            (0, vec![]),
-            (4097, vec![40]),
-            (8 * 1024 * 1024, vec![10_240, 10_240]),
+        for (size, block_size, expected_lengths) in [
+            (0, 4096, vec![]),
+            (4097, 4096, vec![40]),
+            (8 * 1024 * 1024, 8192, vec![10_240, 10_240]),
+            (16 * 1024 * 1024 + 1, 1024 * 1024, vec![160, 160, 20]),
         ] {
-            let block_size = SignatureBlockSize::new(choose_signature_block_size(size)).unwrap();
+            let block_size = SignatureBlockSize::new(block_size).unwrap();
             let mut file = tempfile::tempfile().unwrap();
             file.set_len(size).unwrap();
             let (sender, mut receiver) = mpsc::channel(1);
             let producer = tokio::task::spawn_blocking(move || {
-                produce_reader_signatures(&mut file, block_size, size, sender)
+                produce_signature_batches(
+                    &mut file,
+                    block_size,
+                    size,
+                    sender,
+                    std::time::Duration::MAX,
+                )
             });
             let mut lengths = Vec::new();
             let mut blocks = 0;

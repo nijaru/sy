@@ -186,6 +186,12 @@ pub trait NamespaceQualification: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Check the held ancestor for a planned pathless copied-root creation.
+    /// This does nothing for a present root or a contents-only operand.
+    fn qualify_copied_root_create(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Check whether the destination parent permits creating or removing names.
     fn qualify_namespace_write<'a>(&'a self, _path: &'a RelativePath) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })

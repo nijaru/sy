@@ -113,11 +113,27 @@ impl SshRemoteSession {
                 let reader = child.stdout.take().context("failed to open SSH stdout")?;
                 ClientRemoteSession::connect(reader, writer, query, router_config)
                     .await
-                    .with_context(|| format!(
-                        "SSH handshake failed (local sy {}, protocol {}). SSH peers require matching sy protocol versions; update the remote sy binary on the remote PATH",
-                        env!("CARGO_PKG_VERSION"),
-                        crate::protocol::SUPPORTED_VERSIONS
-                    ))
+                    .map_err(|error| {
+                        use crate::remote::{RemoteError, runtime::RemoteSessionError};
+                        let context = format!(
+                            "SSH handshake failed (local sy {}, protocol {})",
+                            env!("CARGO_PKG_VERSION"),
+                            crate::protocol::SUPPORTED_VERSIONS
+                        );
+                        let context = if matches!(
+                            error,
+                            RemoteSessionError::Control(
+                                RemoteError::SessionRefused(_)
+                                | RemoteError::PreservationUnavailable { .. }
+                                | RemoteError::SourceFollowingUnsupported
+                            )
+                        ) {
+                            context
+                        } else {
+                            format!("{context}. SSH peers require matching sy protocol versions; update the remote sy binary on the remote PATH")
+                        };
+                        anyhow::Error::new(error).context(context)
+                    })
             } => result,
         };
         match connection {

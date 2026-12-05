@@ -433,6 +433,10 @@ pub struct RouterSender {
 }
 
 impl RouterSender {
+    pub(super) fn has_idle_timeout(&self) -> bool {
+        self.inner.config.idle_timeout.is_some()
+    }
+
     /// Allocate and register a locally initiated non-zero stream.
     ///
     /// The wire assigns odd IDs to clients and even IDs to servers. v5.0 only

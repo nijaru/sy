@@ -146,6 +146,10 @@ pub(super) async fn complete(
     stop: &PreflightStop,
 ) -> Result<SyncPlan> {
     stop.check()?;
+    // A copied root can be created even with no planned child creation.
+    if plan.copied_root.allow_create && plan.first_create.is_none() {
+        preflight.destination.qualify_copied_root_create().await?;
+    }
     let Some(backup) = &preflight.backup else {
         if let Some(delete) = &mut plan.delete {
             delete

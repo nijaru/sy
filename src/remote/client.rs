@@ -151,7 +151,8 @@ impl ClientRemoteHandle {
                 crate::protocol::ResolvedOperand::Entry { .. }
             ),
         )
-        .await?;
+        .await?
+        .with_pending_copied_root(self.binding.ready().copied_root && self.binding.ready().pending);
         #[cfg(unix)]
         let qualification =
             qualification.with_mount_policy(crate::remote::destination_mount_policy(

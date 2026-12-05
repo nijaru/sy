@@ -2261,6 +2261,34 @@ async fn run_copy(
 }
 
 #[tokio::test]
+async fn matching_agent_reports_missing_source_without_ssh_stderr() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let ssh = fixture.path().join("bin/ssh");
+    let script = std::fs::read_to_string(&ssh).unwrap();
+    std::fs::write(&ssh, script.replace("__serve\n", "__serve 2>/dev/null\n")).unwrap();
+    let missing = fixture.path().join("missing");
+    let source = format!("test-peer:{}", missing.display());
+    let destination = fixture.path().join("untouched");
+    let output = run_copy(
+        OsStr::new(&source),
+        destination.as_os_str(),
+        &[],
+        &search_path,
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("remote session refused"), "{stderr}");
+    assert!(
+        stderr.contains("cannot bind remote source operand"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("update the remote sy binary"), "{stderr}");
+    assert!(!destination.exists());
+}
+
+#[tokio::test]
 async fn selected_remote_backup_rejects_unscanned_native_aliases_before_effects() {
     let fixture = tempfile::tempdir().unwrap();
     let search_path = ssh_path(fixture.path());

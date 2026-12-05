@@ -45,6 +45,7 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 const BUILD_ID: &str = env!("CARGO_PKG_VERSION");
+const MAX_SESSION_REFUSAL_BYTES: usize = 2048;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteError {
@@ -74,6 +75,16 @@ pub enum RemoteError {
 
     #[error("control frame {kind:?} used unsupported flags 0x{flags:02x}")]
     ControlFlags { kind: FrameKind, flags: u8 },
+
+    #[error("remote session refused: {0}")]
+    SessionRefused(String),
+
+    #[error("cannot bind remote {role} operand: {source}")]
+    BindOperand {
+        role: &'static str,
+        #[source]
+        source: RootedFsError,
+    },
 
     #[error("invalid remote root: {0}")]
     InvalidRoot(&'static str),
@@ -220,6 +231,42 @@ where
         }
         .into());
     }
+    let opened =
+        open_server_session(reader, client, server, router_config, before_operand_access).await;
+    let ready = match &opened {
+        Ok(session) => Frame::control(FrameKind::SessionReady, session.ready.encode()?)?,
+        Err(error) => {
+            let detail: String = error
+                .to_string()
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .scan(0, |len, ch| {
+                    *len += ch.len_utf8();
+                    (*len <= MAX_SESSION_REFUSAL_BYTES).then_some(ch)
+                })
+                .collect();
+            Frame::control(FrameKind::Error, detail)?
+        }
+    };
+    // Reply in one flight for success and refusal. Preserve the original
+    // server-side cause if the client already closed its receive end.
+    let replied = async {
+        write_frame(writer, &hello).await?;
+        write_frame(writer, &ready).await?;
+        writer.flush().await?;
+        Ok::<_, RemoteError>(())
+    }
+    .await;
+    opened.and_then(|session| replied.map(|()| session))
+}
+
+async fn open_server_session(
+    reader: &mut (impl AsyncRead + Unpin),
+    client: ClientHello,
+    server: ServerHello,
+    router_config: router::RouterConfig,
+    before_operand_access: impl FnOnce(),
+) -> Result<OpenedServerSession> {
     path::ensure_compatible_path_encoding(client.platform.os)?;
     let frame = read_handshake_frame(reader, FrameKind::SessionOpen).await?;
     let open = SessionOpen::decode(frame.payload())?;
@@ -240,7 +287,12 @@ where
     let path = expand_tilde(native_path);
     let (rooted, resolved, source_shape, copied_root) = match open.operand {
         crate::protocol::OperandRequest::Source { contents } => {
-            let source = crate::rooted_fs::operand::BoundSource::open(path, contents).await?;
+            let source = crate::rooted_fs::operand::BoundSource::open(path, contents)
+                .await
+                .map_err(|source| RemoteError::BindOperand {
+                    role: "source",
+                    source,
+                })?;
             let resolved = match &source.shape {
                 crate::rooted_fs::operand::SourceShape::Directory { .. } => {
                     crate::protocol::ResolvedOperand::Tree
@@ -268,7 +320,11 @@ where
                 path,
                 source_shape.expect("destination shape was validated"),
             )
-            .await?;
+            .await
+            .map_err(|source| RemoteError::BindOperand {
+                role: "destination",
+                source,
+            })?;
             #[cfg(unix)]
             let destination = {
                 destination.with_mount_policy(destination_mount_policy(
@@ -312,11 +368,6 @@ where
         ready.signature_upload_credit = router_config.signature_upload_credit();
         ready.signature_builder_window = router_config.signature_builder_window();
     }
-    let frame = Frame::control(FrameKind::SessionReady, ready.encode()?)?;
-    write_frame(writer, &hello).await?;
-    write_frame(writer, &frame).await?;
-    writer.flush().await?;
-
     Ok(OpenedServerSession {
         client,
         serial_file_window: server
@@ -367,7 +418,8 @@ async fn read_handshake_frame<R: AsyncRead + Unpin>(
     let header = crate::protocol::read_frame_header(reader)
         .await?
         .ok_or(ProtocolError::CleanEof)?;
-    if header.kind != expected {
+    let refused = expected == FrameKind::SessionReady && header.kind == FrameKind::Error;
+    if header.kind != expected && !refused {
         return Err(RemoteError::UnexpectedFrame {
             expected,
             actual: header.kind,
@@ -384,6 +436,19 @@ async fn read_handshake_frame<R: AsyncRead + Unpin>(
             kind: header.kind,
             flags: header.flags.bits(),
         });
+    }
+    if refused {
+        if !(1..=MAX_SESSION_REFUSAL_BYTES).contains(&header.payload_len) {
+            return Err(ProtocolError::InvalidMessage("invalid session refusal length").into());
+        }
+        let frame = header.read_body(reader).await?;
+        let detail = std::str::from_utf8(frame.payload())
+            .ok()
+            .filter(|text| !text.chars().any(char::is_control))
+            .ok_or(ProtocolError::InvalidMessage(
+                "invalid session refusal text",
+            ))?;
+        return Err(RemoteError::SessionRefused(detail.to_owned()));
     }
     Ok(header.read_body(reader).await?)
 }
