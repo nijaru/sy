@@ -65,10 +65,9 @@ pub enum Action {
         policy: ExecutionPolicy,
     },
     Respell {
+        source: Entry,
         old_path: RelativePath,
-        desired_path: RelativePath,
         expected: EntryIdentity,
-        source_expected: EntryIdentity,
     },
 }
 
@@ -114,16 +113,23 @@ impl Action {
                 ActionError::DestinationAddressMismatch(destination_path.clone()),
             ),
             Self::Respell {
-                old_path,
-                desired_path,
-                ..
-            } if old_path == desired_path
-                || old_path.as_path().parent() != desired_path.as_path().parent() =>
-            {
-                Err(ActionError::InvalidRespellPaths {
-                    old: old_path.clone(),
-                    desired: desired_path.clone(),
-                })
+                source, old_path, ..
+            } => {
+                if !source.is_file() {
+                    return Err(ActionError::RespellRequiresFile(source.path.clone()));
+                }
+                if source.identity.is_none() {
+                    return Err(ActionError::RespellSourceUnobserved(source.path.clone()));
+                }
+                if old_path == &source.path
+                    || old_path.as_path().parent() != source.path.as_path().parent()
+                {
+                    return Err(ActionError::InvalidRespellPaths {
+                        old: old_path.clone(),
+                        desired: source.path.clone(),
+                    });
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -214,15 +220,12 @@ impl WorkLocation {
                 if source.path != desired_path {
                     return Err(ActionError::DestinationAddressMismatch(desired_path));
                 }
-                let source_expected = source
-                    .identity
-                    .ok_or(ActionError::RespellSourceUnobserved(source.path))?;
-                return Ok(Some(self.work(Action::Respell {
+                let action = Action::Respell {
+                    source,
                     old_path: destination.path,
-                    desired_path,
                     expected,
-                    source_expected,
-                })));
+                };
+                return Ok(Some(self.work(action)));
             }
             SyncOp::Unchanged {
                 source,

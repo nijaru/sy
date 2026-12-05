@@ -105,10 +105,9 @@ fn respell_lowers_to_metadata_work_at_distinct_sibling_paths() {
         assert_eq!(
             action,
             Action::Respell {
+                source,
                 old_path: destination.path.clone(),
-                desired_path,
                 expected: destination.identity.unwrap(),
-                source_expected: source.identity.unwrap(),
             },
         );
         assert_eq!(action.validate().is_ok(), valid);

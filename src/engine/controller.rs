@@ -801,6 +801,7 @@ where
                 } if namespace.tree_spelling == Some(true)
                     && !backups_enabled
                     && source.is_file()
+                    && source.identity.is_some()
                     && destination.is_file() =>
                 {
                     qualification

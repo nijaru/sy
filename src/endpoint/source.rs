@@ -68,6 +68,36 @@ impl Source<'_> {
         self.capture(candidate, request.into()).await
     }
 
+    /// Native SOURCE can be checked inside the destination's synchronous
+    /// admission window. A connected SOURCE is checked first through the
+    /// existing read-only capture protocol; no remote await holds that window.
+    pub(crate) async fn prepare_respelling(
+        &self,
+        candidate: &Entry,
+    ) -> Result<impl FnOnce() -> crate::rooted_fs::Result<()> + Send + 'static, SourceError> {
+        let expected = candidate.identity.ok_or_else(|| {
+            crate::error::SyncError::Config(format!(
+                "source has no observation: {}",
+                candidate.path
+            ))
+        })?;
+        let native = if let Self::Native(root) = self {
+            Some((root.rooted(), candidate.path.clone()))
+        } else {
+            self.capture_metadata(candidate, CaptureRequest::default())
+                .await?;
+            None
+        };
+        Ok(move || {
+            if let Some((rooted, path)) = native {
+                if rooted.source_input_identity_blocking(&path)? != Some(expected) {
+                    return Err(rooted.changed_source_read(&path));
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) async fn capture_directory_access(
         &self,
         candidate: &Entry,

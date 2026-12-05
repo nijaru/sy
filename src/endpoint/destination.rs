@@ -282,8 +282,7 @@ impl Destination<'_> {
         old_path: &RelativePath,
         desired_path: &RelativePath,
         expected: EntryIdentity,
-        source: &super::source_root::SourceRoot,
-        source_expected: EntryIdentity,
+        verify_source: impl FnOnce() -> crate::rooted_fs::Result<()> + Send + 'static,
     ) -> Result<()> {
         let Self::Native(endpoint) = self else {
             return Err(crate::error::SyncError::Config(format!(
@@ -292,18 +291,11 @@ impl Destination<'_> {
             .into());
         };
         let rooted = endpoint.rooted_fs(false).await?.as_ref().clone();
-        let source = source.rooted();
         let old_path = old_path.clone();
         let desired_path = desired_path.clone();
         tokio::task::spawn_blocking(move || {
             rooted.verify_root_path_blocking()?;
-            rooted.respell_file_blocking(
-                &old_path,
-                &desired_path,
-                expected,
-                &source,
-                source_expected,
-            )?;
+            rooted.respell_file_blocking(&old_path, &desired_path, expected, verify_source)?;
             super::local::verify_committed_root(
                 &rooted,
                 &rooted.root_path().join(desired_path.as_path()),

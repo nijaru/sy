@@ -798,8 +798,7 @@ impl RootedFs {
         _old: &RelativePath,
         _desired: &RelativePath,
         _expected: EntryIdentity,
-        _source: &RootedFs,
-        _source_expected: EntryIdentity,
+        _verify_source: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,

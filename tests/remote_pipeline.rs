@@ -310,6 +310,110 @@ async fn pipelined_invalid_digest_or_destination_never_publishes_over_process_pi
     }
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn pull_respelling_rechecks_the_source_before_rename_or_deletion() {
+    use std::fs;
+    use sy::engine::delete_plan::{DeleteLimit, DeletePolicy};
+
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let input = source.path().join("file");
+    let old = destination.path().join("FILE");
+    let stale = destination.path().join("stale");
+    fs::write(&input, b"original").unwrap();
+    fs::write(&old, b"original").unwrap();
+    if !destination.path().join("file").exists() {
+        eprintln!("fixture volume is case-sensitive");
+        return;
+    }
+    let time = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    filetime::set_file_mtime(&input, time).unwrap();
+    filetime::set_file_mtime(&old, time).unwrap();
+    fs::write(&stale, b"not removed after source failure").unwrap();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
+        .arg("__serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let session = ClientRemoteSession::connect(
+        child.stdout.take().unwrap(),
+        child.stdin.take().unwrap(),
+        sy::remote::operand::SessionQuery::Source {
+            path: source.path(),
+            contents: true,
+            intent: Default::default(),
+        },
+        RouterConfig::default(),
+    )
+    .await
+    .unwrap();
+    let remote = session.request_handle();
+    let mut executor = SyncExecutor::new(
+        EndpointPair::Pull {
+            source: remote.clone(),
+            destination: destination.path().to_path_buf().into(),
+        },
+        Scheduler::new(ResourceBudget::remote(1)).unwrap(),
+    );
+    let (namespace, old_entries) = executor
+        .destination_entries(ScanRequest::default())
+        .await
+        .unwrap();
+    let plan = preflight_sync(
+        remote.scan(ScanRequest::default()).await.unwrap(),
+        old_entries,
+        ComparisonPolicy::default(),
+        Some(DeletePolicy {
+            limit: DeleteLimit::Count(1),
+            force: false,
+        }),
+        NamespacePreflight::new(namespace.as_ref()).with_tree_spelling(true),
+        |_| true,
+    )
+    .await
+    .unwrap();
+
+    // Same size and restored mtime; the original scanned identity is required.
+    let replacement = source.path().join("replacement");
+    fs::write(&replacement, b"new data").unwrap();
+    filetime::set_file_mtime(&replacement, time).unwrap();
+    fs::rename(&replacement, &input).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        SyncController::new(executor, NonZeroUsize::MIN).execute(plan),
+    )
+    .await
+    .expect("pull did not finish after SOURCE capture failed");
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("revalidate the source"), "{error}");
+    drop(session);
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("failed agent did not exit")
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Source changed during transfer: file"),
+        "{stderr}"
+    );
+    let names = fs::read_dir(destination.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(names, ["FILE".into(), "stale".into()].into_iter().collect());
+    assert_eq!(fs::read(old).unwrap(), b"original");
+    assert_eq!(
+        fs::read(stale).unwrap(),
+        b"not removed after source failure"
+    );
+}
+
 #[tokio::test]
 async fn changed_small_source_is_refused_before_publication_over_process_pipes() {
     use futures::TryStreamExt;

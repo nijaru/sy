@@ -126,6 +126,131 @@ fn assert_terminal_reports(
     events
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn pull_spelling_with_preview_protection_and_deletion_over_agent_pipes() {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    let fake = FakeSsh::new("exec \"$SY_TEST_AGENT\" __serve");
+    let source = fake.root.path().join("source");
+    let destination = fake.root.path().join("destination");
+    for path in [&source, &destination] {
+        fs::create_dir_all(path.join("parent")).unwrap();
+    }
+    for (old, desired) in [("FILE", "file"), ("e\u{301}", "é")] {
+        let old = destination.join("parent").join(old);
+        let logical = destination.join("parent").join(desired);
+        fs::write(&old, b"unchanged").unwrap();
+        if !logical.exists() {
+            fs::remove_file(old).unwrap();
+            continue;
+        }
+        fs::write(source.join("parent").join(desired), b"unchanged").unwrap();
+    }
+    let parent = destination.join("parent");
+    let mut names: Vec<_> = fs::read_dir(&parent)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        eprintln!("fixture volume has no spelling aliases");
+        return;
+    }
+    let inodes: Vec<_> = names
+        .iter()
+        .map(|name| fs::metadata(parent.join(name)).unwrap().ino())
+        .collect();
+
+    // Filter the OLD literal even when no deletion is requested. In a second
+    // run both literals are excluded; neither needs a mutable alias proof.
+    if parent.join("FILE").exists() {
+        for mut flags in [
+            vec!["--checksum", "--json", "--perf", "--exclude=FILE"],
+            vec![
+                "--checksum",
+                "--json",
+                "--perf",
+                "--delete",
+                "--exclude=FILE",
+                "--exclude=file",
+            ],
+        ] {
+            // Filter the Unicode pair as well, leaving this check focused on
+            // retained OLD spelling rather than applying other renames.
+            flags.push("--exclude=é");
+            let output = fake.copy(&source, &destination, true, &flags).await;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let events = assert_terminal_reports(&output, true);
+            assert!(!events.iter().any(|event| event["type"] == "respell"));
+            assert!(fs::read_dir(&parent)
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == "FILE"));
+        }
+    }
+
+    let stale = parent.join("stale");
+    fs::write(&stale, b"genuine extra").unwrap();
+    for dry_run in [true, false] {
+        let mut flags = vec![
+            "--checksum",
+            "--json",
+            "--perf",
+            "--delete",
+            "--max-delete=1",
+        ];
+        if dry_run {
+            flags.push("--dry-run");
+        }
+        let output = fake.copy(&source, &destination, true, &flags).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events = assert_terminal_reports(&output, true);
+        let respells: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "respell")
+            .collect();
+        assert_eq!(respells.len(), names.len());
+        assert!(respells.iter().all(|event| event["dry_run"] == dry_run));
+        let summary = events
+            .iter()
+            .find(|event| event["type"] == "summary")
+            .unwrap();
+        assert_eq!(summary["files_deleted"], 1);
+        assert_eq!(summary["bytes_transferred"], 0);
+        assert_eq!(stale.exists(), dry_run);
+        let mut actual = fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name() != "stale")
+            .map(|entry| (entry.file_name(), entry.metadata().unwrap().ino()))
+            .collect::<Vec<_>>();
+        actual.sort();
+        for ((literal, inode), (old, expected_inode)) in
+            actual.iter().zip(names.iter().zip(&inodes))
+        {
+            let desired = if old == "FILE" { "file" } else { "é" };
+            assert_eq!(
+                literal,
+                if dry_run {
+                    old.as_os_str()
+                } else {
+                    std::ffi::OsStr::new(desired)
+                }
+            );
+            assert_eq!(inode, expected_inode);
+        }
+        fake.assert_reaped().await;
+    }
+}
+
 #[tokio::test]
 async fn terminal_reports_wait_for_clean_ssh_exit_in_push_pull_and_preview() {
     for (pull, preview) in [(false, false), (true, false), (false, true), (true, true)] {

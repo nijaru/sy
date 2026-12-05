@@ -84,8 +84,8 @@ pub enum ExecutionError {
     NativeSourceRequired(&'static str),
     #[error("operation requires a native destination")]
     NativeDestinationRequired,
-    #[error("spelling changes are only available for local sync")]
-    LocalRespellRequired,
+    #[error("could not revalidate the source for a spelling change: {0}")]
+    RespellSource(#[source] crate::endpoint::source::SourceError),
     #[error("Create address differs from the selected destination: {0}")]
     DestinationAddressMismatch(RelativePath),
     #[error("copied directory root does not yet support -X, -A or -F; use a trailing slash to copy only its contents")]
@@ -437,20 +437,25 @@ impl SyncExecutor {
                 Ok(WorkResult::Metadata)
             }
             Action::Respell {
+                source,
                 old_path,
-                desired_path,
                 expected,
-                source_expected,
             } => {
-                let EndpointPair::Local { source, .. } = &self.endpoints else {
-                    return Err(ExecutionError::LocalRespellRequired);
-                };
+                if self.endpoints.native_destination().is_none() {
+                    return Err(ExecutionError::NativeDestinationRequired);
+                }
+                let verify_source = self
+                    .endpoints
+                    .source()
+                    .prepare_respelling(&source)
+                    .await
+                    .map_err(ExecutionError::RespellSource)?;
                 self.endpoints
                     .destination()
-                    .respell_file(&old_path, &desired_path, expected, source, source_expected)
+                    .respell_file(&old_path, &source.path, expected, verify_source)
                     .await?;
                 if let Some(reporter) = &self.reporter {
-                    reporter.respelled(old_path.as_path(), desired_path.as_path());
+                    reporter.respelled(old_path.as_path(), source.path.as_path());
                 }
                 Ok(WorkResult::Metadata)
             }

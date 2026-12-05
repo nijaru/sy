@@ -571,7 +571,12 @@ async fn respelling_refuses_source_changed_after_planning() {
     std::fs::write(source_dir.path().join(desired.as_path()), contents).unwrap();
     std::fs::write(destination_dir.path().join(old.as_path()), contents).unwrap();
 
-    let source = RootedFs::open_local_source_blocking(source_dir.path().to_path_buf()).unwrap();
+    use crate::endpoint::{source::Source, source_root::SourceRoot};
+    use crate::engine::domain::{Entry, Timestamp};
+
+    let source = SourceRoot::open(source_dir.path().to_path_buf())
+        .await
+        .unwrap();
     let destination = RootedFs::open(destination_dir.path().to_path_buf())
         .await
         .unwrap();
@@ -581,9 +586,18 @@ async fn respelling_refuses_source_changed_after_planning() {
         return;
     }
     let expected = destination.path_identity_blocking(&old).unwrap().unwrap().1;
-    let source_expected = source
+    let mut candidate = Entry::file(
+        desired.clone(),
+        contents.len() as u64,
+        Timestamp::UNIX_EPOCH,
+    );
+    candidate.identity = source
+        .rooted()
         .source_input_identity_blocking(&desired)
-        .unwrap()
+        .unwrap();
+    let verify_source = Source::Native(&source)
+        .prepare_respelling(&candidate)
+        .await
         .unwrap();
     let (destination, _proof) = qualify(destination, &[]).await;
 
@@ -593,7 +607,7 @@ async fn respelling_refuses_source_changed_after_planning() {
     )
     .unwrap();
     assert!(matches!(
-        destination.respell_file_blocking(&old, &desired, expected, &source, source_expected),
+        destination.respell_file_blocking(&old, &desired, expected, verify_source),
         Err(RootedFsError::SourceBindingChanged(_))
     ));
     let only = std::fs::read_dir(destination_dir.path())

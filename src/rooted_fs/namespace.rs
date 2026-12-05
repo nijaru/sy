@@ -1081,8 +1081,7 @@ impl RootedFs {
         old: &RelativePath,
         desired: &RelativePath,
         expected: EntryIdentity,
-        source: &RootedFs,
-        source_expected: EntryIdentity,
+        verify_source: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         self.require_namespace_sealed()?;
         let (parent, old_name, desired_name) = spelling_names(old.as_path(), desired.as_path())?;
@@ -1098,9 +1097,7 @@ impl RootedFs {
         self.verify_namespace_directory(parent, held.as_raw_fd())?;
         super::spelling::respell_native(held.as_fd(), old_name, desired_name, expected, || {
             self.verify_namespace_directory(parent, held.as_raw_fd())?;
-            if source.source_input_identity_blocking(desired)? != Some(source_expected) {
-                return Err(source.changed_source_read(desired));
-            }
+            verify_source()?;
             self.admit_mutation_blocking()
         })?;
         self.verify_namespace_directory(parent, held.as_raw_fd())
