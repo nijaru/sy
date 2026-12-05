@@ -1,6 +1,6 @@
 //! Direction-independent preparation actions and their bounded work admission.
 
-use super::domain::{Entry, EntryKind, RelativePath, SyncOp, Timestamp};
+use super::domain::{Entry, EntryIdentity, EntryKind, RelativePath, SyncOp, Timestamp};
 use super::planner::ExecutionPolicy;
 use super::scheduler::ResourceRequest;
 use super::work::WorkItem;
@@ -64,6 +64,12 @@ pub enum Action {
         destination: Entry,
         policy: ExecutionPolicy,
     },
+    Respell {
+        old_path: RelativePath,
+        desired_path: RelativePath,
+        expected: EntryIdentity,
+        source_expected: EntryIdentity,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -77,8 +83,17 @@ pub enum ActionError {
     MissingPreservedMode(PathBuf),
     #[error("transactional directory replacement is not implemented at {0}")]
     TransactionalDirectoryReplace(PathBuf),
-    #[error("metadata mutation requires scanned destination identity for {0}")]
+    #[error("mutation requires scanned destination identity for {0}")]
     MissingDestinationIdentity(PathBuf),
+    #[error("respelling requires scanned source identity for {0}")]
+    RespellSourceUnobserved(RelativePath),
+    #[error("respelling requires a regular file at {0}")]
+    RespellRequiresFile(RelativePath),
+    #[error("respelling requires distinct sibling paths: {old} -> {desired}")]
+    InvalidRespellPaths {
+        old: RelativePath,
+        desired: RelativePath,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, ActionError>;
@@ -98,6 +113,18 @@ impl Action {
             } if destination_path != &observed.path => Err(
                 ActionError::DestinationAddressMismatch(destination_path.clone()),
             ),
+            Self::Respell {
+                old_path,
+                desired_path,
+                ..
+            } if old_path == desired_path
+                || old_path.as_path().parent() != desired_path.as_path().parent() =>
+            {
+                Err(ActionError::InvalidRespellPaths {
+                    old: old_path.clone(),
+                    desired: desired_path.clone(),
+                })
+            }
             _ => Ok(()),
         }
     }
@@ -170,6 +197,32 @@ impl WorkLocation {
                     return Ok(None);
                 }
                 return metadata_work(source, destination, policy, self).map(Some);
+            }
+            SyncOp::Respell {
+                source,
+                destination,
+                desired_path,
+            } => {
+                if !source.is_file() || !destination.is_file() {
+                    return Err(ActionError::RespellRequiresFile(destination.path));
+                }
+                let expected = destination.identity.ok_or_else(|| {
+                    ActionError::MissingDestinationIdentity(
+                        destination.path.as_path().to_path_buf(),
+                    )
+                })?;
+                if source.path != desired_path {
+                    return Err(ActionError::DestinationAddressMismatch(desired_path));
+                }
+                let source_expected = source
+                    .identity
+                    .ok_or(ActionError::RespellSourceUnobserved(source.path))?;
+                return Ok(Some(self.work(Action::Respell {
+                    old_path: destination.path,
+                    desired_path,
+                    expected,
+                    source_expected,
+                })));
             }
             SyncOp::Unchanged {
                 source,

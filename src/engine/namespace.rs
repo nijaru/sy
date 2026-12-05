@@ -139,12 +139,41 @@ pub enum NamespaceParent {
     Directory(RelativePath),
 }
 
+/// One native lookup result. It must still join an original destination
+/// observation; this is not permission to mutate the looked-up name.
+pub struct SpellingLookup {
+    pub observed: RelativePath,
+    pub identity: super::domain::EntryIdentity,
+}
+
 /// Run-owned qualification of original containing-directory observations.
 ///
 /// The backend retains observation authority; a fresh stat cannot substitute for
 /// that authority. `seal` validates the completed qualification set, but does not
 /// establish collision proof or turn an incomplete scan into an admitted plan.
 pub trait NamespaceQualification: Send + Sync {
+    /// Whether this backend can check native looked-up slots against a literal tree scan.
+    fn checks_tree_spelling(&self) -> bool {
+        false
+    }
+
+    /// No-follow lookup in an originally observed parent. A returned identity is
+    /// only a join candidate; the held-parent spelling proof is still required.
+    fn lookup_tree_spelling<'a>(
+        &'a self,
+        _path: &'a RelativePath,
+    ) -> BoxFuture<'a, Result<Option<SpellingLookup>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn prove_tree_spelling<'a>(
+        &'a self,
+        _old: &'a super::domain::Entry,
+        _desired: &'a RelativePath,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(io::Error::other("native spelling proof unavailable").into()) })
+    }
+
     /// Planning hint only; native seal still verifies every original binding.
     fn uniform_semantics(&self) -> Option<NamespaceSemantics> {
         None
@@ -237,13 +266,22 @@ pub trait NamespaceQualification: Send + Sync {
 pub struct NamespacePreflight<'a> {
     pub destination: &'a dyn NamespaceQualification,
     pub backup: Option<BackupNamespace<'a>>,
+    pub(super) tree_spelling: Option<bool>,
 }
 impl<'a> NamespacePreflight<'a> {
     pub fn new(destination: &'a dyn NamespaceQualification) -> Self {
         Self {
             destination,
             backup: None,
+            tree_spelling: None,
         }
+    }
+    /// Detect spelling aliases for this endpoint pair. When mutation is
+    /// incompatible with the requested policy, retain the normal preflight
+    /// refusal for any alias requiring a change.
+    pub fn with_tree_spelling(mut self, allow: bool) -> Self {
+        self.tree_spelling = Some(allow);
+        self
     }
     pub fn with_backup(mut self, backup: BackupNamespace<'a>) -> Self {
         self.backup = Some(backup);

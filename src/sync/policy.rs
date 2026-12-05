@@ -448,6 +448,18 @@ fn emit_preview_item(
                 SyncOp::Update { .. } => (Some(ItemizeOp::Update), "update", true),
                 SyncOp::Replace { .. } => (Some(ItemizeOp::Update), "replace", false),
                 SyncOp::Metadata { .. } => (Some(ItemizeOp::Update), "update metadata", false),
+                SyncOp::Respell {
+                    destination,
+                    desired_path,
+                    ..
+                } => {
+                    reporter.preview_respell(
+                        destination.path.as_path(),
+                        desired_path.as_path(),
+                        diff_mode,
+                    );
+                    return;
+                }
                 SyncOp::Skip { .. } | SyncOp::Unchanged { .. } => (None, "skip", false),
             };
             let source = operation.source();

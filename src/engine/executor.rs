@@ -84,6 +84,8 @@ pub enum ExecutionError {
     NativeSourceRequired(&'static str),
     #[error("operation requires a native destination")]
     NativeDestinationRequired,
+    #[error("spelling changes are only available for local sync")]
+    LocalRespellRequired,
     #[error("Create address differs from the selected destination: {0}")]
     DestinationAddressMismatch(RelativePath),
     #[error("copied directory root does not yet support -X, -A or -F; use a trailing slash to copy only its contents")]
@@ -432,6 +434,24 @@ impl SyncExecutor {
                         confirmed: WorkResult::Metadata,
                         source: Box::new(source),
                     })?;
+                Ok(WorkResult::Metadata)
+            }
+            Action::Respell {
+                old_path,
+                desired_path,
+                expected,
+                source_expected,
+            } => {
+                let EndpointPair::Local { source, .. } = &self.endpoints else {
+                    return Err(ExecutionError::LocalRespellRequired);
+                };
+                self.endpoints
+                    .destination()
+                    .respell_file(&old_path, &desired_path, expected, source, source_expected)
+                    .await?;
+                if let Some(reporter) = &self.reporter {
+                    reporter.respelled(old_path.as_path(), desired_path.as_path());
+                }
                 Ok(WorkResult::Metadata)
             }
             Action::ApplyMetadata {

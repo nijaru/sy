@@ -356,6 +356,16 @@ fn encode_operation_into(operation: &SyncOp, payload: &mut Payload) -> Result<()
                 SkipReason::MissingDestination => 4,
             });
         }
+        SyncOp::Respell {
+            source,
+            destination,
+            desired_path,
+        } => {
+            payload.push(6);
+            encode_entry(payload, source)?;
+            encode_entry(payload, destination)?;
+            encode_relative_path(payload, desired_path)?;
+        }
     }
     Ok(())
 }
@@ -412,6 +422,11 @@ pub(crate) fn decode_operation(payload: &[u8]) -> Result<SyncOp> {
                 comparison,
             }
         }
+        6 => SyncOp::Respell {
+            source: decode_entry(&mut reader)?,
+            destination: decode_entry(&mut reader)?,
+            desired_path: decode_relative_path(&mut reader)?,
+        },
         _ => {
             return Err(PlanJournalError::InvalidRecord(
                 "unknown plan journal operation kind",
@@ -682,6 +697,11 @@ mod tests {
                 source: file("equal", 12, 3),
                 destination: file("equal", 12, 4),
                 comparison: ContentComparison::Blake3,
+            },
+            SyncOp::Respell {
+                source: file("source/wanted", 12, 5),
+                destination: file("dest/Wanted", 12, 6),
+                desired_path: path("dest/wanted"),
             },
             SyncOp::Skip {
                 source: file("skip", 1, 0xBB),

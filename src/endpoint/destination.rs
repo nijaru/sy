@@ -277,6 +277,43 @@ impl Destination<'_> {
         }
     }
 
+    pub(crate) async fn respell_file(
+        &self,
+        old_path: &RelativePath,
+        desired_path: &RelativePath,
+        expected: EntryIdentity,
+        source: &super::source_root::SourceRoot,
+        source_expected: EntryIdentity,
+    ) -> Result<()> {
+        let Self::Native(endpoint) = self else {
+            return Err(crate::error::SyncError::Config(format!(
+                "respelling requires a native destination: {old_path}"
+            ))
+            .into());
+        };
+        let rooted = endpoint.rooted_fs(false).await?.as_ref().clone();
+        let source = source.rooted();
+        let old_path = old_path.clone();
+        let desired_path = desired_path.clone();
+        tokio::task::spawn_blocking(move || {
+            rooted.verify_root_path_blocking()?;
+            rooted.respell_file_blocking(
+                &old_path,
+                &desired_path,
+                expected,
+                &source,
+                source_expected,
+            )?;
+            super::local::verify_committed_root(
+                &rooted,
+                &rooted.root_path().join(desired_path.as_path()),
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| crate::rooted_fs::RootedFsError::Worker(error.to_string()))?
+    }
+
     pub(crate) async fn backup_file(
         &self,
         source: &RelativePath,

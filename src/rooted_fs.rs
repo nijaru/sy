@@ -35,6 +35,8 @@ mod retained_metadata;
 mod source_access;
 mod source_policy;
 pub(crate) mod source_read;
+#[cfg(target_os = "macos")]
+mod spelling;
 mod staged_file;
 mod staging;
 #[cfg(unix)]
@@ -790,6 +792,22 @@ enum StagingOrigin {
 }
 
 impl RootedFs {
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn respell_file_blocking(
+        &self,
+        _old: &RelativePath,
+        _desired: &RelativePath,
+        _expected: EntryIdentity,
+        _source: &RootedFs,
+        _source_expected: EntryIdentity,
+    ) -> Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "native spelling change requires APFS",
+        )
+        .into())
+    }
+
     /// Bind the namespace authority, not individual byte workers, to the same
     /// atomic admission state that the router closes before terminal notification.
     pub(crate) fn bind_session_mutations(

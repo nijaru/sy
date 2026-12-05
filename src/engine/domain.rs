@@ -355,6 +355,12 @@ pub enum SyncOp {
         source: Entry,
         destination: Entry,
     },
+    /// Change the name of a matched regular file in place, preserving OLD.
+    Respell {
+        source: Entry,
+        destination: Entry,
+        desired_path: RelativePath,
+    },
     Unchanged {
         source: Entry,
         destination: Entry,
@@ -373,6 +379,7 @@ impl SyncOp {
             | Self::Update { source, .. }
             | Self::Replace { source, .. }
             | Self::Metadata { source, .. }
+            | Self::Respell { source, .. }
             | Self::Unchanged { source, .. }
             | Self::Skip { source, .. } => source,
         }
@@ -387,6 +394,7 @@ impl SyncOp {
             Self::Update { destination, .. }
             | Self::Replace { destination, .. }
             | Self::Metadata { destination, .. }
+            | Self::Respell { destination, .. }
             | Self::Unchanged { destination, .. } => &destination.path,
             Self::Skip { source, .. } => &source.path,
         }

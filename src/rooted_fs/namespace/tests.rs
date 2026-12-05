@@ -560,6 +560,51 @@ async fn new_run_succeeds_with_retained_proofs_and_roots_without_rebinding_them(
     next.create_directory_blocking(&rel("new")).unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn respelling_refuses_source_changed_after_planning() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let destination_dir = tempfile::tempdir().unwrap();
+    let old = rel("FILE");
+    let desired = rel("file");
+    let contents = b"unchanged";
+    std::fs::write(source_dir.path().join(desired.as_path()), contents).unwrap();
+    std::fs::write(destination_dir.path().join(old.as_path()), contents).unwrap();
+
+    let source = RootedFs::open_local_source_blocking(source_dir.path().to_path_buf()).unwrap();
+    let destination = RootedFs::open(destination_dir.path().to_path_buf())
+        .await
+        .unwrap();
+    if !crate::fs_util::namespace::is_apfs(destination.root_fd.as_fd()).unwrap()
+        || !destination_dir.path().join(desired.as_path()).exists()
+    {
+        return;
+    }
+    let expected = destination.path_identity_blocking(&old).unwrap().unwrap().1;
+    let source_expected = source
+        .source_input_identity_blocking(&desired)
+        .unwrap()
+        .unwrap();
+    let (destination, _proof) = qualify(destination, &[]).await;
+
+    std::fs::write(
+        source_dir.path().join(desired.as_path()),
+        b"changed since the plan",
+    )
+    .unwrap();
+    assert!(matches!(
+        destination.respell_file_blocking(&old, &desired, expected, &source, source_expected),
+        Err(RootedFsError::SourceBindingChanged(_))
+    ));
+    let only = std::fs::read_dir(destination_dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(only.file_name(), OsStr::new("FILE"));
+    assert_eq!(std::fs::read(only.path()).unwrap(), contents);
+}
+
 #[tokio::test]
 async fn legitimate_directory_metadata_does_not_invalidate_namespace_proof() {
     use std::os::unix::fs::PermissionsExt;

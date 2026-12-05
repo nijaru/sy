@@ -535,6 +535,16 @@ fn ntfs3g_private_permissions(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn is_apfs(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    Ok(directory_statfs(fd)?
+        .f_fstypename
+        .iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| b as u8)
+        .eq(b"apfs".iter().copied()))
+}
+
+#[cfg(target_os = "macos")]
 fn macos_mount(
     stat: &libc::statfs,
     caps: Option<&libc::vol_capabilities_attr_t>,

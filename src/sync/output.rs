@@ -89,6 +89,13 @@ pub enum SyncEvent {
         bytes_transferred: u64,
         delta_used: bool,
     },
+    Respell {
+        #[serde(serialize_with = "super::json_path::serialize_path")]
+        old_path: PathBuf,
+        #[serde(serialize_with = "super::json_path::serialize_path")]
+        desired_path: PathBuf,
+        dry_run: bool,
+    },
     Skip {
         #[serde(serialize_with = "super::json_path::serialize_path")]
         path: PathBuf,
@@ -368,6 +375,42 @@ impl SyncReporter {
         }
     }
 
+    fn itemize_respell(&self, old_path: &Path, desired_path: &Path) {
+        eprintln!(
+            "*respell    {} -> {}",
+            old_path.display(),
+            desired_path.display()
+        );
+    }
+
+    pub fn preview_respell(&self, old_path: &Path, desired_path: &Path, diff: bool) {
+        self.report_respelling(old_path, desired_path, true);
+        if diff && !self.itemize && !self.quiet && !self.json {
+            println!(
+                "Would respell: {} -> {}",
+                old_path.display(),
+                desired_path.display()
+            );
+        }
+    }
+
+    pub fn respelled(&self, old_path: &Path, desired_path: &Path) {
+        self.report_respelling(old_path, desired_path, false);
+    }
+
+    fn report_respelling(&self, old_path: &Path, desired_path: &Path, dry_run: bool) {
+        if self.itemize && !self.quiet {
+            self.itemize_respell(old_path, desired_path);
+        }
+        if self.json {
+            self.output_error.report(SyncEvent::Respell {
+                old_path: old_path.to_path_buf(),
+                desired_path: desired_path.to_path_buf(),
+                dry_run,
+            });
+        }
+    }
+
     /// A planned skip: source unchanged, destination untouched. Itemize
     /// renders the rsync no-change field (`.`).
     pub fn skipped(&self, path: &Path, reason: &str) {
@@ -639,6 +682,16 @@ mod tests {
         .unwrap();
         assert_eq!(value["source"], encoded);
         assert_eq!(value["destination"], "Unicode-日");
+        let value = serde_json::to_value(SyncEvent::Respell {
+            old_path: path.clone(),
+            desired_path: "Unicode-日".into(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert_eq!(value["type"], "respell");
+        assert_eq!(value["old_path"], encoded);
+        assert_eq!(value["desired_path"], "Unicode-日");
+        assert_eq!(value["dry_run"], true);
         let value = serde_json::to_value(SyncEvent::VerificationResult {
             files_matched: 0,
             counts: crate::sync::VerificationCounts {
