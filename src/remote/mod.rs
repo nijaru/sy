@@ -508,7 +508,8 @@ fn process_capabilities() -> CapabilitySet {
             | CapabilitySet::NAMESPACE_PARENT_BATCH
             | CapabilitySet::NAMESPACE_NEW_PARENT_BATCH
             | CapabilitySet::NAMESPACE_SCAN_PROFILES
-            | CapabilitySet::NAMESPACE_SEAL_WRITES,
+            | CapabilitySet::NAMESPACE_SEAL_WRITES
+            | CapabilitySet::NAMESPACE_SCAN_PROFILE_BATCHES,
     );
     capabilities
 }

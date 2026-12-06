@@ -422,9 +422,12 @@ PUSH also carries the destination exclusivity assertion and permission intent.
 Parent qualification reports the complete mount profile. Preflight uses it for
 name, size, symlink, exchange, and timestamp rules and asks the agent to check
 actual parent write access. With a compatible peer, a push to an existing
-non-uniform tree can carry the original directory profiles in its bounded
-destination scan trailer. Older peers and scans too large for the trailer
-can batch verification of observed parents against their original bindings.
+non-uniform tree can carry original directory profiles in its bounded scan
+trailer. Peers with the batch capability can use up to four existing profile
+frames, in scan order; other peers still accept at most one. The client accepts
+a complete trailer or no trailer, never a partial profile set. Older peers
+and scans too large for the trailer can batch verification of observed parents
+against their original bindings.
 After an empty destination scan, compatible peers can batch predictions for
 new parents, rejecting existing names along each predicted path. When every
 prefix below the held root is proved absent, those predicted parents share

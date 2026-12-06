@@ -377,6 +377,7 @@ pub(super) async fn begin(
         parent_batch,
         new_parent_batch: false,
         scan_profiles: false,
+        scan_profile_batches: false,
         seal_writes: false,
         pending_copied_root: false,
         planning: Mutex::new(PlanningState::default()),
@@ -396,6 +397,7 @@ pub(super) struct RemoteNamespaceQualification {
     parent_batch: bool,
     new_parent_batch: bool,
     scan_profiles: bool,
+    scan_profile_batches: bool,
     seal_writes: bool,
     pending_copied_root: bool,
     planning: Mutex<PlanningState>,
@@ -660,6 +662,7 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
         parent_batch: false,
         new_parent_batch: false,
         scan_profiles: false,
+        scan_profile_batches: false,
         seal_writes: false,
         pending_copied_root: false,
         planning: Mutex::new(PlanningState::default()),
@@ -678,6 +681,8 @@ impl RemoteNamespaceQualification {
             self.parent_batch && negotiated.contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH);
         self.scan_profiles =
             self.parent_batch && negotiated.contains(CapabilitySet::NAMESPACE_SCAN_PROFILES);
+        self.scan_profile_batches = self.scan_profiles
+            && negotiated.contains(CapabilitySet::NAMESPACE_SCAN_PROFILE_BATCHES);
         self.seal_writes = negotiated.contains(CapabilitySet::NAMESPACE_SEAL_WRITES)
             && !self.sender.has_idle_timeout();
         self
@@ -907,14 +912,21 @@ impl NamespaceQualification for RemoteNamespaceQualification {
         self.scan_profiles
     }
 
+    fn wants_scan_profile_batches(&self) -> bool {
+        self.scan_profile_batches
+    }
+
     fn seed_scan_profiles(
         &self,
         directories: Vec<RelativePath>,
         profiles: Vec<crate::protocol::WireParentProfile>,
     ) -> PreflightResult<()> {
-        if !self.scan_profiles
-            || profiles.len() != directories.len() + 1
-            || profiles.len() > crate::protocol::scan::MAX_SCAN_PROFILES
+        let limit = if self.scan_profile_batches {
+            crate::protocol::scan::MAX_BATCHED_SCAN_PROFILES
+        } else {
+            crate::protocol::scan::MAX_SCAN_PROFILES
+        };
+        if !self.scan_profiles || profiles.len() != directories.len() + 1 || profiles.len() > limit
         {
             return Err(qualification_error(
                 ProtocolError::InvalidMessage("invalid scan profiles for this run").into(),

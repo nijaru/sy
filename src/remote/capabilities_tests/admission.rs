@@ -23,7 +23,8 @@ async fn without_acls(
             | CapabilitySet::NAMESPACE_PARENT_BATCH
             | CapabilitySet::NAMESPACE_NEW_PARENT_BATCH
             | CapabilitySet::NAMESPACE_SCAN_PROFILES
-            | CapabilitySet::NAMESPACE_SEAL_WRITES);
+            | CapabilitySet::NAMESPACE_SEAL_WRITES
+            | CapabilitySet::NAMESPACE_SCAN_PROFILE_BATCHES);
     if !hardlinks {
         capabilities.remove(CapabilitySet::HARDLINK);
     }

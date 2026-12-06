@@ -473,6 +473,7 @@ pub struct ServerScanHandler {
     source: bool,
     pruned_entries: bool,
     scan_profiles: bool,
+    scan_profile_batches: bool,
     sender: RouterSender,
     peer: PlatformOs,
 }
@@ -488,6 +489,7 @@ impl ServerScanHandler {
                 source: self.source,
                 pruned_entries: self.pruned_entries,
                 profiles: self.scan_profiles,
+                profile_batches: self.scan_profile_batches,
             },
         )
         .await
@@ -764,6 +766,10 @@ impl ServerRemoteSession {
                     .ready()
                     .capabilities
                     .contains(CapabilitySet::NAMESPACE_SCAN_PROFILES),
+            scan_profile_batches: self
+                .ready()
+                .capabilities
+                .contains(CapabilitySet::NAMESPACE_SCAN_PROFILE_BATCHES),
             sender: self.router.sender(),
             peer: self.opened.client.platform.os,
         }

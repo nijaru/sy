@@ -132,6 +132,8 @@ bitflags! {
         const NAMESPACE_SCAN_PROFILES = 1 << 21;
         /// An agent can apply a final parent write check before sealing.
         const NAMESPACE_SEAL_WRITES = 1 << 22;
+        /// Profiled OLD scans can return up to four positional profile frames.
+        const NAMESPACE_SCAN_PROFILE_BATCHES = 1 << 23;
     }
 }
 

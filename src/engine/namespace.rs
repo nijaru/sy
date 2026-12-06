@@ -160,6 +160,11 @@ pub trait NamespaceQualification: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn wants_scan_profile_batches(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
     fn seed_scan_profiles(
         &self,
         _directories: Vec<RelativePath>,

@@ -92,7 +92,7 @@ impl From<SharedRouterError> for RemoteScanError {
 pub type Result<T> = std::result::Result<T, RemoteScanError>;
 
 use crate::engine::namespace::NamespaceQualification;
-use crate::protocol::scan::{WireScanProfiles, MAX_SCAN_PROFILES};
+use crate::protocol::scan::{WireScanProfiles, MAX_BATCHED_SCAN_PROFILES, MAX_SCAN_PROFILES};
 
 #[derive(Default)]
 struct ScanCapture<'a> {
@@ -106,20 +106,27 @@ pub(super) struct ScanServe {
     pub(super) source: bool,
     pub(super) pruned_entries: bool,
     pub(super) profiles: bool,
+    pub(super) profile_batches: bool,
 }
 
-/// Keys for a single positional trailer. A large scan still completes on the
-/// normal bounded replay path; it just omits the profile optimization.
+/// Keys for a bounded positional trailer. Over-budget scans still complete on
+/// the normal replay path; they just omit the profiles.
 struct ProfileKeys {
     paths: Option<Vec<RelativePath>>,
     bytes: usize,
+    limit: usize,
 }
 
 impl ProfileKeys {
-    fn new(enabled: bool) -> Self {
+    fn new(enabled: bool, batches: bool) -> Self {
         Self {
             paths: enabled.then(Vec::new),
             bytes: 0,
+            limit: if batches {
+                MAX_BATCHED_SCAN_PROFILES
+            } else {
+                MAX_SCAN_PROFILES
+            },
         }
     }
 
@@ -129,7 +136,7 @@ impl ProfileKeys {
             return;
         }
         let bytes = self.bytes + entry.path.as_path().as_os_str().as_encoded_bytes().len();
-        if paths.len() + 1 == MAX_SCAN_PROFILES || bytes > 1024 * 1024 {
+        if paths.len() + 1 == self.limit || bytes > 1024 * 1024 {
             self.paths = None;
         } else {
             self.bytes = bytes;
@@ -345,7 +352,7 @@ async fn serve_scan(
     mode: ScanServe,
 ) -> Result<()> {
     require_data_stream(stream_id)?;
-    let mut keys = ProfileKeys::new(mode.profiles);
+    let mut keys = ProfileKeys::new(mode.profiles, mode.profile_batches);
     let mut entries = match (selection, mode.source) {
         (None, false) => rooted.entry_stream(request),
         (Some(path), false) => rooted.selected_entry_stream(path, request),
@@ -400,14 +407,16 @@ async fn serve_scan(
                 .await
                 .map_err(|error| RemoteScanError::LocalScan(Box::new(error)))?
                 .map_err(|error| RemoteScanError::LocalScan(Box::new(error)))?;
-        sender
-            .send(Frame::new(
-                FrameKind::ScanProfiles,
-                FrameFlags::empty(),
-                stream_id,
-                WireScanProfiles(raw).encode()?,
-            )?)
-            .await?;
+        for batch in raw.chunks(MAX_SCAN_PROFILES) {
+            sender
+                .send(Frame::new(
+                    FrameKind::ScanProfiles,
+                    FrameFlags::empty(),
+                    stream_id,
+                    WireScanProfiles(batch.to_vec()).encode()?,
+                )?)
+                .await?;
+        }
     }
 
     let end = Frame::new(
@@ -498,8 +507,11 @@ async fn capture_entry_stream(
     ensure_compatible_path_encoding(peer)?;
     let mut capture = crate::engine::discovery::EntryCapture::new();
     let mut reservation = sender.reserve_scratch();
-    let mut keys = ProfileKeys::new(mode.profiles.is_some());
-    let mut profiles = None;
+    let batches = mode
+        .profiles
+        .is_some_and(|namespace| namespace.wants_scan_profile_batches());
+    let mut keys = ProfileKeys::new(mode.profiles.is_some(), batches);
+    let mut profiles = Vec::new();
     loop {
         let routed = inbox
             .recv()
@@ -510,7 +522,9 @@ async fn capture_entry_stream(
             })?;
         let frame = routed.frame();
         require_stream(frame, stream_id)?;
-        if profiles.is_some() && frame.kind() != FrameKind::EntryEnd {
+        if !profiles.is_empty()
+            && !matches!(frame.kind(), FrameKind::ScanProfiles | FrameKind::EntryEnd)
+        {
             return Err(ProtocolError::InvalidMessage(
                 "scan profile trailer must precede EntryEnd",
             )
@@ -557,25 +571,51 @@ async fn capture_entry_stream(
             }
             FrameKind::ScanProfiles if mode.profiles.is_some() => {
                 require_empty_flags(frame)?;
-                let raw = WireScanProfiles::decode(frame.payload())?.0;
-                let paths = keys.paths.take().ok_or(ProtocolError::InvalidMessage(
+                let paths = keys.paths.as_ref().ok_or(ProtocolError::InvalidMessage(
                     "scan profile keys exceed budget",
                 ))?;
-                if raw.len() != paths.len() + 1 {
+                if !profiles.is_empty() && (!batches || profiles.len() % MAX_SCAN_PROFILES != 0) {
                     return Err(ProtocolError::InvalidMessage(
-                        "scan profile count does not match directories",
+                        "unexpected scan profile continuation",
                     )
                     .into());
                 }
-                profiles = Some((paths, raw));
+                let raw = WireScanProfiles::decode(frame.payload())?.0;
+                if profiles.len() + raw.len() > paths.len() + 1 {
+                    return Err(ProtocolError::InvalidMessage(
+                        "scan profile count exceeds directories",
+                    )
+                    .into());
+                }
+                profiles.extend(raw);
             }
             FrameKind::EntryEnd => {
                 require_entry_end_flags(frame)?;
                 if !frame.payload().is_empty() {
                     return Err(RemoteScanError::NonEmptyEntryEnd);
                 }
+                let profiled_paths = if profiles.is_empty() {
+                    None
+                } else {
+                    let paths = keys
+                        .paths
+                        .take()
+                        .ok_or(ProtocolError::InvalidMessage("missing scan profile keys"))?;
+                    if profiles.len() != paths.len() + 1 {
+                        return Err(ProtocolError::InvalidMessage(
+                            "scan profile count does not match directories",
+                        )
+                        .into());
+                    }
+                    Some(paths)
+                };
                 drop(routed);
                 let entries = capture.seal().await?;
+                if let (Some(namespace), Some(paths)) = (mode.profiles, profiled_paths) {
+                    namespace
+                        .seed_scan_profiles(paths, profiles)
+                        .map_err(|error| RemoteScanError::LocalScan(Box::new(error)))?;
+                }
                 sender
                     .send(Frame::new(
                         FrameKind::Ack,
@@ -584,11 +624,6 @@ async fn capture_entry_stream(
                         bytes::Bytes::new(),
                     )?)
                     .await?;
-                if let (Some(namespace), Some((paths, raw))) = (mode.profiles, profiles) {
-                    namespace
-                        .seed_scan_profiles(paths, raw)
-                        .map_err(|error| RemoteScanError::LocalScan(Box::new(error)))?;
-                }
                 return Ok(entries.filter_map(move |entry| {
                     let _hold = &reservation;
                     std::future::ready(Some(entry))

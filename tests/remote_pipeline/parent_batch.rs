@@ -27,7 +27,12 @@ struct Trace {
 
 // Relay only the hello capability and optionally suppress the first batch
 // result. The real agent still decides eligibility and runs native custody.
-async fn forward_requests<R, W>(mut reader: R, mut writer: W, allow_new_parents: bool) -> Trace
+async fn forward_requests<R, W>(
+    mut reader: R,
+    mut writer: W,
+    allow_new_parents: bool,
+    allow_scan_profile_batches: bool,
+) -> Trace
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -40,6 +45,11 @@ where
         hello.capabilities.remove(
             CapabilitySet::NAMESPACE_NEW_PARENT_BATCH | CapabilitySet::NAMESPACE_SEAL_WRITES,
         );
+    }
+    if !allow_scan_profile_batches {
+        hello
+            .capabilities
+            .remove(CapabilitySet::NAMESPACE_SCAN_PROFILE_BATCHES);
     }
     let offer = Frame::control(FrameKind::ClientHello, hello.encode().unwrap()).unwrap();
     write_frame(&mut writer, &offer).await.unwrap();
@@ -123,11 +133,13 @@ async fn forward_results<R, W>(
     mut reader: R,
     mut writer: W,
     mut cancel_at_batch: Option<oneshot::Sender<()>>,
-) where
+) -> usize
+where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut suppress = false;
+    let mut profile_frames = 0;
     loop {
         let frame = match read_frame(&mut reader).await {
             Ok(frame) => frame,
@@ -144,23 +156,27 @@ async fn forward_results<R, W>(
             suppress = true;
             cancel_at_batch.take().unwrap().send(()).unwrap();
         }
+        profile_frames += usize::from(frame.kind() == FrameKind::ScanProfiles);
         if !suppress {
             write_frame(&mut writer, &frame).await.unwrap();
         }
     }
     writer.shutdown().await.unwrap();
+    profile_frames
 }
 
 #[tokio::test]
 async fn observed_parent_preflight_and_cancel_over_real_agent_pipes() {
     tokio::time::timeout(Duration::from_secs(90), async {
-        for (preview, cancel, count, depth, profiled) in [
-            (false, false, 129, 0, false),
-            (true, false, 129, 0, false),
-            (true, true, 129, 0, false),
-            (false, false, 129, 0, true),
-            (true, false, 4097, 0, true), // count budgets
-            (true, false, 1320, 4, false), // OLD batch byte budget
+        for (preview, cancel, count, depth, profiled, batches) in [
+            (false, false, 129_usize, 0, false, true),
+            (true, false, 129, 0, false, true),
+            (true, true, 129, 0, false, true),
+            (false, false, 129, 0, true, true),
+            (false, false, 577, 0, true, true), // multiple profile frames
+            (true, false, 577, 0, true, false), // old single-frame peer
+            (true, false, 4097, 0, true, true), // count budgets
+            (true, false, 1320, 4, false, true), // OLD batch byte budget
         ] {
             let fixture = tempfile::tempdir().unwrap();
             let destination = fixture.path().join("destination");
@@ -187,7 +203,7 @@ async fn observed_parent_preflight_and_cancel_over_real_agent_pipes() {
             let (io, proxy) = tokio::io::duplex(4096);
             let (reader, writer) = tokio::io::split(io);
             let (proxy_read, proxy_write) = tokio::io::split(proxy);
-            let requests = tokio::spawn(forward_requests(proxy_read, child.stdin.take().unwrap(), true));
+            let requests = tokio::spawn(forward_requests(proxy_read, child.stdin.take().unwrap(), true, batches));
             let (cancel_tx, cancel_rx) = oneshot::channel();
             let responses = tokio::spawn(forward_results(child.stdout.take().unwrap(), proxy_write, cancel.then_some(cancel_tx)));
             let mut session = ClientRemoteSession::connect(reader, writer,
@@ -246,11 +262,18 @@ async fn observed_parent_preflight_and_cancel_over_real_agent_pipes() {
             }
             assert_eq!(child.wait().await.unwrap().success(), !cancel);
             let trace = requests.await.unwrap();
-            responses.await.unwrap();
+            let profile_frames = responses.await.unwrap();
             let profile_requested = namespace.wants_scan_profiles() && profiled;
-            let used_profiles = profile_requested && !overflow;
+            let used_profiles = profile_requested && !overflow && (batches || count < 512);
+            assert_eq!(profile_frames, if used_profiles { (count + 1).div_ceil(512) } else { 0 });
             assert_eq!(trace.profiled_scan, profile_requested);
-            let expected: &[usize] = if cancel { &[64] } else if eligible && !overflow && !used_profiles { &[64, 64, 1] } else { &[] };
+            let expected = if cancel { vec![64] } else if eligible && !overflow && !used_profiles {
+                let mut batches = vec![64; count / 64];
+                if count % 64 != 0 {
+                    batches.push(count % 64);
+                }
+                batches
+            } else { Vec::new() };
             assert_eq!(trace.batches, expected);
             if used_profiles {
                 assert_eq!(trace.single_root, 0);
@@ -294,6 +317,7 @@ async fn empty_destination_batches_new_parents_only_with_compatible_peer() {
                 proxy_read,
                 child.stdin.take().unwrap(),
                 allow_new_parents,
+                true,
             ));
             let responses = tokio::spawn(forward_results(
                 child.stdout.take().unwrap(),

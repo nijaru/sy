@@ -17,9 +17,10 @@ pub enum WireScanScope {
 }
 
 pub(crate) const MAX_SCAN_PROFILES: usize = 512;
+pub(crate) const MAX_BATCHED_SCAN_PROFILES: usize = 4 * MAX_SCAN_PROFILES;
 pub(super) const MAX_SCAN_PROFILE_BYTES: usize = 32 * 1024;
 
-/// Root first, then one profile per directory in the scan's entry order.
+/// First the root, then one profile per directory in scan order across frames.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct WireScanProfiles(
     #[serde(deserialize_with = "decode_scan_profiles")] pub Vec<super::WireParentProfile>,

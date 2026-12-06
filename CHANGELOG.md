@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On compatible SSH peers, fold a final bounded parent write check into the
   namespace seal to save a round trip. Explicit idle deadlines keep the
   requests separate.
+- Carry up to 2,048 original directory profiles in the destination scan on
+  compatible SSH peers. Wider trees can skip the extra parent lookup requests
+  without skipping namespace seal checks.
 
 ### Fixed
 
