@@ -238,7 +238,8 @@ async fn execute_bound(
                         && !config.preserve.xattrs
                         && !config.preserve.acls
                         && !config.preserve.flags,
-                );
+                )
+                .with_legacy_spelling_peer(!remote.supports_tree_spelling());
             if let Some(policy) = &backup_policy {
                 preflight = preflight.with_backup(sy::engine::namespace::BackupNamespace {
                     policy,

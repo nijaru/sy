@@ -639,10 +639,9 @@ fn walk_tree_with_root(
                 );
                 (kind, metadata.is_symlink(), Some(metadata))
             };
-            if !request.include_git_dir && name == ".git" {
-                continue;
-            }
-            if dir_has_rules && scope.source_match(&relative, is_directory)? {
+            if (!request.include_git_dir && name == ".git")
+                || (dir_has_rules && scope.source_match(&relative, is_directory)?)
+            {
                 if rooted.is_some() {
                     use crate::engine::domain::EntryKind;
                     let kind = if is_directory {

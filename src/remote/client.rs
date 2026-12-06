@@ -398,6 +398,20 @@ impl ClientRemoteHandle {
         &self.capabilities
     }
 
+    pub fn supports_pruned_source_entries(&self) -> bool {
+        self.binding
+            .ready()
+            .capabilities
+            .contains(CapabilitySet::PRUNED_SOURCE_ENTRIES)
+    }
+
+    pub fn supports_tree_spelling(&self) -> bool {
+        self.binding
+            .ready()
+            .capabilities
+            .contains(CapabilitySet::TREE_SPELLING)
+    }
+
     /// The session's frame router sender. Executors open fetch streams
     /// directly; request helpers wrap it for standard RPCs.
     pub fn sender(&self) -> crate::remote::router::RouterSender {
@@ -421,6 +435,7 @@ impl ClientRemoteHandle {
             selected,
             self.peer,
             self.operation == Operation::Pull,
+            self.supports_pruned_source_entries(),
             observe,
         )
         .await

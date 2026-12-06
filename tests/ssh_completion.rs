@@ -422,6 +422,71 @@ async fn push_skipped_symlinks_and_directories_protect_destination_aliases() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn pruned_source_directories_protect_apfs_aliases_over_agent_pipes() {
+    use std::{fs, os::unix::fs::MetadataExt};
+    for (pull, pruned, old, filter) in [
+        (false, ".git", ".GIT", "--exclude-vcs"),
+        (true, ".git", ".GIT", "--exclude-vcs"),
+        (true, "cache", "CACHE", "--gitignore"),
+        (true, "CACHE", "cache", "--gitignore"),
+        (true, "cache", "CACHE", "--exclude=cache/"),
+    ] {
+        let fake = FakeSsh::new("exec \"$SY_TEST_AGENT\" __serve");
+        let source = fake.root.path().join("source");
+        let destination = fake.root.path().join("destination");
+        fs::create_dir_all(source.join(pruned)).unwrap();
+        fs::write(source.join(pruned).join("child"), b"excluded").unwrap();
+        if filter == "--gitignore" {
+            // The slash matters: the source is a directory, the destination a leaf.
+            fs::write(source.join(".ignore"), format!("/{pruned}/\n")).unwrap();
+        }
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join(old), b"protected").unwrap();
+        if !destination.join(pruned).exists() {
+            eprintln!("fixture volume is case-sensitive");
+            return;
+        }
+        let before = fs::metadata(destination.join(old)).unwrap().ino();
+        for mode in ["-ni", "-i"] {
+            let output = fake
+                .copy(
+                    &source,
+                    &destination,
+                    pull,
+                    &[
+                        mode,
+                        filter,
+                        "--delete",
+                        "--max-delete=0",
+                        "--json",
+                        "--perf",
+                    ],
+                )
+                .await;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let events = assert_terminal_reports(&output, true);
+            assert_eq!(
+                events
+                    .iter()
+                    .find(|event| event["type"] == "summary")
+                    .unwrap()["files_deleted"],
+                0
+            );
+            assert!(fs::read_dir(&destination)
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == old));
+            assert_eq!(fs::metadata(destination.join(old)).unwrap().ino(), before);
+            assert_eq!(fs::read(destination.join(old)).unwrap(), b"protected");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn push_refuses_directory_spelling_alias_in_preview_and_apply() {
     use std::fs;
     let fake = FakeSsh::new("exec \"$SY_TEST_AGENT\" __serve");

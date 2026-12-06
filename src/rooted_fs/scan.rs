@@ -510,19 +510,21 @@ pub(super) fn walk_tree_with(
                 .validate_source_path_blocking(&relative)
                 .map_err(|error| RootedScanError::SourceIgnore(io::Error::other(error)))?;
         }
-        if excluded_vcs {
-            continue;
-        }
         if let Some(scope) = &mut scope {
-            if scope
-                .source_match(
-                    relative.as_path(),
-                    stat.st_mode & libc::S_IFMT == libc::S_IFDIR,
-                )
-                .map_err(RootedScanError::SourceIgnore)?
+            if excluded_vcs
+                || scope
+                    .source_match(relative.as_path(), kind == EntryKind::Directory)
+                    .map_err(RootedScanError::SourceIgnore)?
             {
+                if !consume(Ok(Entry::protected(relative, kind)))
+                    .map_err(RootedScanError::Consumer)?
+                {
+                    return Ok(());
+                }
                 continue;
             }
+        } else if excluded_vcs {
+            continue;
         }
         if scope.is_some() {
             if let Some(kind) = special_kind(&stat) {

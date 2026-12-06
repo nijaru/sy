@@ -1686,7 +1686,7 @@ fn validate_inbound_header(
         )
         .into());
     }
-    if kind == FrameKind::SpecialEntry
+    if matches!(kind, FrameKind::SpecialEntry | FrameKind::PrunedEntry)
         && !matches!(
             streams.get(&stream_id),
             Some(StreamRoute::Deliver {
@@ -1696,7 +1696,7 @@ fn validate_inbound_header(
         )
     {
         return Err(crate::protocol::ProtocolError::InvalidMessage(
-            "special entry outside a source scan",
+            "source-only entry outside a source scan",
         )
         .into());
     }

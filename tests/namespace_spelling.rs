@@ -156,6 +156,28 @@ fn json_spelling_events_distinguish_preview_and_apply() {
 }
 
 #[test]
+fn vcs_pruning_protects_an_apfs_alias() {
+    let Some((_work, source, destination)) = fixture(".GIT", ".git") else {
+        return;
+    };
+    let pruned = source.join("exact-parent/.git");
+    fs::remove_file(&pruned).unwrap();
+    fs::create_dir(&pruned).unwrap();
+    fs::write(pruned.join("config"), b"excluded").unwrap();
+    let parent = destination.join("exact-parent");
+    for mode in ["-ni", "-i"] {
+        let output = sync(
+            &source,
+            &destination,
+            &[mode, "--exclude-vcs", "--delete", "--max-delete=0"],
+        );
+        assert!(output.status.success(), "{}", diagnostic(&output));
+        assert_eq!(names(&parent), [".GIT"]);
+        assert_eq!(fs::read(parent.join(".GIT")).unwrap(), b"unchanged bytes");
+    }
+}
+
+#[test]
 fn unsupported_options_or_changed_bytes_fail_preflight_in_both_modes() {
     for options in [
         &["--backup"][..],

@@ -28,7 +28,9 @@ impl NamespaceQualification for NativeLookup {
             Ok(path
                 .as_path()
                 .to_str()
-                .is_some_and(|name| name.starts_with("z-target") || name == "also-target")
+                .is_some_and(|name| {
+                    name.starts_with("z-target") || matches!(name, "also-target" | "A-OBSERVED")
+                })
                 .then(|| SpellingLookup {
                     observed: RelativePath::new("a-observed").unwrap(),
                     identity: EntryIdentity::from_bytes([1; 32]),
@@ -53,7 +55,7 @@ impl NamespaceQualification for NativeLookup {
         &self,
         _parent: NamespaceParent,
     ) -> BoxFuture<'_, NamespaceResult<NamespaceSemantics>> {
-        Box::pin(async { Ok(NamespaceSemantics::UNSPECIFIED) })
+        Box::pin(async { Ok(NamespaceSemantics::CASE_AND_NORMALIZATION_FOLDED) })
     }
 
     fn validate_backup_address(&self, _path: RelativePath) -> BoxFuture<'_, NamespaceResult<()>> {
@@ -153,15 +155,87 @@ async fn a_size_excluded_alias_does_not_conflict_with_an_exact_match() {
 }
 
 #[tokio::test]
-async fn excluded_aliases_of_an_exact_pair_do_not_yield_spelling_pairs() {
+async fn protection_only_alias_does_not_claim_an_exact_match() {
+    use crate::engine::controller::preflight_sync_scoped;
+    use crate::engine::delete_plan::{DeleteLimit, DeletePolicy};
+    use crate::engine::domain::EntryKind;
+    use crate::engine::namespace::NamespacePreflight;
+
+    let plan = preflight_sync_scoped(
+        stream(vec![
+            Entry::protected(
+                RelativePath::new("A-OBSERVED").unwrap(),
+                EntryKind::Directory,
+            ),
+            file("a-observed", 4),
+        ]),
+        stream(vec![file("a-observed", 1)]),
+        Default::default(),
+        Some(DeletePolicy {
+            limit: DeleteLimit::Count(0),
+            force: false,
+        }),
+        NamespacePreflight::new(&NativeLookup).with_tree_spelling(true),
+        |entry| {
+            assert!(!entry.is_protected());
+            true
+        },
+        |_| true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.delete_candidates(), 0);
+}
+
+#[tokio::test]
+async fn without_native_lookup_retention_still_checks_folding_collisions() {
+    use crate::engine::controller::{preflight_sync_scoped, ControllerError};
+    use crate::engine::delete_plan::{DeleteLimit, DeletePolicy};
+    use crate::engine::domain::EntryKind;
+    use crate::engine::namespace::NamespacePreflight;
+
+    for pruned in [false, true] {
+        let source = if pruned {
+            Entry::protected(
+                RelativePath::new("A-OBSERVED").unwrap(),
+                EntryKind::Directory,
+            )
+        } else {
+            file("A-OBSERVED", 4)
+        };
+        let result = preflight_sync_scoped(
+            stream(vec![source]),
+            stream(vec![file("a-observed", 1)]),
+            Default::default(),
+            Some(DeletePolicy {
+                limit: DeleteLimit::Count(1),
+                force: false,
+            }),
+            NamespacePreflight::new(&NativeLookup),
+            |_| false,
+            |_| true,
+        )
+        .await;
+        assert!(matches!(result, Err(ControllerError::Namespace(_))));
+    }
+}
+
+#[tokio::test]
+async fn excluded_aliases_of_an_exact_pair_replay_selection_past_the_spill_threshold() {
     let stop = super::super::super::controller::PreflightStop::default();
     let mut source = vec![file("a-observed", 1)];
-    source.extend((0..512).map(|number| file(&format!("z-target-{number:04}"), 2)));
+    // The unselected paths alone exceed the capture's 256 KiB resident budget.
+    let name = "a".repeat(240);
+    source.extend((0..2048).map(|number| file(&format!("z-target-{number:04}-{name}"), 2)));
     let mut reconciler = OrderedReconciler::new(
         stream(source),
         stream(vec![file("a-observed", 1), file("unrelated", 3)]),
     );
-    let mut select = |entry: &Entry| entry.path.as_path() == Path::new("a-observed");
+    let mut visits = 0;
+    let mut select = |entry: &Entry| {
+        visits += 1;
+        entry.path.as_path() == Path::new("a-observed")
+    };
     let mut retained = 0;
     while let Some(item) = reconciler
         .next_planned(SPELLING, &stop, &mut select)
@@ -192,7 +266,8 @@ async fn excluded_aliases_of_an_exact_pair_do_not_yield_spelling_pairs() {
             other => panic!("unexpected item: {other:?}"),
         }
     }
-    assert_eq!(retained, 512);
+    assert_eq!(retained, 2048);
+    assert_eq!(visits, retained + 1);
 }
 
 #[tokio::test]

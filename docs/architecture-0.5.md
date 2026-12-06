@@ -170,17 +170,25 @@ Check destination name collisions using the supported filesystem's case and
 normalization behavior. Do not assume an OS-wide Unicode rule. Refuse ambiguous
 collisions before modifying their affected namespace, and run the same planning
 checks in dry-run mode without creating destination parents or staging there.
-On APFS destinations (local sync, SSH pull or SSH push), join only observed
-single-link regular leaves under exact parents. Keep the exact-name streaming
-merge for local metadata scans; only original unmatched slots may be
-reclassified, before the delete plan is sealed. A held parent and native
-literal-name lookup must prove the alias before a single no-replace rename.
-For pull, revalidate the scanned SOURCE with a read-only metadata capture
-before local mutation admission. For push, the client revalidates the scanned
-local SOURCE before requesting the rename, and the agent re-proves the alias
-and destination identity under the sealed namespace. Neither check snapshots
-SOURCE. Do not infer identity from a Unicode key or fall back to a two-hop
-rename.
+On APFS destinations (local sync, SSH pull or SSH push), keep the exact-name
+streaming merge for local metadata scans; only original unmatched slots may be
+reclassified, before the delete plan is sealed. Enumerate pruned SOURCE names
+as protection-only records, without inspecting their contents or claiming an
+output. A native alias lookup can protect an unmatched OLD slot without
+superseding an exact pair or selected claimant. Refuse a retained alias to an
+OLD directory rather than risk deleting its descendants. For older SSH peers
+without the required observations, refuse affected deletions under parents
+that are not byte-exact.
+
+Rename only observed single-link regular leaves under exact parents. A held
+parent and native literal-name lookup must prove the alias before a single
+no-replace rename. For pull, revalidate the scanned SOURCE with a read-only
+metadata capture before local mutation admission. For push, the client
+revalidates the scanned local SOURCE before requesting the rename, and the
+agent re-proves the alias and destination identity under the sealed namespace.
+Neither check snapshots SOURCE. If a dispatched rename loses its result, report
+that it may have committed and stop before deletion. Do not infer identity from
+a Unicode key or fall back to a two-hop rename.
 
 Plan all destructive candidates and enforce requested deletion limits before
 performing destructive work. Filters and incomplete/unreadable source scope

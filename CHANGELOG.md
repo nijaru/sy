@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Protect differently spelled APFS destination names when source scanning
+  prunes an ignored directory. If SSH push loses confirmation of an APFS
+  rename, report that the rename may have committed and stop before deletion.
 - Protect pruned source names and retained filesystem staging artifacts
   during mirror planning. Check directory exchange and file-size limits
   before selected writes. Files skipped by comparison rules do not trigger

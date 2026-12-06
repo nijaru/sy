@@ -28,9 +28,10 @@ cargo build --locked --release
 ```
 
 Windows builds are compile-checked but do not support synchronization. For SSH,
-use matching release binaries on both ends. The 0.5 wire protocol is incompatible
-with 0.4; development builds can also have different protocols despite reporting
-the same package version. If the handshake fails, check which executables the
+use matching release binaries on both ends. This checkout uses private wire
+v5.0 and cannot sync over SSH with released 0.5.0 or older. Development builds
+can also have different protocols despite reporting the same package version.
+If the handshake fails, check which executables the
 local and remote shells find:
 
 ```bash
@@ -305,14 +306,19 @@ Local sync, SSH pull, and SSH push with a supporting agent can change an
 existing file's case or Unicode normalization on an APFS destination to
 match the source. Both destination names must resolve to the same single-link
 regular file, the parent spelling must already match, and the selected
-comparison must find no other update. Use `-ni` to
-preview `old -> new`. The rename writes no file data and does not count toward
-`--max-delete`.
+comparison must find no other update. Use `-ni` to preview `old -> new`. The
+rename writes no file data and does not count toward `--max-delete`. If an SSH
+push loses confirmation of a rename, `sy` reports that it may have committed
+and stops before mirror deletion. A new run checks the destination again.
 
 This applies to regular files in tree syncs, not directory names or
 individually selected files. A spelling change cannot be combined with
 backups, hardlink preservation, extended metadata preservation, or source
-removal.
+removal. During mirroring, an excluded source name can still protect a
+verified destination alias. When a pruned name aliases a differently spelled
+whole destination directory, `sy` may refuse the run rather than guess how to
+protect its subtree. Upgrade an older v5 agent if it cannot supply the
+observations needed for deletion protection.
 
 ### Mounted destinations
 

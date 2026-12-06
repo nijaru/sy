@@ -471,6 +471,7 @@ pub enum IncomingRequest {
 pub struct ServerScanHandler {
     rooted: SessionRoot,
     source: bool,
+    pruned_entries: bool,
     sender: RouterSender,
     peer: PlatformOs,
 }
@@ -483,6 +484,7 @@ impl ServerScanHandler {
             &self.sender,
             self.peer,
             self.source,
+            self.pruned_entries,
         )
         .await
     }
@@ -747,6 +749,11 @@ impl ServerRemoteSession {
         ServerScanHandler {
             rooted: self.opened.rooted.clone(),
             source: self.operation() == Operation::Pull,
+            pruned_entries: self
+                .opened
+                .ready
+                .capabilities
+                .contains(CapabilitySet::PRUNED_SOURCE_ENTRIES),
             sender: self.router.sender(),
             peer: self.opened.client.platform.os,
         }

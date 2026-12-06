@@ -275,6 +275,7 @@ pub struct NamespacePreflight<'a> {
     pub destination: &'a dyn NamespaceQualification,
     pub backup: Option<BackupNamespace<'a>>,
     pub(super) tree_spelling: Option<bool>,
+    pub(super) legacy_spelling_peer: bool,
 }
 impl<'a> NamespacePreflight<'a> {
     pub fn new(destination: &'a dyn NamespaceQualification) -> Self {
@@ -282,6 +283,7 @@ impl<'a> NamespacePreflight<'a> {
             destination,
             backup: None,
             tree_spelling: None,
+            legacy_spelling_peer: false,
         }
     }
     /// Detect spelling aliases for this endpoint pair. When mutation is
@@ -289,6 +291,12 @@ impl<'a> NamespacePreflight<'a> {
     /// refusal for any alias requiring a change.
     pub fn with_tree_spelling(mut self, allow: bool) -> Self {
         self.tree_spelling = Some(allow);
+        self
+    }
+    /// The older peer cannot provide all observations needed to protect
+    /// differently spelled OLD slots. Only exact-name parents can delete.
+    pub fn with_legacy_spelling_peer(mut self, legacy: bool) -> Self {
+        self.legacy_spelling_peer = legacy;
         self
     }
     pub fn with_backup(mut self, backup: BackupNamespace<'a>) -> Self {

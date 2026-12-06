@@ -59,7 +59,7 @@ pub use namespace::{
 pub use path::{
     RelativeWirePath, WirePath, MAX_WIRE_COMPONENTS, MAX_WIRE_COMPONENT_BYTES, MAX_WIRE_PATH_BYTES,
 };
-pub use scan::{SpecialEntry, SpecialKind, WireScanRequest, WireScanScope};
+pub use scan::{PrunedEntry, SpecialEntry, SpecialKind, WireScanRequest, WireScanScope};
 mod acquire;
 pub use acquire::AcquireRoot;
 mod operand;

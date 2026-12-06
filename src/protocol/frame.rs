@@ -95,6 +95,7 @@ pub enum FrameKind {
     /// Pathless SOURCE metadata or copied destination root lifecycle operation.
     CopiedRoot = 51,
     SpecialEntry = 52,
+    PrunedEntry = 53,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -153,6 +154,7 @@ impl TryFrom<u8> for FrameKind {
             50 => Ok(Self::FileGroup),
             51 => Ok(Self::CopiedRoot),
             52 => Ok(Self::SpecialEntry),
+            53 => Ok(Self::PrunedEntry),
             other => Err(ProtocolError::UnknownFrameKind(other)),
         }
     }
@@ -369,7 +371,7 @@ impl FrameHeader {
             ClientHello | ServerHello => super::handshake::MAX_HELLO_BYTES,
             SessionOpen | SessionReady => super::session::MAX_SESSION_BYTES,
             Entry => super::entry::MAX_ENTRY_CONTROL_BYTES,
-            SpecialEntry => super::scan::MAX_SPECIAL_ENTRY_BYTES,
+            SpecialEntry | PrunedEntry => super::scan::MAX_SPECIAL_ENTRY_BYTES,
             SignatureRequest => super::signature::MAX_SIGNATURE_REQUEST_BYTES,
             SignatureBatch => super::signature::MAX_SIGNATURE_BATCH_BYTES,
             SignatureEnd => super::signature::MAX_SIGNATURE_END_BYTES,

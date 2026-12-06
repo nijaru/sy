@@ -4,8 +4,9 @@ use crate::engine::domain::{
 use crate::engine::reconcile::{BoxError, EntryStream};
 use crate::engine::scan::{EntryMetadataRequest, ScanRequest, SpecialFile};
 use crate::protocol::{
-    Frame, FrameFlags, FrameKind, Platform, PlatformOs, ProtocolError, RelativeWirePath,
-    SpecialEntry, StreamId, WireEntry, WireEntryKind, WirePath, WireScanRequest, WireScanScope,
+    Frame, FrameFlags, FrameKind, Platform, PlatformOs, ProtocolError, PrunedEntry,
+    RelativeWirePath, SpecialEntry, StreamId, WireEntry, WireEntryKind, WirePath, WireScanRequest,
+    WireScanScope,
 };
 use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, StreamInbox};
 use crate::rooted_fs::RootedFs;
@@ -101,7 +102,16 @@ pub async fn request_scan(
     request: ScanRequest,
     peer: PlatformOs,
 ) -> Result<EntryStream> {
-    request_scoped_scan(sender, request, WireScanScope::Tree, peer, false, |_| {}).await
+    request_scoped_scan(
+        sender,
+        request,
+        WireScanScope::Tree,
+        peer,
+        false,
+        false,
+        |_| {},
+    )
+    .await
 }
 
 /// Inspect exactly one physical name under the negotiated root, without
@@ -112,7 +122,7 @@ pub async fn request_entry_scan(
     path: RelativePath,
     peer: PlatformOs,
 ) -> Result<EntryStream> {
-    request_observed_scan(sender, request, Some(path), peer, false, |_| {}).await
+    request_observed_scan(sender, request, Some(path), peer, false, false, |_| {}).await
 }
 
 pub(super) async fn request_observed_scan(
@@ -121,8 +131,10 @@ pub(super) async fn request_observed_scan(
     selected: Option<RelativePath>,
     peer: PlatformOs,
     source: bool,
+    pruned_entries: bool,
     observe: impl FnMut(&Entry),
 ) -> Result<EntryStream> {
+    let pruned_entries = source && selected.is_none() && pruned_entries;
     let scope = match selected {
         Some(path) => {
             validate_selected_name(path.as_path())?;
@@ -130,7 +142,16 @@ pub(super) async fn request_observed_scan(
         }
         None => WireScanScope::Tree,
     };
-    request_scoped_scan(sender, request, scope, peer, source, observe).await
+    request_scoped_scan(
+        sender,
+        request,
+        scope,
+        peer,
+        source,
+        pruned_entries,
+        observe,
+    )
+    .await
 }
 
 async fn request_scoped_scan(
@@ -139,6 +160,7 @@ async fn request_scoped_scan(
     scope: WireScanScope,
     peer: PlatformOs,
     source: bool,
+    pruned_entries: bool,
     observe: impl FnMut(&Entry),
 ) -> Result<EntryStream> {
     ensure_compatible_path_encoding(peer)?;
@@ -158,7 +180,7 @@ async fn request_scoped_scan(
     )?;
     sender.send(frame).await?;
 
-    capture_entry_stream(inbox, sender, peer, source, observe).await
+    capture_entry_stream(inbox, sender, peer, source, pruned_entries, observe).await
 }
 
 /// Serve one peer-opened scan stream.
@@ -178,6 +200,7 @@ pub async fn serve_incoming_scan_rooted(
         sender,
         peer,
         false,
+        false,
     )
     .await
 }
@@ -188,6 +211,7 @@ pub(super) async fn serve_incoming_scan_session(
     sender: &RouterSender,
     peer: PlatformOs,
     source: bool,
+    pruned_entries: bool,
 ) -> Result<()> {
     let IncomingStream { first, mut inbox } = incoming;
     let stream_id = inbox.stream_id();
@@ -207,7 +231,17 @@ pub(super) async fn serve_incoming_scan_session(
 
     match root {
         super::SessionRoot::Present(rooted) => {
-            serve_scan(rooted, request, selection, sender, stream_id, source).await?
+            let pruned_entries = source && selection.is_none() && pruned_entries;
+            serve_scan(
+                rooted,
+                request,
+                selection,
+                sender,
+                stream_id,
+                source,
+                pruned_entries,
+            )
+            .await?
         }
         super::SessionRoot::Pending(_) => {
             sender
@@ -243,6 +277,7 @@ async fn serve_scan(
     sender: &RouterSender,
     stream_id: StreamId,
     source: bool,
+    pruned_entries: bool,
 ) -> Result<()> {
     require_data_stream(stream_id)?;
     let mut entries = match (selection, source) {
@@ -258,6 +293,16 @@ async fn serve_scan(
         result = async {
             while let Some(entry) = entries.next().await {
                 let (kind, payload) = match entry {
+                    Ok(entry) if entry.is_protected() => {
+                        if !pruned_entries {
+                            continue;
+                        }
+                        let wire = PrunedEntry {
+                            relative_path: encode_relative_path(entry.path.as_path())?,
+                            kind: wire_entry_kind(entry.kind),
+                        };
+                        (FrameKind::PrunedEntry, wire.encode()?)
+                    }
                     Ok(entry) => (FrameKind::Entry, entry_to_wire(&entry)?.encode()?),
                     Err(error) if source => {
                         let special = error.downcast::<SpecialFile>().map_err(RemoteScanError::LocalScan)?;
@@ -298,6 +343,7 @@ async fn serve_scan(
     _sender: &RouterSender,
     stream_id: StreamId,
     _source: bool,
+    _pruned_entries: bool,
 ) -> Result<()> {
     require_data_stream(stream_id)?;
     Err(RemoteScanError::LocalScan(Box::new(
@@ -360,6 +406,7 @@ async fn capture_entry_stream(
     sender: &RouterSender,
     peer: PlatformOs,
     source: bool,
+    pruned_entries: bool,
     mut observe: impl FnMut(&Entry),
 ) -> Result<EntryStream> {
     let stream_id = inbox.stream_id();
@@ -402,6 +449,18 @@ async fn capture_entry_stream(
                         kind: special.special_kind,
                     })
                     .await?;
+            }
+            FrameKind::PrunedEntry if pruned_entries => {
+                require_empty_flags(frame)?;
+                reservation.grow(2 * frame.payload().len() as u64 + 128)?;
+                let pruned = PrunedEntry::decode(frame.payload())?;
+                drop(routed);
+                let entry = Entry::protected(
+                    decode_relative_path(pruned.relative_path, peer)?,
+                    native_entry_kind(pruned.kind),
+                );
+                capture.append(&entry).await?;
+                observe(&entry);
             }
             FrameKind::EntryEnd => {
                 require_entry_end_flags(frame)?;
@@ -474,11 +533,7 @@ fn wire_to_scan_request(request: &WireScanRequest) -> Result<ScanRequest> {
 fn entry_to_wire(entry: &Entry) -> Result<WireEntry> {
     Ok(WireEntry {
         path: encode_relative_path(entry.path.as_path())?,
-        kind: match entry.kind {
-            EntryKind::File => WireEntryKind::File,
-            EntryKind::Directory => WireEntryKind::Directory,
-            EntryKind::Symlink => WireEntryKind::Symlink,
-        },
+        kind: wire_entry_kind(entry.kind),
         size: entry.size,
         modified_seconds: entry.modified.seconds(),
         modified_nanoseconds: entry.modified.nanoseconds(),
@@ -504,11 +559,7 @@ fn wire_to_entry(entry: WireEntry, peer: PlatformOs) -> Result<Entry> {
 
     Ok(Entry {
         path,
-        kind: match entry.kind {
-            WireEntryKind::File => EntryKind::File,
-            WireEntryKind::Directory => EntryKind::Directory,
-            WireEntryKind::Symlink => EntryKind::Symlink,
-        },
+        kind: native_entry_kind(entry.kind),
         size: entry.size,
         modified,
         unix_mode: entry.unix_mode,
@@ -516,6 +567,23 @@ fn wire_to_entry(entry: WireEntry, peer: PlatformOs) -> Result<Entry> {
         identity: entry.identity.map(EntryIdentity::from_bytes),
         hardlink_group: entry.hardlink_group.map(EntryIdentity::from_bytes),
     })
+}
+
+#[cfg(any(unix, test))]
+fn wire_entry_kind(kind: EntryKind) -> WireEntryKind {
+    match kind {
+        EntryKind::File => WireEntryKind::File,
+        EntryKind::Directory => WireEntryKind::Directory,
+        EntryKind::Symlink => WireEntryKind::Symlink,
+    }
+}
+
+fn native_entry_kind(kind: WireEntryKind) -> EntryKind {
+    match kind {
+        WireEntryKind::File => EntryKind::File,
+        WireEntryKind::Directory => EntryKind::Directory,
+        WireEntryKind::Symlink => EntryKind::Symlink,
+    }
 }
 
 fn require_data_stream(stream_id: StreamId) -> Result<()> {

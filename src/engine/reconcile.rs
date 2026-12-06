@@ -342,6 +342,16 @@ impl OrderedReconciler {
         }
     }
 
+    pub(super) async fn redundant_retention(
+        &mut self,
+        source: &Entry,
+    ) -> Result<bool, EngineError> {
+        match &mut self.spelling {
+            Some(spelling) => spelling.redundant_retention(source).await,
+            None => Ok(false),
+        }
+    }
+
     pub async fn next(&mut self) -> Result<Option<ReconcileItem>, EngineError> {
         self.fill_heads().await?;
         self.merge_heads()

@@ -291,7 +291,8 @@ async fn execute_bound(
                         && !config.preserve.xattrs
                         && !config.preserve.acls
                         && !config.preserve.flags,
-                );
+                )
+                .with_legacy_spelling_peer(!remote.supports_pruned_source_entries());
             if let Some((policy, root)) = &backup_namespace {
                 preflight = preflight.with_backup(sy::engine::namespace::BackupNamespace {
                     policy,
@@ -338,22 +339,30 @@ async fn execute_bound(
             let max_size = config.max_size;
             let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
 
-            let mut special_filter = SourceFilterSelection::new(config.filter_engine.clone());
             let mut source_filter = SourceFilterSelection::new(config.filter_engine.clone());
             let source = source.filter_map(move |entry| {
                 use sy::engine::domain::{Entry, EntryKind};
+                // Apply client-side pruning to the remote enumeration too. The
+                // boundary name protects the slot; its descendants must not
+                // qualify parents that may be a regular file or link in OLD.
                 let selected = match entry {
                     Ok(entry) => {
-                        special_filter.includes(&entry);
-                        Ok(entry)
+                        if source_filter.prunes_descendant(&entry.path) {
+                            return std::future::ready(None);
+                        }
+                        if source_filter.includes(&entry) {
+                            Ok(entry)
+                        } else {
+                            Ok(Entry::protected(entry.path, entry.kind))
+                        }
                     }
                     Err(error) => match error.downcast::<sy::engine::scan::SpecialFile>() {
                         Ok(special) => {
-                            if special_filter.prunes_descendant(&special.path) {
+                            if source_filter.prunes_descendant(&special.path) {
                                 return std::future::ready(None);
                             }
                             let leaf = Entry::protected(special.path.clone(), EntryKind::File);
-                            if special_filter.includes(&leaf) {
+                            if source_filter.includes(&leaf) {
                                 Err(special as sy::engine::reconcile::BoxError)
                             } else {
                                 Ok(leaf)
@@ -385,8 +394,7 @@ async fn execute_bound(
                 },
                 preflight,
                 move |entry| {
-                    source_filter.includes(entry)
-                        && entry_in_size_scope(entry, min_size, max_size)
+                    entry_in_size_scope(entry, min_size, max_size)
                         && entry_selected_by_symlink_mode(entry, skip_symlinks)
                 },
                 move |entry| {

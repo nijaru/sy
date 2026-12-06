@@ -22,13 +22,21 @@ const MAX_PAIRS: usize = 256;
 const MAX_PAIR_PATH_BYTES: usize = 1024 * 1024;
 const AMBIGUOUS: [u8; 48] = [0; 48];
 
+type Replay = futures::stream::Peekable<EntryStream>;
+
 pub(super) struct SpellingMatches {
+    pairs: AliasPairs,
+    // Evaluate the (possibly stateful) selector once in raw SOURCE order.
+    unselected: Replay,
+    // Native lookup found a slot already represented by an exact or alias pair.
+    redundant: Replay,
+}
+
+#[derive(Default)]
+struct AliasPairs {
     desired: HashMap<RelativePath, Entry>,
     old: HashSet<RelativePath>,
     pair_bytes: usize,
-    // Evaluate the (possibly stateful) selector once, in raw SOURCE order.
-    // Replay the negative decisions in the same order instead of reapplying it.
-    unselected: futures::stream::Peekable<EntryStream>,
 }
 
 struct DestinationOnlyIndex {
@@ -160,43 +168,85 @@ impl SpellingMatches {
         source.replay(src.seal().await.map_err(scratch)?);
         destination.replay(dst.seal().await.map_err(scratch)?);
         index = index_batch(index, batch).await?;
-        let mut pairs = Self {
-            desired: HashMap::new(),
-            old: HashSet::new(),
-            pair_bytes: 0,
-            unselected: stop
-                .watch(unselected.seal().await.map_err(scratch)?)
-                .peekable(),
-        };
+        let mut pairs = AliasPairs::default();
+        let mut redundant = EntryCapture::new();
         pairs
             .join_aliases(
                 stop.watch(selected_only.seal().await.map_err(scratch)?),
                 spelling.qualification,
                 &mut index,
-                true,
+                None,
             )
             .await?;
         // A nonselected SOURCE can keep an otherwise unclaimed slot from
         // deletion, but cannot veto a selected claimant or displace an exact pair.
-        if spelling.protect_retained && index.is_some() {
+        if spelling.protect_retained {
             pairs
                 .join_aliases(
                     stop.watch(retained_only.seal().await.map_err(scratch)?),
                     spelling.qualification,
                     &mut index,
-                    false,
+                    Some(&mut redundant),
                 )
                 .await?;
         }
-        Ok(pairs)
+        Ok(Self {
+            pairs,
+            unselected: stop
+                .watch(unselected.seal().await.map_err(scratch)?)
+                .peekable(),
+            redundant: stop
+                .watch(redundant.seal().await.map_err(scratch)?)
+                .peekable(),
+        })
     }
 
+    pub(super) async fn source_in_scope(&mut self, source: &Entry) -> Result<bool, EngineError> {
+        Ok(!take_replayed(&mut self.unselected, source).await?)
+    }
+
+    pub(super) async fn redundant_retention(
+        &mut self,
+        source: &Entry,
+    ) -> Result<bool, EngineError> {
+        take_replayed(&mut self.redundant, source).await
+    }
+
+    pub(super) fn paired_old(&mut self, source: &Entry) -> Option<Entry> {
+        self.pairs.desired.remove(&source.path)
+    }
+
+    pub(super) fn suppress_old(&self, destination: &Entry) -> bool {
+        self.pairs.old.contains(&destination.path)
+    }
+}
+
+async fn take_replayed(replay: &mut Replay, source: &Entry) -> Result<bool, EngineError> {
+    match Pin::new(&mut *replay).peek().await {
+        None => Ok(false),
+        Some(Err(_)) => Err(EngineError::Invariant(
+            "cannot replay source spelling decisions",
+        )),
+        Some(Ok(entry)) => match entry.path.cmp(&source.path) {
+            std::cmp::Ordering::Greater => Ok(false),
+            std::cmp::Ordering::Equal => {
+                replay.next().await;
+                Ok(true)
+            }
+            std::cmp::Ordering::Less => Err(EngineError::Invariant(
+                "source spelling decisions out of order",
+            )),
+        },
+    }
+}
+
+impl AliasPairs {
     async fn join_aliases(
         &mut self,
         mut entries: EntryStream,
         qualification: &dyn NamespaceQualification,
         index: &mut Option<DestinationOnlyIndex>,
-        selected: bool,
+        mut redundant: Option<&mut EntryCapture>,
     ) -> Result<(), EngineError> {
         let window = qualification.spelling_lookup_window().get();
         let mut lookups = futures::stream::FuturesOrdered::new();
@@ -215,8 +265,14 @@ impl SpellingMatches {
             let (entry, Some(binding)) = observation? else {
                 continue;
             };
-            if self.old.contains(&binding.observed) && !selected {
-                continue;
+            if parent(&binding.observed) != parent(&entry.path) || binding.observed == entry.path {
+                return Err(unproven(&entry.path));
+            }
+            if let Some(redundant) = redundant.as_deref_mut() {
+                if self.old.contains(&binding.observed) {
+                    redundant.append(&entry).await.map_err(scratch)?;
+                    continue;
+                }
             }
             let old = if let Some(mut taken) = index.take() {
                 let by_path = key(&binding.observed);
@@ -233,16 +289,17 @@ impl SpellingMatches {
                 None
             };
             let Some(old) = old else {
-                if selected {
+                let Some(redundant) = redundant.as_deref_mut() else {
                     return Err(unproven(&entry.path));
-                }
+                };
+                // This slot is not in the destination-only set and cannot be
+                // deleted. The retained SOURCE is not another output claimant.
+                redundant.append(&entry).await.map_err(scratch)?;
                 continue;
             };
             if old.path != binding.observed
                 || (!old.is_protected() && old.identity != Some(binding.identity))
-                || old.path == entry.path
                 || old.is_directory()
-                || parent(&old.path) != parent(&entry.path)
                 || self.old.contains(&old.path)
             {
                 return Err(unproven(&entry.path));
@@ -259,33 +316,6 @@ impl SpellingMatches {
             self.desired.insert(entry.path, old);
         }
         Ok(())
-    }
-
-    pub(super) async fn source_in_scope(&mut self, source: &Entry) -> Result<bool, EngineError> {
-        match Pin::new(&mut self.unselected).peek().await {
-            None => Ok(true),
-            Some(Err(_)) => Err(EngineError::Invariant(
-                "cannot replay source spelling scope",
-            )),
-            Some(Ok(entry)) => match entry.path.cmp(&source.path) {
-                std::cmp::Ordering::Greater => Ok(true),
-                std::cmp::Ordering::Equal => {
-                    self.unselected.next().await;
-                    Ok(false)
-                }
-                std::cmp::Ordering::Less => {
-                    Err(EngineError::Invariant("source spelling scope out of order"))
-                }
-            },
-        }
-    }
-
-    pub(super) fn paired_old(&mut self, source: &Entry) -> Option<Entry> {
-        self.desired.remove(&source.path)
-    }
-
-    pub(super) fn suppress_old(&self, destination: &Entry) -> bool {
-        self.old.contains(&destination.path)
     }
 }
 

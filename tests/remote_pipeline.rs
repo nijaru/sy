@@ -416,6 +416,124 @@ async fn pull_respelling_rechecks_the_source_before_rename_or_deletion() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn lost_push_respelling_ack_reports_uncertainty_and_defers_deletion() {
+    use std::{fs, os::unix::fs::MetadataExt};
+    use sy::engine::delete_plan::{DeleteLimit, DeletePolicy};
+    use sy::protocol::{read_frame, write_frame, FrameKind};
+
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let old = destination.path().join("FILE");
+    let desired = destination.path().join("file");
+    let stale = destination.path().join("stale");
+    let time = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    for path in [&source.path().join("file"), &old] {
+        fs::write(path, b"same bytes").unwrap();
+        filetime::set_file_mtime(path, time).unwrap();
+    }
+    if !desired.exists() {
+        eprintln!("fixture volume is case-sensitive");
+        return;
+    }
+    let inode = fs::metadata(&old).unwrap().ino();
+    fs::write(&stale, b"delete only after confirmation").unwrap();
+
+    for lose_ack in [true, false] {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
+            .arg("__serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (mut proxy, reader) = tokio::io::duplex(64 * 1024);
+        let relay = tokio::spawn(async move {
+            if lose_ack {
+                loop {
+                    let frame = read_frame(&mut stdout).await.unwrap();
+                    // WireMutationResult::Respelled is the only response we lose.
+                    if frame.kind() == FrameKind::Ack && frame.payload().as_ref() == [5] {
+                        proxy.shutdown().await.unwrap();
+                        return;
+                    }
+                    write_frame(&mut proxy, &frame).await.unwrap();
+                }
+            }
+            tokio::io::copy(&mut stdout, &mut proxy).await.unwrap();
+        });
+        let mut session = ClientRemoteSession::connect(
+            reader,
+            child.stdin.take().unwrap(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                assume_exclusive_destination: false,
+                intent: Default::default(),
+            },
+            RouterConfig::default(),
+        )
+        .await
+        .unwrap();
+        let remote = session.request_handle();
+        let root = SourceRoot::open(source.path().to_path_buf()).await.unwrap();
+        let namespace = remote.begin_namespace_qualification().await.unwrap();
+        let request = ScanRequest::default();
+        let plan = preflight_sync(
+            root.entries(request),
+            remote.scan(request).await.unwrap(),
+            ComparisonPolicy::default(),
+            Some(DeletePolicy {
+                limit: DeleteLimit::Count(1),
+                force: false,
+            }),
+            NamespacePreflight::new(namespace.as_ref()).with_tree_spelling(true),
+            |_| true,
+        )
+        .await
+        .unwrap();
+        let executor = SyncExecutor::new(
+            EndpointPair::Push {
+                source: root,
+                destination: remote,
+            },
+            Scheduler::new(ResourceBudget::remote(1)).unwrap(),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            SyncController::new(executor, NonZeroUsize::MIN).execute(plan),
+        )
+        .await
+        .expect("push did not complete after spelling change");
+        let shutdown = session.shutdown().await;
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        relay.await.unwrap();
+        if lose_ack {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("spelling change 'FILE' -> 'file' may have committed"),
+                "{error}"
+            );
+        } else {
+            result.unwrap();
+            shutdown.unwrap();
+            assert!(status.success());
+        }
+        assert!(fs::read_dir(destination.path())
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == "file"));
+        assert_eq!(fs::metadata(&desired).unwrap().ino(), inode);
+        assert_eq!(stale.exists(), lose_ack);
+        assert_eq!(fs::read(source.path().join("file")).unwrap(), b"same bytes");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn push_respelling_rechecks_files_and_parent_spelling_before_rename_or_deletion() {
     use std::fs;
     use sy::engine::delete_plan::{DeleteLimit, DeletePolicy};

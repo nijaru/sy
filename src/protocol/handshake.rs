@@ -122,6 +122,8 @@ bitflags! {
         /// Supports the tree spelling extension; the namespace begin reply
         /// reports whether the held destination actually supports it.
         const TREE_SPELLING = 1 << 17;
+        /// Pull tree scans can carry protection-only pruned names.
+        const PRUNED_SOURCE_ENTRIES = 1 << 18;
     }
 }
 

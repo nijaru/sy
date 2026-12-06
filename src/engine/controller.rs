@@ -114,6 +114,9 @@ pub enum ControllerError {
         desired: RelativePath,
     },
 
+    #[error("cannot safely delete '{0}' on a destination that folds names: the SSH peer does not support spelling-aware deletion protection; upgrade it or omit --delete")]
+    LegacySpellingDelete(RelativePath),
+
     #[error("content comparison was not supplied for {0}")]
     UnsupportedContentComparison(RelativePath),
 
@@ -658,18 +661,18 @@ where
                 if let Some(delete) = &mut delete {
                     delete.observe_source_only(&source).await?;
                 }
-                if source.is_protected() {
-                    if delete.is_some() {
-                        collision_detector
-                            .record(&destination_path, qualification)
-                            .await?;
-                    }
-                    continue;
-                }
                 if !reconciler
                     .source_in_scope(&source, &mut plan_in_scope)
                     .await?
                 {
+                    // A retained name is not an output, but without a native
+                    // join it can still constrain mirror deletion. Don't guess
+                    // that a differently spelled original slot is unrelated.
+                    if delete.is_some() && !reconciler.redundant_retention(&source).await? {
+                        collision_detector
+                            .record(&destination_path, qualification)
+                            .await?;
+                    }
                     continue;
                 }
                 collision_detector
@@ -771,6 +774,18 @@ where
                         .observe_destination_only(&destination, in_scope)
                         .await?
                     {
+                        if namespace.legacy_spelling_peer {
+                            use crate::engine::namespace::NamespaceParent;
+                            let parent = destination
+                                .path
+                                .parent()
+                                .map_or(NamespaceParent::Root, NamespaceParent::Directory);
+                            if !qualification.qualify(parent).await?.is_byte_exact() {
+                                return Err(ControllerError::LegacySpellingDelete(
+                                    destination.path,
+                                ));
+                            }
+                        }
                         for (dir_op, dir_meta) in clean_dirs.drain(..) {
                             has_directory_operations = true;
                             if let Some(meta) = dir_meta {

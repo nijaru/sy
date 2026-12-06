@@ -69,6 +69,23 @@ impl SpecialEntry {
     }
 }
 
+/// An enumerated SOURCE name pruned before traversal and never copy authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunedEntry {
+    pub relative_path: RelativeWirePath,
+    pub kind: super::WireEntryKind,
+}
+
+impl PrunedEntry {
+    pub fn encode(&self) -> Result<Bytes> {
+        encode_control(self, MAX_SPECIAL_ENTRY_BYTES)
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self> {
+        decode_control(payload, MAX_SPECIAL_ENTRY_BYTES)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

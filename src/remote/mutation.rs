@@ -48,6 +48,14 @@ pub enum RemoteMutationError {
 
     #[error("namespace mutation acknowledgement has invalid payload kind, size, or flags")]
     InvalidAck,
+
+    #[error("spelling change '{old}' -> '{desired}' may have committed: {source}")]
+    RespellUnconfirmed {
+        old: RelativePath,
+        desired: RelativePath,
+        #[source]
+        source: Box<RemoteMutationError>,
+    },
 }
 
 impl From<SharedRouterError> for RemoteMutationError {
@@ -194,12 +202,25 @@ pub(crate) async fn request_respell_file(
     peer: PlatformOs,
 ) -> Result<()> {
     ensure_compatible_path_encoding(peer)?;
-    let old = encode_relative_path(old.as_path())?;
-    let desired = encode_relative_path(desired.as_path())?;
-    let mutation = WireMutation::respell_file(old, desired, *expected.as_bytes());
-    match request_mutation_payload(sender, mutation).await? {
-        WireMutationResult::Respelled => Ok(()),
-        _ => Err(RemoteMutationError::InvalidAck),
+    let mutation = WireMutation::respell_file(
+        encode_relative_path(old.as_path())?,
+        encode_relative_path(desired.as_path())?,
+        *expected.as_bytes(),
+    );
+    let mut inbox = send_mutation(sender, mutation).await?;
+    let stream_id = inbox.stream_id();
+    let unconfirmed = |source| RemoteMutationError::RespellUnconfirmed {
+        old: old.clone(),
+        desired: desired.clone(),
+        source: Box::new(source),
+    };
+    match receive_ack(&mut inbox, stream_id).await {
+        Ok(WireMutationResult::Respelled) => Ok(()),
+        Ok(_) => Err(unconfirmed(RemoteMutationError::InvalidAck)),
+        // The agent's own diagnostic can distinguish a refusal from an
+        // error after the native rename. Preserve it as reported.
+        Err(error @ RemoteMutationError::Peer(_)) => Err(error),
+        Err(error) => Err(unconfirmed(error)),
     }
 }
 
@@ -240,8 +261,14 @@ async fn request_mutation_payload(
     sender: &RouterSender,
     mutation: WireMutation,
 ) -> Result<WireMutationResult> {
+    let mut inbox = send_mutation(sender, mutation).await?;
+    let stream_id = inbox.stream_id();
+    receive_ack(&mut inbox, stream_id).await
+}
+
+async fn send_mutation(sender: &RouterSender, mutation: WireMutation) -> Result<StreamInbox> {
     let payload = mutation.encode()?;
-    let mut inbox = sender.open_stream()?;
+    let inbox = sender.open_stream()?;
     let stream_id = inbox.stream_id();
     sender
         .send(Frame::new(
@@ -251,7 +278,7 @@ async fn request_mutation_payload(
             payload,
         )?)
         .await?;
-    receive_ack(&mut inbox, stream_id).await
+    Ok(inbox)
 }
 
 pub(super) async fn serve_incoming_mutation_rooted(

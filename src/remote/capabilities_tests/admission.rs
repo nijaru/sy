@@ -15,9 +15,11 @@ async fn without_acls(
         writer,
         RouterConfig::default(),
     ));
-    // This peer also predates the tree-spelling extension and expects Begun.
-    let mut capabilities =
-        process_capabilities() - (CapabilitySet::ACL | CapabilitySet::TREE_SPELLING);
+    // This peer also predates both spelling extensions.
+    let mut capabilities = process_capabilities()
+        - (CapabilitySet::ACL
+            | CapabilitySet::TREE_SPELLING
+            | CapabilitySet::PRUNED_SOURCE_ENTRIES);
     if !hardlinks {
         capabilities.remove(CapabilitySet::HARDLINK);
     }
@@ -178,6 +180,48 @@ async fn server_refuses_unnegotiated_acl_operations_before_dispatch() {
         failures.is_empty(),
         "unnegotiated ACL requests: {failures:?}"
     );
+}
+
+#[tokio::test]
+async fn legacy_pull_peer_does_not_receive_pruned_entries() {
+    use crate::engine::scan::ScanRequest;
+    use crate::remote::runtime::IncomingRequest;
+    use futures::TryStreamExt;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("hidden")).unwrap();
+    std::fs::write(root.path().join(".ignore"), b"/hidden/\n").unwrap();
+    std::fs::write(root.path().join("public"), b"visible").unwrap();
+    let (mut client, mut server) = without_acls(Operation::Pull, root.path(), false).await;
+    let sender = client.sender();
+    let (scan, served) = tokio::join!(
+        crate::remote::scan::request_observed_scan(
+            &sender,
+            ScanRequest::default(),
+            None,
+            Platform::current().os,
+            true,
+            false,
+            |_| {},
+        ),
+        async {
+            let Some(IncomingRequest::Scan(incoming)) = server.next_request().await.unwrap() else {
+                panic!("missing source scan");
+            };
+            server.scan_handler().serve(incoming).await
+        }
+    );
+    served.unwrap();
+    let entries = scan.unwrap().try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.path.as_path())
+            .collect::<Vec<_>>(),
+        [Path::new(".ignore"), Path::new("public")]
+    );
+    server.shutdown().await.unwrap();
+    client.shutdown().await.unwrap();
 }
 
 #[tokio::test]
