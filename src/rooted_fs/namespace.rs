@@ -213,20 +213,22 @@ impl Record {
         if self.observed != observed {
             return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
         }
-        // On filesystems with volume-wide (non-per-directory) folding semantics,
-        // matching (st_dev, st_ino) already pins the same filesystem and inode.
-        #[cfg(target_os = "linux")]
-        if let Some(expected) = self.profile.mount.mount_id {
-            // SAFETY: the directory binding keeps this FD live.
-            if crate::fs_util::namespace::mount_id(unsafe { BorrowedFd::borrow_raw(fd) })?
-                != Some(expected)
-            {
-                return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
-            }
-        }
         if self.profile.has_static_directory_profile() {
+            // Inode identity pins a volume-wide profile, but on Linux another
+            // mount of that inode can still apply different mount options.
+            #[cfg(target_os = "linux")]
+            if let Some(expected) = self.profile.mount.mount_id {
+                // SAFETY: the directory binding keeps this FD live.
+                if crate::fs_util::namespace::mount_id(unsafe { BorrowedFd::borrow_raw(fd) })?
+                    != Some(expected)
+                {
+                    return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
+                }
+            }
             return Ok(());
         }
+        // The full profile comparison includes the mount ID; do not query it
+        // again separately for a filesystem that needs requalification.
         // SAFETY: caller retains the live directory for this synchronous query.
         let profile = qualify_directory(
             unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
