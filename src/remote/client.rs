@@ -41,6 +41,7 @@ pub struct ClientRemoteHandle {
     peer: PlatformOs,
     protocol_version: ProtocolVersion,
     serial_file_window: bool,
+    wide_push_window: bool,
     capabilities: EndpointCapabilities,
     sender: RouterSender,
     binding: std::sync::Arc<ClientRootBinding>,
@@ -105,6 +106,10 @@ impl ClientRemoteSession {
                 .server
                 .capabilities
                 .contains(CapabilitySet::SERIAL_FILE_WINDOW),
+            wide_push_window: self
+                .server
+                .capabilities
+                .contains(CapabilitySet::WIDE_PUSH_WINDOW),
             capabilities: self.capabilities,
             sender: self.router.sender(),
             binding: std::sync::Arc::clone(&self.binding),
@@ -122,6 +127,10 @@ impl ClientRemoteHandle {
         } else {
             requested
         }
+    }
+
+    pub(crate) const fn supports_wide_push(&self) -> bool {
+        self.wide_push_window && !self.serial_file_window
     }
 
     /// Close remote admission and unblock outstanding requests. The session

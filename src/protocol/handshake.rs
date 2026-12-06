@@ -134,6 +134,8 @@ bitflags! {
         const NAMESPACE_SEAL_WRITES = 1 << 22;
         /// Profiled OLD scans can return up to four positional profile frames.
         const NAMESPACE_SCAN_PROFILE_BATCHES = 1 << 23;
+        /// ServerHello only: this agent has headroom for 128 PUSH operations.
+        const WIDE_PUSH_WINDOW = 1 << 24;
     }
 }
 

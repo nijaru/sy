@@ -214,6 +214,11 @@ where
     }
     if crate::resource::ProcessProfile::current() == crate::resource::ProcessProfile::Constrained {
         capabilities.insert(CapabilitySet::SERIAL_FILE_WINDOW);
+    } else if router_config.idle_timeout.is_none()
+        && router_config.max_active_streams >= 256
+        && crate::resource::ProcessProfile::supports_wide_push()
+    {
+        capabilities.insert(CapabilitySet::WIDE_PUSH_WINDOW);
     }
     let server = ServerHello::new(
         SUPPORTED_VERSIONS.max,
@@ -516,8 +521,8 @@ fn process_capabilities() -> CapabilitySet {
 
 fn negotiated_capabilities(client: &ClientHello, server: &ServerHello) -> CapabilitySet {
     let mut capabilities = client.capabilities & server.capabilities;
-    // The server's admission limit is not a mutually enabled operation.
-    capabilities.remove(CapabilitySet::SERIAL_FILE_WINDOW);
+    // Server resource hints are not mutually enabled operations.
+    capabilities.remove(CapabilitySet::SERIAL_FILE_WINDOW | CapabilitySet::WIDE_PUSH_WINDOW);
     // A common text codec does not translate POSIX UID/GID entries into
     // macOS UUID principals (or ordered allow/deny ACEs into POSIX policy).
     if !matches!(

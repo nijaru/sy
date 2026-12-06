@@ -174,6 +174,44 @@ pub(super) async fn execute_with_handle(
     .map(|(stats, _)| stats)
 }
 
+fn push_budget(
+    config: &SyncConfig,
+    baseline: usize,
+    file_creates: u64,
+    empty_destination_delay: Option<std::time::Duration>,
+) -> Result<ResourceBudget> {
+    let active_files = u32::try_from(baseline).map_err(|_| {
+        SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
+    })?;
+    // A larger window amortizes the waits between receipts on a delayed
+    // connection, but increases native contention on a fast one. Leave
+    // explicit limits and either peer's constrained profile alone.
+    if active_files >= 64
+        && config.automatic_parallel
+        && file_creates >= 512
+        && empty_destination_delay
+            .is_some_and(|delay| delay >= std::time::Duration::from_millis(20))
+        && config.timeout.is_none()
+        && config.bwlimit.is_none()
+        && !config.remove_source_files
+        && config.backup.is_none()
+        && !config.preserve.hardlinks
+        && !config.preserve.xattrs
+        && !config.preserve.acls
+        && !config.preserve.flags
+        && compression_policy(config).is_none()
+    {
+        // At 256 KiB per admitted small whole-file copy, 16 MiB caps the
+        // effective window at 64 even when the item count permits more.
+        // Keep half of the standard router's stream slots unallocated.
+        return Ok(ResourceBudget {
+            buffered_bytes: 32 * 1024 * 1024,
+            ..ResourceBudget::remote(128)
+        });
+    }
+    Ok(ResourceBudget::remote(active_files))
+}
+
 async fn execute_bound(
     source_authority: sy::endpoint::source_root::SourceRoot,
     destination_root: &Path,
@@ -223,13 +261,15 @@ async fn execute_bound(
         stop_scan.send_replace(true);
         remote.cancel_requests();
     };
-    let plan = ssh_run
+    let (plan, empty_destination_delay) = ssh_run
         .interrupt
         .during_preflight(stop_work, async {
+            let begin_started = Instant::now();
             let namespace = remote
                 .begin_namespace_qualification()
                 .await
                 .map_err(map_io)?;
+            let begin_elapsed = begin_started.elapsed();
             let backup_namespace = remote.backup_namespace_qualification().map_err(map_io)?;
             let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref())
                 .with_tree_spelling(
@@ -258,6 +298,7 @@ async fn execute_bound(
             let mut progress = reporter.planning_observer();
             let mut parents = sy::engine::namespace::ScannedParents::new(namespace.as_ref());
             let mut old_is_empty = true;
+            let scan_request_started = Instant::now();
             let destination = remote
                 .scan_for_planning(
                     destination_scan_request(config),
@@ -274,6 +315,10 @@ async fn execute_bound(
                 )
                 .await
                 .map_err(map_io)?;
+            // Use the faster of two small completed requests on this session.
+            // This is observed request delay, not SSH startup or a link RTT.
+            let empty_destination_delay =
+                old_is_empty.then(|| begin_elapsed.min(scan_request_started.elapsed()));
             let source = match &scope {
                 sy::engine::domain::SyncScope::Tree => {
                     source_authority.filtered_entries(source_request, config.filter_engine.clone())
@@ -366,7 +411,7 @@ async fn execute_bound(
                     .map_err(map_controller_error)?;
             }
 
-            Ok(plan)
+            Ok((plan, empty_destination_delay))
         })
         .await?;
 
@@ -382,14 +427,17 @@ async fn execute_bound(
         return Ok((stats, timings));
     }
 
-    let max_in_flight = NonZeroUsize::new(remote.limit_file_window(config.file_window(true)))
-        .ok_or_else(|| {
-            SyncError::Config("parallel transfer count must be greater than zero".to_string())
-        })?;
-    let active_files = u32::try_from(max_in_flight.get()).map_err(|_| {
-        SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
+    let budget = push_budget(
+        config,
+        remote.limit_file_window(config.file_window(true)),
+        plan.planned_file_creates(),
+        empty_destination_delay.filter(|_| {
+            remote.supports_wide_push() && sy::resource::ProcessProfile::supports_wide_push()
+        }),
+    )?;
+    let max_in_flight = NonZeroUsize::new(budget.active_files as usize).ok_or_else(|| {
+        SyncError::Config("parallel transfer count must be greater than zero".to_string())
     })?;
-    let budget = ResourceBudget::remote(active_files);
     let scheduler = Scheduler::new(budget).map_err(map_io)?;
     let executor = SyncExecutor::new(
         sy::endpoint::execution::EndpointPair::Push {
@@ -427,6 +475,40 @@ async fn execute_bound(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn larger_push_budget_requires_a_delayed_empty_tree_and_automatic_admission() {
+        use std::time::Duration;
+
+        let delay = Some(Duration::from_millis(30));
+        let mut config = SyncConfig::test_default();
+        for automatic in [false, true] {
+            config.automatic_parallel = automatic;
+            let budget = push_budget(&config, 64, 512, delay).unwrap();
+            assert_eq!(budget.active_files, if automatic { 128 } else { 64 });
+            assert_eq!(
+                budget.buffered_bytes,
+                (if automatic { 32 } else { 16 }) << 20
+            );
+        }
+        for (baseline, creates, delay) in [
+            (1, 512, delay),
+            (8, 512, delay),
+            (64, 512, None),
+            (64, 512, Some(Duration::from_millis(19))),
+            (64, 511, delay),
+        ] {
+            assert_eq!(
+                push_budget(&config, baseline, creates, delay).unwrap(),
+                ResourceBudget::remote(baseline as u32),
+            );
+        }
+        config.timeout = Some(1);
+        assert_eq!(
+            push_budget(&config, 64, 512, delay).unwrap(),
+            ResourceBudget::remote(64)
+        );
+    }
 
     #[cfg(all(unix, any(not(feature = "acl"), not(target_os = "macos"))))]
     #[tokio::test]

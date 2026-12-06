@@ -287,6 +287,10 @@ impl SyncPlan {
         self.operations
     }
 
+    pub(crate) const fn planned_file_creates(&self) -> u64 {
+        self.semantic_summary.files_created
+    }
+
     pub fn eligible_destination_entries(&self) -> u64 {
         self.delete
             .as_ref()

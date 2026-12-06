@@ -8,7 +8,30 @@ struct Limits {
     memory: Option<u64>,
     memory_high: Option<u64>,
     tasks: Option<u64>,
-    descriptor_limited: bool,
+    descriptors: Option<u64>,
+}
+
+fn current_limits() -> &'static Limits {
+    static LIMITS: std::sync::OnceLock<Limits> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        let limits = linux::limits();
+        #[cfg(not(target_os = "linux"))]
+        let limits = Limits::default();
+        Limits {
+            descriptors: descriptor_limit(),
+            ..limits
+        }
+    })
+}
+
+impl Limits {
+    fn supports_wide_push(&self) -> bool {
+        self.descriptors.is_some_and(|n| n >= 1024)
+            && self.memory.is_none_or(|n| n >= 128 * MB)
+            && self.memory_high.is_none_or(|n| n >= 128 * MB)
+            && self.tasks.is_none_or(|n| n >= 256)
+    }
 }
 
 /// Select an admission profile once, before starting the CLI or SSH agent.
@@ -22,26 +45,20 @@ pub enum ProcessProfile {
 
 impl ProcessProfile {
     pub fn current() -> Self {
-        static PROFILE: std::sync::OnceLock<ProcessProfile> = std::sync::OnceLock::new();
-        *PROFILE.get_or_init(|| {
-            #[cfg(target_os = "linux")]
-            let limits = linux::limits();
-            #[cfg(not(target_os = "linux"))]
-            let limits = Limits::default();
-            Self::from_limits(Limits {
-                descriptor_limited: descriptors_are_limited(),
-                ..limits
-            })
-        })
+        Self::from_limits(current_limits())
     }
 
-    fn from_limits(limits: Limits) -> Self {
+    pub(crate) fn supports_wide_push() -> bool {
+        current_limits().supports_wide_push()
+    }
+
+    fn from_limits(limits: &Limits) -> Self {
         if [limits.memory, limits.memory_high]
             .into_iter()
             .flatten()
             .any(|limit| limit <= 64 * MB)
             || limits.tasks.is_some_and(|limit| limit <= 32)
-            || limits.descriptor_limited
+            || limits.descriptors.is_some_and(|n| n < 256)
         {
             Self::Constrained
         } else {
@@ -64,7 +81,8 @@ impl ProcessProfile {
     }
 }
 
-fn descriptors_are_limited() -> bool {
+#[allow(clippy::unnecessary_cast)] // rlim_t is platform-specific.
+fn descriptor_limit() -> Option<u64> {
     #[cfg(unix)]
     {
         // Four native copy workers can hold 32 ancestor pins each, before
@@ -74,12 +92,12 @@ fn descriptors_are_limited() -> bool {
         // SAFETY: getrlimit writes a complete rlimit into this live output
         // buffer on success; failure leaves it unread.
         unsafe {
-            libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) == 0
-                && limit.assume_init().rlim_cur < 256
+            (libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) == 0)
+                .then(|| limit.assume_init().rlim_cur as u64)
         }
     }
     #[cfg(not(unix))]
-    false
+    None
 }
 
 const KB: u64 = 1024;
@@ -122,21 +140,54 @@ mod tests {
                 ..Limits::default()
             },
             Limits {
-                descriptor_limited: true,
+                descriptors: Some(64),
                 ..Limits::default()
             },
         ] {
-            let profile = ProcessProfile::from_limits(limits);
+            let profile = ProcessProfile::from_limits(&limits);
             assert_eq!(profile, ProcessProfile::Constrained);
             assert_eq!(profile.worker_threads(128), 1);
             assert_eq!(profile.file_window(64), 1);
             assert_eq!(profile.file_window(0), 0);
         }
-        let profile = ProcessProfile::from_limits(Limits::default());
+        let profile = ProcessProfile::from_limits(&Limits::default());
         assert_eq!(profile, ProcessProfile::Normal);
         assert_eq!(profile.worker_threads(128), 8);
         assert_eq!(profile.worker_threads(2), 2);
         assert_eq!(profile.file_window(64), 64);
+    }
+
+    #[test]
+    fn wider_push_requires_descriptor_memory_and_task_headroom() {
+        let ample = Limits {
+            descriptors: Some(1024),
+            ..Limits::default()
+        };
+        assert!(ample.supports_wide_push());
+        for limits in [
+            Limits {
+                descriptors: None,
+                ..ample
+            },
+            Limits {
+                descriptors: Some(1023),
+                ..ample
+            },
+            Limits {
+                memory: Some(96 * MB),
+                ..ample
+            },
+            Limits {
+                memory_high: Some(96 * MB),
+                ..ample
+            },
+            Limits {
+                tasks: Some(255),
+                ..ample
+            },
+        ] {
+            assert!(!limits.supports_wide_push());
+        }
     }
 
     #[test]
