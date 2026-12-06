@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Reuse the root write check when an empty target's child directories are
   proved absent. On Linux 7.0 and later, query FUSE mount options by descriptor
   when possible instead of repeatedly reading the mount table.
+- Let the agent create directories under independent, already-observed parents
+  concurrently. Reuse the original held parent for the last pre-commit absence
+  check on file creates; native publication still revalidates the full binding.
+- On compatible SSH peers, fold a final bounded parent write check into the
+  namespace seal to save a round trip. Explicit idle deadlines keep the
+  requests separate.
 
 ### Fixed
 

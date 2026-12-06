@@ -377,7 +377,7 @@ both directions and was also faster on the small-file SSH workload.
 
 ### NTFS-3G push
 
-The 0.6.1 candidate, released sy 0.6.0, and rsync 3.5.2 were compared on the
+The 0.6.1 candidate at `dee3acf`, released sy 0.6.0, and rsync 3.5.2 were compared on the
 same 698-file tree on Fedora, from Btrfs to fixed-mode NTFS-3G. The tools ran
 their real clients and agents over process pipes, not OpenSSH. These are
 wall-clock medians of three interleaved samples per case. Names, contents, and
@@ -397,6 +397,23 @@ rsync was faster on this fixture, especially for the initial copy. Batched
 qualification requires support on both sy peers. On supported Linux kernels,
 the sy agent can also query FUSE mount options by descriptor instead of
 rereading the mount table. Staging refusal and explicit exclusivity are unchanged.
+
+A later 0.6.1 pass used the same fixture and compared with `dee3acf` and rsync
+again. Independent mkdirs and a shorter path to file publication cut fresh-copy
+time. Combining the last write check with Seal also cut a round trip for the
+one-file update. These are fresh interleaved medians, not a comparison across
+separate runs.
+
+| Workload | Added RTT | `dee3acf` | Optimized 0.6.1 | rsync 3.5.2 |
+|----------|----------:|----------:|----------------:|------------:|
+| Initial copy | 0 ms | 0.645 s | 0.378 s | 0.156 s |
+| Unchanged dry run | 30 ms | 0.294 s | 0.314 s | 0.250 s |
+| Unchanged apply | 30 ms | 0.324 s | 0.317 s | 0.261 s |
+| One changed file | 30 ms | 0.412 s | 0.359 s | 0.276 s |
+| Initial copy | 30 ms | 1.577 s | 1.371 s | 0.401 s |
+
+The later comparison used five samples for the copy and update cases, and
+three for the unchanged cases. rsync still leads, particularly on initial copies.
 
 To run the local benchmark harness:
 

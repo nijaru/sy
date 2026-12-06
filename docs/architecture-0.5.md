@@ -428,21 +428,29 @@ can batch verification of observed parents against their original bindings.
 After an empty destination scan, compatible peers can batch predictions for
 new parents, rejecting existing names along each predicted path. When every
 prefix below the held root is proved absent, those predicted parents share
-one root write-access check. Other parents qualify on demand. Sealing still
-rechecks each recorded absence and all original profiles.
+one root write-access check. Other parents qualify on demand. When both peers
+support it, a single final write batch can ride with Seal: every write check
+must pass before the native seal rechecks the recorded absences and profiles.
+An explicit idle deadline keeps the checks separate.
 Paths are protocol data, never SSH shell arguments. A SOURCE session rejects
 ordinary destination mutations; optional source removal needs explicit intent
-and its terminal phase. Copied-root controls are pathless and role-checked:
+and its terminal phase. Single-directory creates under observed parent chains
+can overlap on independent native parents. A per-parent lock serializes sibling
+creation, and compound creation or work under pending ancestors still excludes
+all overlapping directory creation in that catalogue. Copied-root controls are
+pathless and role-checked:
 PULL reads metadata from its held SOURCE, and PUSH prepares and finalizes its
 copied destination at drained barriers. A PUSH peer cannot use an ordinary
 first-child acquisition to bypass copied-root preparation. Session-scoped operation IDs are handles, not global
 filesystem identities or cryptographic source references.
 
 File capture and publication are separate events. PUSH acknowledges verified
-private capture before a separate Publish. PULL closes its source producer
-before local publication. A capture acknowledgment does not mean destination
-success. Normal file completion carries the actual required result; no second
-SOURCE proof exchange is added afterward.
+private capture before a separate Publish. An ordinary absent create checks
+for arrivals on its original held parent when entering native publication;
+the native commit still validates the sealed ancestry before the effect. PULL
+closes its source producer before local publication. A capture acknowledgment
+does not mean destination success. Normal file completion carries the actual
+required result; no second SOURCE proof exchange is added afterward.
 
 Multiplex independent files with bounded fairness. A constrained agent declares
 a one-file window in ServerHello, which the client applies before opening
