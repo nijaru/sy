@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Return the actual remote staging refusal in stderr and JSON output, with
   a dry-run example. Permissionless staging still requires the explicit
   exclusivity assertion and compatible preservation options.
+- Report an exact APFS name that appeared after discovery as a destination
+  change, while still refusing the copy before applying that plan.
 
 ## [0.6.0]
 

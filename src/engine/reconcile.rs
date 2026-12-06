@@ -52,6 +52,9 @@ pub enum EngineError {
         source: BoxError,
     },
 
+    #[error("destination entry changed after discovery: an unscanned name appeared at {0}")]
+    LateDestinationEntry(RelativePath),
+
     #[error("engine invariant violated: {0}")]
     Invariant(&'static str),
 }

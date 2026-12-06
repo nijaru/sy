@@ -265,7 +265,12 @@ impl AliasPairs {
             let (entry, Some(binding)) = observation? else {
                 continue;
             };
-            if parent(&binding.observed) != parent(&entry.path) || binding.observed == entry.path {
+            if binding.observed == entry.path {
+                // Only unmatched SOURCE entries reach native lookup here. An
+                // exact hit cannot join to an original OLD observation.
+                return Err(EngineError::LateDestinationEntry(entry.path));
+            }
+            if parent(&binding.observed) != parent(&entry.path) {
                 return Err(unproven(&entry.path));
             }
             if let Some(redundant) = redundant.as_deref_mut() {

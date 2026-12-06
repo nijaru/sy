@@ -23,6 +23,12 @@ impl NamespaceQualification for NativeLookup {
         path: &'a RelativePath,
     ) -> BoxFuture<'a, NamespaceResult<Option<SpellingLookup>>> {
         Box::pin(async move {
+            if path.as_path() == Path::new("late-exact") {
+                return Ok(Some(SpellingLookup {
+                    observed: path.clone(),
+                    identity: EntryIdentity::from_bytes([3; 32]),
+                }));
+            }
             // The deliberately non-fold-equivalent name distinguishes a
             // trusted endpoint lookup from inference using a Unicode key.
             Ok(path
@@ -93,6 +99,19 @@ async fn suppresses_early_old_and_keeps_unrelated_extra_in_logical_order() {
         if source.path.as_path() == Path::new("z-target") && destination.path.as_path() == Path::new("a-observed"))
     );
     assert!(reconciler.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn exact_native_hit_for_unmatched_source_is_a_late_destination_entry() {
+    let mut reconciler = OrderedReconciler::new(
+        stream(vec![file("late-exact", 2)]),
+        stream(vec![file("a-observed", 1)]),
+    );
+    let stop = super::super::super::controller::PreflightStop::default();
+    assert!(matches!(
+        reconciler.next_planned(SPELLING, &stop, &mut |_| true).await,
+        Err(EngineError::LateDestinationEntry(path)) if path.as_path() == Path::new("late-exact")
+    ));
 }
 
 #[tokio::test]
