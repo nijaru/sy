@@ -629,6 +629,56 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn namespace_begin_sends_native_refusal_before_shutdown() {
+        let root = tempfile::tempdir().unwrap();
+        let blocked = root.path().join("blocked");
+        let destination = blocked.join("destination");
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (sr, sw) = tokio::io::split(server_io);
+        let server = tokio::spawn(serve_transport(sr, sw, RouterConfig::default()));
+        let client = ClientRemoteSession::connect(
+            cr,
+            cw,
+            crate::remote::operand::SessionQuery::Destination {
+                assume_exclusive_destination: false,
+                path: &destination,
+                source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: true,
+                intent: Default::default(),
+            },
+            RouterConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        // The session admitted a pending tree. A file arriving at a required
+        // directory before Begin makes the native namespace binding fail.
+        std::fs::write(&blocked, b"keep").unwrap();
+        let refused = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.request_handle().begin_namespace_qualification(),
+        )
+        .await
+        .unwrap()
+        .err()
+        .expect("namespace must refuse the blocked directory");
+        let server_error = server.await.unwrap().unwrap_err().to_string();
+        let RemoteSessionError::Namespace(crate::remote::namespace::NamespaceRpcError::Peer(
+            detail,
+        )) = refused
+        else {
+            panic!("expected the server's refusal, got {refused}");
+        };
+        assert!(
+            !detail.is_empty() && server_error.contains(&detail),
+            "{server_error}"
+        );
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn namespace_barrier_refuses_an_unacknowledged_scan() {
         use crate::protocol::{WireScanRequest, WireScanScope};
 

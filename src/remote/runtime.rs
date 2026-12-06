@@ -809,10 +809,17 @@ impl ServerRemoteSession {
                 crate::rooted_fs::operand::DestinationRoot::Pending(pending.clone())
             }
         };
-        let (bound, authority) = root
-            .with_namespace_qualification()
-            .await
-            .map_err(crate::remote::namespace::NamespaceRpcError::from)?;
+        let (bound, authority) = match root.with_namespace_qualification().await {
+            Ok(bound) => bound,
+            Err(error) => {
+                // Send the native refusal while the Begin stream is still live.
+                // Without it the client only sees an unexpected stream end.
+                self.sender()
+                    .flush_stream_error(inbox.stream_id(), &error.to_string())
+                    .await;
+                return Err(crate::remote::namespace::NamespaceRpcError::from(error).into());
+            }
+        };
         self.opened.rooted = match bound {
             crate::rooted_fs::operand::DestinationRoot::Present(rooted) => {
                 SessionRoot::Present(rooted)
