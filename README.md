@@ -379,22 +379,24 @@ both directions and was also faster on the small-file SSH workload.
 
 The 0.6.1 candidate, released sy 0.6.0, and rsync 3.5.2 were compared on the
 same 698-file tree on Fedora, from Btrfs to fixed-mode NTFS-3G. The tools ran
-their real client and agent over process pipes with **30 ms of added round-trip
-latency**, not over OpenSSH. These are wall-clock medians of three interleaved
-samples. Names, contents, and descendant timestamps were verified outside
-timing. sy used `-a --no-perms --assume-exclusive-destination` on disposable
-scratch; rsync used `-rlt`.
+their real clients and agents over process pipes, not OpenSSH. These are
+wall-clock medians of three interleaved samples per case. Names, contents, and
+descendant timestamps were verified outside timing. sy used
+`-a --no-perms --assume-exclusive-destination` on disposable scratch; rsync used
+`-rlt`.
 
-| Workload | sy 0.6.0 | sy 0.6.1 candidate | rsync 3.5.2 |
-|----------|--------:|-------------------:|------------:|
-| Unchanged dry run | 12.75 s | 0.32 s | 0.25 s |
-| Unchanged apply | 14.15 s | 0.33 s | 0.26 s |
-| One changed file | 14.28 s | 0.45 s | 0.26 s |
-| Initial copy | 22.52 s | 2.16 s | 0.39 s |
+| Workload | Added RTT | sy 0.6.0 | sy 0.6.1 candidate | rsync 3.5.2 |
+|----------|----------:|---------:|-------------------:|------------:|
+| Initial copy | 0 ms | 1.36 s | 0.51 s | 0.21 s |
+| Unchanged dry run | 30 ms | 12.70 s | 0.37 s | 0.25 s |
+| Unchanged apply | 30 ms | 14.17 s | 0.31 s | 0.27 s |
+| One changed file | 30 ms | 14.30 s | 0.40 s | 0.25 s |
+| Initial copy | 30 ms | 22.49 s | 1.60 s | 0.43 s |
 
-rsync still led on this fixture, especially for the initial copy. The new
-qualification paths require support on both sy peers; the staging refusal
-and explicit exclusivity requirement are unchanged.
+rsync was faster on this fixture, especially for the initial copy. Batched
+qualification requires support on both sy peers. On supported Linux kernels,
+the sy agent can also query FUSE mount options by descriptor instead of
+rereading the mount table. Staging refusal and explicit exclusivity are unchanged.
 
 To run the local benchmark harness:
 

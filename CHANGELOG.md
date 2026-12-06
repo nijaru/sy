@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep independent directory branches moving during creation and
   finalization. Reuse native staging and publication checks on regular
   pushes without relaxing destination custody.
+- Buffer small agent namespace catalogues within the existing spill limits.
+  Reuse the root write check when an empty target's child directories are
+  proved absent. On Linux 7.0 and later, query FUSE mount options by descriptor
+  when possible instead of repeatedly reading the mount table.
 
 ### Fixed
 
@@ -27,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exclusivity assertion and compatible preservation options.
 - Report an exact APFS name that appeared after discovery as a destination
   change, while still refusing the copy before applying that plan.
+- On Linux FUSE, give a deferred private hardlink a bounded time to retire
+  before reporting committed cleanup failure. sy never removes FUSE's hidden
+  name or any other unexpected entry.
 
 ## [0.6.0]
 

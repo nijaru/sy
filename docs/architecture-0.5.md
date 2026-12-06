@@ -274,6 +274,12 @@ survives private-name retirement, verify a no-follow observation pin on that
 link against the existing seal before closing the private data descriptors.
 FUSE, NFS and SMB can delay unlink while a private data handle stays open.
 The pin change does not advance the seal or authorize any different inode.
+After a successful private hardlink unlink in an isolated regular-file stage,
+Linux FUSE may still be processing retirement. Retry removal of the original
+stage directory for a bounded time only if it is now empty or contains just the
+matching deferred link. Never unlink that hidden name. Preserve the first
+verified link-count transition as the seal and report committed cleanup
+failure if the directory cannot be removed.
 For user-file retirement on those mounts, a pin on the retiring name can
 become unobservable. When later work needs the post-unlink inode state, acquire a
 separately verified surviving link before mutation. Limit witness lookup to
@@ -420,8 +426,10 @@ non-uniform tree can carry the original directory profiles in its bounded
 destination scan trailer. Older peers and scans too large for the trailer
 can batch verification of observed parents against their original bindings.
 After an empty destination scan, compatible peers can batch predictions for
-new parents, rejecting existing names along each predicted path. Other
-parents qualify on demand. Sealing still rechecks the catalogue.
+new parents, rejecting existing names along each predicted path. When every
+prefix below the held root is proved absent, those predicted parents share
+one root write-access check. Other parents qualify on demand. Sealing still
+rechecks each recorded absence and all original profiles.
 Paths are protocol data, never SSH shell arguments. A SOURCE session rejects
 ordinary destination mutations; optional source removal needs explicit intent
 and its terminal phase. Copied-root controls are pathless and role-checked:
