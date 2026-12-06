@@ -14,6 +14,7 @@ use crate::remote::path::{
     decode_relative_path, encode_relative_path, ensure_compatible_path_encoding, RemotePathError,
 };
 use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, StreamInbox};
+use futures::{stream::FuturesOrdered, StreamExt};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -146,6 +147,7 @@ impl NamespaceHandler {
                             "namespace is no longer uniform",
                         ))?;
                 for path in paths {
+                    self.sender.check_active()?;
                     let parent = NamespaceParent::Directory(decode_relative_path(path, self.peer)?);
                     if self.authority.qualify(parent.clone()).await? != profile
                         || self.authority.wire_mount(parent).await? != mount
@@ -178,6 +180,7 @@ impl NamespaceHandler {
             }
             WireNamespaceRequest::CheckParentsWrite(paths) => {
                 for path in paths {
+                    self.sender.check_active()?;
                     let path = decode_relative_path(path, self.peer)?;
                     self.authority.qualify_namespace_write(&path).await?;
                 }
@@ -466,6 +469,18 @@ impl ParentBatch {
 }
 
 impl PlanningCache {
+    fn install_parent_profiles(
+        &mut self,
+        profiles: Vec<(NamespaceParent, crate::protocol::WireParentProfile)>,
+    ) {
+        for (parent, (semantics, mount)) in profiles {
+            if self.profiles.len() == PROFILE_CACHE_LIMIT {
+                break;
+            }
+            self.profiles.insert(parent, (semantics.into(), mount));
+        }
+    }
+
     async fn spill(&mut self, sender: &RouterSender, batch: WireNamespaceRequest) -> Result<()> {
         let payload = batch.encode()?;
         self.reservation
@@ -507,18 +522,34 @@ impl RemoteNamespaceQualification {
             WireNamespaceRequest::CheckParentsWrite(_) => WireNamespaceResult::ParentsWritable,
             _ => return Err(ProtocolError::InvalidMessage("invalid namespace spool batch").into()),
         };
-        if request(&self.sender, batch).await? != expected {
-            return Err(ProtocolError::InvalidMessage(
-                "namespace registration got wrong-phase reply",
-            )
-            .into());
+        request_checked(&self.sender, batch, |reply| {
+            if reply != expected {
+                return Err(ProtocolError::InvalidMessage(
+                    "namespace registration got wrong-phase reply",
+                )
+                .into());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    fn preflight_batch_window(&self) -> usize {
+        // The new-parent extension identifies peers that support this phase's
+        // multiplexed preflight. Keep the legacy path and explicit timeout
+        // behavior single-stream.
+        if self.new_parent_batch {
+            self.sender.spelling_lookup_window().get().min(4)
+        } else {
+            1
         }
-        Ok(())
     }
 
     async fn flush_parents(&self, cache: &mut PlanningCache) -> Result<()> {
         // These checks need to complete before seal, not before processing the
         // next entry. Wide trees spill both kinds of batches to one file.
+        let window = self.preflight_batch_window();
+        let mut requests = FuturesOrdered::new();
         if let Some(file) = &mut cache.spool {
             file.flush().await?;
             if file.metadata().await?.len() != cache.spool_bytes {
@@ -536,21 +567,42 @@ impl RemoteNamespaceQualification {
                 }
                 let mut payload = vec![0; length];
                 file.read_exact(&mut payload).await?;
-                self.send_parent_batch(WireNamespaceRequest::decode(&payload)?)
-                    .await?;
+                requests.push_back(self.send_parent_batch(WireNamespaceRequest::decode(&payload)?));
+                if requests.len() == window {
+                    requests
+                        .next()
+                        .await
+                        .expect("a full batch queue is nonempty")?;
+                }
                 consumed += length as u64 + 4;
             }
             if consumed != cache.spool_bytes {
                 return Err(ProtocolError::InvalidMessage("namespace spool count changed").into());
             }
         }
-        if let Some(parents) = cache.uniform.take() {
-            self.send_parent_batch(WireNamespaceRequest::QualifyUniform(parents))
-                .await?;
+        for batch in [
+            cache
+                .uniform
+                .take()
+                .map(WireNamespaceRequest::QualifyUniform),
+            cache
+                .writable
+                .take()
+                .map(WireNamespaceRequest::CheckParentsWrite),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            requests.push_back(self.send_parent_batch(batch));
+            if requests.len() == window {
+                requests
+                    .next()
+                    .await
+                    .expect("a full batch queue is nonempty")?;
+            }
         }
-        if let Some(paths) = cache.writable.take() {
-            self.send_parent_batch(WireNamespaceRequest::CheckParentsWrite(paths))
-                .await?;
+        while let Some(result) = requests.next().await {
+            result?;
         }
         cache.spool.take();
         cache.reservation.take();
@@ -710,6 +762,14 @@ impl RemoteNamespaceQualification {
         let mut lease = self.planning_lease()?;
         let mut batch = ParentBatch::default();
         let mut keys = Vec::new();
+        let mut requests = FuturesOrdered::new();
+        // OLD scans with profiles normally do not need this fallback. Keep its
+        // one-stream behavior; the initial-copy prediction path can pipeline.
+        let window = if matches!(kind, ParentBatchKind::New) {
+            self.preflight_batch_window()
+        } else {
+            1
+        };
         for parent in parents {
             let key = NamespaceParent::Directory(parent);
             if lease.cache().profiles.contains_key(&key) {
@@ -719,14 +779,22 @@ impl RemoteNamespaceQualification {
                 unreachable!()
             };
             if let Some(paths) = batch.push(encode_relative_path(path.as_path())?) {
-                self.prime_batch(paths, &mut keys, lease.cache(), stop, kind)
-                    .await?;
+                requests.push_back(self.prime_batch(paths, std::mem::take(&mut keys), stop, kind));
+                if requests.len() == window {
+                    let result = requests
+                        .next()
+                        .await
+                        .expect("a full batch queue is nonempty")?;
+                    lease.cache().install_parent_profiles(result);
+                }
             }
             keys.push(key);
         }
         if let Some(paths) = batch.take() {
-            self.prime_batch(paths, &mut keys, lease.cache(), stop, kind)
-                .await?;
+            requests.push_back(self.prime_batch(paths, keys, stop, kind));
+        }
+        while let Some(result) = requests.next().await {
+            lease.cache().install_parent_profiles(result?);
         }
         lease.ready(());
         Ok(())
@@ -735,11 +803,10 @@ impl RemoteNamespaceQualification {
     async fn prime_batch(
         &self,
         paths: Vec<RelativeWirePath>,
-        keys: &mut Vec<NamespaceParent>,
-        cache: &mut PlanningCache,
+        keys: Vec<NamespaceParent>,
         stop: &PreflightStop,
         kind: ParentBatchKind,
-    ) -> Result<()> {
+    ) -> Result<Vec<(NamespaceParent, crate::protocol::WireParentProfile)>> {
         if stop.is_stopped() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
@@ -763,12 +830,7 @@ impl RemoteNamespaceQualification {
         })
         .await?;
         debug_assert_eq!(keys.len(), expected);
-        for (parent, (semantics, mount)) in keys.drain(..).zip(profiles) {
-            if cache.profiles.len() < PROFILE_CACHE_LIMIT {
-                cache.profiles.insert(parent, (semantics.into(), mount));
-            }
-        }
-        Ok(())
+        Ok(keys.into_iter().zip(profiles).collect())
     }
 
     async fn mount(

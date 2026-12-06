@@ -14,6 +14,8 @@ use tokio::sync::oneshot;
 struct Trace {
     batches: Vec<usize>,
     new_batches: Vec<usize>,
+    new_waiting_for_ack: std::collections::HashSet<StreamId>,
+    new_batch_peak: usize,
     batch_waiting_for_ack: Option<StreamId>,
     single_parents: usize,
     single_root: usize,
@@ -69,10 +71,10 @@ where
                     }
                     WireNamespaceRequest::QualifyNewParents(paths) => {
                         assert!(scan_acked, "new parent batch dispatched during discovery");
-                        assert!(trace
-                            .batch_waiting_for_ack
-                            .replace(frame.stream_id())
-                            .is_none());
+                        assert!(trace.new_waiting_for_ack.insert(frame.stream_id()));
+                        trace.new_batch_peak =
+                            trace.new_batch_peak.max(trace.new_waiting_for_ack.len());
+                        assert!(trace.new_batch_peak <= 4);
                         trace.new_batches.push(paths.len());
                     }
                     WireNamespaceRequest::Qualify(WireNamespaceParent::Directory(_)) => {
@@ -81,7 +83,10 @@ where
                     WireNamespaceRequest::Qualify(WireNamespaceParent::Root) => {
                         trace.single_root += 1
                     }
-                    WireNamespaceRequest::Seal => trace.sealed = true,
+                    WireNamespaceRequest::Seal => {
+                        assert!(trace.new_waiting_for_ack.is_empty());
+                        trace.sealed = true;
+                    }
                     _ => {}
                 }
             }
@@ -90,6 +95,10 @@ where
                 assert_eq!(frame.flags(), FrameFlags::empty());
                 assert!(frame.payload().is_empty());
                 trace.batch_waiting_for_ack = None;
+            }
+            FrameKind::Ack if trace.new_waiting_for_ack.remove(&frame.stream_id()) => {
+                assert_eq!(frame.flags(), FrameFlags::empty());
+                assert!(frame.payload().is_empty());
             }
             _ => {}
         }
@@ -354,6 +363,7 @@ async fn empty_destination_batches_new_parents_only_with_compatible_peer() {
                 trace.new_batches,
                 if eligible { vec![64, 1] } else { vec![] }
             );
+            assert_eq!(trace.new_batch_peak, if eligible { 2 } else { 0 });
             if non_uniform {
                 assert_eq!(trace.single_parents, if eligible { 0 } else { 65 });
             }
