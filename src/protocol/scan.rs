@@ -32,6 +32,7 @@ fn decode_scan_profiles<'de, D: serde::Deserializer<'de>>(
 }
 
 impl WireScanProfiles {
+    #[cfg(any(unix, test))]
     pub(crate) fn encode(&self) -> Result<Bytes> {
         if !(1..=MAX_SCAN_PROFILES).contains(&self.0.len()) {
             return Err(super::ProtocolError::InvalidMessage(
