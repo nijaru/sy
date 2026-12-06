@@ -415,7 +415,11 @@ Negotiate operand roles, preservation and following intent, and actual capabilit
 PUSH also carries the destination exclusivity assertion and permission intent.
 Parent qualification reports the complete mount profile. Preflight uses it for
 name, size, symlink, exchange, and timestamp rules and asks the agent to check
-actual parent write access. Paths are protocol data, never SSH shell arguments. A SOURCE session rejects
+actual parent write access. With a compatible peer, a push to an existing
+non-uniform tree can batch qualification of parents seen during destination
+discovery. Each parent is checked against its original binding; unobserved
+parents still qualify on demand, and sealing still rechecks the catalogue.
+Paths are protocol data, never SSH shell arguments. A SOURCE session rejects
 ordinary destination mutations; optional source removal needs explicit intent
 and its terminal phase. Copied-root controls are pathless and role-checked:
 PULL reads metadata from its held SOURCE, and PUSH prepares and finalizes its
