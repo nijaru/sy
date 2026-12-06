@@ -12,6 +12,7 @@ use crate::remote::path::{
     decode_relative_path, encode_relative_path, ensure_compatible_path_encoding, RemotePathError,
 };
 use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, StreamInbox};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -36,6 +37,13 @@ pub enum NamespaceRpcError {
 }
 
 type Result<T> = std::result::Result<T, NamespaceRpcError>;
+
+/// Upper bound on client-side retention of observed destination parent
+/// profiles. Non-uniform mounts qualify each parent individually; retaining
+/// observed profiles avoids re-qualifying a parent for every child entry.
+/// Parents beyond this bound fall back to re-qualifying (the previous
+/// behavior), so a pathological tree cannot grow the cache without limit.
+const PROFILE_CACHE_LIMIT: usize = 32 * 1024;
 
 #[derive(Clone)]
 pub(super) struct NamespaceHandler {
@@ -297,6 +305,7 @@ pub(super) struct RemoteNamespaceQualification {
 struct PlanningCache {
     profile: Option<(NamespaceSemantics, WireMountCapabilities)>,
     recent: Option<(NamespaceParent, (NamespaceSemantics, WireMountCapabilities))>,
+    profiles: HashMap<NamespaceParent, (NamespaceSemantics, WireMountCapabilities)>,
     writable_parent: Option<NamespaceParent>,
     uniform: ParentBatch,
     writable: ParentBatch,
@@ -496,6 +505,10 @@ impl RemoteNamespaceQualification {
             cache.recent = Some((native_parent, profile));
             return Ok(profile);
         }
+        if let Some(profile) = cache.profiles.get(&native_parent).copied() {
+            cache.recent = Some((native_parent, profile));
+            return Ok(profile);
+        }
         let message = if self.backup {
             WireNamespaceRequest::QualifyBackup(parent)
         } else {
@@ -515,6 +528,9 @@ impl RemoteNamespaceQualification {
                 .into())
             }
         };
+        if cache.profiles.len() < PROFILE_CACHE_LIMIT {
+            cache.profiles.insert(native_parent.clone(), profile);
+        }
         cache.recent = Some((native_parent, profile));
         Ok(profile)
     }

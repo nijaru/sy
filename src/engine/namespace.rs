@@ -133,7 +133,7 @@ impl NamespaceSemantics {
 
 /// The directory whose native rules govern a child name. Root is an explicit
 /// empty parent, not an invalid/empty `RelativePath`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NamespaceParent {
     Root,
     Directory(RelativePath),
