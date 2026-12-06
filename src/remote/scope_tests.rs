@@ -109,6 +109,26 @@ async fn reject(selected: &Path, operation: Operation, kind: FrameKind, payload:
 }
 
 #[tokio::test]
+async fn combined_seal_cannot_qualify_writes_outside_the_selected_entry() {
+    let fixture = tempfile::tempdir().unwrap();
+    let chosen = fixture.path().join("chosen");
+    std::fs::write(&chosen, b"selected").unwrap();
+    for operation in [Operation::Push, Operation::PreviewPush] {
+        reject(
+            &chosen,
+            operation,
+            FrameKind::NamespaceRequest,
+            WireNamespaceRequest::SealWithWrites(vec![wire_path(Path::new("other/file"))])
+                .encode()
+                .unwrap(),
+        )
+        .await;
+    }
+    assert_eq!(std::fs::read(&chosen).unwrap(), b"selected");
+    assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn entry_sessions_refuse_tree_spelling_even_when_desired_is_selected() {
     let fixture = tempfile::tempdir().unwrap();
     let selected = fixture.path().join("chosen");

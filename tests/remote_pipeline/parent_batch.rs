@@ -20,6 +20,7 @@ struct Trace {
     single_parents: usize,
     single_root: usize,
     write_paths: Vec<sy::protocol::RelativeWirePath>,
+    sealed_writes: bool,
     profiled_scan: bool,
     sealed: bool,
 }
@@ -36,9 +37,9 @@ where
     let mut hello = ClientHello::decode(frame.payload()).unwrap();
     hello.capabilities.remove(CapabilitySet::TREE_SPELLING);
     if !allow_new_parents {
-        hello
-            .capabilities
-            .remove(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH);
+        hello.capabilities.remove(
+            CapabilitySet::NAMESPACE_NEW_PARENT_BATCH | CapabilitySet::NAMESPACE_SEAL_WRITES,
+        );
     }
     let offer = Frame::control(FrameKind::ClientHello, hello.encode().unwrap()).unwrap();
     write_frame(&mut writer, &offer).await.unwrap();
@@ -89,6 +90,12 @@ where
                     }
                     WireNamespaceRequest::Seal => {
                         assert!(trace.new_waiting_for_ack.is_empty());
+                        trace.sealed = true;
+                    }
+                    WireNamespaceRequest::SealWithWrites(paths) => {
+                        assert!(trace.new_waiting_for_ack.is_empty());
+                        trace.write_paths.extend(paths);
+                        trace.sealed_writes = true;
                         trace.sealed = true;
                     }
                     _ => {}
@@ -374,6 +381,7 @@ async fn empty_destination_batches_new_parents_only_with_compatible_peer() {
             if non_uniform {
                 assert_eq!(trace.single_parents, if eligible { 0 } else { 65 });
             }
+            assert_eq!(trace.sealed_writes, eligible);
             if eligible {
                 assert_eq!(trace.write_paths.len(), 1);
                 assert_eq!(trace.write_paths[0].components().count(), 1);

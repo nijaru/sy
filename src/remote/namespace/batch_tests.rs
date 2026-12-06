@@ -391,6 +391,7 @@ async fn start_handler_batch(
         tree_spelling,
         parent_batch,
         new_parent_batch: false,
+        seal_writes: false,
     };
     let request = WireNamespaceRequest::QualifyParents(vec![
         RelativeWirePath::from_components([b"a"]).unwrap(),
@@ -522,7 +523,7 @@ async fn failed_batch_has_no_prefix_and_successful_batch_cannot_authorize_a_repl
             let (sr, sw) = tokio::io::split(server_io);
             let mut client = FrameRouter::start(cr, cw, RouterRole::Client, RouterConfig::default()).unwrap();
             let mut server = FrameRouter::start(sr, sw, RouterRole::Server, RouterConfig::default()).unwrap();
-            let handler = NamespaceHandler { authority: Arc::new(proof), sender: server.sender(), peer: platform(), resolved: ResolvedOperand::Tree, tree_spelling: false, parent_batch: true, new_parent_batch: false };
+            let handler = NamespaceHandler { authority: Arc::new(proof), sender: server.sender(), peer: platform(), resolved: ResolvedOperand::Tree, tree_spelling: false, parent_batch: true, new_parent_batch: false, seal_writes: false };
             let server_task = tokio::spawn(async move {
                 let incoming = server.incoming().recv().await.unwrap().unwrap();
                 let (request, inbox) = decode_request(incoming).unwrap();

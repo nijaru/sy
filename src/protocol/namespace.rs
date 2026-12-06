@@ -92,6 +92,8 @@ pub enum WireNamespaceRequest {
     QualifyParents(#[serde(deserialize_with = "decode_parents")] Vec<RelativeWirePath>),
     /// Capture and return profiles for directories predicted absent, never OLD.
     QualifyNewParents(#[serde(deserialize_with = "decode_parents")] Vec<RelativeWirePath>),
+    /// Check a final bounded write batch before committing the namespace seal.
+    SealWithWrites(#[serde(deserialize_with = "decode_parents")] Vec<RelativeWirePath>),
 }
 
 impl WireNamespaceRequest {
@@ -99,7 +101,8 @@ impl WireNamespaceRequest {
         if let Self::QualifyUniform(paths)
         | Self::CheckParentsWrite(paths)
         | Self::QualifyParents(paths)
-        | Self::QualifyNewParents(paths) = self
+        | Self::QualifyNewParents(paths)
+        | Self::SealWithWrites(paths) = self
         {
             if !valid_parent_count(paths.len())
                 || paths
@@ -291,6 +294,10 @@ mod tests {
             (
                 WireNamespaceRequest::Seal,
                 postcard::to_allocvec(&4_u32).unwrap(),
+            ),
+            (
+                WireNamespaceRequest::SealWithWrites(vec![path.clone()]),
+                postcard::to_allocvec(&(13_u32, [path.as_encoded()].as_slice())).unwrap(),
             ),
         ] {
             assert_eq!(WireNamespaceRequest::decode(&fixture).unwrap(), request);
@@ -558,6 +565,7 @@ mod tests {
                 12_u32,
                 WireNamespaceRequest::QualifyNewParents as fn(_) -> _,
             ),
+            (13_u32, WireNamespaceRequest::SealWithWrites as fn(_) -> _),
         ] {
             let path = RelativeWirePath::from_components([b"dir"]).unwrap();
             let request: WireNamespaceRequest = make_request(vec![path.clone(); 64]);

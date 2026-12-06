@@ -209,6 +209,9 @@ where
     let client = ClientHello::decode(frame.payload())?;
 
     let mut capabilities = process_capabilities();
+    if router_config.idle_timeout.is_some() {
+        capabilities.remove(CapabilitySet::NAMESPACE_SEAL_WRITES);
+    }
     if crate::resource::ProcessProfile::current() == crate::resource::ProcessProfile::Constrained {
         capabilities.insert(CapabilitySet::SERIAL_FILE_WINDOW);
     }
@@ -504,7 +507,8 @@ fn process_capabilities() -> CapabilitySet {
             | CapabilitySet::PRUNED_SOURCE_ENTRIES
             | CapabilitySet::NAMESPACE_PARENT_BATCH
             | CapabilitySet::NAMESPACE_NEW_PARENT_BATCH
-            | CapabilitySet::NAMESPACE_SCAN_PROFILES,
+            | CapabilitySet::NAMESPACE_SCAN_PROFILES
+            | CapabilitySet::NAMESPACE_SEAL_WRITES,
     );
     capabilities
 }

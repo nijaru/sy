@@ -89,7 +89,8 @@ pub(crate) fn authorize(
                 | crate::protocol::WireNamespaceRequest::Qualify(
                     crate::protocol::WireNamespaceParent::Root,
                 ) => Ok(()),
-                crate::protocol::WireNamespaceRequest::CheckParentsWrite(paths) => {
+                crate::protocol::WireNamespaceRequest::CheckParentsWrite(paths)
+                | crate::protocol::WireNamespaceRequest::SealWithWrites(paths) => {
                     paths.into_iter().try_for_each(require_selected)
                 }
                 crate::protocol::WireNamespaceRequest::BackupInputSize(path, _) => {

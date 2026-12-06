@@ -130,6 +130,8 @@ bitflags! {
         const NAMESPACE_NEW_PARENT_BATCH = 1 << 20;
         /// Destination scans can return original directory profiles.
         const NAMESPACE_SCAN_PROFILES = 1 << 21;
+        /// An agent can apply a final parent write check before sealing.
+        const NAMESPACE_SEAL_WRITES = 1 << 22;
     }
 }
 

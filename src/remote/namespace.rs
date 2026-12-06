@@ -63,6 +63,7 @@ pub(super) struct NamespaceHandler {
     pub(super) tree_spelling: bool,
     pub(super) parent_batch: bool,
     pub(super) new_parent_batch: bool,
+    pub(super) seal_writes: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -180,11 +181,7 @@ impl NamespaceHandler {
                 WireNamespaceResult::BackupAddressValidated
             }
             WireNamespaceRequest::CheckParentsWrite(paths) => {
-                for path in paths {
-                    self.sender.check_active()?;
-                    let path = decode_relative_path(path, self.peer)?;
-                    self.authority.qualify_namespace_write(&path).await?;
-                }
+                self.check_parents_write(paths).await?;
                 WireNamespaceResult::ParentsWritable
             }
             WireNamespaceRequest::BackupInputSize(path, identity) => {
@@ -236,8 +233,29 @@ impl NamespaceHandler {
                 self.authority.seal().await?;
                 WireNamespaceResult::Sealed
             }
+            WireNamespaceRequest::SealWithWrites(paths) => {
+                if !self.seal_writes {
+                    return Err(ProtocolError::InvalidMessage(
+                        "combined namespace seal was not enabled for this session",
+                    )
+                    .into());
+                }
+                self.check_parents_write(paths).await?;
+                self.sender.check_active()?;
+                self.authority.seal().await?;
+                WireNamespaceResult::Sealed
+            }
         };
         reply_and_ack(&self.sender, inbox, reply).await
+    }
+
+    async fn check_parents_write(&self, paths: Vec<RelativeWirePath>) -> Result<()> {
+        for path in paths {
+            self.sender.check_active()?;
+            let path = decode_relative_path(path, self.peer)?;
+            self.authority.qualify_namespace_write(&path).await?;
+        }
+        Ok(())
     }
 
     async fn qualify_parents(
@@ -359,6 +377,7 @@ pub(super) async fn begin(
         parent_batch,
         new_parent_batch: false,
         scan_profiles: false,
+        seal_writes: false,
         pending_copied_root: false,
         planning: Mutex::new(PlanningState::default()),
         #[cfg(unix)]
@@ -377,6 +396,7 @@ pub(super) struct RemoteNamespaceQualification {
     parent_batch: bool,
     new_parent_batch: bool,
     scan_profiles: bool,
+    seal_writes: bool,
     pending_copied_root: bool,
     planning: Mutex<PlanningState>,
     #[cfg(unix)]
@@ -640,6 +660,7 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
         parent_batch: false,
         new_parent_batch: false,
         scan_profiles: false,
+        seal_writes: false,
         pending_copied_root: false,
         planning: Mutex::new(PlanningState::default()),
         #[cfg(unix)]
@@ -657,6 +678,8 @@ impl RemoteNamespaceQualification {
             self.parent_batch && negotiated.contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH);
         self.scan_profiles =
             self.parent_batch && negotiated.contains(CapabilitySet::NAMESPACE_SCAN_PROFILES);
+        self.seal_writes = negotiated.contains(CapabilitySet::NAMESPACE_SEAL_WRITES)
+            && !self.sender.has_idle_timeout();
         self
     }
 
@@ -1222,8 +1245,20 @@ impl NamespaceQualification for RemoteNamespaceQualification {
         Box::pin(async move {
             let result = async {
                 let mut lease = self.planning_lease()?;
-                self.flush_parents(lease.cache()).await?;
-                match request(&self.sender, WireNamespaceRequest::Seal).await {
+                let cache = lease.cache();
+                // Only fold a single final write batch. If earlier or uniform
+                // batches are waiting, preserve the bounded parallel flush.
+                let seal =
+                    if self.seal_writes && cache.batches == 0 && cache.uniform.paths.is_empty() {
+                        cache.writable.take().map_or(
+                            WireNamespaceRequest::Seal,
+                            WireNamespaceRequest::SealWithWrites,
+                        )
+                    } else {
+                        self.flush_parents(cache).await?;
+                        WireNamespaceRequest::Seal
+                    };
+                match request(&self.sender, seal).await {
                     Ok(WireNamespaceResult::Sealed) => {
                         lease.seal();
                         Ok(())
@@ -1369,10 +1404,13 @@ mod tests {
         }
         fn qualify_namespace_write<'a>(
             &'a self,
-            _: &'a crate::engine::domain::RelativePath,
+            path: &'a crate::engine::domain::RelativePath,
         ) -> BoxFuture<'a, PreflightResult<()>> {
-            Box::pin(async {
+            Box::pin(async move {
                 self.writes.fetch_add(1, Ordering::SeqCst);
+                if path.as_path() == Path::new("unwritable") {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+                }
                 Ok(())
             })
         }
@@ -1393,6 +1431,67 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn combined_seal_refuses_unnegotiated_or_unwritable_batches_without_sealing() {
+        use crate::protocol::write_frame;
+        use crate::remote::router::{FrameRouter, RouterConfig, RouterRole};
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for negotiated in [false, true] {
+                let (io, mut peer) = tokio::io::duplex(4096);
+                let (reader, writer) = tokio::io::split(io);
+                let mut server =
+                    FrameRouter::start(reader, writer, RouterRole::Server, RouterConfig::default())
+                        .unwrap();
+                let authority = Arc::new(Authority {
+                    uniform: false,
+                    seals: AtomicUsize::new(0),
+                    parents: std::sync::Mutex::default(),
+                    writes: AtomicUsize::new(0),
+                    backups: AtomicUsize::new(0),
+                });
+                let handler = NamespaceHandler {
+                    authority: authority.clone(),
+                    sender: server.sender(),
+                    peer: crate::protocol::Platform::current().os,
+                    resolved: ResolvedOperand::Tree,
+                    tree_spelling: false,
+                    parent_batch: false,
+                    new_parent_batch: false,
+                    seal_writes: negotiated,
+                };
+                let request = WireNamespaceRequest::SealWithWrites(vec![encode_relative_path(
+                    Path::new("unwritable"),
+                )
+                .unwrap()]);
+                write_frame(
+                    &mut peer,
+                    &Frame::new(
+                        FrameKind::NamespaceRequest,
+                        FrameFlags::FINAL,
+                        StreamId::new(1),
+                        request.encode().unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+                assert!(handler
+                    .serve(server.incoming().recv().await.unwrap().unwrap())
+                    .await
+                    .is_err());
+                assert_eq!(
+                    authority.writes.load(Ordering::SeqCst),
+                    usize::from(negotiated)
+                );
+                assert_eq!(authority.seals.load(Ordering::SeqCst), 0);
+                let _ = server.shutdown().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1491,6 +1590,7 @@ mod tests {
                         tree_spelling: false,
                         parent_batch: false,
                         new_parent_batch: false,
+                        seal_writes: false,
                     };
                     while let Some(incoming) = server.incoming().recv().await.unwrap() {
                         let request =

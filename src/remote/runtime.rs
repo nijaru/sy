@@ -805,6 +805,11 @@ impl ServerRemoteSession {
                     .ready()
                     .capabilities
                     .contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH),
+                seal_writes: self
+                    .ready()
+                    .capabilities
+                    .contains(CapabilitySet::NAMESPACE_SEAL_WRITES)
+                    && !self.sender().has_idle_timeout(),
             })
     }
 
