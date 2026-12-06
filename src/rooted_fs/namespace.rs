@@ -1553,9 +1553,13 @@ impl RootedFs {
         c.operation(|c| {
             let (record, _) = c.walk_from(&self.namespace_prefix, &self.root_fd, path, false)?;
             let parent_path = path.parent().ok_or_else(invalid)?;
-            let (original, _) =
-                c.walk_from(&self.namespace_prefix, &self.root_fd, parent_path, false)?;
-            original.verify(parent, &self.namespace_prefix.join(parent_path))?;
+            // A scoped mkdir walks the leaf from the caller's very same held
+            // parent. That walk already checked the original parent profile.
+            if !parent_path.as_os_str().is_empty() || parent != self.root_fd.as_raw_fd() {
+                let (original, _) =
+                    c.walk_from(&self.namespace_prefix, &self.root_fd, parent_path, false)?;
+                original.verify(parent, &self.namespace_prefix.join(parent_path))?;
+            }
             Ok(record.observed.is_none())
         })
     }
@@ -1578,7 +1582,9 @@ impl RootedFs {
             }
             let (parent_record, _) =
                 c.walk_from(&self.namespace_prefix, &self.root_fd, parent_path, false)?;
-            parent_record.verify(parent, &self.namespace_prefix.join(parent_path))?;
+            if !parent_path.as_os_str().is_empty() || parent != self.root_fd.as_raw_fd() {
+                parent_record.verify(parent, &self.namespace_prefix.join(parent_path))?;
+            }
             let observed = Record::observed(child, original.parent, original.name.clone())?;
             c.mount_policy.validate(observed.profile.mount, &path)?;
             let named = stat_at_optional(parent, &original.name)?.ok_or_else(invalid)?;
