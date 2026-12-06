@@ -3,7 +3,8 @@
 //! filesystem handlers remain real. No SSH process or network is involved.
 use super::{scanner::ScanOptions, SyncConfig};
 use crate::protocol::{
-    read_frame, write_frame, CapabilitySet, Frame, FrameKind, ProtocolError, SessionReady,
+    read_frame, write_frame, CapabilitySet, ClientHello, Frame, FrameKind, ProtocolError,
+    SessionReady,
 };
 use crate::remote::operand::SessionQuery;
 use crate::remote::runtime::{ClientRemoteSession, RemoteSessionError};
@@ -26,6 +27,7 @@ fn observation(path: &Path) -> (u64, u32, i64, i64, i64, i64) {
 async fn limited_peer(
     query: SessionQuery<'_>,
     unavailable: CapabilitySet,
+    omitted_from_offer: CapabilitySet,
 ) -> (
     crate::remote::runtime::Result<ClientRemoteSession>,
     tokio::task::JoinHandle<crate::remote::serve::Result<()>>,
@@ -42,6 +44,16 @@ async fn limited_peer(
         let (mut client_reader, mut client_writer) = tokio::io::split(relay_client);
         let (mut server_reader, mut server_writer) = tokio::io::split(relay_server);
         let requests = async {
+            if !omitted_from_offer.is_empty() {
+                let frame = read_frame(&mut client_reader).await.unwrap();
+                assert_eq!(frame.kind(), FrameKind::ClientHello);
+                let mut hello = ClientHello::decode(frame.payload()).unwrap();
+                assert!(hello.capabilities.contains(omitted_from_offer));
+                hello.capabilities.remove(omitted_from_offer);
+                let frame =
+                    Frame::control(FrameKind::ClientHello, hello.encode().unwrap()).unwrap();
+                write_frame(&mut server_writer, &frame).await.unwrap();
+            }
             tokio::io::copy(&mut client_reader, &mut server_writer)
                 .await
                 .unwrap();
@@ -104,6 +116,7 @@ async fn pending_push_namespace_preflight_preserves_preview_and_admits_creation(
                     intent: super::policy::session_intent(&config),
                 },
                 CapabilitySet::empty(),
+                CapabilitySet::empty(),
             )
             .await;
             let mut client = client.unwrap();
@@ -135,6 +148,67 @@ async fn pending_push_namespace_preflight_preserves_preview_and_admits_creation(
     })
     .await
     .expect("namespace preflight and admitted acquisition must finish");
+}
+
+#[tokio::test]
+async fn older_peer_without_parent_batch_still_preflights_present_push_and_preview() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        for dry_run in [true, false] {
+            let fixture = tempfile::tempdir().unwrap();
+            let source = fixture.path().join("source");
+            let destination = fixture.path().join("destination");
+            for (root, contents) in [
+                (&source, b"SOURCE payload".as_slice()),
+                (&destination, b"OLD"),
+            ] {
+                std::fs::create_dir_all(root.join("directory")).unwrap();
+                std::fs::write(root.join("directory/file"), contents).unwrap();
+            }
+            let mut config = SyncConfig::test_default();
+            config.dry_run = dry_run;
+            let (client, server, relay) = limited_peer(
+                SessionQuery::Destination {
+                    assume_exclusive_destination: false,
+                    path: &destination,
+                    source: crate::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview: dry_run,
+                    intent: super::policy::session_intent(&config),
+                },
+                CapabilitySet::empty(),
+                CapabilitySet::NAMESPACE_PARENT_BATCH | CapabilitySet::TREE_SPELLING,
+            )
+            .await;
+            let mut client = client.unwrap();
+            let remote = client.request_handle();
+            assert!(!remote
+                .begin_namespace_qualification()
+                .await
+                .unwrap()
+                .wants_scanned_parents());
+            super::push::execute_with_handle(
+                &source,
+                &destination,
+                remote,
+                &config,
+                ScanOptions::default(),
+            )
+            .await
+            .unwrap();
+            client.finish().await.unwrap();
+            server.await.unwrap().unwrap();
+            relay.await.unwrap();
+            assert_eq!(
+                std::fs::read(destination.join("directory/file")).unwrap(),
+                if dry_run {
+                    b"OLD".as_slice()
+                } else {
+                    b"SOURCE payload"
+                }
+            );
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -199,6 +273,7 @@ async fn remote_preservation_admission_precedes_directory_root_and_backup_effect
                             }
                         },
                         unavailable,
+                        CapabilitySet::empty(),
                     )
                     .await;
                     let error = match client {

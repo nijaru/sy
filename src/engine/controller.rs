@@ -460,8 +460,12 @@ impl PreflightStop {
         }
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.0.as_ref().is_some_and(|stop| *stop.borrow())
+    }
+
     fn check(&self) -> Result<()> {
-        if self.0.as_ref().is_some_and(|stop| *stop.borrow()) {
+        if self.is_stopped() {
             return Err(ControllerError::Cancelled { removed_sources: 0 });
         }
         Ok(())
@@ -471,7 +475,7 @@ impl PreflightStop {
 pub async fn preflight_with_options<F, Fut, D, DFut>(
     mut reconciler: OrderedReconciler,
     options: PlanOptions,
-    namespace: crate::engine::namespace::NamespacePreflight<'_>,
+    mut namespace: crate::engine::namespace::NamespacePreflight<'_>,
     plan_in_scope: impl FnMut(&Entry) -> bool,
     delete_in_scope: D,
     compare_content: F,
@@ -486,7 +490,7 @@ where
     let result = collect_preflight_plan(
         &mut reconciler,
         options,
-        &namespace,
+        &mut namespace,
         plan_in_scope,
         delete_in_scope,
         compare_content,
@@ -511,7 +515,7 @@ mod backup_preflight;
 async fn collect_preflight_plan<F, Fut, D, DFut>(
     reconciler: &mut OrderedReconciler,
     options: PlanOptions,
-    namespace: &crate::engine::namespace::NamespacePreflight<'_>,
+    namespace: &mut crate::engine::namespace::NamespacePreflight<'_>,
     mut plan_in_scope: impl FnMut(&Entry) -> bool,
     mut delete_in_scope: D,
     mut compare_content: F,
@@ -535,6 +539,12 @@ where
     reconciler
         .capture_inputs(policy.mode == crate::engine::planner::ComparisonMode::Checksum)
         .await?;
+    if let Some(parents) = std::mem::take(&mut namespace.scanned_parents).into_paths() {
+        stop.check()?;
+        let primed = qualification.prime_scanned_parents(parents, &stop).await;
+        stop.check()?;
+        primed?;
+    }
     let spelling = (namespace.tree_spelling.is_some()
         && !reconciler.is_selected_leaf()
         && qualification.checks_tree_spelling())

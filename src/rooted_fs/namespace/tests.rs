@@ -708,10 +708,81 @@ async fn discovery_captures_directory_profiles_before_uniform_hint_and_seal() {
         .await
         .unwrap();
     assert_eq!(proof.owner.lock().unwrap().count, 3);
+    let profile = proof
+        .wire_qualify_observed_parent(&rel("dir"))
+        .await
+        .unwrap();
+    assert_eq!(
+        profile.0,
+        proof
+            .qualify(NamespaceParent::Directory(rel("dir")))
+            .await
+            .unwrap()
+            .into()
+    );
+    assert_eq!(
+        profile.1,
+        proof
+            .wire_mount(NamespaceParent::Directory(rel("dir")))
+            .await
+            .unwrap()
+    );
     std::fs::rename(fixture.path().join("dir"), fixture.path().join("old")).unwrap();
     std::fs::create_dir_all(fixture.path().join("dir/child")).unwrap();
     assert!(proof.seal().await.is_err());
     assert!(root.create_directory_blocking(&rel("dir/new")).is_err());
+}
+
+#[tokio::test]
+async fn observed_parent_qualification_refuses_unobserved_predicted_and_sealed_parents() {
+    use futures::TryStreamExt;
+
+    for case in ["unobserved", "predicted", "sealed"] {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::create_dir(fixture.path().join("old")).unwrap();
+        let root = RootedFs::open(fixture.path().to_owned()).await.unwrap();
+        let (root, proof) = root.with_namespace_qualification().await.unwrap();
+        root.entry_stream(Default::default())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let path = match case {
+            "unobserved" => {
+                std::fs::create_dir(fixture.path().join("unobserved")).unwrap();
+                rel("unobserved")
+            }
+            "predicted" => {
+                let missing = rel("missing");
+                proof
+                    .qualify(NamespaceParent::Directory(missing.clone()))
+                    .await
+                    .unwrap();
+                missing
+            }
+            "sealed" => {
+                proof.seal().await.unwrap();
+                rel("old")
+            }
+            _ => unreachable!(),
+        };
+        let n = proof.owner.lock().unwrap().count;
+        let error = proof.wire_qualify_observed_parent(&path).await.unwrap_err();
+        let NamespacePreflightError::Io(error) = error else {
+            panic!("wrong error: {error}")
+        };
+        let native = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<RootedFsError>()
+            .unwrap();
+        if case == "sealed" {
+            assert!(matches!(native, RootedFsError::NamespaceCatalogueTerminal));
+        } else {
+            assert!(matches!(native, RootedFsError::NamespaceUnqualified(_)));
+        }
+        assert_eq!(proof.owner.lock().unwrap().count, n);
+        assert!(!fixture.path().join("missing").exists());
+    }
 }
 
 #[tokio::test]

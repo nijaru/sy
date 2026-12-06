@@ -1,0 +1,211 @@
+use super::*;
+use std::fs;
+use sy::engine::{
+    controller::{preflight_with_options, ControllerError, PlanOptions, PreflightStop},
+    reconcile::OrderedReconciler,
+};
+use sy::protocol::{
+    read_frame, write_frame, CapabilitySet, ClientHello, Frame, FrameFlags, FrameKind,
+    ProtocolError, StreamId, WireNamespaceParent, WireNamespaceRequest, WireNamespaceResult,
+};
+use tokio::sync::oneshot;
+
+#[derive(Default)]
+struct Trace {
+    batches: Vec<usize>,
+    batch_waiting_for_ack: Option<StreamId>,
+    single_parents: usize,
+    sealed: bool,
+}
+
+// Relay only the hello capability and optionally suppress the first batch
+// result. The real agent still decides eligibility and runs native custody.
+async fn forward_requests<R, W>(mut reader: R, mut writer: W) -> Trace
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let frame = read_frame(&mut reader).await.unwrap();
+    assert_eq!(frame.kind(), FrameKind::ClientHello);
+    let mut hello = ClientHello::decode(frame.payload()).unwrap();
+    hello.capabilities.remove(CapabilitySet::TREE_SPELLING);
+    let offer = Frame::control(FrameKind::ClientHello, hello.encode().unwrap()).unwrap();
+    write_frame(&mut writer, &offer).await.unwrap();
+
+    let mut trace = Trace::default();
+    let mut scan = None;
+    let mut scan_acked = false;
+    loop {
+        let frame = match read_frame(&mut reader).await {
+            Ok(frame) => frame,
+            Err(ProtocolError::CleanEof) => break,
+            Err(error) => panic!("request relay: {error}"),
+        };
+        match frame.kind() {
+            FrameKind::ScanRequest => scan = Some(frame.stream_id()),
+            FrameKind::NamespaceRequest => {
+                match WireNamespaceRequest::decode(frame.payload()).unwrap() {
+                    WireNamespaceRequest::QualifyParents(paths) => {
+                        assert!(scan_acked, "batch dispatched during discovery");
+                        assert!(trace
+                            .batch_waiting_for_ack
+                            .replace(frame.stream_id())
+                            .is_none());
+                        trace.batches.push(paths.len());
+                    }
+                    WireNamespaceRequest::Qualify(WireNamespaceParent::Directory(_)) => {
+                        trace.single_parents += 1;
+                    }
+                    WireNamespaceRequest::Seal => trace.sealed = true,
+                    _ => {}
+                }
+            }
+            FrameKind::Ack if scan == Some(frame.stream_id()) => scan_acked = true,
+            FrameKind::Ack if trace.batch_waiting_for_ack == Some(frame.stream_id()) => {
+                assert_eq!(frame.flags(), FrameFlags::empty());
+                assert!(frame.payload().is_empty());
+                trace.batch_waiting_for_ack = None;
+            }
+            _ => {}
+        }
+        write_frame(&mut writer, &frame).await.unwrap();
+    }
+    writer.shutdown().await.unwrap();
+    trace
+}
+
+async fn forward_results<R, W>(
+    mut reader: R,
+    mut writer: W,
+    mut cancel_at_batch: Option<oneshot::Sender<()>>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut suppress = false;
+    loop {
+        let frame = match read_frame(&mut reader).await {
+            Ok(frame) => frame,
+            Err(ProtocolError::CleanEof) => break,
+            Err(error) => panic!("response relay: {error}"),
+        };
+        if cancel_at_batch.is_some()
+            && frame.kind() == FrameKind::NamespaceResult
+            && matches!(
+                WireNamespaceResult::decode(frame.payload()).unwrap(),
+                WireNamespaceResult::QualifiedParents(_)
+            )
+        {
+            suppress = true;
+            cancel_at_batch.take().unwrap().send(()).unwrap();
+        }
+        if !suppress {
+            write_frame(&mut writer, &frame).await.unwrap();
+        }
+    }
+    writer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn observed_parent_preflight_and_cancel_over_real_agent_pipes() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        for (preview, cancel, count, depth) in [
+            (false, false, 129, 0),
+            (true, false, 129, 0),
+            (true, true, 129, 0),
+            (true, false, 4097, 0), // count budget
+            (true, false, 1320, 4), // byte budget
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let destination = fixture.path().join("destination");
+            let source = fixture.path().join("source");
+            let prefix: std::path::PathBuf = (0..depth).map(|_| "d".repeat(200)).collect();
+            let overflow = count > 4096 || depth != 0;
+            for n in 0..count {
+                let dir = destination.join(&prefix).join(format!("p{n:04}"));
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("file"), b"OLD").unwrap();
+            }
+            let changed = prefix.join("p0000/file");
+            fs::create_dir_all(source.join(&prefix).join("p0000")).unwrap();
+            fs::write(source.join(&changed), b"SOURCE update").unwrap();
+
+            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
+                .arg("__serve")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let (io, proxy) = tokio::io::duplex(4096);
+            let (reader, writer) = tokio::io::split(io);
+            let (proxy_read, proxy_write) = tokio::io::split(proxy);
+            let requests = tokio::spawn(forward_requests(proxy_read, child.stdin.take().unwrap()));
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let responses = tokio::spawn(forward_results(child.stdout.take().unwrap(), proxy_write, cancel.then_some(cancel_tx)));
+            let mut session = ClientRemoteSession::connect(reader, writer,
+                sy::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
+                    path: &destination,
+                    source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview,
+                    intent: Default::default(),
+                }, RouterConfig { max_inbound_frames: 1, max_outbound_frames: 1, ..RouterConfig::default() },
+            ).await.unwrap();
+            let remote = session.request_handle();
+            let namespace = remote.begin_namespace_qualification().await.unwrap();
+            let eligible = namespace.wants_scanned_parents();
+            if cancel && !eligible {
+                eprintln!("temporary filesystem announced no batch path; native batch cancellation exercised on non-uniform filesystems only");
+            }
+            let cancel = cancel && eligible;
+            let mut parents = ScannedParents::new(namespace.as_ref());
+            let scan = ScanRequest {
+                metadata: EntryMetadataRequest { unix_mode: true, ..Default::default() },
+                ..Default::default()
+            };
+            let old = remote.scan_observed(scan, None, |entry| parents.observe(&entry.path)).await.unwrap();
+            let source = SourceRoot::open(source).await.unwrap();
+            let (stop_tx, stop) = PreflightStop::channel();
+            let preflight = preflight_with_options(
+                OrderedReconciler::with_scope(stop.watch(source.entries(scan)), stop.watch(old), sy::engine::domain::SyncScope::Tree),
+                PlanOptions { comparison: ComparisonPolicy::default(), delete: None, retain_unchanged_leaves: true, stop },
+                NamespacePreflight::new(namespace.as_ref()).with_scanned_parents(parents),
+                |_| true,
+                |_| async { Ok(true) },
+                |_, _| async { Ok(false) },
+            );
+            if cancel {
+                let (result, ()) = tokio::join!(preflight, async {
+                    cancel_rx.await.unwrap();
+                    stop_tx.send_replace(true);
+                    remote.cancel_requests();
+                });
+                assert!(matches!(result, Err(ControllerError::Cancelled { .. })));
+                let _ = session.shutdown().await;
+            } else {
+                let plan = preflight.await.unwrap();
+                if !preview {
+                    let scheduler = Scheduler::new(ResourceBudget::remote(1)).unwrap();
+                    let executor = SyncExecutor::new(EndpointPair::Push { source, destination: remote }, scheduler);
+                    let summary = SyncController::new(executor, NonZeroUsize::MIN).execute(plan).await.unwrap();
+                    assert_eq!(summary.files_updated, 1);
+                }
+                session.finish().await.unwrap();
+            }
+            assert_eq!(child.wait().await.unwrap().success(), !cancel);
+            let trace = requests.await.unwrap();
+            responses.await.unwrap();
+            let expected: &[usize] = if cancel { &[64] } else if eligible && !overflow { &[64, 64, 1] } else { &[] };
+            assert_eq!(trace.batches, expected);
+            assert_eq!(trace.batch_waiting_for_ack.is_some(), cancel);
+            assert_eq!(trace.sealed, !cancel);
+            if eligible {
+                assert_eq!(trace.single_parents, if overflow { count + depth } else { 0 });
+            }
+            assert_eq!(fs::read(destination.join(changed)).unwrap(), if preview { b"OLD".as_slice() } else { b"SOURCE update" });
+            assert_eq!(fs::read(destination.join(prefix).join("p0001/file")).unwrap(), b"OLD");
+        }
+    }).await.expect("parent preflight or real agent drain stalled");
+}

@@ -11,13 +11,16 @@ use sy::endpoint::{execution::EndpointPair, source_root::SourceRoot};
 use sy::engine::{
     controller::{preflight_sync, SyncController},
     executor::SyncExecutor,
-    namespace::NamespacePreflight,
+    namespace::{NamespacePreflight, ScannedParents},
     planner::ComparisonPolicy,
     scan::{EntryMetadataRequest, ScanRequest},
     scheduler::{ResourceBudget, Scheduler},
 };
 use sy::remote::{router::RouterConfig, runtime::ClientRemoteSession};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+#[path = "remote_pipeline/parent_batch.rs"]
+mod parent_batch;
 
 // Two owned tasks model propagation, not bandwidth: read batches get arrival
 // timestamps immediately and may be in flight together. Queue and RAM are fixed.
@@ -98,7 +101,7 @@ async fn copy_tree(source: &Path, destination: &Path, pull: bool, window: usize)
         ..Default::default()
     };
     let scheduler = Scheduler::new(ResourceBudget::remote(window as u32)).unwrap();
-    let (executor, entries, namespace, old) = if pull {
+    let (executor, entries, namespace, old, parents) = if pull {
         let mut executor = SyncExecutor::new(
             EndpointPair::Pull {
                 source: remote.clone(),
@@ -112,12 +115,17 @@ async fn copy_tree(source: &Path, destination: &Path, pull: bool, window: usize)
             remote.scan(request).await.unwrap(),
             namespace,
             old,
+            ScannedParents::default(),
         )
     } else {
         let root = SourceRoot::open(source.to_path_buf()).await.unwrap();
         let entries = root.entries(request);
         let namespace = remote.begin_namespace_qualification().await.unwrap();
-        let old = remote.scan(request).await.unwrap();
+        let mut parents = ScannedParents::new(namespace.as_ref());
+        let old = remote
+            .scan_observed(request, None, |entry| parents.observe(&entry.path))
+            .await
+            .unwrap();
         (
             SyncExecutor::new(
                 EndpointPair::Push {
@@ -129,6 +137,7 @@ async fn copy_tree(source: &Path, destination: &Path, pull: bool, window: usize)
             entries,
             namespace,
             old,
+            parents,
         )
     };
     let plan = preflight_sync(
@@ -140,7 +149,7 @@ async fn copy_tree(source: &Path, destination: &Path, pull: bool, window: usize)
             ..Default::default()
         },
         None,
-        NamespacePreflight::new(namespace.as_ref()),
+        NamespacePreflight::new(namespace.as_ref()).with_scanned_parents(parents),
         |_| true,
     )
     .await

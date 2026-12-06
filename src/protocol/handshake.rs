@@ -124,6 +124,8 @@ bitflags! {
         const TREE_SPELLING = 1 << 17;
         /// Pull tree scans can carry protection-only pruned names.
         const PRUNED_SOURCE_ENTRIES = 1 << 18;
+        /// Read-only batch qualification of originally observed OLD parents.
+        const NAMESPACE_PARENT_BATCH = 1 << 19;
     }
 }
 

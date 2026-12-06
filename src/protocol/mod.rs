@@ -54,8 +54,9 @@ pub(crate) use mutation::{WireMutationAction, WireMutationResult};
 pub(crate) use namespace::test_mount;
 pub use namespace::{
     NameFolding, WireMountCapabilities, WireMountClass, WireNamespaceParent, WireNamespaceRequest,
-    WireNamespaceResult, WireNamespaceSemantics,
+    WireNamespaceResult, WireNamespaceSemantics, WireParentProfile,
 };
+pub(crate) use namespace::{MAX_NAMESPACE_PARENTS, MAX_NAMESPACE_PARENT_BYTES};
 pub use path::{
     RelativeWirePath, WirePath, MAX_WIRE_COMPONENTS, MAX_WIRE_COMPONENT_BYTES, MAX_WIRE_PATH_BYTES,
 };

@@ -23,6 +23,7 @@ use super::native_path;
 use caseless::Caseless;
 use futures::future::BoxFuture;
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
 use tokio::io::AsyncWriteExt;
@@ -152,6 +153,31 @@ pub struct SpellingLookup {
 /// that authority. `seal` validates the completed qualification set, but does not
 /// establish collision proof or turn an incomplete scan into an admitted plan.
 pub trait NamespaceQualification: Send + Sync {
+    /// Whether discovery should collect literal OLD containing parents.
+    fn wants_scanned_parents(&self) -> bool {
+        false
+    }
+
+    /// Optional cache warm-up between completed discovery and reconciliation.
+    fn prime_scanned_parents<'a>(
+        &'a self,
+        _parents: BTreeSet<RelativePath>,
+        _stop: &'a super::controller::PreflightStop,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Reverify an original observed directory, never capture a new binding.
+    #[doc(hidden)]
+    fn wire_qualify_observed_parent(
+        &self,
+        _parent: &RelativePath,
+    ) -> BoxFuture<'_, Result<crate::protocol::WireParentProfile>> {
+        Box::pin(async {
+            Err(io::Error::other("observed parent qualification unavailable").into())
+        })
+    }
+
     /// Whether this backend can check native looked-up slots against a literal tree scan.
     fn checks_tree_spelling(&self) -> bool {
         false
@@ -270,12 +296,52 @@ pub trait NamespaceQualification: Send + Sync {
     fn seal(&self) -> BoxFuture<'_, Result<()>>;
 }
 
+/// Bounded collection of non-root containing directories from emitted OLD
+/// entries. Overflow abandons the optimization for the entire run.
+#[derive(Default)]
+pub struct ScannedParents {
+    paths: Option<BTreeSet<RelativePath>>,
+    bytes: usize,
+}
+
+const MAX_SCANNED_PARENTS: usize = 4096;
+const MAX_SCANNED_PARENT_BYTES: usize = 1024 * 1024;
+
+impl ScannedParents {
+    pub fn new(qualification: &dyn NamespaceQualification) -> Self {
+        Self {
+            paths: qualification.wants_scanned_parents().then(BTreeSet::new),
+            bytes: 0,
+        }
+    }
+
+    pub fn observe(&mut self, path: &RelativePath) {
+        let Some(paths) = &mut self.paths else { return };
+        let Some(parent) = path.parent() else { return };
+        if paths.contains(&parent) {
+            return;
+        }
+        let bytes = self.bytes + parent.as_path().as_os_str().as_encoded_bytes().len();
+        if paths.len() == MAX_SCANNED_PARENTS || bytes > MAX_SCANNED_PARENT_BYTES {
+            self.paths = None;
+        } else {
+            paths.insert(parent);
+            self.bytes = bytes;
+        }
+    }
+
+    pub(super) fn into_paths(self) -> Option<BTreeSet<RelativePath>> {
+        self.paths.filter(|paths| !paths.is_empty())
+    }
+}
+
 /// Complete effect declarations for MAIN and the one optional BACKUP root.
 pub struct NamespacePreflight<'a> {
     pub destination: &'a dyn NamespaceQualification,
     pub backup: Option<BackupNamespace<'a>>,
     pub(super) tree_spelling: Option<bool>,
     pub(super) legacy_spelling_peer: bool,
+    pub(super) scanned_parents: ScannedParents,
 }
 impl<'a> NamespacePreflight<'a> {
     pub fn new(destination: &'a dyn NamespaceQualification) -> Self {
@@ -284,7 +350,12 @@ impl<'a> NamespacePreflight<'a> {
             backup: None,
             tree_spelling: None,
             legacy_spelling_peer: false,
+            scanned_parents: ScannedParents::default(),
         }
+    }
+    pub fn with_scanned_parents(mut self, parents: ScannedParents) -> Self {
+        self.scanned_parents = parents;
+        self
     }
     /// Detect spelling aliases for this endpoint pair. When mutation is
     /// incompatible with the requested policy, retain the normal preflight
@@ -1442,6 +1513,67 @@ mod tests {
 
     fn rel(path: &str) -> RelativePath {
         RelativePath::new(path).unwrap()
+    }
+
+    #[test]
+    fn scanned_parents_only_keep_literal_containing_paths_in_order() {
+        let mut parents = ScannedParents {
+            paths: Some(BTreeSet::new()),
+            bytes: 0,
+        };
+        for path in [
+            "z/one",
+            "root-file",
+            "empty-dir",
+            "dir/two",
+            "dir/one",
+            "Dir/one",
+            "dir/nested/file",
+        ] {
+            parents.observe(&rel(path));
+        }
+        assert_eq!(
+            parents
+                .into_paths()
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["Dir", "dir", "dir/nested", "z"].map(rel)
+        );
+    }
+
+    #[test]
+    fn scanned_parents_discard_all_candidates_when_wide_or_deep_budget_overflows() {
+        for deep in [false, true] {
+            let mut parents = ScannedParents {
+                paths: Some(BTreeSet::new()),
+                bytes: 0,
+            };
+            // Deep native paths use exactly 1024 bytes each. The byte
+            // limit is reached before the set would hit the count limit.
+            let suffix = if deep {
+                format!("{}xxx", "/abcdefgh".repeat(113))
+            } else {
+                String::new()
+            };
+            let limit = if deep {
+                MAX_SCANNED_PARENT_BYTES / 1024
+            } else {
+                MAX_SCANNED_PARENTS
+            };
+            for i in 0..limit {
+                parents.observe(&rel(&format!("{i:04}{suffix}/child")));
+            }
+            assert_eq!(parents.paths.as_ref().unwrap().len(), limit);
+            if deep {
+                assert_eq!(parents.bytes, MAX_SCANNED_PARENT_BYTES);
+            }
+            parents.observe(&rel(&format!("0000{suffix}/another-child")));
+            assert_eq!(parents.paths.as_ref().unwrap().len(), limit);
+            parents.observe(&rel("over-budget/child"));
+            parents.observe(&rel("later/child"));
+            assert!(parents.into_paths().is_none());
+        }
     }
 
     fn insensitive() -> NamespaceSemantics {

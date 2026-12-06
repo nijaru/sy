@@ -1,18 +1,20 @@
 //! Read-only destination qualification. Native effects retain the server's
 //! original catalogue; a returned profile is only collision-preflight input.
+use crate::engine::controller::PreflightStop;
 use crate::engine::domain::{EntryIdentity, RelativePath};
 use crate::engine::namespace::{
     NamespaceParent, NamespaceQualification, NamespaceSemantics, SpellingLookup,
 };
 use crate::protocol::{
-    Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, ResolvedOperand, StreamId,
-    WireMountCapabilities, WireNamespaceParent, WireNamespaceRequest, WireNamespaceResult,
+    Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, RelativeWirePath, ResolvedOperand,
+    StreamId, WireMountCapabilities, WireNamespaceParent, WireNamespaceRequest,
+    WireNamespaceResult, MAX_NAMESPACE_PARENTS, MAX_NAMESPACE_PARENT_BYTES,
 };
 use crate::remote::path::{
     decode_relative_path, encode_relative_path, ensure_compatible_path_encoding, RemotePathError,
 };
 use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, StreamInbox};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -28,6 +30,11 @@ pub enum NamespaceRpcError {
     Native(#[from] crate::rooted_fs::RootedFsError),
     #[error(transparent)]
     Qualification(#[from] crate::engine::namespace::NamespacePreflightError),
+    #[error("could not qualify observed destination parent {path}: {source}")]
+    ObservedParent {
+        path: RelativePath,
+        source: crate::engine::namespace::NamespacePreflightError,
+    },
     #[error("namespace router failed: {0}")]
     Router(#[from] SharedRouterError),
     #[error("remote namespace request refused: {0}")]
@@ -39,8 +46,8 @@ pub enum NamespaceRpcError {
 type Result<T> = std::result::Result<T, NamespaceRpcError>;
 
 /// Upper bound on client-side retention of observed destination parent
-/// profiles. Non-uniform mounts qualify each parent individually; retaining
-/// observed profiles avoids re-qualifying a parent for every child entry.
+/// profiles. Retaining a non-uniform parent's observed profile avoids
+/// re-qualifying it for every child entry.
 /// Parents beyond this bound fall back to re-qualifying (the previous
 /// behavior), so a pathological tree cannot grow the cache without limit.
 const PROFILE_CACHE_LIMIT: usize = 32 * 1024;
@@ -52,6 +59,7 @@ pub(super) struct NamespaceHandler {
     pub(super) peer: PlatformOs,
     pub(super) resolved: ResolvedOperand,
     pub(super) tree_spelling: bool,
+    pub(super) parent_batch: bool,
 }
 
 impl NamespaceHandler {
@@ -102,6 +110,9 @@ impl NamespaceHandler {
                 } else {
                     WireNamespaceResult::Qualified(semantics.into(), mount)
                 }
+            }
+            WireNamespaceRequest::QualifyParents(paths) => {
+                self.qualify_parents(paths, inbox.stream_id()).await?
             }
             WireNamespaceRequest::QualifyUniform(paths) => {
                 if matches!(self.resolved, ResolvedOperand::Entry { .. }) {
@@ -212,6 +223,39 @@ impl NamespaceHandler {
         };
         reply_and_ack(&self.sender, inbox, reply).await
     }
+
+    async fn qualify_parents(
+        &self,
+        paths: Vec<RelativeWirePath>,
+        stream: StreamId,
+    ) -> Result<WireNamespaceResult> {
+        if !self.parent_batch || self.tree_spelling || self.resolved != ResolvedOperand::Tree {
+            return Err(ProtocolError::InvalidMessage(
+                "observed parent batching was not enabled for this run",
+            )
+            .into());
+        }
+        let paths = paths
+            .into_iter()
+            .map(|path| decode_relative_path(path, self.peer))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut profiles = Vec::with_capacity(paths.len());
+        for path in paths {
+            self.sender.check_active()?;
+            // Do not race transport closure against this admitted native walk.
+            match self.authority.wire_qualify_observed_parent(&path).await {
+                Ok(profile) => profiles.push(profile),
+                Err(source) => {
+                    let error = NamespaceRpcError::ObservedParent { path, source };
+                    self.sender
+                        .flush_stream_error(stream, &error.to_string())
+                        .await;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(WireNamespaceResult::QualifiedParents(profiles))
+    }
 }
 
 /// Decode and release the opener's shared frame/byte permits before waiting
@@ -260,26 +304,34 @@ pub(super) async fn begin(
     peer: PlatformOs,
     selected_leaf: bool,
     negotiated_spelling: bool,
+    can_batch: bool,
 ) -> Result<RemoteNamespaceQualification> {
-    let tree_spelling = match request(&sender, WireNamespaceRequest::Begin).await? {
-        WireNamespaceResult::Begun => false,
-        WireNamespaceResult::BegunWithSpelling
-            if negotiated_spelling && !selected_leaf && peer == PlatformOs::Macos =>
-        {
-            true
-        }
-        _ => {
-            return Err(
-                ProtocolError::InvalidMessage("namespace begin got wrong-phase reply").into(),
-            )
-        }
-    };
+    let (tree_spelling, parent_batch) =
+        request_checked(&sender, WireNamespaceRequest::Begin, |reply| {
+            match reply {
+                WireNamespaceResult::Begun => Ok((false, false)),
+                WireNamespaceResult::BegunWithSpelling
+                    if negotiated_spelling && !selected_leaf && peer == PlatformOs::Macos =>
+                {
+                    Ok((true, false))
+                }
+                WireNamespaceResult::BegunNonUniform if can_batch && !selected_leaf => {
+                    // The peer may not have an idle timeout even if we do.
+                    Ok((false, !sender.has_idle_timeout()))
+                }
+                _ => Err(
+                    ProtocolError::InvalidMessage("namespace begin got wrong-phase reply").into(),
+                ),
+            }
+        })
+        .await?;
     Ok(RemoteNamespaceQualification {
         sender,
         peer,
         backup: false,
         selected_leaf,
         tree_spelling,
+        parent_batch,
         pending_copied_root: false,
         planning: Mutex::new(PlanningState::default()),
         #[cfg(unix)]
@@ -295,6 +347,7 @@ pub(super) struct RemoteNamespaceQualification {
     backup: bool,
     selected_leaf: bool,
     tree_spelling: bool,
+    parent_batch: bool,
     pending_copied_root: bool,
     planning: Mutex<PlanningState>,
     #[cfg(unix)]
@@ -362,18 +415,15 @@ impl Drop for PlanningLease<'_> {
 
 #[derive(Default)]
 struct ParentBatch {
-    paths: Vec<crate::protocol::RelativeWirePath>,
+    paths: Vec<RelativeWirePath>,
     bytes: usize,
 }
 
 impl ParentBatch {
-    fn push(
-        &mut self,
-        path: crate::protocol::RelativeWirePath,
-    ) -> Option<Vec<crate::protocol::RelativeWirePath>> {
+    fn push(&mut self, path: RelativeWirePath) -> Option<Vec<RelativeWirePath>> {
         let bytes = path.as_encoded().len() + 3;
-        let full = if self.paths.len() == 64
-            || self.bytes + bytes > crate::protocol::MAX_WIRE_PATH_BYTES + 3
+        let full = if self.paths.len() == MAX_NAMESPACE_PARENTS
+            || self.bytes + bytes > MAX_NAMESPACE_PARENT_BYTES
         {
             self.take()
         } else {
@@ -384,7 +434,7 @@ impl ParentBatch {
         full
     }
 
-    fn take(&mut self) -> Option<Vec<crate::protocol::RelativeWirePath>> {
+    fn take(&mut self) -> Option<Vec<RelativeWirePath>> {
         self.bytes = 0;
         (!self.paths.is_empty()).then(|| std::mem::take(&mut self.paths))
     }
@@ -492,6 +542,7 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
         backup: true,
         selected_leaf: false,
         tree_spelling: false,
+        parent_batch: false,
         pending_copied_root: false,
         planning: Mutex::new(PlanningState::default()),
         #[cfg(unix)]
@@ -603,6 +654,67 @@ impl RemoteNamespaceQualification {
         Ok(lease.ready(profile))
     }
 
+    async fn prime(&self, parents: BTreeSet<RelativePath>, stop: &PreflightStop) -> Result<()> {
+        if !self.parent_batch || parents.is_empty() {
+            return Ok(());
+        }
+        ensure_compatible_path_encoding(self.peer)?;
+        let mut lease = self.planning_lease()?;
+        let mut batch = ParentBatch::default();
+        let mut keys = Vec::new();
+        for parent in parents {
+            if let Some(paths) = batch.push(encode_relative_path(parent.as_path())?) {
+                self.prime_batch(paths, &mut keys, lease.cache(), stop)
+                    .await?;
+            }
+            keys.push(NamespaceParent::Directory(parent));
+        }
+        if let Some(paths) = batch.take() {
+            self.prime_batch(paths, &mut keys, lease.cache(), stop)
+                .await?;
+        }
+        lease.ready(());
+        Ok(())
+    }
+
+    async fn prime_batch(
+        &self,
+        paths: Vec<RelativeWirePath>,
+        keys: &mut Vec<NamespaceParent>,
+        cache: &mut PlanningCache,
+        stop: &PreflightStop,
+    ) -> Result<()> {
+        if stop.is_stopped() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "namespace planning stopped",
+            )
+            .into());
+        }
+        let expected = paths.len();
+        let profiles = request_checked(
+            &self.sender,
+            WireNamespaceRequest::QualifyParents(paths),
+            |reply| match reply {
+                WireNamespaceResult::QualifiedParents(profiles) if profiles.len() == expected => {
+                    Ok(profiles)
+                }
+                _ => Err(ProtocolError::InvalidMessage(
+                    "namespace parent batch got wrong reply or count",
+                )
+                .into()),
+            },
+        )
+        .await?;
+        debug_assert_eq!(keys.len(), expected);
+        for (parent, (semantics, mount)) in keys.drain(..).zip(profiles) {
+            if cache.profiles.len() < PROFILE_CACHE_LIMIT {
+                cache.profiles.insert(parent, (semantics.into(), mount));
+            }
+        }
+        Ok(())
+    }
+
     async fn mount(
         &self,
         path: &RelativePath,
@@ -625,6 +737,18 @@ fn output_parent(path: &RelativePath) -> NamespaceParent {
 }
 
 impl NamespaceQualification for RemoteNamespaceQualification {
+    fn wants_scanned_parents(&self) -> bool {
+        self.parent_batch
+    }
+
+    fn prime_scanned_parents<'a>(
+        &'a self,
+        parents: BTreeSet<RelativePath>,
+        stop: &'a PreflightStop,
+    ) -> BoxFuture<'a, PreflightResult<()>> {
+        Box::pin(async move { self.prime(parents, stop).await.map_err(qualification_error) })
+    }
+
     fn checks_tree_spelling(&self) -> bool {
         self.tree_spelling
     }
@@ -787,7 +911,8 @@ impl NamespaceQualification for RemoteNamespaceQualification {
                 }
                 cache.writable_parent = Some(parent);
             }
-            Ok(lease.ready(()))
+            lease.ready(());
+            Ok(())
         })
     }
 
@@ -910,6 +1035,14 @@ async fn request(
     sender: &RouterSender,
     request: WireNamespaceRequest,
 ) -> Result<WireNamespaceResult> {
+    request_checked(sender, request, Ok).await
+}
+
+async fn request_checked<T>(
+    sender: &RouterSender,
+    request: WireNamespaceRequest,
+    check_reply: impl FnOnce(WireNamespaceResult) -> Result<T>,
+) -> Result<T> {
     let payload = request.encode()?;
     let mut inbox = sender.open_stream()?;
     let id = inbox.stream_id();
@@ -928,7 +1061,7 @@ async fn request(
         FrameKind::NamespaceResult,
         FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
     )?;
-    let reply = WireNamespaceResult::decode(frame.frame().payload())?;
+    let reply = check_reply(WireNamespaceResult::decode(frame.frame().payload())?)?;
     drop(frame);
     sender
         .send(Frame::new(
@@ -958,6 +1091,10 @@ fn require_frame(frame: &Frame, id: StreamId, kind: FrameKind, flags: FrameFlags
     }
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+#[path = "namespace/batch_tests.rs"]
+mod batch_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1124,6 +1261,7 @@ mod tests {
                         peer: crate::protocol::Platform::current().os,
                         resolved: ResolvedOperand::Tree,
                         tree_spelling: false,
+                        parent_batch: false,
                     };
                     while let Some(incoming) = server.incoming().recv().await.unwrap() {
                         let request =
@@ -1155,6 +1293,7 @@ mod tests {
                 let mut namespace = begin(
                     client.sender(),
                     crate::protocol::Platform::current().os,
+                    false,
                     false,
                     false,
                 )
@@ -1220,6 +1359,15 @@ mod tests {
                     );
                 }
                 assert_eq!(write_rpcs.load(Ordering::SeqCst), 0);
+                assert!(!namespace.wants_scanned_parents());
+                {
+                    let slot = namespace.planning.lock().unwrap();
+                    let PlanningState::Ready(cache) = &*slot else {
+                        panic!("planning not ready")
+                    };
+                    assert!(cache.spool.is_some());
+                    assert_eq!(cache.batches, if uniform { 2 } else { 1 });
+                }
                 // Local guards must run before consulting the cached hint.
                 namespace.selected_leaf = true;
                 assert!(namespace

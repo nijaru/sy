@@ -411,6 +411,22 @@ impl Catalogue {
         }
         Ok((base_record, steps))
     }
+    fn observed_parent_profile(&mut self, path: &Path) -> Result<DirectoryNamespace> {
+        self.operation(|c| {
+            if c.sealed {
+                return Err(RootedFsError::NamespaceCatalogueTerminal);
+            }
+            bounded(path)?;
+            if !c
+                .get(key(path))?
+                .is_some_and(|record| record.observed.is_some())
+            {
+                return Err(RootedFsError::NamespaceUnqualified(path.to_owned()));
+            }
+            Ok(c.walk(path, false)?.0.profile)
+        })
+    }
+
     fn walk(&mut self, path: &Path, capture: bool) -> Result<(Record, Option<OwnedFd>)> {
         let anchor = Arc::clone(&self.anchor);
         self.walk_from(Path::new(""), &anchor, path, capture)
@@ -692,6 +708,24 @@ fn output_parent(path: &RelativePath) -> NamespaceParent {
 }
 
 impl NamespaceQualification for DestinationNamespace {
+    fn wire_qualify_observed_parent(
+        &self,
+        parent: &RelativePath,
+    ) -> BoxFuture<'_, NamespaceResult<crate::protocol::WireParentProfile>> {
+        let path = self.prefix.join(parent.as_path());
+        let owner = Arc::clone(&self.owner);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut catalogue = owner.lock().map_err(|_| invalid())?;
+                let profile = catalogue.observed_parent_profile(&path)?;
+                Ok((profile.semantics.into(), profile.mount.into()))
+            })
+            .await
+            .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
+            .map_err(namespace_error)
+        })
+    }
+
     #[cfg(target_os = "macos")]
     fn checks_tree_spelling(&self) -> bool {
         // This is an optional APFS-root capability, not a proof used for a

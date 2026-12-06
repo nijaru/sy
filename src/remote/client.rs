@@ -154,6 +154,12 @@ impl ClientRemoteHandle {
                 .ready()
                 .capabilities
                 .contains(CapabilitySet::TREE_SPELLING),
+            !self.binding.ready().pending
+                && self
+                    .binding
+                    .ready()
+                    .capabilities
+                    .contains(CapabilitySet::NAMESPACE_PARENT_BATCH),
         )
         .await?
         .with_pending_copied_root(self.binding.ready().copied_root && self.binding.ready().pending);

@@ -499,7 +499,10 @@ fn process_capabilities() -> CapabilitySet {
     // Compressed Data frames are decodable wherever zstd is linked, which is
     // everywhere this crate builds.
     capabilities.insert(
-        CapabilitySet::ZSTD | CapabilitySet::TREE_SPELLING | CapabilitySet::PRUNED_SOURCE_ENTRIES,
+        CapabilitySet::ZSTD
+            | CapabilitySet::TREE_SPELLING
+            | CapabilitySet::PRUNED_SOURCE_ENTRIES
+            | CapabilitySet::NAMESPACE_PARENT_BATCH,
     );
     capabilities
 }

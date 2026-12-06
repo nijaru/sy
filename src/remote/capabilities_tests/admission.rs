@@ -19,7 +19,8 @@ async fn without_acls(
     let mut capabilities = process_capabilities()
         - (CapabilitySet::ACL
             | CapabilitySet::TREE_SPELLING
-            | CapabilitySet::PRUNED_SOURCE_ENTRIES);
+            | CapabilitySet::PRUNED_SOURCE_ENTRIES
+            | CapabilitySet::NAMESPACE_PARENT_BATCH);
     if !hardlinks {
         capabilities.remove(CapabilitySet::HARDLINK);
     }
@@ -234,7 +235,13 @@ async fn legacy_push_namespace_refuses_spelling_without_disabling_ordinary_quali
     let (mut client, mut server) = without_acls(Operation::Push, root.path(), false).await;
     let sender = client.sender();
     let (qualification, begun) = tokio::join!(
-        crate::remote::namespace::begin(sender.clone(), Platform::current().os, false, false),
+        crate::remote::namespace::begin(
+            sender.clone(),
+            Platform::current().os,
+            false,
+            false,
+            false
+        ),
         async {
             let Some(IncomingRequest::NamespaceBegin(incoming)) =
                 server.next_request().await.unwrap()
@@ -349,7 +356,13 @@ async fn file_acl_refusal_joins_private_cleanup_before_readiness_or_group_adopti
         let sender = client.sender();
         // Use the real destination-namespace handshake before admitting a file.
         let (qualification, begun) = tokio::join!(
-            crate::remote::namespace::begin(sender.clone(), Platform::current().os, false, false),
+            crate::remote::namespace::begin(
+                sender.clone(),
+                Platform::current().os,
+                false,
+                false,
+                false
+            ),
             async {
                 let Some(IncomingRequest::NamespaceBegin(incoming)) =
                     server.next_request().await.unwrap()

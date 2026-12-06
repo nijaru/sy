@@ -651,6 +651,7 @@ pub struct ServerRemoteSession {
 struct RunNamespace {
     authority: std::sync::Arc<dyn crate::engine::namespace::NamespaceQualification>,
     tree_spelling: bool,
+    parent_batch: bool,
 }
 
 impl ServerRemoteSession {
@@ -790,6 +791,7 @@ impl ServerRemoteSession {
                 peer: self.client().platform.os,
                 resolved: self.ready().resolved.clone(),
                 tree_spelling: run.tree_spelling,
+                parent_batch: run.parent_batch,
             })
     }
 
@@ -831,12 +833,28 @@ impl ServerRemoteSession {
                 crate::protocol::ResolvedOperand::Tree
             )
             && authority.checks_tree_spelling();
+        let parent_batch = !tree_spelling
+            && self
+                .ready()
+                .capabilities
+                .contains(CapabilitySet::NAMESPACE_PARENT_BATCH)
+            && matches!(self.operation(), Operation::Push | Operation::PreviewPush)
+            && self.has_root()
+            && matches!(
+                self.ready().resolved,
+                crate::protocol::ResolvedOperand::Tree
+            )
+            && !self.sender().has_idle_timeout()
+            && authority.uniform_semantics().is_none();
         self.namespace = Some(RunNamespace {
             authority: std::sync::Arc::new(authority),
             tree_spelling,
+            parent_batch,
         });
         let reply = if tree_spelling {
             WireNamespaceResult::BegunWithSpelling
+        } else if parent_batch {
+            WireNamespaceResult::BegunNonUniform
         } else {
             WireNamespaceResult::Begun
         };

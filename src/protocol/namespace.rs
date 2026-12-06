@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub(super) const MAX_NAMESPACE_REQUEST_BYTES: usize = 2 * MAX_WIRE_PATH_BYTES + 39;
 // Spelling lookup: tag, option, length-prefixed path and identity.
 pub(super) const MAX_NAMESPACE_RESULT_BYTES: usize = MAX_WIRE_PATH_BYTES + 37;
+pub(crate) const MAX_NAMESPACE_PARENTS: usize = 64;
+pub(crate) const MAX_NAMESPACE_PARENT_BYTES: usize = MAX_WIRE_PATH_BYTES + 3;
 
 /// One name-comparison axis reported for a containing destination parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,18 +88,22 @@ pub enum WireNamespaceRequest {
         desired: RelativeWirePath,
         identity: [u8; 32],
     },
+    /// Profiles of non-root parents already observed during discovery.
+    QualifyParents(#[serde(deserialize_with = "decode_parents")] Vec<RelativeWirePath>),
 }
 
 impl WireNamespaceRequest {
     pub fn encode(&self) -> Result<Bytes> {
-        if let Self::QualifyUniform(paths) | Self::CheckParentsWrite(paths) = self {
-            if paths.is_empty()
-                || paths.len() > 64
+        if let Self::QualifyUniform(paths)
+        | Self::CheckParentsWrite(paths)
+        | Self::QualifyParents(paths) = self
+        {
+            if !valid_parent_count(paths.len())
                 || paths
                     .iter()
                     .map(|p| p.as_encoded().len() + 3)
                     .sum::<usize>()
-                    > MAX_WIRE_PATH_BYTES + 3
+                    > MAX_NAMESPACE_PARENT_BYTES
             {
                 return Err(super::ProtocolError::InvalidMessage(
                     "namespace parents exceed budget",
@@ -126,16 +132,63 @@ pub enum WireNamespaceResult {
     BegunWithSpelling,
     SpellingLookup(Option<(RelativeWirePath, [u8; 32])>),
     SpellingProved,
+    QualifiedParents(#[serde(deserialize_with = "decode_parent_profiles")] Vec<WireParentProfile>),
+    /// The run can batch qualification of originally observed OLD parents.
+    BegunNonUniform,
 }
+
+pub type WireParentProfile = (WireNamespaceSemantics, WireMountCapabilities);
 
 impl WireNamespaceResult {
     pub fn encode(&self) -> Result<Bytes> {
+        if matches!(self, Self::QualifiedParents(profiles) if !valid_parent_count(profiles.len())) {
+            return Err(super::ProtocolError::InvalidMessage(
+                "invalid namespace parent profile count",
+            ));
+        }
         encode_control(self, MAX_NAMESPACE_RESULT_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
         decode_control(payload, MAX_NAMESPACE_RESULT_BYTES)
     }
+}
+
+fn valid_parent_count(count: usize) -> bool {
+    (1..=MAX_NAMESPACE_PARENTS).contains(&count)
+}
+
+fn decode_parent_profiles<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<WireParentProfile>, D::Error> {
+    struct Profiles;
+    impl<'de> serde::de::Visitor<'de> for Profiles {
+        type Value = Vec<WireParentProfile>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("one to 64 namespace parent profiles")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let bad_count = || serde::de::Error::custom("invalid namespace parent profile count");
+            if seq.size_hint().is_some_and(|n| !valid_parent_count(n)) {
+                return Err(bad_count());
+            }
+            let mut profiles = Vec::new();
+            while let Some(profile) = seq.next_element()? {
+                if profiles.len() == MAX_NAMESPACE_PARENTS {
+                    return Err(bad_count());
+                }
+                profiles.push(profile);
+            }
+            if profiles.is_empty() {
+                return Err(bad_count());
+            }
+            Ok(profiles)
+        }
+    }
+    deserializer.deserialize_seq(Profiles)
 }
 
 fn decode_parents<'de, D: serde::Deserializer<'de>>(
@@ -151,14 +204,14 @@ fn decode_parents<'de, D: serde::Deserializer<'de>>(
             self,
             mut seq: A,
         ) -> std::result::Result<Self::Value, A::Error> {
-            if seq.size_hint().is_some_and(|n| n > 64) {
-                return Err(serde::de::Error::custom("too many namespace parents"));
+            if seq.size_hint().is_some_and(|n| !valid_parent_count(n)) {
+                return Err(serde::de::Error::custom("invalid namespace parent count"));
             }
             let mut paths = Vec::new();
             let mut total = 0usize;
             while let Some(bytes) = seq.next_element::<&[u8]>()? {
                 total = total.saturating_add(bytes.len() + 3);
-                if paths.len() == 64 || total > MAX_WIRE_PATH_BYTES + 3 {
+                if paths.len() == MAX_NAMESPACE_PARENTS || total > MAX_NAMESPACE_PARENT_BYTES {
                     return Err(serde::de::Error::custom("namespace parents exceed budget"));
                 }
                 paths.push(
@@ -418,7 +471,9 @@ mod tests {
             }
         }
         assert!(WireNamespaceResult::decode(&[9]).is_err());
-        for tag in 11_u32..=255 {
+        assert!(WireNamespaceRequest::decode(&[12]).is_err());
+        assert!(WireNamespaceResult::decode(&[11]).is_err());
+        for tag in 13_u32..=255 {
             let payload = postcard::to_allocvec(&tag).unwrap();
             assert!(WireNamespaceResult::decode(&payload).is_err());
             assert!(WireNamespaceRequest::decode(&payload).is_err());
@@ -489,11 +544,22 @@ mod tests {
         for (tag, make_request) in [
             (5_u32, WireNamespaceRequest::QualifyUniform as fn(_) -> _),
             (6_u32, WireNamespaceRequest::CheckParentsWrite as fn(_) -> _),
+            (11_u32, WireNamespaceRequest::QualifyParents as fn(_) -> _),
         ] {
             let path = RelativeWirePath::from_components([b"dir"]).unwrap();
             let request: WireNamespaceRequest = make_request(vec![path.clone(); 64]);
             let encoded = request.encode().unwrap();
             assert_eq!(WireNamespaceRequest::decode(&encoded).unwrap(), request);
+            assert_eq!(
+                encoded.as_ref(),
+                postcard::to_allocvec(&(tag, vec![path.as_encoded(); 64])).unwrap()
+            );
+            for end in 0..encoded.len() {
+                assert!(WireNamespaceRequest::decode(&encoded[..end]).is_err());
+            }
+            let mut trailing = encoded.to_vec();
+            trailing.push(0);
+            assert!(WireNamespaceRequest::decode(&trailing).is_err());
             assert!(make_request(vec![path.clone(); 65]).encode().is_err());
             assert!(make_request(vec![]).encode().is_err());
             let large = RelativeWirePath::from_components([vec![b'a'; 32 * 1024]]).unwrap();
@@ -512,10 +578,54 @@ mod tests {
     }
 
     #[test]
+    fn qualified_parents_reply_is_bounded_and_positional() {
+        let axes = WireNamespaceSemantics {
+            case: NameFolding::Folded,
+            normalization: NameFolding::Unspecified,
+        };
+        let profiles = (0..64)
+            .map(|id| {
+                (
+                    axes,
+                    WireMountCapabilities {
+                        mount_id: Some(id),
+                        ..test_mount()
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let reply = WireNamespaceResult::QualifiedParents(profiles.clone());
+        let fixture = postcard::to_allocvec(&(11_u32, &profiles)).unwrap();
+        assert_eq!(reply.encode().unwrap().as_ref(), fixture);
+        assert_eq!(WireNamespaceResult::decode(&fixture).unwrap(), reply);
+        for end in 0..fixture.len() {
+            assert!(WireNamespaceResult::decode(&fixture[..end]).is_err());
+        }
+        let mut trailing = fixture;
+        trailing.push(0);
+        assert!(WireNamespaceResult::decode(&trailing).is_err());
+        for count in [0, 65] {
+            let profiles = vec![(axes, test_mount()); count];
+            assert!(WireNamespaceResult::decode(
+                &postcard::to_allocvec(&(11_u32, &profiles)).unwrap()
+            )
+            .is_err());
+            assert!(WireNamespaceResult::QualifiedParents(profiles)
+                .encode()
+                .is_err());
+        }
+        assert!(WireNamespaceResult::decode(
+            &postcard::to_allocvec(&(11_u32, usize::MAX)).unwrap()
+        )
+        .is_err());
+    }
+
+    #[test]
     fn replies_validate_phase_and_profile_tags() {
         use super::super::NameFolding;
         for reply in [
             WireNamespaceResult::Begun,
+            WireNamespaceResult::BegunNonUniform,
             WireNamespaceResult::Qualified(
                 WireNamespaceSemantics {
                     case: NameFolding::Exact,
@@ -542,6 +652,7 @@ mod tests {
         }
         for (reply, tag) in [
             (WireNamespaceResult::Begun, 0_u32),
+            (WireNamespaceResult::BegunNonUniform, 12_u32),
             (WireNamespaceResult::Sealed, 2_u32),
             (WireNamespaceResult::BackupAddressValidated, 3_u32),
         ] {
