@@ -16,6 +16,7 @@ use crate::remote::path::{
 use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, StreamInbox};
 use futures::{stream::FuturesOrdered, StreamExt};
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -386,14 +387,22 @@ pub(super) struct RemoteNamespaceQualification {
 struct PlanningCache {
     profile: Option<(NamespaceSemantics, WireMountCapabilities)>,
     recent: Option<(NamespaceParent, (NamespaceSemantics, WireMountCapabilities))>,
-    profiles: HashMap<NamespaceParent, (NamespaceSemantics, WireMountCapabilities)>,
+    profiles: HashMap<NamespaceParent, CachedParentProfile>,
     writable_parent: Option<NamespaceParent>,
+    new_parents_qualified: bool,
+    root_write_queued: bool,
     uniform: ParentBatch,
     writable: ParentBatch,
     spool: Option<tokio::fs::File>,
     reservation: Option<super::scratch::ScratchReservation>,
     spool_bytes: u64,
     batches: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedParentProfile {
+    profile: (NamespaceSemantics, WireMountCapabilities),
+    missing_from_root: bool,
 }
 
 enum PlanningState {
@@ -472,12 +481,21 @@ impl PlanningCache {
     fn install_parent_profiles(
         &mut self,
         profiles: Vec<(NamespaceParent, crate::protocol::WireParentProfile)>,
+        kind: ParentBatchKind,
     ) {
         for (parent, (semantics, mount)) in profiles {
             if self.profiles.len() == PROFILE_CACHE_LIMIT {
                 break;
             }
-            self.profiles.insert(parent, (semantics.into(), mount));
+            let missing_from_root = matches!(kind, ParentBatchKind::New);
+            self.profiles.insert(
+                parent,
+                CachedParentProfile {
+                    profile: (semantics.into(), mount),
+                    missing_from_root,
+                },
+            );
+            self.new_parents_qualified |= missing_from_root;
         }
     }
 
@@ -715,7 +733,8 @@ impl RemoteNamespaceQualification {
             cache.recent = Some((native_parent, profile));
             return Ok(lease.ready(profile));
         }
-        if let Some(profile) = cache.profiles.get(&native_parent).copied() {
+        if let Some(cached) = cache.profiles.get(&native_parent) {
+            let profile = cached.profile;
             cache.recent = Some((native_parent, profile));
             return Ok(lease.ready(profile));
         }
@@ -739,7 +758,13 @@ impl RemoteNamespaceQualification {
             }
         };
         if cache.profiles.len() < PROFILE_CACHE_LIMIT {
-            cache.profiles.insert(native_parent.clone(), profile);
+            cache.profiles.insert(
+                native_parent.clone(),
+                CachedParentProfile {
+                    profile,
+                    missing_from_root: false,
+                },
+            );
         }
         cache.recent = Some((native_parent, profile));
         Ok(lease.ready(profile))
@@ -785,7 +810,7 @@ impl RemoteNamespaceQualification {
                         .next()
                         .await
                         .expect("a full batch queue is nonempty")?;
-                    lease.cache().install_parent_profiles(result);
+                    lease.cache().install_parent_profiles(result, kind);
                 }
             }
             keys.push(key);
@@ -794,7 +819,7 @@ impl RemoteNamespaceQualification {
             requests.push_back(self.prime_batch(paths, keys, stop, kind));
         }
         while let Some(result) = requests.next().await {
-            lease.cache().install_parent_profiles(result?);
+            lease.cache().install_parent_profiles(result?, kind);
         }
         lease.ready(());
         Ok(())
@@ -882,13 +907,18 @@ impl NamespaceQualification for RemoteNamespaceQualification {
         }
         let keys = std::iter::once(NamespaceParent::Root)
             .chain(directories.into_iter().map(NamespaceParent::Directory));
-        cache.profiles.extend(
-            keys.zip(
-                profiles
-                    .into_iter()
-                    .map(|(semantics, mount)| (semantics.into(), mount)),
-            ),
-        );
+        cache
+            .profiles
+            .extend(
+                keys.zip(
+                    profiles
+                        .into_iter()
+                        .map(|(semantics, mount)| CachedParentProfile {
+                            profile: (semantics.into(), mount),
+                            missing_from_root: false,
+                        }),
+                ),
+            );
         lease.ready(());
         Ok(())
     }
@@ -1067,12 +1097,33 @@ impl NamespaceQualification for RemoteNamespaceQualification {
         path: &'a RelativePath,
     ) -> BoxFuture<'a, PreflightResult<()>> {
         Box::pin(async move {
-            let parent = output_parent(path);
+            let mut parent = output_parent(path);
             let mut lease = self.planning_lease().map_err(qualification_error)?;
             let cache = lease.cache();
-            if cache.writable_parent.as_ref() != Some(&parent) {
-                let path = encode_relative_path(path.as_path())
-                    .map_err(|e| qualification_error(e.into()))?;
+            let mut address = path.as_path();
+            if cache
+                .profiles
+                .get(&parent)
+                .is_some_and(|profile| profile.missing_from_root)
+            {
+                // New-parent qualification proved every prefix below this
+                // present root absent. Only the root needs a write-access
+                // probe; seal still rechecks each of those original absences.
+                address = Path::new(
+                    path.as_path()
+                        .iter()
+                        .next()
+                        .expect("nonempty relative path"),
+                );
+                parent = NamespaceParent::Root;
+            }
+            let shared_root =
+                cache.new_parents_qualified && matches!(parent, NamespaceParent::Root);
+            if !(shared_root && cache.root_write_queued)
+                && cache.writable_parent.as_ref() != Some(&parent)
+            {
+                let path =
+                    encode_relative_path(address).map_err(|e| qualification_error(e.into()))?;
                 // An explicit idle deadline bounds each native check, not
                 // the sum of several individually progressing checks.
                 if self.sender.has_idle_timeout() {
@@ -1086,6 +1137,7 @@ impl NamespaceQualification for RemoteNamespaceQualification {
                         .map_err(qualification_error)?;
                 }
                 cache.writable_parent = Some(parent);
+                cache.root_write_queued |= shared_root;
             }
             lease.ready(());
             Ok(())

@@ -5,6 +5,9 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 
 use std::io;
 
+#[cfg(target_os = "linux")]
+mod statmount;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum MountClass {
@@ -462,8 +465,8 @@ pub(crate) fn has_deferred_unlink_semantics(fd: BorrowedFd<'_>) -> io::Result<bo
 
 #[cfg(target_os = "linux")]
 fn linux_mount(fd: BorrowedFd<'_>, magic: u32) -> io::Result<MountCapabilities> {
-    let id = mount_id(fd)?;
     let mut class = MountClass::linux(magic, "");
+    let id = mount_id(fd)?;
     let mut permissions = true;
     if matches!(class, MountClass::Fuse | MountClass::Nfs) {
         use std::io::{BufRead, BufReader};
@@ -471,6 +474,13 @@ fn linux_mount(fd: BorrowedFd<'_>, magic: u32) -> io::Result<MountCapabilities> 
         // mode enforcement; NFSv4 server ACLs cannot be proved from mode bits.
         permissions = false;
         if let (Some(id), Ok(table)) = (id, std::fs::File::open("/proc/self/mountinfo")) {
+            // Require the legacy inputs, then use a fresh descriptor query
+            // to avoid reading and parsing the table for fixed-mode FUSE.
+            if class == MountClass::Fuse {
+                if let Some(class) = statmount::fuse_without_private_permissions(fd, magic, id) {
+                    return Ok(MountCapabilities::new(class, false, Some(id)));
+                }
+            }
             for line in BufReader::new(table).lines() {
                 let line = line?;
                 let Some((mount, fs)) = line.split_once(" - ") else {

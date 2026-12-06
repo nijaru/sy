@@ -364,10 +364,16 @@ impl RootedNamespaceTransaction {
                 staged.file.sync_data()?;
             }
         }
-        let ordinary_create = self.rooted.verify_destination_address
+        // A sealed agent walks the same original ancestry relative to its
+        // held root. It does not need the local configured-path check, but
+        // only a no-replace syscall may authorize this shorter absent path.
+        let rooted_no_replace =
+            self.rooted.destination_namespace.is_some() && self.mount.supports_no_replace_or_link;
+        let ordinary_create = (self.rooted.verify_destination_address || rooted_no_replace)
             && self.independent_publication
             && lineage.is_none()
             && self.group_links.is_none()
+            && !self.strict_cleanup
             && !self.backup_address;
         let ordinary_single_link_update = self.rooted.verify_destination_address
             && lineage.is_none()
@@ -399,9 +405,7 @@ impl RootedNamespaceTransaction {
             self.pause_publication(PublicationPausePoint::AfterAdmission);
             validate_source()?;
             self.verify_parent_binding()?;
-            if self.reuse_staging_directory || self.shared_staging_directory {
-                self.verify_private_directory_name_blocking()?;
-            }
+            self.verify_private_directory_name_blocking()?;
             self.observe_staging()?;
             // The no-replace link/rename below is the absence check, including
             // for arrivals after admission. There is no OLD or group to observe.
@@ -789,11 +793,11 @@ impl RootedNamespaceTransaction {
         &mut self,
         mut lineage: Option<&mut RetirementLineage>,
     ) -> Result<()> {
-        let mut staged_link_removed = false;
+        let mut verify_link_retirement = false;
         let mut cleanup = || -> Result<()> {
             let removed = self.remove_owned_contents()?;
             if removed {
-                staged_link_removed = matches!(
+                verify_link_retirement = matches!(
                     self.expected_destination,
                     HeldDestinationExpectation::Absent
                 );
@@ -817,19 +821,18 @@ impl RootedNamespaceTransaction {
             if self.shared_staging_directory {
                 Ok(())
             } else {
+                #[cfg(target_os = "linux")]
+                if verify_link_retirement {
+                    let removal = self.release_private_directory_blocking();
+                    let mut link_advanced = false;
+                    let result = self.settle_fuse_stage_directory(removal, &mut link_advanced);
+                    verify_link_retirement = !link_advanced;
+                    return result;
+                }
                 self.release_private_directory_blocking()
             }
         };
-        let cleanup_result = cleanup();
-        if staged_link_removed {
-            self.advance_staging(-1).map_err(|error| {
-                RootedFsError::CommittedFinalizationFailed {
-                    path: self.destination_path.clone(),
-                    reason: error.to_string(),
-                }
-            })?;
-        }
-        cleanup_result.map_err(|error| RootedFsError::CommittedCleanupPending {
+        cleanup().map_err(|error| RootedFsError::CommittedCleanupPending {
             path: self.destination_path.clone(),
             reason: format!(
                 "{error}; private staging entry: {}",
@@ -838,6 +841,14 @@ impl RootedNamespaceTransaction {
                     .display(),
             ),
         })?;
+        if verify_link_retirement {
+            self.advance_staging(-1).map_err(|error| {
+                RootedFsError::CommittedFinalizationFailed {
+                    path: self.destination_path.clone(),
+                    reason: error.to_string(),
+                }
+            })?;
+        }
         self.verify_parent_binding()
             .map_err(|error| RootedFsError::CommittedParentChanged {
                 path: self.destination_path.clone(),

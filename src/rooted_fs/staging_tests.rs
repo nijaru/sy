@@ -1038,6 +1038,54 @@ async fn uncertain_network_rename_retains_stage_and_closes_admission() {
     assert!(!root.path().join("destination").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn fuse_cleanup_only_waits_for_the_original_retired_link() {
+    use crate::fs_util::namespace::{MountCapabilities, MountClass};
+
+    for foreign in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
+        let mut staged = rooted
+            .begin_staged_path_blocking(Path::new("target"), ExpectedDestination::Absent)
+            .unwrap();
+        staged.file_mut().write_all(b"prepared").unwrap();
+        staged.prepare_publication_blocking().unwrap();
+        let namespace = &mut staged.namespace;
+        namespace.mount = MountCapabilities::new(MountClass::Ntfs3g, false, None);
+        let directory = root.path().join(&namespace.staging_dir_name);
+        let private = directory.join(&namespace.temp_name);
+        let public = root.path().join("target");
+        std::fs::hard_link(&private, &public).unwrap();
+        namespace.advance_staging(1).unwrap();
+        let before = namespace.sealed.unwrap().stat;
+
+        let hidden = directory.join(".fuse_hidden0000000100000001");
+        std::fs::rename(&private, &hidden).unwrap();
+        assert!(namespace.only_deferred_fuse_link_remains(&before).unwrap());
+        let removal = namespace.remove_private_directory_blocking();
+        assert!(
+            matches!(&removal, Err(RootedFsError::Io(error)) if error.raw_os_error() == Some(libc::ENOTEMPTY))
+        );
+        std::fs::remove_file(&hidden).unwrap();
+        if foreign {
+            // Looking like a FUSE retirement name is not custody.
+            std::fs::write(&hidden, b"foreign").unwrap();
+        }
+        let mut advanced = false;
+        let retry = namespace.settle_fuse_stage_directory(removal, &mut advanced);
+        assert_eq!(retry.is_ok(), !foreign);
+        assert_eq!(advanced, !foreign);
+        if foreign {
+            assert_eq!(std::fs::read(hidden).unwrap(), b"foreign");
+        } else {
+            assert!(!directory.exists());
+            assert_eq!(namespace.sealed.unwrap().stat.st_nlink, 1);
+        }
+        assert_eq!(std::fs::read(public).unwrap(), b"prepared");
+    }
+}
+
 #[tokio::test]
 async fn fskit_sidecar_cleanup_leaves_the_artifact_for_future_runs() {
     use crate::fs_util::namespace::{MountCapabilities, MountClass};

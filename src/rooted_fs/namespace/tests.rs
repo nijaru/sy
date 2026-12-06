@@ -91,6 +91,41 @@ async fn local_staging_creates_only_predicted_missing_parents() {
 }
 
 #[tokio::test]
+async fn sealed_agent_create_cannot_replace_an_arrival_during_admission() {
+    let fixture = tempfile::tempdir().unwrap();
+    let mut root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
+    let admission = Arc::new(crate::endpoint::publication::PublicationAdmission::default());
+    root.bind_session_mutations(Arc::clone(&admission), false);
+    let (root, _proof) = qualify(root, &[]).await;
+    let mut staged = root
+        .begin_staged_file_with_expectation_blocking(&rel("target"), ExpectedDestination::Absent)
+        .unwrap();
+    staged.file_mut().write_all(b"staged").unwrap();
+    let (reached, wait) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    staged.pause_publication(PublicationPause {
+        point: PublicationPausePoint::AfterAdmission,
+        reached,
+        resume: paused,
+    });
+    let worker = tokio::task::spawn_blocking(move || staged.commit_finalized_blocking(&admission));
+    tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let target = fixture.path().join("target");
+    let arrival = std::fs::write(&target, b"arrived");
+    resume.send(()).unwrap();
+    arrival.unwrap();
+    assert!(matches!(
+        worker.await.unwrap(),
+        Err(RootedFsError::DestinationChanged(_))
+    ));
+    assert_eq!(std::fs::read(target).unwrap(), b"arrived");
+    assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn original_parent_replacement_with_same_leaf_refuses_native_publication() {
     for late in [false, true] {
         let fixture = tempfile::tempdir().unwrap();

@@ -592,6 +592,74 @@ impl RootedNamespaceTransaction {
         self.remove_private_directory_blocking()
     }
 
+    /// A FUSE server may process the last release after a successful unlink
+    /// has hidden the private link. Let it finish, but never unlink a hidden
+    /// name ourselves. The caller still proves the exact -1 link transition.
+    #[cfg(target_os = "linux")]
+    pub(super) fn settle_fuse_stage_directory(
+        &mut self,
+        result: Result<()>,
+        link_advanced: &mut bool,
+    ) -> Result<()> {
+        use crate::fs_util::namespace::MountClass;
+        fn not_empty(result: &Result<()>) -> bool {
+            matches!(result, Err(RootedFsError::Io(error)) if error.raw_os_error() == Some(libc::ENOTEMPTY))
+        }
+        if !not_empty(&result)
+            || !matches!(self.mount.class, MountClass::Fuse | MountClass::Ntfs3g)
+            || self.reuse_staging_directory
+            || self.shared_staging_directory
+            || self.group_links.is_some()
+            || self.strict_cleanup
+            || !self.staged.as_ref().is_some_and(|owned| {
+                matches!(owned.origin, StagingObjectOrigin::Allocated)
+                    && owned.created.st_mode & libc::S_IFMT == libc::S_IFREG
+            })
+        {
+            return result;
+        }
+        let before = self.sealed.ok_or_else(|| self.staging_changed())?;
+        let mut removal = result;
+        for delay_ms in [1, 2, 4, 8, 16, 32, 64] {
+            self.verify_private_directory_name_blocking()?;
+            if !self.only_deferred_fuse_link_remains(&before.stat)? {
+                break;
+            }
+            // Save the first complete transition. Waiting for directory cleanup
+            // must not allow a later change to refresh that seal.
+            if !*link_advanced {
+                *link_advanced = self.try_advance_staging(-1, true)?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            self.verify_parent_binding()?;
+            removal = self.remove_private_directory_blocking();
+            if !not_empty(&removal) {
+                break;
+            }
+        }
+        removal
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn only_deferred_fuse_link_remains(&self, before: &libc::stat) -> Result<bool> {
+        let fd = self.staging_dir_fd.as_raw_fd();
+        let mut pending_link = false;
+        for entry in crate::fs_util::directory_stream::DirectoryStream::open(fd)? {
+            let name = entry?;
+            if !self.mount.defers_name(name.as_bytes()) || pending_link {
+                return Ok(false);
+            }
+            if let Some(named) = stat_at_optional(fd, &name)? {
+                if !same_preserved_state(before, &named) {
+                    return Ok(false);
+                }
+                pending_link = true;
+            }
+        }
+        // It may already be empty: release can win between rmdir and readdir.
+        Ok(true)
+    }
+
     #[cfg(unix)]
     pub(super) fn staging_changed(&self) -> RootedFsError {
         RootedFsError::StagingEntryChanged(self.destination_path.clone())
@@ -716,6 +784,11 @@ impl RootedNamespaceTransaction {
     /// not isolate a foreign ctime-only edit during our syscall; this is not CAS.
     #[cfg(unix)]
     pub(super) fn advance_staging(&mut self, link_delta: i8) -> Result<()> {
+        self.try_advance_staging(link_delta, false).map(|_| ())
+    }
+
+    #[cfg(unix)]
+    fn try_advance_staging(&mut self, link_delta: i8, allow_pending: bool) -> Result<bool> {
         let before = self.sealed.ok_or_else(|| self.staging_changed())?.stat;
         let owned = self.staged.as_ref().ok_or_else(|| self.staging_changed())?;
         let after = stat_fd(owned.file.as_raw_fd())?;
@@ -725,11 +798,17 @@ impl RootedNamespaceTransaction {
             0 => Some(before.st_nlink),
             _ => None,
         };
-        if !same_preserved_state(&before, &after) || links != Some(after.st_nlink) {
+        if !same_preserved_state(&before, &after) {
             return Err(self.staging_changed());
         }
-        self.sealed = Some(VerifiedObservation { stat: after });
-        Ok(())
+        if links == Some(after.st_nlink) {
+            self.sealed = Some(VerifiedObservation { stat: after });
+            Ok(true)
+        } else if allow_pending && after.st_nlink == before.st_nlink {
+            Ok(false)
+        } else {
+            Err(self.staging_changed())
+        }
     }
 
     #[cfg(target_os = "linux")]

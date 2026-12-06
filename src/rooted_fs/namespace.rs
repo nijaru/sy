@@ -1327,9 +1327,16 @@ impl RootedFs {
             // spelling. Pending preflight still predicts from its held ancestor;
             // acquisition retains that owner's records and prefix. Old clones
             // keep their old mapping, while local callers enforce path continuity.
+            // Normal agents repeatedly read this catalogue during execution.
+            // Use the local path's bounded buffers; constrained agents still
+            // use disk, and both buffers spill at their existing limits.
+            let buffer_small = self.verify_destination_address
+                || (matches!(self.mutation_admission, RootedMutationAdmission::Session(_))
+                    && crate::resource::ProcessProfile::current()
+                        == crate::resource::ProcessProfile::Normal);
             let mut c = Catalogue::new(
                 Arc::clone(&self.root_fd),
-                self.verify_destination_address,
+                buffer_small,
                 self.mount_policy,
                 &self.root_path,
             )?;

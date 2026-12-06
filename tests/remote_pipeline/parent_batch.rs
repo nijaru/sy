@@ -19,6 +19,7 @@ struct Trace {
     batch_waiting_for_ack: Option<StreamId>,
     single_parents: usize,
     single_root: usize,
+    write_paths: Vec<sy::protocol::RelativeWirePath>,
     profiled_scan: bool,
     sealed: bool,
 }
@@ -82,6 +83,9 @@ where
                     }
                     WireNamespaceRequest::Qualify(WireNamespaceParent::Root) => {
                         trace.single_root += 1
+                    }
+                    WireNamespaceRequest::CheckParentsWrite(paths) => {
+                        trace.write_paths.extend(paths);
                     }
                     WireNamespaceRequest::Seal => {
                         assert!(trace.new_waiting_for_ack.is_empty());
@@ -263,10 +267,12 @@ async fn empty_destination_batches_new_parents_only_with_compatible_peer() {
             let destination = fixture.path().join("destination");
             let source = fixture.path().join("source");
             fs::create_dir(&destination).unwrap();
+            fs::create_dir(&source).unwrap();
             for n in 0..65 {
-                fs::create_dir_all(source.join(format!("p{n:02}"))).unwrap();
+                let parent = source.join(format!("p{n:02}"));
+                fs::create_dir(&parent).unwrap();
+                fs::write(parent.join("file"), b"NEW").unwrap();
             }
-            fs::write(source.join("p00/file"), b"NEW").unwrap();
             let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
                 .arg("__serve")
                 .stdin(Stdio::piped())
@@ -351,6 +357,7 @@ async fn empty_destination_batches_new_parents_only_with_compatible_peer() {
                     .await
                     .unwrap();
                 assert_eq!(summary.dirs_created, 65);
+                assert_eq!(summary.files_created, 65);
                 assert_eq!(fs::read(destination.join("p00/file")).unwrap(), b"NEW");
             }
             session.finish().await.unwrap();
@@ -366,6 +373,12 @@ async fn empty_destination_batches_new_parents_only_with_compatible_peer() {
             assert_eq!(trace.new_batch_peak, if eligible { 2 } else { 0 });
             if non_uniform {
                 assert_eq!(trace.single_parents, if eligible { 0 } else { 65 });
+            }
+            if eligible {
+                assert_eq!(trace.write_paths.len(), 1);
+                assert_eq!(trace.write_paths[0].components().count(), 1);
+            } else {
+                assert!(trace.write_paths.len() > 1);
             }
         }
     })
