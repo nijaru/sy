@@ -304,7 +304,7 @@ async fn execute_bound(
                 PlanOptions {
                     comparison: comparison_policy(config),
                     delete: delete_policy(&config.delete),
-                    retain_unchanged_leaves: true,
+                    retain_unchanged_leaves: needs_unchanged_plan_entries(config),
                     stop,
                 },
                 preflight.with_scanned_parents(parents),

@@ -389,6 +389,17 @@ pub(crate) fn comparison_policy(config: &SyncConfig) -> ComparisonPolicy {
     }
 }
 
+/// These consumers still need SOURCE-backed entries after a basic comparison
+/// found no work. Ordinary apply can count them without journaling them.
+pub(crate) fn needs_unchanged_plan_entries(config: &SyncConfig) -> bool {
+    config.dry_run
+        || config.remove_source_files
+        || config.preserve.hardlinks
+        || config.preserve.xattrs
+        || config.preserve.acls
+        || config.preserve.flags
+}
+
 pub(crate) fn delete_policy(mode: &DeleteMode) -> Option<DeletePolicy> {
     match mode {
         DeleteMode::Disabled => None,

@@ -312,12 +312,7 @@ async fn run_with_authorities(
                 comparison: comparison_policy(config),
                 delete: delete_policy(&config.delete),
                 retain_unchanged_leaves: !metadata_streaming
-                    || config.remove_source_files
-                    || config.preserve.hardlinks
-                    || config.dry_run
-                    || config.preserve.xattrs
-                    || config.preserve.acls
-                    || config.preserve.flags,
+                    || needs_unchanged_plan_entries(config),
                 stop,
             },
             preflight,

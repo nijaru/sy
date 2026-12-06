@@ -3,6 +3,7 @@ use crate::engine::executor::SyncExecutor;
 use super::*;
 use crate::engine::delete_plan::DeleteLimit;
 use crate::engine::domain::{Entry, EntryKind, SyncOp, Timestamp};
+use crate::engine::finalize_journal::TimeIntent;
 use crate::engine::namespace::{
     FixedNamespaceQualification, NamespacePreflightError, NamespaceSemantics,
 };
@@ -722,6 +723,51 @@ async fn execution_only_plan_counts_unchanged_leaves_without_journaling_them() {
         matches!(plan.reader.next().await.unwrap(), Some(SyncOp::Create { source, .. }) if source.path == path("a"))
     );
     assert!(plan.reader.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn execution_only_plan_finalizes_clean_directories_only_after_descendant_work() {
+    let shared = vec![
+        directory("clean", 0o755),
+        file("clean/keep", 1, 1),
+        directory("create", 0o755),
+        directory("create/nested", 0o755),
+        directory("delete", 0o755),
+    ];
+    let mut source = shared.clone();
+    source.insert(4, file("create/nested/new", 1, 1));
+    let mut destination = shared;
+    destination.push(file("delete/old", 1, 1));
+    let mut plan = preflight_with_options(
+        OrderedReconciler::new(entries(source), entries(destination)),
+        PlanOptions {
+            comparison: ComparisonPolicy {
+                preserve_times: true,
+                ..Default::default()
+            },
+            delete: Some(DeletePolicy {
+                limit: DeleteLimit::Percentage(100),
+                force: true,
+            }),
+            retain_unchanged_leaves: false,
+            stop: PreflightStop::default(),
+        },
+        crate::engine::namespace::NamespacePreflight::new(&TEST_NAMESPACE),
+        |_| true,
+        |_| std::future::ready(Ok(true)),
+        |_, _| std::future::ready(Ok(false)),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(plan.semantic_summary.files_skipped, 5);
+    assert_eq!(plan.delete_candidates(), 1);
+    for expected in ["delete", "create/nested", "create"] {
+        let metadata = plan.finalize.next().await.unwrap().unwrap();
+        assert_eq!(metadata.path, path(expected));
+        assert_eq!(metadata.modified, Some(TimeIntent::Source));
+    }
+    assert!(plan.finalize.next().await.unwrap().is_none());
 }
 
 #[tokio::test]
