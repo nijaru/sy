@@ -19,7 +19,7 @@ or install it from crates.io with stable Rust:
 cargo install sy --locked
 ```
 
-To build this checkout on Linux or macOS:
+This checkout is the unreleased 0.6.1 candidate. To build it on Linux or macOS:
 
 ```bash
 cargo build --locked --release

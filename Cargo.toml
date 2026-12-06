@@ -1,6 +1,6 @@
 [package]
 name = "sy"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 authors = ["Nick Russo <nijaru7@gmail.com>"]
 description = "Fast file synchronization in Rust with an rsync-like CLI"

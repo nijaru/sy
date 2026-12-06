@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1]
+
+### Performance
+
+- Reuse destination directory profiles from discovery and batch checks for
+  predicted-absent parents on an empty destination. Older v5.0 peers still
+  work; both peers need the new capabilities to use these paths.
+- Skip journal and directory metadata work on unchanged pushes when no
+  requested preservation or later work needs it.
+- Keep independent directory branches moving during creation and
+  finalization. Reuse native staging and publication checks on regular
+  pushes without relaxing destination custody.
+
+### Fixed
+
+- Return the actual remote staging refusal in stderr and JSON output, with
+  a dry-run example. Permissionless staging still requires the explicit
+  exclusivity assertion and compatible preservation options.
+
 ## [0.6.0]
 
 ### Added
