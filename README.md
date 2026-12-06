@@ -12,9 +12,8 @@ without attempting rsync wire compatibility.
 
 ## Install
 
-This README describes the 0.6.0 candidate. The latest published release is
-0.5.0. Download the archive for your platform from [GitHub Releases](https://github.com/nijaru/sy/releases), or install from
-crates.io with stable Rust:
+Download sy 0.6.0 from [GitHub Releases](https://github.com/nijaru/sy/releases)
+or install it from crates.io with stable Rust:
 
 ```bash
 cargo install sy --locked
