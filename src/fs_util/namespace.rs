@@ -244,9 +244,9 @@ impl DestinationMountPolicy {
     ) -> io::Result<()> {
         if !mount.enforces_private_permissions {
             let message = if !self.assume_exclusive {
-                "destination mount cannot enforce private 0700 staging. On Linux, use a permission-enforcing mount (ntfs3 or ntfs-3g -o permissions for NTFS). Use --assume-exclusive-destination only if you exclusively control all access to the volume"
+                "destination mount cannot enforce private 0700 staging. On Linux, use a permission-enforcing mount (ntfs3 or ntfs-3g -o permissions for NTFS). Use --assume-exclusive-destination only if you exclusively control all access to the volume; to preview first, run: sy --dry-run -a --no-perms --assume-exclusive-destination SOURCE DESTINATION"
             } else if self.preserve_posix_metadata {
-                "destination mount cannot preserve permissions, ACLs, xattrs, or flags as requested. Use -a --no-perms and remove any explicit -p/-A/-X/-F preservation that still applies"
+                "destination mount cannot preserve permissions, ACLs, xattrs, or flags as requested. Use -a --no-perms and remove any explicit -p/-A/-X/-F preservation that still applies; to preview, run: sy --dry-run -a --no-perms --assume-exclusive-destination SOURCE DESTINATION"
             } else {
                 ""
             };
