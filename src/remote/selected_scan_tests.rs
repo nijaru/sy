@@ -27,7 +27,8 @@ fn selected_scan_codec_preserves_non_utf8_unix_names_without_native_creation() {
         wire.encode().unwrap(),
     )
     .unwrap();
-    let (_, selection) = decode_scan_request(&frame, Platform::current().os).unwrap();
+    let (_, selection, profiled) = decode_scan_request(&frame, Platform::current().os).unwrap();
+    assert!(!profiled);
     assert_eq!(selection.unwrap().as_path(), name);
     let entry = Entry::symlink(
         RelativePath::new(name).unwrap(),

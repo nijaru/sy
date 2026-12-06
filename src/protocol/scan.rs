@@ -13,6 +13,37 @@ pub(super) const MAX_SCAN_BYTES: usize = MAX_WIRE_PATH_BYTES + 17;
 pub enum WireScanScope {
     Tree,
     Entry(WirePath),
+    ProfiledTree,
+}
+
+pub(crate) const MAX_SCAN_PROFILES: usize = 512;
+pub(super) const MAX_SCAN_PROFILE_BYTES: usize = 32 * 1024;
+
+/// Root first, then one profile per directory in the scan's entry order.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct WireScanProfiles(
+    #[serde(deserialize_with = "decode_scan_profiles")] pub Vec<super::WireParentProfile>,
+);
+
+fn decode_scan_profiles<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<super::WireParentProfile>, D::Error> {
+    super::namespace::decode_profiles::<D, MAX_SCAN_PROFILES>(deserializer)
+}
+
+impl WireScanProfiles {
+    pub(crate) fn encode(&self) -> Result<Bytes> {
+        if !(1..=MAX_SCAN_PROFILES).contains(&self.0.len()) {
+            return Err(super::ProtocolError::InvalidMessage(
+                "invalid scan profile count",
+            ));
+        }
+        encode_control(self, MAX_SCAN_PROFILE_BYTES)
+    }
+
+    pub(crate) fn decode(payload: &[u8]) -> Result<Self> {
+        decode_control(payload, MAX_SCAN_PROFILE_BYTES)
+    }
 }
 
 /// Request for one ordered metadata enumeration stream.
@@ -157,6 +188,31 @@ mod tests {
     }
 
     #[test]
+    fn scan_profile_trailer_has_checked_bounds_and_no_trailing_data() {
+        let example = (
+            super::super::WireNamespaceSemantics {
+                case: super::super::NameFolding::Unspecified,
+                normalization: super::super::NameFolding::Exact,
+            },
+            super::super::namespace::test_mount(),
+        );
+        for count in [0, 1, MAX_SCAN_PROFILES, MAX_SCAN_PROFILES + 1] {
+            let profiles = WireScanProfiles(vec![example; count]);
+            let raw = postcard::to_allocvec(&profiles).unwrap();
+            let valid = (1..=MAX_SCAN_PROFILES).contains(&count);
+            assert_eq!(profiles.encode().is_ok(), valid);
+            assert_eq!(WireScanProfiles::decode(&raw).is_ok(), valid);
+            if valid {
+                assert_eq!(WireScanProfiles::decode(&raw).unwrap().0, profiles.0);
+                assert!(WireScanProfiles::decode(&raw[..raw.len() - 1]).is_err());
+                let mut trailing = raw;
+                trailing.push(0);
+                assert!(WireScanProfiles::decode(&trailing).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn scan_tags_are_strict_and_depth_distinguishes_none_from_zero() {
         let fixture = |scope: u8, flags: [u8; 7], depth: Option<u32>| {
             postcard::to_allocvec(&(
@@ -169,8 +225,12 @@ mod tests {
             assert_eq!(request.scope, WireScanScope::Tree);
             assert_eq!(request.max_depth, depth);
         }
+        let profiled = WireScanRequest::decode(&fixture(2, [0; 7], None)).unwrap();
+        assert_eq!(profiled.scope, WireScanScope::ProfiledTree);
         for value in 2..=u8::MAX {
-            assert!(WireScanRequest::decode(&fixture(value, [0; 7], None)).is_err());
+            if value != 2 {
+                assert!(WireScanRequest::decode(&fixture(value, [0; 7], None)).is_err());
+            }
             for field in 0..7 {
                 let mut flags = [0; 7];
                 flags[field] = value;

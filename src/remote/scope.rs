@@ -64,7 +64,9 @@ pub(crate) fn authorize(
             return match WireScanRequest::decode(payload)?.scope {
                 WireScanScope::Entry(requested) if requested == *name => Ok(()),
                 WireScanScope::Entry(requested) => Err(mismatch(RequestedScope::Entry(requested))),
-                WireScanScope::Tree => Err(mismatch(RequestedScope::Tree)),
+                WireScanScope::Tree | WireScanScope::ProfiledTree => {
+                    Err(mismatch(RequestedScope::Tree))
+                }
             };
         }
         FrameKind::NamespaceRequest => {

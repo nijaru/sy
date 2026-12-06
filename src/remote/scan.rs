@@ -91,6 +91,53 @@ impl From<SharedRouterError> for RemoteScanError {
 
 pub type Result<T> = std::result::Result<T, RemoteScanError>;
 
+use crate::engine::namespace::NamespaceQualification;
+use crate::protocol::scan::{WireScanProfiles, MAX_SCAN_PROFILES};
+
+#[derive(Default)]
+struct ScanCapture<'a> {
+    source: bool,
+    pruned_entries: bool,
+    profiles: Option<&'a dyn NamespaceQualification>,
+}
+
+#[derive(Default)]
+pub(super) struct ScanServe {
+    pub(super) source: bool,
+    pub(super) pruned_entries: bool,
+    pub(super) profiles: bool,
+}
+
+/// Keys for a single positional trailer. A large scan still completes on the
+/// normal bounded replay path; it just omits the profile optimization.
+struct ProfileKeys {
+    paths: Option<Vec<RelativePath>>,
+    bytes: usize,
+}
+
+impl ProfileKeys {
+    fn new(enabled: bool) -> Self {
+        Self {
+            paths: enabled.then(Vec::new),
+            bytes: 0,
+        }
+    }
+
+    fn observe(&mut self, entry: &Entry) {
+        let Some(paths) = &mut self.paths else { return };
+        if !entry.is_directory() {
+            return;
+        }
+        let bytes = self.bytes + entry.path.as_path().as_os_str().as_encoded_bytes().len();
+        if paths.len() + 1 == MAX_SCAN_PROFILES || bytes > 1024 * 1024 {
+            self.paths = None;
+        } else {
+            self.bytes = bytes;
+            paths.push(entry.path.clone());
+        }
+    }
+}
+
 /// Capture a complete remote scan into private, bounded-memory scratch,
 /// then expose its ordered replay as the engine's `EntryStream`.
 ///
@@ -107,8 +154,7 @@ pub async fn request_scan(
         request,
         WireScanScope::Tree,
         peer,
-        false,
-        false,
+        ScanCapture::default(),
         |_| {},
     )
     .await
@@ -147,8 +193,32 @@ pub(super) async fn request_observed_scan(
         request,
         scope,
         peer,
-        source,
-        pruned_entries,
+        ScanCapture {
+            source,
+            pruned_entries,
+            profiles: None,
+        },
+        observe,
+    )
+    .await
+}
+
+pub(super) async fn request_profiled_scan(
+    sender: &RouterSender,
+    request: ScanRequest,
+    peer: PlatformOs,
+    namespace: &dyn NamespaceQualification,
+    observe: impl FnMut(&Entry),
+) -> Result<EntryStream> {
+    request_scoped_scan(
+        sender,
+        request,
+        WireScanScope::ProfiledTree,
+        peer,
+        ScanCapture {
+            profiles: Some(namespace),
+            ..Default::default()
+        },
         observe,
     )
     .await
@@ -159,14 +229,13 @@ async fn request_scoped_scan(
     request: ScanRequest,
     scope: WireScanScope,
     peer: PlatformOs,
-    source: bool,
-    pruned_entries: bool,
+    mode: ScanCapture<'_>,
     observe: impl FnMut(&Entry),
 ) -> Result<EntryStream> {
     ensure_compatible_path_encoding(peer)?;
     let wire = scan_request_to_wire(request, scope)?;
     let inbox = sender.open_stream()?;
-    if source {
+    if mode.source {
         inbox.expect_source_scan()?;
     }
     let stream_id = inbox.stream_id();
@@ -180,7 +249,7 @@ async fn request_scoped_scan(
     )?;
     sender.send(frame).await?;
 
-    capture_entry_stream(inbox, sender, peer, source, pruned_entries, observe).await
+    capture_entry_stream(inbox, sender, peer, mode, observe).await
 }
 
 /// Serve one peer-opened scan stream.
@@ -199,8 +268,7 @@ pub async fn serve_incoming_scan_rooted(
         incoming,
         sender,
         peer,
-        false,
-        false,
+        ScanServe::default(),
     )
     .await
 }
@@ -210,8 +278,7 @@ pub(super) async fn serve_incoming_scan_session(
     incoming: IncomingStream,
     sender: &RouterSender,
     peer: PlatformOs,
-    source: bool,
-    pruned_entries: bool,
+    mut mode: ScanServe,
 ) -> Result<()> {
     let IncomingStream { first, mut inbox } = incoming;
     let stream_id = inbox.stream_id();
@@ -219,7 +286,16 @@ pub(super) async fn serve_incoming_scan_session(
     require_stream(first_frame, stream_id)?;
     // Validate native selection before admitting ANY producer, including an
     // absent-preview response. Absence cannot turn a malformed path into success.
-    let (request, selection) = decode_scan_request(first_frame, peer)?;
+    let (request, selection, profiles) = decode_scan_request(first_frame, peer)?;
+    if profiles
+        && (!mode.profiles || mode.source || !matches!(root, super::SessionRoot::Present(_)))
+    {
+        return Err(
+            ProtocolError::InvalidMessage("profiled scan was not enabled for this run").into(),
+        );
+    }
+    mode.profiles = profiles;
+    mode.pruned_entries = mode.source && selection.is_none() && mode.pruned_entries;
     // RootedFs scans resolve through held root descriptors without following
     // symlinks (root confinement); a follow-scan is not yet offered remotely.
     // The bit is rejected loudly rather than silently ignored so a client
@@ -231,17 +307,7 @@ pub(super) async fn serve_incoming_scan_session(
 
     match root {
         super::SessionRoot::Present(rooted) => {
-            let pruned_entries = source && selection.is_none() && pruned_entries;
-            serve_scan(
-                rooted,
-                request,
-                selection,
-                sender,
-                stream_id,
-                source,
-                pruned_entries,
-            )
-            .await?
+            serve_scan(rooted, request, selection, sender, stream_id, mode).await?
         }
         super::SessionRoot::Pending(_) => {
             sender
@@ -276,11 +342,11 @@ async fn serve_scan(
     selection: Option<RelativePath>,
     sender: &RouterSender,
     stream_id: StreamId,
-    source: bool,
-    pruned_entries: bool,
+    mode: ScanServe,
 ) -> Result<()> {
     require_data_stream(stream_id)?;
-    let mut entries = match (selection, source) {
+    let mut keys = ProfileKeys::new(mode.profiles);
+    let mut entries = match (selection, mode.source) {
         (None, false) => rooted.entry_stream(request),
         (Some(path), false) => rooted.selected_entry_stream(path, request),
         (None, true) => rooted.source_entry_stream(request),
@@ -294,7 +360,7 @@ async fn serve_scan(
             while let Some(entry) = entries.next().await {
                 let (kind, payload) = match entry {
                     Ok(entry) if entry.is_protected() => {
-                        if !pruned_entries {
+                        if !mode.pruned_entries {
                             continue;
                         }
                         let wire = PrunedEntry {
@@ -303,8 +369,11 @@ async fn serve_scan(
                         };
                         (FrameKind::PrunedEntry, wire.encode()?)
                     }
-                    Ok(entry) => (FrameKind::Entry, entry_to_wire(&entry)?.encode()?),
-                    Err(error) if source => {
+                    Ok(entry) => {
+                        keys.observe(&entry);
+                        (FrameKind::Entry, entry_to_wire(&entry)?.encode()?)
+                    }
+                    Err(error) if mode.source => {
                         let special = error.downcast::<SpecialFile>().map_err(RemoteScanError::LocalScan)?;
                         let wire = SpecialEntry {
                             relative_path: crate::remote::path::encode_relative_path(special.path.as_path())
@@ -324,6 +393,22 @@ async fn serve_scan(
     let closed = entries.close().await.map_err(RemoteScanError::LocalScan);
     sent?;
     closed?;
+    if let Some(paths) = keys.paths {
+        sender.check_active()?;
+        let raw =
+            tokio::task::spawn_blocking(move || rooted.original_scan_profiles_blocking(&paths))
+                .await
+                .map_err(|error| RemoteScanError::LocalScan(Box::new(error)))?
+                .map_err(|error| RemoteScanError::LocalScan(Box::new(error)))?;
+        sender
+            .send(Frame::new(
+                FrameKind::ScanProfiles,
+                FrameFlags::empty(),
+                stream_id,
+                WireScanProfiles(raw).encode()?,
+            )?)
+            .await?;
+    }
 
     let end = Frame::new(
         FrameKind::EntryEnd,
@@ -342,8 +427,7 @@ async fn serve_scan(
     _selection: Option<RelativePath>,
     _sender: &RouterSender,
     stream_id: StreamId,
-    _source: bool,
-    _pruned_entries: bool,
+    _mode: ScanServe,
 ) -> Result<()> {
     require_data_stream(stream_id)?;
     Err(RemoteScanError::LocalScan(Box::new(
@@ -377,7 +461,7 @@ async fn receive_scan_ack(inbox: &mut StreamInbox, stream_id: StreamId) -> Resul
 fn decode_scan_request(
     frame: &Frame,
     peer: PlatformOs,
-) -> Result<(ScanRequest, Option<RelativePath>)> {
+) -> Result<(ScanRequest, Option<RelativePath>, bool)> {
     require_data_stream(frame.stream_id())?;
     require_empty_flags(frame)?;
     if frame.kind() != FrameKind::ScanRequest {
@@ -388,15 +472,16 @@ fn decode_scan_request(
     }
     let wire = WireScanRequest::decode(frame.payload())?;
     let request = wire_to_scan_request(&wire)?;
+    let profiles = wire.scope == WireScanScope::ProfiledTree;
     let selection = match wire.scope {
-        WireScanScope::Tree => None,
+        WireScanScope::Tree | WireScanScope::ProfiledTree => None,
         WireScanScope::Entry(path) => {
             let native = decode_native_path(path, peer)?;
             validate_selected_name(&native)?;
             Some(RelativePath::new(native)?)
         }
     };
-    Ok((request, selection))
+    Ok((request, selection, profiles))
 }
 
 /// `EntryEnd` acknowledges completed discovery capture, not
@@ -405,8 +490,7 @@ async fn capture_entry_stream(
     mut inbox: StreamInbox,
     sender: &RouterSender,
     peer: PlatformOs,
-    source: bool,
-    pruned_entries: bool,
+    mode: ScanCapture<'_>,
     mut observe: impl FnMut(&Entry),
 ) -> Result<EntryStream> {
     let stream_id = inbox.stream_id();
@@ -414,6 +498,8 @@ async fn capture_entry_stream(
     ensure_compatible_path_encoding(peer)?;
     let mut capture = crate::engine::discovery::EntryCapture::new();
     let mut reservation = sender.reserve_scratch();
+    let mut keys = ProfileKeys::new(mode.profiles.is_some());
+    let mut profiles = None;
     loop {
         let routed = inbox
             .recv()
@@ -424,6 +510,12 @@ async fn capture_entry_stream(
             })?;
         let frame = routed.frame();
         require_stream(frame, stream_id)?;
+        if profiles.is_some() && frame.kind() != FrameKind::EntryEnd {
+            return Err(ProtocolError::InvalidMessage(
+                "scan profile trailer must precede EntryEnd",
+            )
+            .into());
+        }
         match frame.kind() {
             FrameKind::Entry => {
                 require_empty_flags(frame)?;
@@ -434,9 +526,10 @@ async fn capture_entry_stream(
                 let entry = wire_to_entry(WireEntry::decode(frame.payload())?, peer)?;
                 drop(routed);
                 capture.append(&entry).await?;
+                keys.observe(&entry);
                 observe(&entry);
             }
-            FrameKind::SpecialEntry if source => {
+            FrameKind::SpecialEntry if mode.source => {
                 require_empty_flags(frame)?;
                 reservation.grow(2 * frame.payload().len() as u64 + 128)?;
                 let special = SpecialEntry::decode(frame.payload())?;
@@ -450,7 +543,7 @@ async fn capture_entry_stream(
                     })
                     .await?;
             }
-            FrameKind::PrunedEntry if pruned_entries => {
+            FrameKind::PrunedEntry if mode.pruned_entries => {
                 require_empty_flags(frame)?;
                 reservation.grow(2 * frame.payload().len() as u64 + 128)?;
                 let pruned = PrunedEntry::decode(frame.payload())?;
@@ -461,6 +554,20 @@ async fn capture_entry_stream(
                 );
                 capture.append(&entry).await?;
                 observe(&entry);
+            }
+            FrameKind::ScanProfiles if mode.profiles.is_some() => {
+                require_empty_flags(frame)?;
+                let raw = WireScanProfiles::decode(frame.payload())?.0;
+                let paths = keys.paths.take().ok_or(ProtocolError::InvalidMessage(
+                    "scan profile keys exceed budget",
+                ))?;
+                if raw.len() != paths.len() + 1 {
+                    return Err(ProtocolError::InvalidMessage(
+                        "scan profile count does not match directories",
+                    )
+                    .into());
+                }
+                profiles = Some((paths, raw));
             }
             FrameKind::EntryEnd => {
                 require_entry_end_flags(frame)?;
@@ -477,6 +584,11 @@ async fn capture_entry_stream(
                         bytes::Bytes::new(),
                     )?)
                     .await?;
+                if let (Some(namespace), Some((paths, raw))) = (mode.profiles, profiles) {
+                    namespace
+                        .seed_scan_profiles(paths, raw)
+                        .map_err(|error| RemoteScanError::LocalScan(Box::new(error)))?;
+                }
                 return Ok(entries.filter_map(move |entry| {
                     let _hold = &reservation;
                     std::future::ready(Some(entry))

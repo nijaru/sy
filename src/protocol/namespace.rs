@@ -164,23 +164,29 @@ fn valid_parent_count(count: usize) -> bool {
 fn decode_parent_profiles<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Vec<WireParentProfile>, D::Error> {
-    struct Profiles;
-    impl<'de> serde::de::Visitor<'de> for Profiles {
+    decode_profiles::<D, MAX_NAMESPACE_PARENTS>(deserializer)
+}
+
+pub(super) fn decode_profiles<'de, D: serde::Deserializer<'de>, const MAX: usize>(
+    deserializer: D,
+) -> std::result::Result<Vec<WireParentProfile>, D::Error> {
+    struct Profiles<const MAX: usize>;
+    impl<'de, const MAX: usize> serde::de::Visitor<'de> for Profiles<MAX> {
         type Value = Vec<WireParentProfile>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("one to 64 namespace parent profiles")
+            write!(f, "one to {MAX} namespace parent profiles")
         }
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
             self,
             mut seq: A,
         ) -> std::result::Result<Self::Value, A::Error> {
             let bad_count = || serde::de::Error::custom("invalid namespace parent profile count");
-            if seq.size_hint().is_some_and(|n| !valid_parent_count(n)) {
+            if seq.size_hint().is_some_and(|n| !(1..=MAX).contains(&n)) {
                 return Err(bad_count());
             }
             let mut profiles = Vec::new();
             while let Some(profile) = seq.next_element()? {
-                if profiles.len() == MAX_NAMESPACE_PARENTS {
+                if profiles.len() == MAX {
                     return Err(bad_count());
                 }
                 profiles.push(profile);
@@ -191,7 +197,7 @@ fn decode_parent_profiles<'de, D: serde::Deserializer<'de>>(
             Ok(profiles)
         }
     }
-    deserializer.deserialize_seq(Profiles)
+    deserializer.deserialize_seq(Profiles::<MAX>)
 }
 
 fn decode_parents<'de, D: serde::Deserializer<'de>>(

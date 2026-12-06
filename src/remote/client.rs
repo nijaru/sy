@@ -162,12 +162,7 @@ impl ClientRemoteHandle {
                     .contains(CapabilitySet::NAMESPACE_PARENT_BATCH),
         )
         .await?
-        .with_new_parent_batch(
-            self.binding
-                .ready()
-                .capabilities
-                .contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH),
-        )
+        .with_planning_capabilities(self.binding.ready().capabilities)
         .with_pending_copied_root(self.binding.ready().copied_root && self.binding.ready().pending);
         #[cfg(unix)]
         let qualification =
@@ -451,6 +446,32 @@ impl ClientRemoteHandle {
             observe,
         )
         .await
+    }
+
+    /// Capture OLD for planning, seeding original directory profiles when the
+    /// run and the peer support the scan trailer.
+    pub async fn scan_for_planning(
+        &self,
+        request: ScanRequest,
+        selected: Option<RelativePath>,
+        namespace: &dyn crate::engine::namespace::NamespaceQualification,
+        observe: impl FnMut(&Entry),
+    ) -> crate::remote::scan::Result<EntryStream> {
+        if selected.is_none()
+            && self.operation != Operation::Pull
+            && namespace.wants_scan_profiles()
+        {
+            crate::remote::scan::request_profiled_scan(
+                &self.sender,
+                request,
+                self.peer,
+                namespace,
+                observe,
+            )
+            .await
+        } else {
+            self.scan_observed(request, selected, observe).await
+        }
     }
 
     /// Metadata for one physical name; directories are returned without children.

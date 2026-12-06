@@ -21,7 +21,7 @@ pub(crate) use metadata_capture::{
 mod mutation;
 mod namespace;
 mod path;
-mod scan;
+pub(crate) mod scan;
 mod session;
 mod signature;
 mod source_ignore;

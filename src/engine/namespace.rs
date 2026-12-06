@@ -153,6 +153,21 @@ pub struct SpellingLookup {
 /// that authority. `seal` validates the completed qualification set, but does not
 /// establish collision proof or turn an incomplete scan into an admitted plan.
 pub trait NamespaceQualification: Send + Sync {
+    /// Whether this run accepts original profiles carried by the OLD scan.
+    #[doc(hidden)]
+    fn wants_scan_profiles(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn seed_scan_profiles(
+        &self,
+        _directories: Vec<RelativePath>,
+        _profiles: Vec<crate::protocol::WireParentProfile>,
+    ) -> Result<()> {
+        Err(io::Error::other("scan profiles were not negotiated").into())
+    }
+
     /// Whether discovery should collect literal OLD containing parents.
     fn wants_scanned_parents(&self) -> bool {
         false

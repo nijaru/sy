@@ -152,6 +152,18 @@ async fn serve_requests(
                         }.await;
                         begun
                     }
+                    Ok(Some(IncomingRequest::Scan(mut incoming)))
+                        if crate::protocol::WireScanRequest::decode(incoming.first.frame().payload())
+                            .is_ok_and(|request| request.scope == crate::protocol::WireScanScope::ProfiledTree) => {
+                        // The trailer reads the catalogue populated by this scan.
+                        // Keep Begin, Seal, and effect requests out of that interval.
+                        incoming.first.release_capacity();
+                        async {
+                            drain_barrier(tasks, session.sender(), incoming.stream_id()).await?;
+                            handlers.scan.serve(incoming).await
+                                .map_err(|error| ServeError::Request(error.to_string()))
+                        }.await
+                    }
                     Ok(Some(request)) => spawn_request(tasks, &handlers, request),
                     Ok(None) => {
                         accepting = false;

@@ -1269,6 +1269,35 @@ impl RootedFs {
         })
     }
 
+    /// The profiles are from the original scan observations, not new path
+    /// lookups. They are planning data only; seal still re-verifies custody.
+    pub(crate) fn original_scan_profiles_blocking(
+        &self,
+        directories: &[RelativePath],
+    ) -> Result<Vec<crate::protocol::WireParentProfile>> {
+        let owner = self.destination_namespace.as_ref().ok_or_else(invalid)?;
+        let mut catalogue = owner.lock().map_err(|_| invalid())?;
+        catalogue.operation(|c| {
+            if c.sealed {
+                return Err(RootedFsError::NamespaceCatalogueTerminal);
+            }
+            std::iter::once(self.namespace_prefix.clone())
+                .chain(
+                    directories
+                        .iter()
+                        .map(|path| self.namespace_prefix.join(path.as_path())),
+                )
+                .map(|path| {
+                    let record = c
+                        .get(key(&path))?
+                        .filter(|record| record.observed.is_some())
+                        .ok_or(RootedFsError::NamespaceUnqualified(path))?;
+                    Ok((record.profile.semantics.into(), record.profile.mount.into()))
+                })
+                .collect()
+        })
+    }
+
     pub(super) fn verify_backup_address_blocking(&self, path: &Path) -> Result<()> {
         self.require_namespace_sealed()?;
         let owner = self

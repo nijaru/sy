@@ -354,6 +354,7 @@ pub(super) async fn begin(
         tree_spelling,
         parent_batch,
         new_parent_batch: false,
+        scan_profiles: false,
         pending_copied_root: false,
         planning: Mutex::new(PlanningState::default()),
         #[cfg(unix)]
@@ -371,6 +372,7 @@ pub(super) struct RemoteNamespaceQualification {
     tree_spelling: bool,
     parent_batch: bool,
     new_parent_batch: bool,
+    scan_profiles: bool,
     pending_copied_root: bool,
     planning: Mutex<PlanningState>,
     #[cfg(unix)]
@@ -567,6 +569,7 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
         tree_spelling: false,
         parent_batch: false,
         new_parent_batch: false,
+        scan_profiles: false,
         pending_copied_root: false,
         planning: Mutex::new(PlanningState::default()),
         #[cfg(unix)]
@@ -575,8 +578,15 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
 }
 
 impl RemoteNamespaceQualification {
-    pub(super) fn with_new_parent_batch(mut self, negotiated: bool) -> Self {
-        self.new_parent_batch = self.parent_batch && negotiated;
+    pub(super) fn with_planning_capabilities(
+        mut self,
+        negotiated: crate::protocol::CapabilitySet,
+    ) -> Self {
+        use crate::protocol::CapabilitySet;
+        self.new_parent_batch =
+            self.parent_batch && negotiated.contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH);
+        self.scan_profiles =
+            self.parent_batch && negotiated.contains(CapabilitySet::NAMESPACE_SCAN_PROFILES);
         self
     }
 
@@ -701,11 +711,18 @@ impl RemoteNamespaceQualification {
         let mut batch = ParentBatch::default();
         let mut keys = Vec::new();
         for parent in parents {
-            if let Some(paths) = batch.push(encode_relative_path(parent.as_path())?) {
+            let key = NamespaceParent::Directory(parent);
+            if lease.cache().profiles.contains_key(&key) {
+                continue;
+            }
+            let NamespaceParent::Directory(path) = &key else {
+                unreachable!()
+            };
+            if let Some(paths) = batch.push(encode_relative_path(path.as_path())?) {
                 self.prime_batch(paths, &mut keys, lease.cache(), stop, kind)
                     .await?;
             }
-            keys.push(NamespaceParent::Directory(parent));
+            keys.push(key);
         }
         if let Some(paths) = batch.take() {
             self.prime_batch(paths, &mut keys, lease.cache(), stop, kind)
@@ -776,6 +793,44 @@ fn output_parent(path: &RelativePath) -> NamespaceParent {
 }
 
 impl NamespaceQualification for RemoteNamespaceQualification {
+    fn wants_scan_profiles(&self) -> bool {
+        self.scan_profiles
+    }
+
+    fn seed_scan_profiles(
+        &self,
+        directories: Vec<RelativePath>,
+        profiles: Vec<crate::protocol::WireParentProfile>,
+    ) -> PreflightResult<()> {
+        if !self.scan_profiles
+            || profiles.len() != directories.len() + 1
+            || profiles.len() > crate::protocol::scan::MAX_SCAN_PROFILES
+        {
+            return Err(qualification_error(
+                ProtocolError::InvalidMessage("invalid scan profiles for this run").into(),
+            ));
+        }
+        let mut lease = self.planning_lease().map_err(qualification_error)?;
+        let cache = lease.cache();
+        if !cache.profiles.is_empty() || cache.profile.is_some() {
+            return Err(qualification_error(
+                ProtocolError::InvalidMessage("scan profiles must initialize the planning cache")
+                    .into(),
+            ));
+        }
+        let keys = std::iter::once(NamespaceParent::Root)
+            .chain(directories.into_iter().map(NamespaceParent::Directory));
+        cache.profiles.extend(
+            keys.zip(
+                profiles
+                    .into_iter()
+                    .map(|(semantics, mount)| (semantics.into(), mount)),
+            ),
+        );
+        lease.ready(());
+        Ok(())
+    }
+
     fn wants_scanned_parents(&self) -> bool {
         self.parent_batch
     }

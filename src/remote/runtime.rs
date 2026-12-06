@@ -472,6 +472,7 @@ pub struct ServerScanHandler {
     rooted: SessionRoot,
     source: bool,
     pruned_entries: bool,
+    scan_profiles: bool,
     sender: RouterSender,
     peer: PlatformOs,
 }
@@ -483,8 +484,11 @@ impl ServerScanHandler {
             incoming,
             &self.sender,
             self.peer,
-            self.source,
-            self.pruned_entries,
+            crate::remote::scan::ScanServe {
+                source: self.source,
+                pruned_entries: self.pruned_entries,
+                profiles: self.scan_profiles,
+            },
         )
         .await
     }
@@ -755,6 +759,11 @@ impl ServerRemoteSession {
                 .ready
                 .capabilities
                 .contains(CapabilitySet::PRUNED_SOURCE_ENTRIES),
+            scan_profiles: self.namespace.as_ref().is_some_and(|run| run.parent_batch)
+                && self
+                    .ready()
+                    .capabilities
+                    .contains(CapabilitySet::NAMESPACE_SCAN_PROFILES),
             sender: self.router.sender(),
             peer: self.opened.client.platform.os,
         }

@@ -128,6 +128,8 @@ bitflags! {
         const NAMESPACE_PARENT_BATCH = 1 << 19;
         /// Bounded capture of predicted-absent destination directories.
         const NAMESPACE_NEW_PARENT_BATCH = 1 << 20;
+        /// Destination scans can return original directory profiles.
+        const NAMESPACE_SCAN_PROFILES = 1 << 21;
     }
 }
 

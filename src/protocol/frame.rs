@@ -96,6 +96,8 @@ pub enum FrameKind {
     CopiedRoot = 51,
     SpecialEntry = 52,
     PrunedEntry = 53,
+    /// Original directory profiles at the end of a negotiated OLD scan.
+    ScanProfiles = 54,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -155,6 +157,7 @@ impl TryFrom<u8> for FrameKind {
             51 => Ok(Self::CopiedRoot),
             52 => Ok(Self::SpecialEntry),
             53 => Ok(Self::PrunedEntry),
+            54 => Ok(Self::ScanProfiles),
             other => Err(ProtocolError::UnknownFrameKind(other)),
         }
     }
@@ -380,6 +383,7 @@ impl FrameHeader {
             DeltaCopy => super::transfer::MAX_DELTA_COPY_BYTES,
             FileEnd => super::transfer::MAX_FILE_END_BYTES,
             ScanRequest => super::scan::MAX_SCAN_BYTES,
+            ScanProfiles => super::scan::MAX_SCAN_PROFILE_BYTES,
             Mutation => super::mutation::MAX_MUTATION_CONTROL_BYTES,
             HashRequest => super::hash::MAX_HASH_REQUEST_BYTES,
             HashResult => super::hash::MAX_HASH_RESULT_BYTES,

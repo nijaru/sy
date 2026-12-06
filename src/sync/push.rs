@@ -259,14 +259,19 @@ async fn execute_bound(
             let mut parents = sy::engine::namespace::ScannedParents::new(namespace.as_ref());
             let mut old_is_empty = true;
             let destination = remote
-                .scan_observed(destination_scan_request(config), selected, |entry| {
-                    old_is_empty = false;
-                    parents.observe(&entry.path);
-                    progress(
-                        sy::engine::reconcile::PlanningPhase::DestinationDiscovery,
-                        entry.path.as_path(),
-                    );
-                })
+                .scan_for_planning(
+                    destination_scan_request(config),
+                    selected,
+                    namespace.as_ref(),
+                    |entry| {
+                        old_is_empty = false;
+                        parents.observe(&entry.path);
+                        progress(
+                            sy::engine::reconcile::PlanningPhase::DestinationDiscovery,
+                            entry.path.as_path(),
+                        );
+                    },
+                )
                 .await
                 .map_err(map_io)?;
             let source = match &scope {

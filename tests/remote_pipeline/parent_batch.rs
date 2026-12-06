@@ -16,6 +16,8 @@ struct Trace {
     new_batches: Vec<usize>,
     batch_waiting_for_ack: Option<StreamId>,
     single_parents: usize,
+    single_root: usize,
+    profiled_scan: bool,
     sealed: bool,
 }
 
@@ -48,7 +50,13 @@ where
             Err(error) => panic!("request relay: {error}"),
         };
         match frame.kind() {
-            FrameKind::ScanRequest => scan = Some(frame.stream_id()),
+            FrameKind::ScanRequest => {
+                scan = Some(frame.stream_id());
+                trace.profiled_scan = sy::protocol::WireScanRequest::decode(frame.payload())
+                    .unwrap()
+                    .scope
+                    == sy::protocol::WireScanScope::ProfiledTree;
+            }
             FrameKind::NamespaceRequest => {
                 match WireNamespaceRequest::decode(frame.payload()).unwrap() {
                     WireNamespaceRequest::QualifyParents(paths) => {
@@ -69,6 +77,9 @@ where
                     }
                     WireNamespaceRequest::Qualify(WireNamespaceParent::Directory(_)) => {
                         trace.single_parents += 1;
+                    }
+                    WireNamespaceRequest::Qualify(WireNamespaceParent::Root) => {
+                        trace.single_root += 1
                     }
                     WireNamespaceRequest::Seal => trace.sealed = true,
                     _ => {}
@@ -123,12 +134,13 @@ async fn forward_results<R, W>(
 #[tokio::test]
 async fn observed_parent_preflight_and_cancel_over_real_agent_pipes() {
     tokio::time::timeout(Duration::from_secs(90), async {
-        for (preview, cancel, count, depth) in [
-            (false, false, 129, 0),
-            (true, false, 129, 0),
-            (true, true, 129, 0),
-            (true, false, 4097, 0), // count budget
-            (true, false, 1320, 4), // byte budget
+        for (preview, cancel, count, depth, profiled) in [
+            (false, false, 129, 0, false),
+            (true, false, 129, 0, false),
+            (true, true, 129, 0, false),
+            (false, false, 129, 0, true),
+            (true, false, 4097, 0, true), // count budgets
+            (true, false, 1320, 4, false), // OLD batch byte budget
         ] {
             let fixture = tempfile::tempdir().unwrap();
             let destination = fixture.path().join("destination");
@@ -179,7 +191,11 @@ async fn observed_parent_preflight_and_cancel_over_real_agent_pipes() {
                 metadata: EntryMetadataRequest { unix_mode: true, ..Default::default() },
                 ..Default::default()
             };
-            let old = remote.scan_observed(scan, None, |entry| parents.observe(&entry.path)).await.unwrap();
+            let old = if profiled {
+                remote.scan_for_planning(scan, None, namespace.as_ref(), |entry| parents.observe(&entry.path)).await.unwrap()
+            } else {
+                remote.scan_observed(scan, None, |entry| parents.observe(&entry.path)).await.unwrap()
+            };
             let source = SourceRoot::open(source).await.unwrap();
             let (stop_tx, stop) = PreflightStop::channel();
             let preflight = preflight_with_options(
@@ -211,8 +227,14 @@ async fn observed_parent_preflight_and_cancel_over_real_agent_pipes() {
             assert_eq!(child.wait().await.unwrap().success(), !cancel);
             let trace = requests.await.unwrap();
             responses.await.unwrap();
-            let expected: &[usize] = if cancel { &[64] } else if eligible && !overflow { &[64, 64, 1] } else { &[] };
+            let profile_requested = namespace.wants_scan_profiles() && profiled;
+            let used_profiles = profile_requested && !overflow;
+            assert_eq!(trace.profiled_scan, profile_requested);
+            let expected: &[usize] = if cancel { &[64] } else if eligible && !overflow && !used_profiles { &[64, 64, 1] } else { &[] };
             assert_eq!(trace.batches, expected);
+            if used_profiles {
+                assert_eq!(trace.single_root, 0);
+            }
             assert_eq!(trace.batch_waiting_for_ack.is_some(), cancel);
             assert_eq!(trace.sealed, !cancel);
             if eligible {
