@@ -12,8 +12,9 @@ pub(super) fn create_private_staging_dir_at(
     rooted: &RootedFs,
     parent: RawFd,
     component: &OsStr,
+    mount: crate::fs_util::namespace::MountCapabilities,
 ) -> Result<OwnedFd> {
-    create_private_dir_at(rooted, parent, component, false)
+    create_private_dir_at(rooted, parent, component, false, mount)
 }
 
 /// Unlike a stage, this directory will later receive its final mode. Remove
@@ -24,7 +25,8 @@ pub(super) fn create_private_destination_dir_at(
     parent: RawFd,
     component: &OsStr,
 ) -> Result<OwnedFd> {
-    create_private_dir_at(rooted, parent, component, true)
+    let mount = RootedFs::mount_for_fd(parent)?;
+    create_private_dir_at(rooted, parent, component, true, mount)
 }
 
 #[cfg(unix)]
@@ -33,9 +35,9 @@ fn create_private_dir_at(
     parent: RawFd,
     component: &OsStr,
     retained: bool,
+    mount: crate::fs_util::namespace::MountCapabilities,
 ) -> Result<OwnedFd> {
     let name = component_cstring(component)?;
-    let mount = RootedFs::mount_for_fd(parent)?;
     rooted
         .mount_policy
         .validate(mount, &rooted.root_path.join(component))?;

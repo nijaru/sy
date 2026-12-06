@@ -145,28 +145,36 @@ impl ReadyReconstruction {
                 path: path.clone(),
                 detail: error.to_string(),
             };
+        let publication_error = |error| match error {
+            RootedFsError::CommittedFinalizationFailed { .. }
+            | RootedFsError::CommittedParentChanged { .. }
+            | RootedFsError::CommittedCleanupPending { .. } => committed_failure(error),
+            RootedFsError::DestinationChanged(_)
+            | RootedFsError::NonEmptyDirectoryReplacement(_)
+            | RootedFsError::MountExchangeUnsupported(_)
+            | RootedFsError::RootChanged(_)
+            | RootedFsError::StagingEntryChanged(_)
+            | RootedFsError::StagingDirectoryChanged
+            | RootedFsError::CommitCancelled
+            | RootedFsError::CommitAdmissionExhausted
+            | RootedFsError::ReadOnlyRoot => error.into(),
+            // An unclassified filesystem error can be a failed or replayed
+            // publication syscall. Only proven pre-publication failures refuse.
+            _ => RemoteTransferError::PublicationUnconfirmed {
+                path: path.clone(),
+                source: Box::new(error.into()),
+            },
+        };
+        #[cfg(unix)]
+        if final_flags.is_none() {
+            let proof = staged
+                .commit_finalized_blocking(admission)
+                .map_err(publication_error)?;
+            return Ok((summary, proof));
+        }
         let published = staged
             .commit_with_admission(admission)
-            .map_err(|error| match error {
-                RootedFsError::CommittedFinalizationFailed { .. }
-                | RootedFsError::CommittedParentChanged { .. }
-                | RootedFsError::CommittedCleanupPending { .. } => committed_failure(error),
-                RootedFsError::DestinationChanged(_)
-                | RootedFsError::NonEmptyDirectoryReplacement(_)
-                | RootedFsError::MountExchangeUnsupported(_)
-                | RootedFsError::RootChanged(_)
-                | RootedFsError::StagingEntryChanged(_)
-                | RootedFsError::StagingDirectoryChanged
-                | RootedFsError::CommitCancelled
-                | RootedFsError::CommitAdmissionExhausted
-                | RootedFsError::ReadOnlyRoot => error.into(),
-                // An unclassified filesystem error can be a failed or replayed
-                // publication syscall. Only proven pre-publication failures refuse.
-                _ => RemoteTransferError::PublicationUnconfirmed {
-                    path: path.clone(),
-                    source: Box::new(error.into()),
-                },
-            })?;
+            .map_err(publication_error)?;
         let proof = published
             .finalize_blocking(final_flags)
             .map_err(committed_failure)?;
@@ -191,8 +199,8 @@ pub(super) fn prepare_reconstruction(
 
 /// Prepare against the original scanned destination, using one native stage.
 ///
-/// The callback must return this root's original empty private stage for the
-/// supplied path and expectation. Population retains its single creator.
+/// The callback must check the supplied destination expectation before
+/// creating this root's empty private stage. Population retains its creator.
 pub(in crate::remote) fn prepare_reconstruction_with_stage_blocking(
     rooted: RootedFs,
     relative: &RelativePath,
@@ -203,11 +211,22 @@ pub(in crate::remote) fn prepare_reconstruction_with_stage_blocking(
         ExpectedDestination,
     ) -> Result<RootedStagedFile>,
 ) -> Result<PreparedReconstruction> {
-    validate_destination_state(&rooted, relative, expectation)?;
+    // Replacements retain their observed destination and any COPY basis.
+    // The stage constructor checks a create's absence on its held parent.
+    if expectation.is_some() {
+        validate_destination_state(&rooted, relative, expectation)?;
+    }
     let expected = expectation.map_or(ExpectedDestination::Absent, |expected| {
         ExpectedDestination::Unchanged(EntryIdentity::from_bytes(expected.identity()))
     });
-    let mut staged = prepare_stage(&rooted, relative, expected)?;
+    let mut staged = prepare_stage(&rooted, relative, expected).map_err(|error| match error {
+        RemoteTransferError::RootedFs(RootedFsError::DestinationChanged(path))
+            if expectation.is_none() && path == relative.as_path() =>
+        {
+            RemoteTransferError::UnexpectedDestination { path }
+        }
+        other => other,
+    })?;
     if staged.file_mut().metadata()?.len() != 0 {
         return Err(RemoteTransferError::NonemptyReconstructionStage);
     }

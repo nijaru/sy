@@ -268,6 +268,7 @@ impl RootedFs {
                                     self,
                                     self.root_fd.as_raw_fd(),
                                     &name,
+                                    root_mount,
                                 ) {
                                     Ok(directory) => {
                                         created = Some((name, Arc::new(directory)));
@@ -397,7 +398,7 @@ impl RootedFs {
         }
         for _ in 0..TEMP_CREATE_ATTEMPTS {
             let name = next_temp_name();
-            match create_private_staging_dir_at(self, parent.as_raw_fd(), &name) {
+            match create_private_staging_dir_at(self, parent.as_raw_fd(), &name, mount) {
                 Ok(directory) => {
                     return Ok(CheckedOutStage {
                         staging_parent_fd: Arc::clone(parent),
