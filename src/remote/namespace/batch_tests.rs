@@ -119,7 +119,11 @@ async fn observed_parents_split_by_count_and_bytes_and_reuse_positional_profiles
             let ((), ()) = tokio::join!(
                 async {
                     namespace
-                        .prime(paths.iter().cloned().collect(), &PreflightStop::default())
+                        .prime(
+                            paths.iter().cloned().collect(),
+                            &PreflightStop::default(),
+                            ParentBatchKind::Observed,
+                        )
                         .await
                         .unwrap();
                     {
@@ -226,8 +230,13 @@ async fn invalid_batch_results_are_never_acknowledged_or_installed() {
             let (mut client, mut peer) = raw_peer(RouterConfig::default());
             let namespace = begin_batch(&client, &mut peer).await;
             let stop = PreflightStop::default();
-            let (result, ()) =
-                tokio::join!(namespace.prime([rel("a"), rel("b")].into(), &stop), async {
+            let (result, ()) = tokio::join!(
+                namespace.prime(
+                    [rel("a"), rel("b")].into(),
+                    &stop,
+                    ParentBatchKind::Observed
+                ),
+                async {
                     let (id, request) = opener(&mut peer).await;
                     assert!(matches!(request, WireNamespaceRequest::QualifyParents(_)));
                     send_result(&mut peer, id, body).await;
@@ -235,7 +244,8 @@ async fn invalid_batch_results_are_never_acknowledged_or_installed() {
                         read_frame(&mut peer).await,
                         Err(ProtocolError::CleanEof)
                     ));
-                });
+                }
+            );
             assert!(result.is_err());
             assert!(matches!(
                 *namespace.planning.lock().unwrap(),
@@ -256,7 +266,7 @@ async fn stop_between_batches_prevents_another_request() {
         let namespace = begin_batch(&client, &mut peer).await;
         let parents = (0..65).map(|i| rel(format!("dir{i:02}"))).collect();
         let (tx, stop) = PreflightStop::channel();
-        let (result, ()) = tokio::join!(namespace.prime(parents, &stop), async {
+        let (result, ()) = tokio::join!(namespace.prime(parents, &stop, ParentBatchKind::Observed), async {
             let (id, request) = opener(&mut peer).await;
             assert!(matches!(request, WireNamespaceRequest::QualifyParents(paths) if paths.len() == 64));
             tx.send_replace(true);
@@ -304,7 +314,11 @@ async fn batch_begin_requires_negotiation_and_tree_and_skips_local_idle_timeout(
                 let namespace = result.unwrap();
                 assert!(!namespace.wants_scanned_parents());
                 namespace
-                    .prime([rel("a")].into(), &PreflightStop::default())
+                    .prime(
+                        [rel("a")].into(),
+                        &PreflightStop::default(),
+                        ParentBatchKind::Observed,
+                    )
                     .await
                     .unwrap();
                 peer.shutdown().await.unwrap();
@@ -376,6 +390,7 @@ async fn start_handler_batch(
         resolved,
         tree_spelling,
         parent_batch,
+        new_parent_batch: false,
     };
     let request = WireNamespaceRequest::QualifyParents(vec![
         RelativeWirePath::from_components([b"a"]).unwrap(),
@@ -507,7 +522,7 @@ async fn failed_batch_has_no_prefix_and_successful_batch_cannot_authorize_a_repl
             let (sr, sw) = tokio::io::split(server_io);
             let mut client = FrameRouter::start(cr, cw, RouterRole::Client, RouterConfig::default()).unwrap();
             let mut server = FrameRouter::start(sr, sw, RouterRole::Server, RouterConfig::default()).unwrap();
-            let handler = NamespaceHandler { authority: Arc::new(proof), sender: server.sender(), peer: platform(), resolved: ResolvedOperand::Tree, tree_spelling: false, parent_batch: true };
+            let handler = NamespaceHandler { authority: Arc::new(proof), sender: server.sender(), peer: platform(), resolved: ResolvedOperand::Tree, tree_spelling: false, parent_batch: true, new_parent_batch: false };
             let server_task = tokio::spawn(async move {
                 let incoming = server.incoming().recv().await.unwrap().unwrap();
                 let (request, inbox) = decode_request(incoming).unwrap();
@@ -525,14 +540,14 @@ async fn failed_batch_has_no_prefix_and_successful_batch_cannot_authorize_a_repl
                 let _ = server.shutdown().await;
             });
             let namespace = begin(client.sender(), platform(), false, false, true).await.unwrap();
-            let batch = namespace.prime([rel("a"), rel("b"), rel("c")].into(), &PreflightStop::default()).await;
+            let batch = namespace.prime([rel("a"), rel("b"), rel("c")].into(), &PreflightStop::default(), ParentBatchKind::Observed).await;
             if replace_after_batch {
                 batch.unwrap();
                 replace();
                 assert!(namespace.seal().await.is_err());
             } else {
                 let error = batch.unwrap_err();
-                assert!(matches!(error, NamespaceRpcError::Peer(detail) if detail.contains("observed destination parent b") && detail.contains("changed")));
+                assert!(matches!(error, NamespaceRpcError::Peer(detail) if detail.contains("destination parent b") && detail.contains("changed")));
             }
             server_task.await.unwrap();
             let _ = client.shutdown().await;

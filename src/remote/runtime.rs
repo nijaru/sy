@@ -792,6 +792,10 @@ impl ServerRemoteSession {
                 resolved: self.ready().resolved.clone(),
                 tree_spelling: run.tree_spelling,
                 parent_batch: run.parent_batch,
+                new_parent_batch: self
+                    .ready()
+                    .capabilities
+                    .contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH),
             })
     }
 

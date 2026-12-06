@@ -162,6 +162,12 @@ impl ClientRemoteHandle {
                     .contains(CapabilitySet::NAMESPACE_PARENT_BATCH),
         )
         .await?
+        .with_new_parent_batch(
+            self.binding
+                .ready()
+                .capabilities
+                .contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH),
+        )
         .with_pending_copied_root(self.binding.ready().copied_root && self.binding.ready().pending);
         #[cfg(unix)]
         let qualification =

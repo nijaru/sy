@@ -786,6 +786,30 @@ async fn observed_parent_qualification_refuses_unobserved_predicted_and_sealed_p
 }
 
 #[tokio::test]
+async fn new_parent_qualification_records_absence_without_adopting_a_late_prefix() {
+    for arrived_before_prediction in [true, false] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = RootedFs::open(fixture.path().to_owned()).await.unwrap();
+        let (root, proof) = root.with_namespace_qualification().await.unwrap();
+        let pending = rel("parent/child");
+        let parent = fixture.path().join("parent");
+        if arrived_before_prediction {
+            std::fs::create_dir(&parent).unwrap();
+            let count = proof.owner.lock().unwrap().count;
+            assert!(proof.wire_qualify_new_parent(&pending).await.is_err());
+            assert_eq!(proof.owner.lock().unwrap().count, count);
+        } else {
+            proof.wire_qualify_new_parent(&pending).await.unwrap();
+            assert!(!parent.exists());
+            std::fs::create_dir(&parent).unwrap();
+            assert!(proof.seal().await.is_err());
+        }
+        assert!(root.create_directory_blocking(&pending).is_err());
+        assert!(!parent.join("child").exists());
+    }
+}
+
+#[tokio::test]
 async fn uniform_hint_requires_identical_inheriting_filesystem_profiles() {
     let fixture = tempfile::tempdir().unwrap();
     for difference in 0..3 {

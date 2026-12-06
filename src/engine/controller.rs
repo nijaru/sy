@@ -536,10 +536,29 @@ where
         stop,
     } = options;
     let qualification = namespace.destination;
+    let mut new_parents = (namespace.prime_new_parents
+        && !policy.existing_only
+        && !reconciler.is_selected_leaf()
+        && qualification.wants_new_parents())
+    .then(crate::engine::namespace::ScannedParents::collecting);
     reconciler
-        .capture_inputs(policy.mode == crate::engine::planner::ComparisonMode::Checksum)
+        .capture_inputs(
+            policy.mode == crate::engine::planner::ComparisonMode::Checksum,
+            |entry| {
+                if let Some(parents) = &mut new_parents {
+                    if entry.is_directory() && !entry.is_protected() {
+                        parents.insert(entry.path.clone());
+                    }
+                }
+            },
+        )
         .await?;
-    if let Some(parents) = std::mem::take(&mut namespace.scanned_parents).into_paths() {
+    if let Some(parents) = new_parents.and_then(|parents| parents.into_paths()) {
+        stop.check()?;
+        let primed = qualification.prime_new_parents(parents, &stop).await;
+        stop.check()?;
+        primed?;
+    } else if let Some(parents) = std::mem::take(&mut namespace.scanned_parents).into_paths() {
         stop.check()?;
         let primed = qualification.prime_scanned_parents(parents, &stop).await;
         stop.check()?;

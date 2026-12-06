@@ -30,8 +30,8 @@ pub enum NamespaceRpcError {
     Native(#[from] crate::rooted_fs::RootedFsError),
     #[error(transparent)]
     Qualification(#[from] crate::engine::namespace::NamespacePreflightError),
-    #[error("could not qualify observed destination parent {path}: {source}")]
-    ObservedParent {
+    #[error("could not qualify destination parent {path}: {source}")]
+    BatchParent {
         path: RelativePath,
         source: crate::engine::namespace::NamespacePreflightError,
     },
@@ -60,6 +60,13 @@ pub(super) struct NamespaceHandler {
     pub(super) resolved: ResolvedOperand,
     pub(super) tree_spelling: bool,
     pub(super) parent_batch: bool,
+    pub(super) new_parent_batch: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ParentBatchKind {
+    Observed,
+    New,
 }
 
 impl NamespaceHandler {
@@ -112,7 +119,12 @@ impl NamespaceHandler {
                 }
             }
             WireNamespaceRequest::QualifyParents(paths) => {
-                self.qualify_parents(paths, inbox.stream_id()).await?
+                self.qualify_parents(paths, inbox.stream_id(), ParentBatchKind::Observed)
+                    .await?
+            }
+            WireNamespaceRequest::QualifyNewParents(paths) => {
+                self.qualify_parents(paths, inbox.stream_id(), ParentBatchKind::New)
+                    .await?
             }
             WireNamespaceRequest::QualifyUniform(paths) => {
                 if matches!(self.resolved, ResolvedOperand::Entry { .. }) {
@@ -228,10 +240,15 @@ impl NamespaceHandler {
         &self,
         paths: Vec<RelativeWirePath>,
         stream: StreamId,
+        kind: ParentBatchKind,
     ) -> Result<WireNamespaceResult> {
-        if !self.parent_batch || self.tree_spelling || self.resolved != ResolvedOperand::Tree {
+        if !self.parent_batch
+            || self.tree_spelling
+            || self.resolved != ResolvedOperand::Tree
+            || (matches!(kind, ParentBatchKind::New) && !self.new_parent_batch)
+        {
             return Err(ProtocolError::InvalidMessage(
-                "observed parent batching was not enabled for this run",
+                "parent batching was not enabled for this run",
             )
             .into());
         }
@@ -243,10 +260,14 @@ impl NamespaceHandler {
         for path in paths {
             self.sender.check_active()?;
             // Do not race transport closure against this admitted native walk.
-            match self.authority.wire_qualify_observed_parent(&path).await {
+            let qualified = match kind {
+                ParentBatchKind::Observed => self.authority.wire_qualify_observed_parent(&path),
+                ParentBatchKind::New => self.authority.wire_qualify_new_parent(&path),
+            };
+            match qualified.await {
                 Ok(profile) => profiles.push(profile),
                 Err(source) => {
-                    let error = NamespaceRpcError::ObservedParent { path, source };
+                    let error = NamespaceRpcError::BatchParent { path, source };
                     self.sender
                         .flush_stream_error(stream, &error.to_string())
                         .await;
@@ -332,6 +353,7 @@ pub(super) async fn begin(
         selected_leaf,
         tree_spelling,
         parent_batch,
+        new_parent_batch: false,
         pending_copied_root: false,
         planning: Mutex::new(PlanningState::default()),
         #[cfg(unix)]
@@ -348,6 +370,7 @@ pub(super) struct RemoteNamespaceQualification {
     selected_leaf: bool,
     tree_spelling: bool,
     parent_batch: bool,
+    new_parent_batch: bool,
     pending_copied_root: bool,
     planning: Mutex<PlanningState>,
     #[cfg(unix)]
@@ -543,6 +566,7 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
         selected_leaf: false,
         tree_spelling: false,
         parent_batch: false,
+        new_parent_batch: false,
         pending_copied_root: false,
         planning: Mutex::new(PlanningState::default()),
         #[cfg(unix)]
@@ -551,6 +575,11 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
 }
 
 impl RemoteNamespaceQualification {
+    pub(super) fn with_new_parent_batch(mut self, negotiated: bool) -> Self {
+        self.new_parent_batch = self.parent_batch && negotiated;
+        self
+    }
+
     fn planning_lease(&self) -> Result<PlanningLease<'_>> {
         let mut slot = self.planning.lock().unwrap();
         let phase = match &*slot {
@@ -654,8 +683,17 @@ impl RemoteNamespaceQualification {
         Ok(lease.ready(profile))
     }
 
-    async fn prime(&self, parents: BTreeSet<RelativePath>, stop: &PreflightStop) -> Result<()> {
-        if !self.parent_batch || parents.is_empty() {
+    async fn prime(
+        &self,
+        parents: BTreeSet<RelativePath>,
+        stop: &PreflightStop,
+        kind: ParentBatchKind,
+    ) -> Result<()> {
+        let enabled = match kind {
+            ParentBatchKind::Observed => self.parent_batch,
+            ParentBatchKind::New => self.new_parent_batch,
+        };
+        if !enabled || parents.is_empty() {
             return Ok(());
         }
         ensure_compatible_path_encoding(self.peer)?;
@@ -664,13 +702,13 @@ impl RemoteNamespaceQualification {
         let mut keys = Vec::new();
         for parent in parents {
             if let Some(paths) = batch.push(encode_relative_path(parent.as_path())?) {
-                self.prime_batch(paths, &mut keys, lease.cache(), stop)
+                self.prime_batch(paths, &mut keys, lease.cache(), stop, kind)
                     .await?;
             }
             keys.push(NamespaceParent::Directory(parent));
         }
         if let Some(paths) = batch.take() {
-            self.prime_batch(paths, &mut keys, lease.cache(), stop)
+            self.prime_batch(paths, &mut keys, lease.cache(), stop, kind)
                 .await?;
         }
         lease.ready(());
@@ -683,6 +721,7 @@ impl RemoteNamespaceQualification {
         keys: &mut Vec<NamespaceParent>,
         cache: &mut PlanningCache,
         stop: &PreflightStop,
+        kind: ParentBatchKind,
     ) -> Result<()> {
         if stop.is_stopped() {
             return Err(std::io::Error::new(
@@ -692,19 +731,19 @@ impl RemoteNamespaceQualification {
             .into());
         }
         let expected = paths.len();
-        let profiles = request_checked(
-            &self.sender,
-            WireNamespaceRequest::QualifyParents(paths),
-            |reply| match reply {
-                WireNamespaceResult::QualifiedParents(profiles) if profiles.len() == expected => {
-                    Ok(profiles)
-                }
-                _ => Err(ProtocolError::InvalidMessage(
-                    "namespace parent batch got wrong reply or count",
-                )
-                .into()),
-            },
-        )
+        let request = match kind {
+            ParentBatchKind::Observed => WireNamespaceRequest::QualifyParents(paths),
+            ParentBatchKind::New => WireNamespaceRequest::QualifyNewParents(paths),
+        };
+        let profiles = request_checked(&self.sender, request, |reply| match reply {
+            WireNamespaceResult::QualifiedParents(profiles) if profiles.len() == expected => {
+                Ok(profiles)
+            }
+            _ => Err(ProtocolError::InvalidMessage(
+                "namespace parent batch got wrong reply or count",
+            )
+            .into()),
+        })
         .await?;
         debug_assert_eq!(keys.len(), expected);
         for (parent, (semantics, mount)) in keys.drain(..).zip(profiles) {
@@ -746,7 +785,27 @@ impl NamespaceQualification for RemoteNamespaceQualification {
         parents: BTreeSet<RelativePath>,
         stop: &'a PreflightStop,
     ) -> BoxFuture<'a, PreflightResult<()>> {
-        Box::pin(async move { self.prime(parents, stop).await.map_err(qualification_error) })
+        Box::pin(async move {
+            self.prime(parents, stop, ParentBatchKind::Observed)
+                .await
+                .map_err(qualification_error)
+        })
+    }
+
+    fn wants_new_parents(&self) -> bool {
+        self.new_parent_batch
+    }
+
+    fn prime_new_parents<'a>(
+        &'a self,
+        parents: BTreeSet<RelativePath>,
+        stop: &'a PreflightStop,
+    ) -> BoxFuture<'a, PreflightResult<()>> {
+        Box::pin(async move {
+            self.prime(parents, stop, ParentBatchKind::New)
+                .await
+                .map_err(qualification_error)
+        })
     }
 
     fn checks_tree_spelling(&self) -> bool {
@@ -1262,6 +1321,7 @@ mod tests {
                         resolved: ResolvedOperand::Tree,
                         tree_spelling: false,
                         parent_batch: false,
+                        new_parent_batch: false,
                     };
                     while let Some(incoming) = server.incoming().recv().await.unwrap() {
                         let request =

@@ -257,8 +257,10 @@ async fn execute_bound(
             };
             let mut progress = reporter.planning_observer();
             let mut parents = sy::engine::namespace::ScannedParents::new(namespace.as_ref());
+            let mut old_is_empty = true;
             let destination = remote
                 .scan_observed(destination_scan_request(config), selected, |entry| {
+                    old_is_empty = false;
                     parents.observe(&entry.path);
                     progress(
                         sy::engine::reconcile::PlanningPhase::DestinationDiscovery,
@@ -307,7 +309,9 @@ async fn execute_bound(
                     retain_unchanged_leaves: needs_unchanged_plan_entries(config),
                     stop,
                 },
-                preflight.with_scanned_parents(parents),
+                preflight
+                    .with_scanned_parents(parents)
+                    .with_new_parent_batch(old_is_empty && config.filter_engine.is_empty()),
                 move |entry| {
                     source_filter.includes(entry)
                         && entry_in_size_scope(entry, min_size, max_size)

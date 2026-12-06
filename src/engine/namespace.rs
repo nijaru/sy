@@ -167,6 +167,28 @@ pub trait NamespaceQualification: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Whether a completed empty destination scan can use initial-copy batching.
+    fn wants_new_parents(&self) -> bool {
+        false
+    }
+
+    fn prime_new_parents<'a>(
+        &'a self,
+        _parents: BTreeSet<RelativePath>,
+        _stop: &'a super::controller::PreflightStop,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Capture a predicted absence; an existing directory is a refusal.
+    #[doc(hidden)]
+    fn wire_qualify_new_parent(
+        &self,
+        _parent: &RelativePath,
+    ) -> BoxFuture<'_, Result<crate::protocol::WireParentProfile>> {
+        Box::pin(async { Err(io::Error::other("new parent qualification unavailable").into()) })
+    }
+
     /// Reverify an original observed directory, never capture a new binding.
     #[doc(hidden)]
     fn wire_qualify_observed_parent(
@@ -316,8 +338,22 @@ impl ScannedParents {
     }
 
     pub fn observe(&mut self, path: &RelativePath) {
+        if self.paths.is_some() {
+            if let Some(parent) = path.parent() {
+                self.insert(parent);
+            }
+        }
+    }
+
+    pub(super) fn collecting() -> Self {
+        Self {
+            paths: Some(BTreeSet::new()),
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn insert(&mut self, parent: RelativePath) {
         let Some(paths) = &mut self.paths else { return };
-        let Some(parent) = path.parent() else { return };
         if paths.contains(&parent) {
             return;
         }
@@ -342,6 +378,7 @@ pub struct NamespacePreflight<'a> {
     pub(super) tree_spelling: Option<bool>,
     pub(super) legacy_spelling_peer: bool,
     pub(super) scanned_parents: ScannedParents,
+    pub(super) prime_new_parents: bool,
 }
 impl<'a> NamespacePreflight<'a> {
     pub fn new(destination: &'a dyn NamespaceQualification) -> Self {
@@ -351,10 +388,17 @@ impl<'a> NamespacePreflight<'a> {
             tree_spelling: None,
             legacy_spelling_peer: false,
             scanned_parents: ScannedParents::default(),
+            prime_new_parents: false,
         }
     }
     pub fn with_scanned_parents(mut self, parents: ScannedParents) -> Self {
         self.scanned_parents = parents;
+        self
+    }
+    /// Only for an empty OLD tree scan and ordinary SOURCE directory selection.
+    /// The native destination still qualifies each predicted absence.
+    pub fn with_new_parent_batch(mut self, eligible: bool) -> Self {
+        self.prime_new_parents = eligible;
         self
     }
     /// Detect spelling aliases for this endpoint pair. When mutation is

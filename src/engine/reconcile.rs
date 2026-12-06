@@ -212,7 +212,11 @@ impl OrderedReconciler {
         }
     }
 
-    pub(crate) async fn capture_inputs(&mut self, needs_content: bool) -> Result<(), EngineError> {
+    pub(crate) async fn capture_inputs(
+        &mut self,
+        needs_content: bool,
+        mut observe_source: impl FnMut(&Entry),
+    ) -> Result<(), EngineError> {
         if self.stream_local_metadata && !needs_content {
             return Ok(());
         }
@@ -224,6 +228,7 @@ impl OrderedReconciler {
                 if let Some(observe) = observe {
                     observe(PlanningPhase::SourceDiscovery, entry.path.as_path());
                 }
+                observe_source(entry);
             })
             .await
             .map_err(|source| EngineError::Endpoint {

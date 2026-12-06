@@ -417,8 +417,10 @@ Parent qualification reports the complete mount profile. Preflight uses it for
 name, size, symlink, exchange, and timestamp rules and asks the agent to check
 actual parent write access. With a compatible peer, a push to an existing
 non-uniform tree can batch qualification of parents seen during destination
-discovery. Each parent is checked against its original binding; unobserved
-parents still qualify on demand, and sealing still rechecks the catalogue.
+discovery. Each parent is checked against its original binding. After an
+empty destination scan, compatible peers can batch predictions for new
+parents, rejecting existing names along each predicted path. Other parents
+qualify on demand. Sealing still rechecks the catalogue.
 Paths are protocol data, never SSH shell arguments. A SOURCE session rejects
 ordinary destination mutations; optional source removal needs explicit intent
 and its terminal phase. Copied-root controls are pathless and role-checked:

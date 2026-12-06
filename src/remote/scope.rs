@@ -71,6 +71,7 @@ pub(crate) fn authorize(
             return match crate::protocol::WireNamespaceRequest::decode(payload)? {
                 crate::protocol::WireNamespaceRequest::QualifyUniform(_)
                 | crate::protocol::WireNamespaceRequest::QualifyParents(_)
+                | crate::protocol::WireNamespaceRequest::QualifyNewParents(_)
                 | crate::protocol::WireNamespaceRequest::CheckCopiedRootCreate
                 | crate::protocol::WireNamespaceRequest::LookupSpelling(_)
                 | crate::protocol::WireNamespaceRequest::ProveSpelling { .. } => {

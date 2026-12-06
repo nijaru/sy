@@ -20,7 +20,8 @@ async fn without_acls(
         - (CapabilitySet::ACL
             | CapabilitySet::TREE_SPELLING
             | CapabilitySet::PRUNED_SOURCE_ENTRIES
-            | CapabilitySet::NAMESPACE_PARENT_BATCH);
+            | CapabilitySet::NAMESPACE_PARENT_BATCH
+            | CapabilitySet::NAMESPACE_NEW_PARENT_BATCH);
     if !hardlinks {
         capabilities.remove(CapabilitySet::HARDLINK);
     }

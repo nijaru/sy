@@ -90,13 +90,16 @@ pub enum WireNamespaceRequest {
     },
     /// Profiles of non-root parents already observed during discovery.
     QualifyParents(#[serde(deserialize_with = "decode_parents")] Vec<RelativeWirePath>),
+    /// Capture and return profiles for directories predicted absent, never OLD.
+    QualifyNewParents(#[serde(deserialize_with = "decode_parents")] Vec<RelativeWirePath>),
 }
 
 impl WireNamespaceRequest {
     pub fn encode(&self) -> Result<Bytes> {
         if let Self::QualifyUniform(paths)
         | Self::CheckParentsWrite(paths)
-        | Self::QualifyParents(paths) = self
+        | Self::QualifyParents(paths)
+        | Self::QualifyNewParents(paths) = self
         {
             if !valid_parent_count(paths.len())
                 || paths
@@ -545,6 +548,10 @@ mod tests {
             (5_u32, WireNamespaceRequest::QualifyUniform as fn(_) -> _),
             (6_u32, WireNamespaceRequest::CheckParentsWrite as fn(_) -> _),
             (11_u32, WireNamespaceRequest::QualifyParents as fn(_) -> _),
+            (
+                12_u32,
+                WireNamespaceRequest::QualifyNewParents as fn(_) -> _,
+            ),
         ] {
             let path = RelativeWirePath::from_components([b"dir"]).unwrap();
             let request: WireNamespaceRequest = make_request(vec![path.clone(); 64]);

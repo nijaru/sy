@@ -259,6 +259,7 @@ enum WalkCheck {
     Binding,
     Literal,
     WriteParent,
+    PredictAbsence,
     #[cfg(target_os = "macos")]
     SpellingParent,
 }
@@ -427,6 +428,23 @@ impl Catalogue {
         })
     }
 
+    fn new_parent_profile(&mut self, path: &Path) -> Result<DirectoryNamespace> {
+        self.operation(|c| {
+            if c.sealed {
+                return Err(RootedFsError::NamespaceCatalogueTerminal);
+            }
+            let anchor = Arc::clone(&c.anchor);
+            let (record, _) = c.walk_from_checked(
+                Path::new(""),
+                &anchor,
+                path,
+                true,
+                WalkCheck::PredictAbsence,
+            )?;
+            Ok(record.profile)
+        })
+    }
+
     fn walk(&mut self, path: &Path, capture: bool) -> Result<(Record, Option<OwnedFd>)> {
         let anchor = Arc::clone(&self.anchor);
         self.walk_from(Path::new(""), &anchor, path, capture)
@@ -518,6 +536,9 @@ impl Catalogue {
             };
             if next.parent != parent_key || next.name != name {
                 return Err(invalid());
+            }
+            if matches!(check, WalkCheck::PredictAbsence) && next.observed.is_some() {
+                return Err(RootedFsError::DestinationChanged(prefix));
             }
             if new_record {
                 if next.observed.is_none() {
@@ -708,6 +729,24 @@ fn output_parent(path: &RelativePath) -> NamespaceParent {
 }
 
 impl NamespaceQualification for DestinationNamespace {
+    fn wire_qualify_new_parent(
+        &self,
+        parent: &RelativePath,
+    ) -> BoxFuture<'_, NamespaceResult<crate::protocol::WireParentProfile>> {
+        let path = self.prefix.join(parent.as_path());
+        let owner = Arc::clone(&self.owner);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut catalogue = owner.lock().map_err(|_| invalid())?;
+                let profile = catalogue.new_parent_profile(&path)?;
+                Ok((profile.semantics.into(), profile.mount.into()))
+            })
+            .await
+            .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
+            .map_err(namespace_error)
+        })
+    }
+
     fn wire_qualify_observed_parent(
         &self,
         parent: &RelativePath,

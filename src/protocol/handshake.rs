@@ -126,6 +126,8 @@ bitflags! {
         const PRUNED_SOURCE_ENTRIES = 1 << 18;
         /// Read-only batch qualification of originally observed OLD parents.
         const NAMESPACE_PARENT_BATCH = 1 << 19;
+        /// Bounded capture of predicted-absent destination directories.
+        const NAMESPACE_NEW_PARENT_BATCH = 1 << 20;
     }
 }
 
