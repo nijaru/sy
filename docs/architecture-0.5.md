@@ -1,9 +1,9 @@
 # sy 0.5: a modern file synchronizer
 
-This is the target for the breaking **0.5.0** release, not a description of what
-`main` already delivers. `README.md` owns delivered behavior. This design replaces
-the earlier 0.5 transaction/protection architecture; its internal interfaces and
-unreleased wire protocol are not compatibility requirements.
+This design started with the breaking 0.5 rewrite and still describes the sync
+engine's target and safety contract. `README.md` owns delivered behavior.
+Internal interfaces and the private wire protocol are not compatibility
+requirements.
 
 Build the file-sync equivalent of grep → ripgrep or find → fd: useful everyday
 operations, efficient algorithms, good defaults, and predictable failures.
@@ -175,8 +175,10 @@ streaming merge for local metadata scans; only original unmatched slots may be
 reclassified, before the delete plan is sealed. Enumerate pruned SOURCE names
 as protection-only records, without inspecting their contents or claiming an
 output. A native alias lookup can protect an unmatched OLD slot without
-superseding an exact pair or selected claimant. Refuse a retained alias to an
-OLD directory rather than risk deleting its descendants. For older SSH peers
+superseding an exact pair or selected claimant. Where native lookup cannot
+establish a relationship, still check retained names for ambiguous collisions.
+Refuse a retained alias to an OLD directory rather than risk deleting its
+descendants. For older SSH peers
 without the required observations, refuse affected deletions under parents
 that are not byte-exact.
 
@@ -502,12 +504,10 @@ tests, notes and dependencies as their replacements become usable.
    from native Btrfs results. [README benchmarks](../README.md#benchmarks)
    describe the measured builds and workloads.
 
-The package version is already `0.5.0`; publication is on hold.
+## Release gates
 
-## 0.5 release gates
-
-0.5.0 is ready only when the delivered CLI, capability assertions, documentation
-and implementation agree, and:
+A candidate is ready only when the delivered CLI, capability assertions,
+documentation and implementation agree, and:
 
 - Local, PUSH and PULL exercise the same contract suite on Linux and macOS.
 - Interrupted/failing copy preserves OLD before regular-file publication;
@@ -531,7 +531,7 @@ and implementation agree, and:
 - No performance, durability, crash-recovery or platform claim exceeds the
   actual evidence. Windows compilation is not Windows sync qualification.
 
-Bump to 0.5.0 once during release preparation, not per implementation phase.
+Advance the package version once during release preparation, not per change.
 Tagging, publishing and deployment are separate from local preparation.
 
 ## Library references

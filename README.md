@@ -12,8 +12,8 @@ without attempting rsync wire compatibility.
 
 ## Install
 
-This README describes the current checkout, including unreleased changes. Download the archive for your platform from
-[GitHub Releases](https://github.com/nijaru/sy/releases), or install from
+This README describes the 0.6.0 candidate. The latest published release is
+0.5.0. Download the archive for your platform from [GitHub Releases](https://github.com/nijaru/sy/releases), or install from
 crates.io with stable Rust:
 
 ```bash
@@ -53,7 +53,7 @@ ACL support so they remain standalone remote-agent binaries.
 
 ## Quick start
 
-These examples use 0.5. If you built it above, use `./target/release/sy`
+These examples use 0.6.0 syntax. If you built it above, use `./target/release/sy`
 where the examples say `sy`.
 
 ```bash

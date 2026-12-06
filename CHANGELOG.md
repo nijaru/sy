@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0]
+
 ### Added
 
 - Match case and Unicode normalization on APFS destinations in local sync and
@@ -51,20 +53,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   excluded slots during mirror deletion and reject selected specials in preflight.
 - Hardened frame validation and request routing. Restored the Windows compile gate.
 
-### Performance
-
-- Reduce local planning journal I/O, improve fresh-copy reflink fallback,
-  reduce pathname allocation in native calls, and reuse qualified directory
-  descriptors with bounded parallel preparation and finalization.
-- Batch up to 512 rolling signatures per frame with 20 bytes per record.
-  A session-wide upload window lets delta pulls send signatures with the
-  fetch request. Separate limits bound inbound frames and basis indexes.
-- Reduce SSH scratch I/O and combine delta matches.
-
-## [0.5.1]
-
-### Fixed
-
 - Report the observed owner and mode when a destination cannot create a
   private staging directory, rather than reporting a changed inode. The copy
   still refuses to stage data on mounts that cannot enforce private access.
@@ -82,13 +70,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Accept disjoint local directory operands spelled through a symlink, including
   a trailing slash, but reject source lookups that pass through the write scope.
 - Include the local release and wire version in SSH handshake failures and
-  print protocol mismatches without debug dumps. The wire stays at v4.3 and
-  remains compatible with 0.5.0.
+  print protocol mismatches without debug dumps.
 - Report failures from parallel workers without repeating the preceding chain
   for each failure. Confirmed progress and unconfirmed publications are still
   reported.
 - Replace the yanked `pin-project-lite` lockfile version with 0.2.19, which
   fixes an upstream soundness bug.
+
+### Performance
+
+- Reduce local planning journal I/O, improve fresh-copy reflink fallback,
+  reduce pathname allocation in native calls, and reuse qualified directory
+  descriptors with bounded parallel preparation and finalization.
+- Batch up to 512 rolling signatures per frame with 20 bytes per record.
+  A session-wide upload window lets delta pulls send signatures with the
+  fetch request. Separate limits bound inbound frames and basis indexes.
+- Reduce SSH scratch I/O and combine delta matches.
 
 ## [0.5.0]
 
