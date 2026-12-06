@@ -1,15 +1,18 @@
 //! A native lookup may join a source-only name to an originally scanned
 //! destination-only dirent of the same parent. Replay uses the raw merge in
 //! logical order, masking only OLD slots proved by that join.
-use super::{EngineError, Observer, OrderedInput, PlanningPhase};
+use super::{
+    BoxError, EngineError, EntryStream, Observer, OrderedInput, PlanningPhase, SpellingScope,
+};
 use crate::engine::discovery::{self, EntryCapture};
 use crate::engine::domain::{Entry, RelativePath};
-use crate::engine::namespace::NamespaceQualification;
+use crate::engine::namespace::{NamespaceQualification, SpellingLookup};
 use crate::scratch_index::ScratchIndex;
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::pin::Pin;
 
 #[cfg(test)]
 mod tests;
@@ -19,10 +22,13 @@ const MAX_PAIRS: usize = 256;
 const MAX_PAIR_PATH_BYTES: usize = 1024 * 1024;
 const AMBIGUOUS: [u8; 48] = [0; 48];
 
-#[derive(Default)]
 pub(super) struct SpellingMatches {
     desired: HashMap<RelativePath, Entry>,
     old: HashSet<RelativePath>,
+    pair_bytes: usize,
+    // Evaluate the (possibly stateful) selector once, in raw SOURCE order.
+    // Replay the negative decisions in the same order instead of reapplying it.
+    unselected: futures::stream::Peekable<EntryStream>,
 }
 
 struct DestinationOnlyIndex {
@@ -47,6 +53,24 @@ fn scratch(error: io::Error) -> EngineError {
     }
 }
 
+type LookupResult = Result<(Entry, Option<SpellingLookup>), EngineError>;
+
+fn lookup(
+    qualification: &dyn NamespaceQualification,
+    entry: Result<Entry, BoxError>,
+) -> futures::future::BoxFuture<'_, LookupResult> {
+    Box::pin(async move {
+        let entry = entry.map_err(|source| EngineError::Spelling { source })?;
+        let binding = qualification
+            .lookup_tree_spelling(&entry.path)
+            .await
+            .map_err(|source| EngineError::Spelling {
+                source: source.into(),
+            })?;
+        Ok((entry, binding))
+    })
+}
+
 fn unproven(path: &RelativePath) -> EngineError {
     scratch(io::Error::other(format!(
         "cannot prove a unique original destination spelling for {path}"
@@ -57,14 +81,18 @@ impl SpellingMatches {
     pub(super) async fn prepare(
         source: &mut OrderedInput,
         destination: &mut OrderedInput,
-        qualification: &dyn NamespaceQualification,
+        spelling: SpellingScope<'_>,
         mut observe: Option<&mut Option<Observer>>,
         stop: &super::super::controller::PreflightStop,
         first: [Option<Entry>; 2],
-    ) -> Result<Option<Self>, EngineError> {
+        plan_in_scope: &mut impl FnMut(&Entry) -> bool,
+    ) -> Result<Self, EngineError> {
         let mut src = EntryCapture::new();
         let mut dst = EntryCapture::new();
-        let mut unmatched = EntryCapture::new();
+        let mut unselected = EntryCapture::new();
+        let mut selected_only = EntryCapture::new();
+        let mut retained_only = EntryCapture::new();
+        let mut absent_directory: Option<RelativePath> = None;
         let mut batch = Vec::new();
         let mut index = None;
         let [mut s, mut d] = first;
@@ -80,8 +108,32 @@ impl SpellingMatches {
                     .take()
                     .ok_or(EngineError::Invariant("missing source spelling head"))?;
                 src.append(&entry).await.map_err(scratch)?;
-                if order.is_lt() {
-                    unmatched.append(&entry).await.map_err(scratch)?;
+                let protected = entry.is_protected();
+                let selected = !protected && plan_in_scope(&entry);
+                if !protected && !selected {
+                    unselected
+                        .append(&Entry::protected(entry.path.clone(), entry.kind))
+                        .await
+                        .map_err(scratch)?;
+                }
+                if order.is_lt()
+                    && absent_directory
+                        .as_ref()
+                        .is_none_or(|absent| !entry.path.as_path().starts_with(absent.as_path()))
+                {
+                    if entry.is_directory() {
+                        // No original entry has this exact parent prefix.
+                        // Renaming directories is not supported, but a pruned
+                        // directory still protects its aliased destination slot.
+                        absent_directory = Some(entry.path.clone());
+                    } else {
+                        absent_directory = None;
+                    }
+                    if selected && !entry.is_directory() {
+                        selected_only.append(&entry).await.map_err(scratch)?;
+                    } else if !selected && spelling.protect_retained {
+                        retained_only.append(&entry).await.map_err(scratch)?;
+                    }
                 }
                 s = source.next().await?;
                 if let (Some(Some(observe)), Some(entry)) = (observe.as_deref_mut(), &s) {
@@ -107,81 +159,125 @@ impl SpellingMatches {
         }
         source.replay(src.seal().await.map_err(scratch)?);
         destination.replay(dst.seal().await.map_err(scratch)?);
-        let mut unmatched = stop.watch(unmatched.seal().await.map_err(scratch)?);
         index = index_batch(index, batch).await?;
-        let mut pairs = Self::default();
-        let mut pair_bytes = 0;
-        let mut absent_directory: Option<RelativePath> = None;
-        while let Some(entry) = unmatched.next().await {
-            let entry = entry.map_err(|source| EngineError::Spelling { source })?;
-            if let Some(absent) = &absent_directory {
-                if entry.path.as_path().starts_with(absent.as_path()) {
-                    continue;
+        let mut pairs = Self {
+            desired: HashMap::new(),
+            old: HashSet::new(),
+            pair_bytes: 0,
+            unselected: stop
+                .watch(unselected.seal().await.map_err(scratch)?)
+                .peekable(),
+        };
+        pairs
+            .join_aliases(
+                stop.watch(selected_only.seal().await.map_err(scratch)?),
+                spelling.qualification,
+                &mut index,
+                true,
+            )
+            .await?;
+        // A nonselected SOURCE can keep an otherwise unclaimed slot from
+        // deletion, but cannot veto a selected claimant or displace an exact pair.
+        if spelling.protect_retained && index.is_some() {
+            pairs
+                .join_aliases(
+                    stop.watch(retained_only.seal().await.map_err(scratch)?),
+                    spelling.qualification,
+                    &mut index,
+                    false,
+                )
+                .await?;
+        }
+        Ok(pairs)
+    }
+
+    async fn join_aliases(
+        &mut self,
+        mut entries: EntryStream,
+        qualification: &dyn NamespaceQualification,
+        index: &mut Option<DestinationOnlyIndex>,
+        selected: bool,
+    ) -> Result<(), EngineError> {
+        let window = qualification.spelling_lookup_window().get();
+        let mut lookups = futures::stream::FuturesOrdered::new();
+        let mut finished = false;
+        loop {
+            while !finished && lookups.len() < window {
+                if let Some(entry) = entries.next().await {
+                    lookups.push_back(lookup(qualification, entry));
+                } else {
+                    finished = true;
                 }
-                absent_directory = None;
             }
-            if entry.is_directory() {
-                // Neither renaming a directory nor joining through its alias
-                // is in scope. No original entry has this exact parent prefix.
-                absent_directory = Some(entry.path);
+            let Some(observation) = lookups.next().await else {
+                break;
+            };
+            let (entry, Some(binding)) = observation? else {
+                continue;
+            };
+            if self.old.contains(&binding.observed) && !selected {
                 continue;
             }
-            if !entry.is_file() {
-                continue;
-            }
-            let Some(binding) = qualification
-                .lookup_tree_spelling(&entry.path)
+            let old = if let Some(mut taken) = index.take() {
+                let by_path = key(&binding.observed);
+                let (returned, old) = tokio::task::spawn_blocking(move || {
+                    let old = taken.read(by_path)?;
+                    Ok::<_, io::Error>((taken, old))
+                })
                 .await
-                .map_err(|source| EngineError::Spelling {
-                    source: source.into(),
-                })?
-            else {
-                continue;
+                .map_err(|e| scratch(io::Error::other(e)))?
+                .map_err(scratch)?;
+                *index = Some(returned);
+                old
+            } else {
+                None
             };
-            let by_path = key(&binding.observed);
-            let Some(mut taken) = index.take() else {
-                if entry.is_protected() {
-                    continue;
-                }
-                return Err(unproven(&entry.path));
-            };
-            let (returned, old) = tokio::task::spawn_blocking(move || {
-                let old = taken.read(by_path)?;
-                Ok::<_, io::Error>((taken, old))
-            })
-            .await
-            .map_err(|e| scratch(io::Error::other(e)))?
-            .map_err(scratch)?;
-            index = Some(returned);
             let Some(old) = old else {
-                // An excluded source without an original OLD can still use
-                // the ordinary scope and collision checks.
-                if entry.is_protected() {
-                    continue;
+                if selected {
+                    return Err(unproven(&entry.path));
                 }
-                return Err(unproven(&entry.path));
+                continue;
             };
             if old.path != binding.observed
                 || (!old.is_protected() && old.identity != Some(binding.identity))
                 || old.path == entry.path
-                || !(old.is_file() || old.is_protected())
+                || old.is_directory()
                 || parent(&old.path) != parent(&entry.path)
-                || pairs.old.contains(&old.path)
+                || self.old.contains(&old.path)
             {
                 return Err(unproven(&entry.path));
             }
-            pair_bytes +=
+            self.pair_bytes +=
                 old.path.as_path().as_os_str().len() + entry.path.as_path().as_os_str().len();
-            if pairs.old.len() >= MAX_PAIRS || pair_bytes > MAX_PAIR_PATH_BYTES {
+            if self.old.len() >= MAX_PAIRS || self.pair_bytes > MAX_PAIR_PATH_BYTES {
                 return Err(scratch(io::Error::other(format!(
                     "spelling proof budget exceeded at {}",
                     entry.path
                 ))));
             }
-            pairs.old.insert(old.path.clone());
-            pairs.desired.insert(entry.path, old);
+            self.old.insert(old.path.clone());
+            self.desired.insert(entry.path, old);
         }
-        Ok((!pairs.old.is_empty()).then_some(pairs))
+        Ok(())
+    }
+
+    pub(super) async fn source_in_scope(&mut self, source: &Entry) -> Result<bool, EngineError> {
+        match Pin::new(&mut self.unselected).peek().await {
+            None => Ok(true),
+            Some(Err(_)) => Err(EngineError::Invariant(
+                "cannot replay source spelling scope",
+            )),
+            Some(Ok(entry)) => match entry.path.cmp(&source.path) {
+                std::cmp::Ordering::Greater => Ok(true),
+                std::cmp::Ordering::Equal => {
+                    self.unselected.next().await;
+                    Ok(false)
+                }
+                std::cmp::Ordering::Less => {
+                    Err(EngineError::Invariant("source spelling scope out of order"))
+                }
+            },
+        }
     }
 
     pub(super) fn paired_old(&mut self, source: &Entry) -> Option<Entry> {

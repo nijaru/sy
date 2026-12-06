@@ -569,11 +569,19 @@ pub struct ServerMutationHandler {
     rooted: RootedFs,
     sender: RouterSender,
     peer: PlatformOs,
+    tree_spelling: bool,
 }
 
 impl ServerMutationHandler {
     pub async fn serve(&self, incoming: IncomingStream) -> mutation::Result<()> {
-        serve_incoming_mutation_rooted(self.rooted.clone(), incoming, &self.sender, self.peer).await
+        serve_incoming_mutation_rooted(
+            self.rooted.clone(),
+            incoming,
+            &self.sender,
+            self.peer,
+            self.tree_spelling,
+        )
+        .await
     }
 }
 
@@ -635,7 +643,12 @@ pub struct ServerRemoteSession {
     opened: OpenedServerSession,
     router: FrameRouter,
     copied_destination_phase: CopiedDestinationPhase,
-    namespace: Option<std::sync::Arc<dyn crate::engine::namespace::NamespaceQualification>>,
+    namespace: Option<RunNamespace>,
+}
+
+struct RunNamespace {
+    authority: std::sync::Arc<dyn crate::engine::namespace::NamespaceQualification>,
+    tree_spelling: bool,
 }
 
 impl ServerRemoteSession {
@@ -764,11 +777,12 @@ impl ServerRemoteSession {
     pub(super) fn namespace_handler(&self) -> Option<crate::remote::namespace::NamespaceHandler> {
         self.namespace
             .as_ref()
-            .map(|authority| crate::remote::namespace::NamespaceHandler {
-                authority: std::sync::Arc::clone(authority),
+            .map(|run| crate::remote::namespace::NamespaceHandler {
+                authority: std::sync::Arc::clone(&run.authority),
                 sender: self.sender(),
                 peer: self.client().platform.os,
                 resolved: self.ready().resolved.clone(),
+                tree_spelling: run.tree_spelling,
             })
     }
 
@@ -798,13 +812,28 @@ impl ServerRemoteSession {
                 SessionRoot::Pending(pending)
             }
         };
-        self.namespace = Some(std::sync::Arc::new(authority));
-        crate::remote::namespace::reply_and_ack(
-            &self.sender(),
-            inbox,
-            crate::protocol::WireNamespaceResult::Begun,
-        )
-        .await?;
+        use crate::engine::namespace::NamespaceQualification;
+        use crate::protocol::WireNamespaceResult;
+        let tree_spelling = self
+            .ready()
+            .capabilities
+            .contains(CapabilitySet::TREE_SPELLING)
+            && !self.ready().pending
+            && matches!(
+                self.ready().resolved,
+                crate::protocol::ResolvedOperand::Tree
+            )
+            && authority.checks_tree_spelling();
+        self.namespace = Some(RunNamespace {
+            authority: std::sync::Arc::new(authority),
+            tree_spelling,
+        });
+        let reply = if tree_spelling {
+            WireNamespaceResult::BegunWithSpelling
+        } else {
+            WireNamespaceResult::Begun
+        };
+        crate::remote::namespace::reply_and_ack(&self.sender(), inbox, reply).await?;
         Ok(())
     }
 
@@ -860,6 +889,8 @@ impl ServerRemoteSession {
             rooted: self.scan_handler_rooted()?,
             sender: self.router.sender(),
             peer: self.opened.client.platform.os,
+            tree_spelling: self.operation() == Operation::Push
+                && self.namespace.as_ref().is_some_and(|run| run.tree_spelling),
         })
     }
 

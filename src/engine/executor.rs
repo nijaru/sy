@@ -441,9 +441,6 @@ impl SyncExecutor {
                 old_path,
                 expected,
             } => {
-                if self.endpoints.native_destination().is_none() {
-                    return Err(ExecutionError::NativeDestinationRequired);
-                }
                 let verify_source = self
                     .endpoints
                     .source()

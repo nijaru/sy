@@ -137,6 +137,12 @@ pub enum PlanningPhase {
 
 type Observer = Box<dyn FnMut(PlanningPhase, &std::path::Path) + Send>;
 
+#[derive(Clone, Copy)]
+pub(super) struct SpellingScope<'a> {
+    pub(super) qualification: &'a dyn super::namespace::NamespaceQualification,
+    pub(super) protect_retained: bool,
+}
+
 /// Bounded-memory merge join over two strictly ordered entry streams.
 ///
 /// The ordinary merge retains one source and one destination head. Local
@@ -246,11 +252,13 @@ impl OrderedReconciler {
     /// alias. Previously planned exact pairs cannot participate in a remap.
     pub(super) async fn next_planned(
         &mut self,
-        spelling: Option<&dyn super::namespace::NamespaceQualification>,
+        spelling: Option<SpellingScope<'_>>,
         stop: &super::controller::PreflightStop,
+        plan_in_scope: &mut impl FnMut(&Entry) -> bool,
     ) -> Result<Option<ReconcileItem>, EngineError> {
         self.fill_heads().await?;
-        if let Some(qualification) = spelling {
+        if let Some(spelling) = spelling {
+            let qualification = spelling.qualification;
             if !self.spelling_checked && self.destination.previous.is_some() {
                 if let Some(source) = &self.source_head {
                     let order = self
@@ -264,7 +272,16 @@ impl OrderedReconciler {
                     // claimant is still possible; do not plan OLD's deletion.
                     let may_alias = match order {
                         std::cmp::Ordering::Equal => false,
-                        std::cmp::Ordering::Less if !source.is_file() => false,
+                        std::cmp::Ordering::Less
+                            if source.is_directory() && !spelling.protect_retained =>
+                        {
+                            false
+                        }
+                        std::cmp::Ordering::Less
+                            if qualification.spelling_lookup_window().get() > 1 =>
+                        {
+                            true
+                        }
                         std::cmp::Ordering::Less => qualification
                             .lookup_tree_spelling(&source.path)
                             .await
@@ -275,7 +292,7 @@ impl OrderedReconciler {
                         std::cmp::Ordering::Greater => true,
                     };
                     if may_alias {
-                        Box::pin(self.prepare_spelling(qualification, stop)).await?;
+                        Box::pin(self.prepare_spelling(spelling, stop, plan_in_scope)).await?;
                     }
                 }
             }
@@ -285,26 +302,44 @@ impl OrderedReconciler {
 
     async fn prepare_spelling(
         &mut self,
-        qualification: &dyn super::namespace::NamespaceQualification,
+        spelling: SpellingScope<'_>,
         stop: &super::controller::PreflightStop,
+        plan_in_scope: &mut impl FnMut(&Entry) -> bool,
     ) -> Result<(), EngineError> {
         self.spelling_checked = true;
         // Current heads were already observed by fill_heads. Report only
         // subsequent native discoveries, never the replay.
         let observe = self.stream_local_metadata.then_some(&mut self.observe);
-        self.spelling = SpellingMatches::prepare(
-            &mut self.source,
-            &mut self.destination,
-            qualification,
-            observe,
-            stop,
-            [self.source_head.take(), self.destination_head.take()],
-        )
-        .await?;
+        self.spelling = Some(
+            SpellingMatches::prepare(
+                &mut self.source,
+                &mut self.destination,
+                spelling,
+                observe,
+                stop,
+                [self.source_head.take(), self.destination_head.take()],
+                plan_in_scope,
+            )
+            .await?,
+        );
         self.stream_local_metadata = false;
         self.source_finished = false;
         self.destination_finished = false;
         self.fill_heads().await
+    }
+
+    pub(super) async fn source_in_scope(
+        &mut self,
+        source: &Entry,
+        plan_in_scope: &mut impl FnMut(&Entry) -> bool,
+    ) -> Result<bool, EngineError> {
+        if source.is_protected() {
+            return Ok(false);
+        }
+        match &mut self.spelling {
+            Some(spelling) => spelling.source_in_scope(source).await,
+            None => Ok(plan_in_scope(source)),
+        }
     }
 
     pub async fn next(&mut self) -> Result<Option<ReconcileItem>, EngineError> {

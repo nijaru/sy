@@ -157,6 +157,13 @@ pub trait NamespaceQualification: Send + Sync {
         false
     }
 
+    /// The number of independent, ordered alias lookups the planner may keep
+    /// in flight. Connected destinations pipeline RPCs; native lookups keep
+    /// one blocking worker at a time.
+    fn spelling_lookup_window(&self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::MIN
+    }
+
     /// No-follow lookup in an originally observed parent. A returned identity is
     /// only a join candidate; the held-parent spelling proof is still required.
     fn lookup_tree_spelling<'a>(
@@ -168,8 +175,9 @@ pub trait NamespaceQualification: Send + Sync {
 
     fn prove_tree_spelling<'a>(
         &'a self,
-        _old: &'a super::domain::Entry,
+        _old: &'a RelativePath,
         _desired: &'a RelativePath,
+        _expected: super::domain::EntryIdentity,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Err(io::Error::other("native spelling proof unavailable").into()) })
     }

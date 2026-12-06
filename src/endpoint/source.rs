@@ -68,9 +68,9 @@ impl Source<'_> {
         self.capture(candidate, request.into()).await
     }
 
-    /// Native SOURCE can be checked inside the destination's synchronous
-    /// admission window. A connected SOURCE is checked first through the
-    /// existing read-only capture protocol; no remote await holds that window.
+    /// Check native SOURCE inside local rename admission or just before
+    /// sending a push rename. A connected SOURCE is checked through the
+    /// existing read-only capture protocol before local mutation admission.
     pub(crate) async fn prepare_respelling(
         &self,
         candidate: &Entry,

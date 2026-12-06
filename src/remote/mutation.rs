@@ -186,6 +186,23 @@ pub async fn request_copy_file(
     }
 }
 
+pub(crate) async fn request_respell_file(
+    sender: &RouterSender,
+    old: &RelativePath,
+    desired: &RelativePath,
+    expected: EntryIdentity,
+    peer: PlatformOs,
+) -> Result<()> {
+    ensure_compatible_path_encoding(peer)?;
+    let old = encode_relative_path(old.as_path())?;
+    let desired = encode_relative_path(desired.as_path())?;
+    let mutation = WireMutation::respell_file(old, desired, *expected.as_bytes());
+    match request_mutation_payload(sender, mutation).await? {
+        WireMutationResult::Respelled => Ok(()),
+        _ => Err(RemoteMutationError::InvalidAck),
+    }
+}
+
 pub(crate) async fn request_verify_publication(
     sender: &RouterSender,
     proof: &crate::rooted_fs::PublishedEntryProof,
@@ -237,11 +254,12 @@ async fn request_mutation_payload(
     receive_ack(&mut inbox, stream_id).await
 }
 
-pub async fn serve_incoming_mutation_rooted(
+pub(super) async fn serve_incoming_mutation_rooted(
     rooted: RootedFs,
     incoming: IncomingStream,
     sender: &RouterSender,
     peer: PlatformOs,
+    tree_spelling: bool,
 ) -> Result<()> {
     ensure_compatible_path_encoding(peer)?;
     let IncomingStream {
@@ -260,8 +278,15 @@ pub async fn serve_incoming_mutation_rooted(
     }
 
     let mutation = WireMutation::decode(frame.payload())?;
-    let backup = mutation.copy_source().is_some();
+    let report_refusal = mutation.copy_source().is_some() || mutation.is_respelling();
     drop(first);
+    if mutation.is_respelling() && !tree_spelling {
+        let error = ProtocolError::InvalidMessage("tree spelling was not enabled for this run");
+        sender
+            .flush_stream_error(stream_id, &error.to_string())
+            .await;
+        return Err(error.into());
+    }
     let result = tokio::task::spawn_blocking(move || {
         let (path, action) = mutation.into_parts();
         let relative = decode_relative_path(path, peer)?;
@@ -273,7 +298,7 @@ pub async fn serve_incoming_mutation_rooted(
     let result = match result {
         Ok(result) => result,
         Err(error) => {
-            if backup {
+            if report_refusal {
                 sender
                     .flush_stream_error(stream_id, &error.to_string())
                     .await;
@@ -358,6 +383,18 @@ fn apply_mutation(
                 EntryIdentity::from_bytes(expected_source_identity),
             )?;
             Ok(WireMutationResult::Copied)
+        }
+        WireMutationAction::RespellFile { old, expected } => {
+            let old = decode_relative_path(old, peer)?;
+            // The client checks its local source. Mutation authority here is
+            // only the sealed destination and a fresh native alias proof.
+            rooted.respell_file_blocking(
+                &old,
+                &path,
+                EntryIdentity::from_bytes(expected),
+                || Ok(()),
+            )?;
+            Ok(WireMutationResult::Respelled)
         }
         WireMutationAction::VerifyPublication { kind, identity } => {
             let proof = crate::rooted_fs::PublishedEntryProof {
@@ -616,7 +653,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             for _ in 0..5 {
                 let incoming = server.incoming().recv().await.unwrap().unwrap();
-                serve_incoming_mutation_rooted(rooted.clone(), incoming, &sender, peer)
+                serve_incoming_mutation_rooted(rooted.clone(), incoming, &sender, peer, false)
                     .await
                     .unwrap();
             }
@@ -730,7 +767,8 @@ mod tests {
                 let server_task = tokio::spawn(async move {
                     let incoming = server.incoming().recv().await.unwrap().unwrap();
                     let result =
-                        serve_incoming_mutation_rooted(rooted, incoming, &sender, peer).await;
+                        serve_incoming_mutation_rooted(rooted, incoming, &sender, peer, false)
+                            .await;
                     drop(server);
                     drop(sender);
                     result
@@ -954,7 +992,7 @@ mod tests {
             let error = result.unwrap().unwrap_err();
             if !flags.is_empty() || (kind == FrameKind::FileReady && !payload.is_empty()) {
                 assert!(matches!(error, RemoteMutationError::Router(_)), "{error:?}");
-            } else if kind != FrameKind::Ack || payload == [2, 2] || payload == [3] {
+            } else if kind != FrameKind::Ack || matches!(payload, [2, 2] | [3] | [5]) {
                 assert!(
                     matches!(error, RemoteMutationError::InvalidAck),
                     "{error:?}"
@@ -1011,7 +1049,8 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let incoming = server.incoming().recv().await.unwrap().unwrap();
-            let result = serve_incoming_mutation_rooted(rooted, incoming, &sender, peer).await;
+            let result =
+                serve_incoming_mutation_rooted(rooted, incoming, &sender, peer, false).await;
             drop(server);
             drop(sender);
             result
@@ -1049,7 +1088,7 @@ async fn backup_refusal_is_flushed_with_the_native_error() {
     let peer = crate::protocol::Platform::current().os;
     let server = tokio::spawn(async move {
         let incoming = server.incoming().recv().await.unwrap().unwrap();
-        let error = serve_incoming_mutation_rooted(rooted, incoming, &server.sender(), peer)
+        let error = serve_incoming_mutation_rooted(rooted, incoming, &server.sender(), peer, false)
             .await
             .unwrap_err();
         server.shutdown().await.unwrap();

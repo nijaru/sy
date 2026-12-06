@@ -70,7 +70,9 @@ pub(crate) fn authorize(
         FrameKind::NamespaceRequest => {
             return match crate::protocol::WireNamespaceRequest::decode(payload)? {
                 crate::protocol::WireNamespaceRequest::QualifyUniform(_)
-                | crate::protocol::WireNamespaceRequest::CheckCopiedRootCreate => {
+                | crate::protocol::WireNamespaceRequest::CheckCopiedRootCreate
+                | crate::protocol::WireNamespaceRequest::LookupSpelling(_)
+                | crate::protocol::WireNamespaceRequest::ProveSpelling { .. } => {
                     Err(mismatch(RequestedScope::Tree))
                 }
                 // COPY backup destinations already have explicit root-confined
@@ -121,6 +123,9 @@ pub(crate) fn authorize(
         },
         FrameKind::Mutation => {
             let mutation = WireMutation::decode(payload)?;
+            if mutation.is_respelling() {
+                return Err(mismatch(RequestedScope::Tree));
+            }
             if let Some(source) = mutation.copy_source() {
                 require_selected(source.clone())?;
                 // Backups may write a separate root-confined slot, never the

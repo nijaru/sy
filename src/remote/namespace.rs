@@ -1,6 +1,9 @@
 //! Read-only destination qualification. Native effects retain the server's
 //! original catalogue; a returned profile is only collision-preflight input.
-use crate::engine::namespace::{NamespaceParent, NamespaceQualification, NamespaceSemantics};
+use crate::engine::domain::{EntryIdentity, RelativePath};
+use crate::engine::namespace::{
+    NamespaceParent, NamespaceQualification, NamespaceSemantics, SpellingLookup,
+};
 use crate::protocol::{
     Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, ResolvedOperand, StreamId,
     WireMountCapabilities, WireNamespaceParent, WireNamespaceRequest, WireNamespaceResult,
@@ -40,11 +43,24 @@ pub(super) struct NamespaceHandler {
     pub(super) sender: RouterSender,
     pub(super) peer: PlatformOs,
     pub(super) resolved: ResolvedOperand,
+    pub(super) tree_spelling: bool,
 }
 
 impl NamespaceHandler {
     pub(super) async fn serve(&self, incoming: IncomingStream) -> Result<()> {
         let (request, inbox) = decode_request(incoming)?;
+        if !self.tree_spelling
+            && matches!(
+                request,
+                WireNamespaceRequest::LookupSpelling(_)
+                    | WireNamespaceRequest::ProveSpelling { .. }
+            )
+        {
+            return Err(ProtocolError::InvalidMessage(
+                "tree spelling was not enabled for this run",
+            )
+            .into());
+        }
         let backup = matches!(&request, WireNamespaceRequest::QualifyBackup(_));
         let reply = match request {
             WireNamespaceRequest::Begin => {
@@ -158,6 +174,29 @@ impl NamespaceHandler {
                     .await?;
                 WireNamespaceResult::BackupSize(size)
             }
+            WireNamespaceRequest::LookupSpelling(path) => {
+                let path = decode_relative_path(path, self.peer)?;
+                let binding = match self.authority.lookup_tree_spelling(&path).await? {
+                    Some(binding) => Some((
+                        encode_relative_path(binding.observed.as_path())?,
+                        *binding.identity.as_bytes(),
+                    )),
+                    None => None,
+                };
+                WireNamespaceResult::SpellingLookup(binding)
+            }
+            WireNamespaceRequest::ProveSpelling {
+                old,
+                desired,
+                identity,
+            } => {
+                let old = decode_relative_path(old, self.peer)?;
+                let desired = decode_relative_path(desired, self.peer)?;
+                self.authority
+                    .prove_tree_spelling(&old, &desired, EntryIdentity::from_bytes(identity))
+                    .await?;
+                WireNamespaceResult::SpellingProved
+            }
             WireNamespaceRequest::Seal => {
                 self.authority.seal().await?;
                 WireNamespaceResult::Sealed
@@ -212,15 +251,27 @@ pub(super) async fn begin(
     sender: RouterSender,
     peer: PlatformOs,
     selected_leaf: bool,
+    negotiated_spelling: bool,
 ) -> Result<RemoteNamespaceQualification> {
-    if request(&sender, WireNamespaceRequest::Begin).await? != WireNamespaceResult::Begun {
-        return Err(ProtocolError::InvalidMessage("namespace begin got wrong-phase reply").into());
-    }
+    let tree_spelling = match request(&sender, WireNamespaceRequest::Begin).await? {
+        WireNamespaceResult::Begun => false,
+        WireNamespaceResult::BegunWithSpelling
+            if negotiated_spelling && !selected_leaf && peer == PlatformOs::Macos =>
+        {
+            true
+        }
+        _ => {
+            return Err(
+                ProtocolError::InvalidMessage("namespace begin got wrong-phase reply").into(),
+            )
+        }
+    };
     Ok(RemoteNamespaceQualification {
         sender,
         peer,
         backup: false,
         selected_leaf,
+        tree_spelling,
         pending_copied_root: false,
         planning: tokio::sync::Mutex::new(PlanningCache::default()),
         #[cfg(unix)]
@@ -235,6 +286,7 @@ pub(super) struct RemoteNamespaceQualification {
     peer: PlatformOs,
     backup: bool,
     selected_leaf: bool,
+    tree_spelling: bool,
     pending_copied_root: bool,
     planning: tokio::sync::Mutex<PlanningCache>,
     #[cfg(unix)]
@@ -385,6 +437,7 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
         peer,
         backup: true,
         selected_leaf: false,
+        tree_spelling: false,
         pending_copied_root: false,
         planning: tokio::sync::Mutex::new(PlanningCache::default()),
         #[cfg(unix)]
@@ -479,7 +532,6 @@ impl RemoteNamespaceQualification {
 
 #[cfg(unix)]
 use crate::engine::domain::EntryKind;
-use crate::engine::domain::RelativePath;
 use crate::engine::namespace::Result as PreflightResult;
 use futures::future::BoxFuture;
 
@@ -489,6 +541,66 @@ fn output_parent(path: &RelativePath) -> NamespaceParent {
 }
 
 impl NamespaceQualification for RemoteNamespaceQualification {
+    fn checks_tree_spelling(&self) -> bool {
+        self.tree_spelling
+    }
+
+    fn spelling_lookup_window(&self) -> std::num::NonZeroUsize {
+        self.sender.spelling_lookup_window()
+    }
+
+    fn lookup_tree_spelling<'a>(
+        &'a self,
+        path: &'a RelativePath,
+    ) -> BoxFuture<'a, PreflightResult<Option<SpellingLookup>>> {
+        Box::pin(async move {
+            let lookup = async {
+                ensure_compatible_path_encoding(self.peer)?;
+                let path = encode_relative_path(path.as_path())?;
+                match request(&self.sender, WireNamespaceRequest::LookupSpelling(path)).await? {
+                    WireNamespaceResult::SpellingLookup(None) => Ok(None),
+                    WireNamespaceResult::SpellingLookup(Some((observed, identity))) => {
+                        Ok(Some(SpellingLookup {
+                            observed: decode_relative_path(observed, self.peer)?,
+                            identity: EntryIdentity::from_bytes(identity),
+                        }))
+                    }
+                    _ => Err(ProtocolError::InvalidMessage(
+                        "spelling lookup got wrong-phase reply",
+                    )
+                    .into()),
+                }
+            };
+            lookup.await.map_err(qualification_error)
+        })
+    }
+
+    fn prove_tree_spelling<'a>(
+        &'a self,
+        old: &'a RelativePath,
+        desired: &'a RelativePath,
+        expected: EntryIdentity,
+    ) -> BoxFuture<'a, PreflightResult<()>> {
+        Box::pin(async move {
+            let prove = async {
+                ensure_compatible_path_encoding(self.peer)?;
+                let proof = WireNamespaceRequest::ProveSpelling {
+                    old: encode_relative_path(old.as_path())?,
+                    desired: encode_relative_path(desired.as_path())?,
+                    identity: *expected.as_bytes(),
+                };
+                match request(&self.sender, proof).await? {
+                    WireNamespaceResult::SpellingProved => Ok(()),
+                    _ => Err(
+                        ProtocolError::InvalidMessage("spelling proof got wrong-phase reply")
+                            .into(),
+                    ),
+                }
+            };
+            prove.await.map_err(qualification_error)
+        })
+    }
+
     fn qualify(
         &self,
         parent: NamespaceParent,
@@ -852,6 +964,7 @@ mod tests {
                         sender: server.sender(),
                         peer: crate::protocol::Platform::current().os,
                         resolved: ResolvedOperand::Tree,
+                        tree_spelling: false,
                     };
                     while let Some(incoming) = server.incoming().recv().await.unwrap() {
                         let request =
@@ -883,6 +996,7 @@ mod tests {
                 let mut namespace = begin(
                     client.sender(),
                     crate::protocol::Platform::current().os,
+                    false,
                     false,
                 )
                 .await

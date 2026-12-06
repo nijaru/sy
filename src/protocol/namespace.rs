@@ -4,10 +4,10 @@ use super::{RelativeWirePath, Result, MAX_WIRE_PATH_BYTES};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-// The largest request adds a variant, a three-byte path length and an identity.
-pub(super) const MAX_NAMESPACE_REQUEST_BYTES: usize = MAX_WIRE_PATH_BYTES + 36;
-// A full profile uses 38 bytes with maximal integer encodings.
-pub(super) const MAX_NAMESPACE_RESULT_BYTES: usize = 40;
+// Spelling proof: tag, two length-prefixed paths (up to 3 bytes per length), identity.
+pub(super) const MAX_NAMESPACE_REQUEST_BYTES: usize = 2 * MAX_WIRE_PATH_BYTES + 39;
+// Spelling lookup: tag, option, length-prefixed path and identity.
+pub(super) const MAX_NAMESPACE_RESULT_BYTES: usize = MAX_WIRE_PATH_BYTES + 37;
 
 /// One name-comparison axis reported for a containing destination parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +80,12 @@ pub enum WireNamespaceRequest {
     CheckParentsWrite(#[serde(deserialize_with = "decode_parents")] Vec<RelativeWirePath>),
     BackupInputSize(RelativeWirePath, [u8; 32]),
     CheckCopiedRootCreate,
+    LookupSpelling(RelativeWirePath),
+    ProveSpelling {
+        old: RelativeWirePath,
+        desired: RelativeWirePath,
+        identity: [u8; 32],
+    },
 }
 
 impl WireNamespaceRequest {
@@ -106,7 +112,7 @@ impl WireNamespaceRequest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireNamespaceResult {
     Begun,
     Qualified(WireNamespaceSemantics, WireMountCapabilities),
@@ -116,11 +122,15 @@ pub enum WireNamespaceResult {
     UniformRegistered,
     ParentsWritable,
     BackupSize(u64),
+    /// The server's tree namespace supports native APFS spelling checks.
+    BegunWithSpelling,
+    SpellingLookup(Option<(RelativeWirePath, [u8; 32])>),
+    SpellingProved,
 }
 
 impl WireNamespaceResult {
-    pub fn encode(self) -> Result<Bytes> {
-        encode_control(&self, MAX_NAMESPACE_RESULT_BYTES)
+    pub fn encode(&self) -> Result<Bytes> {
+        encode_control(self, MAX_NAMESPACE_RESULT_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
@@ -322,20 +332,32 @@ mod tests {
                 MAX_WIRE_PATH_BYTES + 5,
             ),
             (
-                WireNamespaceRequest::ValidateBackupAddress(path),
+                WireNamespaceRequest::ValidateBackupAddress(path.clone()),
                 MAX_WIRE_PATH_BYTES + 4,
+            ),
+            (
+                WireNamespaceRequest::ProveSpelling {
+                    old: path.clone(),
+                    desired: path.clone(),
+                    identity: [255; 32],
+                },
+                MAX_NAMESPACE_REQUEST_BYTES,
             ),
         ] {
             let encoded = request.encode().unwrap();
             assert_eq!(encoded.len(), expected_len);
             assert_eq!(WireNamespaceRequest::decode(&encoded).unwrap(), request);
         }
+        let result = WireNamespaceResult::SpellingLookup(Some((path, [255; 32])));
+        let encoded = result.encode().unwrap();
+        assert_eq!(encoded.len(), MAX_NAMESPACE_RESULT_BYTES);
+        assert_eq!(WireNamespaceResult::decode(&encoded).unwrap(), result);
         assert!(matches!(
             WireNamespaceRequest::decode(&vec![255; MAX_NAMESPACE_REQUEST_BYTES + 1]),
             Err(ProtocolError::PayloadTooLarge { .. })
         ));
         assert!(matches!(
-            WireNamespaceResult::decode(&[255; MAX_NAMESPACE_RESULT_BYTES + 1]),
+            WireNamespaceResult::decode(&vec![255; MAX_NAMESPACE_RESULT_BYTES + 1]),
             Err(ProtocolError::PayloadTooLarge { .. })
         ));
 
@@ -395,8 +417,8 @@ mod tests {
                 assert!(postcard::from_bytes::<WireNamespaceResult>(&reply).is_err());
             }
         }
-        assert!(WireNamespaceResult::decode(&[8]).is_err());
-        for tag in 9_u32..=255 {
+        assert!(WireNamespaceResult::decode(&[9]).is_err());
+        for tag in 11_u32..=255 {
             let payload = postcard::to_allocvec(&tag).unwrap();
             assert!(WireNamespaceResult::decode(&payload).is_err());
             assert!(WireNamespaceRequest::decode(&payload).is_err());
@@ -422,6 +444,37 @@ mod tests {
             let encoded = request.encode().unwrap();
             prop_assert_eq!(WireNamespaceRequest::decode(&encoded).unwrap(), request.clone());
             prop_assert_eq!(postcard::from_bytes::<WireNamespaceRequest>(&encoded).unwrap(), request);
+        }
+
+        #[test]
+        fn tree_spelling_controls_match_v5_tags_and_round_trip(
+            old in prop::collection::vec(any::<u8>(), 1..1024),
+            desired in prop::collection::vec(any::<u8>(), 1..1024),
+            identity in any::<[u8; 32]>(),
+        ) {
+            let old = RelativeWirePath::from_components([old]).unwrap();
+            let desired = RelativeWirePath::from_components([desired]).unwrap();
+            for (request, bytes) in [
+                (WireNamespaceRequest::LookupSpelling(desired.clone()),
+                 postcard::to_allocvec(&(9_u32, desired.as_encoded())).unwrap()),
+                (WireNamespaceRequest::ProveSpelling { old: old.clone(), desired: desired.clone(), identity },
+                 postcard::to_allocvec(&(10_u32, old.as_encoded(), desired.as_encoded(), identity)).unwrap()),
+            ] {
+                let encoded = request.encode().unwrap();
+                prop_assert_eq!(encoded.as_ref(), bytes.as_slice());
+                prop_assert_eq!(WireNamespaceRequest::decode(&bytes).unwrap(), request);
+            }
+            for (reply, bytes) in [
+                (WireNamespaceResult::BegunWithSpelling, vec![8]),
+                (WireNamespaceResult::SpellingLookup(None), vec![9, 0]),
+                (WireNamespaceResult::SpellingLookup(Some((old.clone(), identity))),
+                 postcard::to_allocvec(&(9_u32, Some((old.as_encoded(), identity)))).unwrap()),
+                (WireNamespaceResult::SpellingProved, vec![10]),
+            ] {
+                let encoded = reply.encode().unwrap();
+                prop_assert_eq!(encoded.as_ref(), bytes.as_slice());
+                prop_assert_eq!(WireNamespaceResult::decode(&bytes).unwrap(), reply);
+            }
         }
 
         #[test]

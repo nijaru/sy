@@ -119,6 +119,9 @@ bitflags! {
         /// ServerHello only: the client must admit at most one file operation
         /// at a time, including directory preparation and finalization.
         const SERIAL_FILE_WINDOW = 1 << 16;
+        /// Supports the tree spelling extension; the namespace begin reply
+        /// reports whether the held destination actually supports it.
+        const TREE_SPELLING = 1 << 17;
     }
 }
 

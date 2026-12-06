@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Match case and Unicode normalization on APFS destinations in local sync and
+  SSH push/pull. For otherwise unchanged single-link files under exactly named
+  parents, `sy` renames in place without transferring file data or charging the
+  delete limit. SSH push requires an agent with spelling support.
+
 ### Changed
 
 - **Breaking:** SSH requires private wire v5.0 on both peers. Startup takes

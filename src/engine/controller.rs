@@ -535,7 +535,10 @@ where
     let spelling = (namespace.tree_spelling.is_some()
         && !reconciler.is_selected_leaf()
         && qualification.checks_tree_spelling())
-    .then_some(qualification);
+    .then_some(super::reconcile::SpellingScope {
+        qualification,
+        protect_retained: delete_policy.is_some(),
+    });
     let mut journal = PlanJournal::buffered();
     let mut finalize = FinalizeJournal::new().await?;
     let execution_policy = ExecutionPolicy {
@@ -561,7 +564,10 @@ where
     // in O(depth) memory and flush them in preorder upon the first mutation.
     let mut clean_dirs: Vec<(SyncOp, Option<FinalizeMetadata>)> = Vec::new();
 
-    while let Some(item) = reconciler.next_planned(spelling, &stop).await? {
+    while let Some(item) = reconciler
+        .next_planned(spelling, &stop, &mut plan_in_scope)
+        .await?
+    {
         let entry = match &item {
             ReconcileItem::SourceOnly { source, .. } | ReconcileItem::Matched { source, .. } => {
                 source
@@ -660,7 +666,10 @@ where
                     }
                     continue;
                 }
-                if !plan_in_scope(&source) {
+                if !reconciler
+                    .source_in_scope(&source, &mut plan_in_scope)
+                    .await?
+                {
                     continue;
                 }
                 collision_detector
@@ -690,7 +699,9 @@ where
                 let old_protected = destination.is_protected()
                     || (respell && !delete_in_scope(&destination).await?);
                 let protected = source.is_protected() || old_protected;
-                let selected = !source.is_protected() && plan_in_scope(&source);
+                let selected = reconciler
+                    .source_in_scope(&source, &mut plan_in_scope)
+                    .await?;
                 if selected
                     && destination.is_protected()
                     && !policy.existing_only
@@ -796,7 +807,11 @@ where
                 }
                 SyncOp::Unchanged {
                     source,
-                    destination,
+                    destination:
+                        destination @ Entry {
+                            identity: Some(expected),
+                            ..
+                        },
                     ..
                 } if namespace.tree_spelling == Some(true)
                     && !backups_enabled
@@ -805,7 +820,7 @@ where
                     && destination.is_file() =>
                 {
                     qualification
-                        .prove_tree_spelling(&destination, &desired_path)
+                        .prove_tree_spelling(&destination.path, &desired_path, expected)
                         .await?;
                     qualification
                         .qualify_output(&desired_path, source.kind, source.size)

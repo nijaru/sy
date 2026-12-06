@@ -8,6 +8,11 @@ use futures::future::BoxFuture;
 
 struct NativeLookup;
 
+const SPELLING: Option<SpellingScope<'static>> = Some(SpellingScope {
+    qualification: &NativeLookup,
+    protect_retained: true,
+});
+
 impl NamespaceQualification for NativeLookup {
     fn checks_tree_spelling(&self) -> bool {
         true
@@ -20,24 +25,26 @@ impl NamespaceQualification for NativeLookup {
         Box::pin(async move {
             // The deliberately non-fold-equivalent name distinguishes a
             // trusted endpoint lookup from inference using a Unicode key.
-            Ok(
-                matches!(path.as_path().to_str(), Some("z-target" | "also-target")).then(|| {
-                    SpellingLookup {
-                        observed: RelativePath::new("a-observed").unwrap(),
-                        identity: EntryIdentity::from_bytes([1; 32]),
-                    }
-                }),
-            )
+            Ok(path
+                .as_path()
+                .to_str()
+                .is_some_and(|name| name.starts_with("z-target") || name == "also-target")
+                .then(|| SpellingLookup {
+                    observed: RelativePath::new("a-observed").unwrap(),
+                    identity: EntryIdentity::from_bytes([1; 32]),
+                }))
         })
     }
 
     fn prove_tree_spelling<'a>(
         &'a self,
-        old: &'a Entry,
+        old: &'a RelativePath,
         _desired: &'a RelativePath,
+        expected: EntryIdentity,
     ) -> BoxFuture<'a, NamespaceResult<()>> {
         Box::pin(async move {
-            assert_eq!(old.path.as_path(), Path::new("a-observed"));
+            assert_eq!(old.as_path(), Path::new("a-observed"));
+            assert_eq!(expected, EntryIdentity::from_bytes([1; 32]));
             Ok(())
         })
     }
@@ -76,7 +83,7 @@ async fn suppresses_early_old_and_keeps_unrelated_extra_in_logical_order() {
     );
     let stop = super::super::super::controller::PreflightStop::default();
     assert!(
-        matches!(reconciler.next_planned(Some(&NativeLookup), &stop).await.unwrap(),
+        matches!(reconciler.next_planned(SPELLING, &stop, &mut |_| true).await.unwrap(),
         Some(ReconcileItem::DestinationOnly(old)) if old.path.as_path() == Path::new("stale"))
     );
     assert!(
@@ -97,16 +104,149 @@ async fn rejects_two_source_claimants_including_an_exact_one() {
         if first == "a-observed" {
             assert!(matches!(
                 reconciler
-                    .next_planned(Some(&NativeLookup), &stop)
+                    .next_planned(SPELLING, &stop, &mut |_| true)
                     .await
                     .unwrap(),
                 Some(ReconcileItem::Matched { respell: false, .. })
             ));
         }
         assert!(matches!(
-            reconciler.next_planned(Some(&NativeLookup), &stop).await,
+            reconciler
+                .next_planned(SPELLING, &stop, &mut |_| true)
+                .await,
             Err(EngineError::Spelling { .. })
         ));
+    }
+}
+
+#[tokio::test]
+async fn a_size_excluded_alias_does_not_conflict_with_an_exact_match() {
+    use crate::engine::controller::{preflight_sync_scoped, ControllerError};
+    use crate::engine::delete_plan::{DeleteLimit, DeletePolicy};
+    use crate::engine::namespace::NamespacePreflight;
+
+    for minimum in [1, 2] {
+        let mut alias = file("z-target", 5);
+        alias.size = 1;
+        let plan = preflight_sync_scoped(
+            stream(vec![file("a-observed", 4), alias]),
+            stream(vec![file("a-observed", 1)]),
+            Default::default(),
+            Some(DeletePolicy {
+                limit: DeleteLimit::Count(0),
+                force: false,
+            }),
+            NamespacePreflight::new(&NativeLookup).with_tree_spelling(true),
+            |entry| entry.size >= minimum,
+            |_| true,
+        )
+        .await;
+        if minimum == 1 {
+            assert!(matches!(
+                plan,
+                Err(ControllerError::Reconcile(EngineError::Spelling { .. }))
+            ));
+        } else {
+            assert!(plan.is_ok(), "excluded alias must not claim an exact match");
+        }
+    }
+}
+
+#[tokio::test]
+async fn excluded_aliases_of_an_exact_pair_do_not_yield_spelling_pairs() {
+    let stop = super::super::super::controller::PreflightStop::default();
+    let mut source = vec![file("a-observed", 1)];
+    source.extend((0..512).map(|number| file(&format!("z-target-{number:04}"), 2)));
+    let mut reconciler = OrderedReconciler::new(
+        stream(source),
+        stream(vec![file("a-observed", 1), file("unrelated", 3)]),
+    );
+    let mut select = |entry: &Entry| entry.path.as_path() == Path::new("a-observed");
+    let mut retained = 0;
+    while let Some(item) = reconciler
+        .next_planned(SPELLING, &stop, &mut select)
+        .await
+        .unwrap()
+    {
+        match item {
+            ReconcileItem::SourceOnly { source, .. } => {
+                assert!(!reconciler
+                    .source_in_scope(&source, &mut select)
+                    .await
+                    .unwrap());
+                retained += 1;
+            }
+            ReconcileItem::Matched {
+                source,
+                respell: false,
+                ..
+            } => {
+                assert!(reconciler
+                    .source_in_scope(&source, &mut select)
+                    .await
+                    .unwrap());
+            }
+            ReconcileItem::DestinationOnly(old) => {
+                assert_eq!(old.path.as_path(), Path::new("unrelated"))
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+    assert_eq!(retained, 512);
+}
+
+#[tokio::test]
+async fn only_the_selected_alias_claims_old_in_either_order() {
+    let stop = super::super::super::controller::PreflightStop::default();
+    for desired in ["also-target", "z-target"] {
+        let mut reconciler = OrderedReconciler::new(
+            stream(vec![file("also-target", 4), file("z-target", 5)]),
+            stream(vec![file("a-observed", 1)]),
+        );
+        let mut visited = Vec::new();
+        let mut select = |entry: &Entry| {
+            visited.push(entry.path.clone());
+            entry.path.as_path() == Path::new(desired)
+        };
+        for path in ["also-target", "z-target"] {
+            let item = reconciler
+                .next_planned(SPELLING, &stop, &mut select)
+                .await
+                .unwrap()
+                .unwrap();
+            let source = match item {
+                ReconcileItem::Matched {
+                    source,
+                    destination,
+                    respell: true,
+                } => {
+                    assert_eq!(path, desired);
+                    assert_eq!(destination.path.as_path(), Path::new("a-observed"));
+                    source
+                }
+                ReconcileItem::SourceOnly { source, .. } => {
+                    assert_ne!(path, desired);
+                    source
+                }
+                other => panic!("unexpected reconciled item: {other:?}"),
+            };
+            assert_eq!(source.path.as_path(), Path::new(path));
+            assert_eq!(
+                reconciler
+                    .source_in_scope(&source, &mut select)
+                    .await
+                    .unwrap(),
+                path == desired
+            );
+        }
+        assert!(reconciler.next().await.unwrap().is_none());
+        assert_eq!(
+            visited,
+            [
+                RelativePath::new("also-target").unwrap(),
+                RelativePath::new("z-target").unwrap()
+            ]
+        );
     }
 }
 

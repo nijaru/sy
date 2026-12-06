@@ -129,6 +129,17 @@ fn assert_terminal_reports(
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn pull_spelling_with_preview_protection_and_deletion_over_agent_pipes() {
+    check_spelling_over_agent_pipes(true).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn push_spelling_with_preview_protection_and_deletion_over_agent_pipes() {
+    check_spelling_over_agent_pipes(false).await;
+}
+
+#[cfg(target_os = "macos")]
+async fn check_spelling_over_agent_pipes(pull: bool) {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     let fake = FakeSsh::new("exec \"$SY_TEST_AGENT\" __serve");
@@ -162,6 +173,36 @@ async fn pull_spelling_with_preview_protection_and_deletion_over_agent_pipes() {
         .map(|name| fs::metadata(parent.join(name)).unwrap().ino())
         .collect();
 
+    if !pull {
+        // Unlike pull, push ordinarily supports retiring local source files.
+        // An alias must still be refused before either side is modified.
+        for mode in ["-ni", "-i"] {
+            let output = fake
+                .copy(
+                    &source,
+                    &destination,
+                    false,
+                    &[mode, "--checksum", "--remove-source-files"],
+                )
+                .await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && stderr.contains("cannot respell"),
+                "{stderr}"
+            );
+            assert_eq!(
+                fs::read_dir(source.join("parent")).unwrap().count(),
+                names.len()
+            );
+            let mut actual: Vec<_> = fs::read_dir(&parent)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            actual.sort();
+            assert_eq!(actual, names);
+        }
+    }
+
     // Filter the OLD literal even when no deletion is requested. In a second
     // run both literals are excluded; neither needs a mutable alias proof.
     if parent.join("FILE").exists() {
@@ -179,7 +220,7 @@ async fn pull_spelling_with_preview_protection_and_deletion_over_agent_pipes() {
             // Filter the Unicode pair as well, leaving this check focused on
             // retained OLD spelling rather than applying other renames.
             flags.push("--exclude=é");
-            let output = fake.copy(&source, &destination, true, &flags).await;
+            let output = fake.copy(&source, &destination, pull, &flags).await;
             assert!(
                 output.status.success(),
                 "{}",
@@ -191,6 +232,22 @@ async fn pull_spelling_with_preview_protection_and_deletion_over_agent_pipes() {
                 .unwrap()
                 .any(|entry| entry.unwrap().file_name() == "FILE"));
         }
+    }
+
+    let preview = fake
+        .copy(&source, &destination, pull, &["--checksum", "-ni"])
+        .await;
+    let itemized = String::from_utf8_lossy(&preview.stderr);
+    assert!(preview.status.success(), "{itemized}");
+    for name in &names {
+        let desired = if name == "FILE" { "file" } else { "é" };
+        assert!(
+            itemized.contains(&format!(
+                "parent/{} -> parent/{desired}",
+                name.to_string_lossy()
+            )),
+            "{itemized}"
+        );
     }
 
     let stale = parent.join("stale");
@@ -206,7 +263,7 @@ async fn pull_spelling_with_preview_protection_and_deletion_over_agent_pipes() {
         if dry_run {
             flags.push("--dry-run");
         }
-        let output = fake.copy(&source, &destination, true, &flags).await;
+        let output = fake.copy(&source, &destination, pull, &flags).await;
         assert!(
             output.status.success(),
             "{}",
@@ -218,7 +275,17 @@ async fn pull_spelling_with_preview_protection_and_deletion_over_agent_pipes() {
             .filter(|event| event["type"] == "respell")
             .collect();
         assert_eq!(respells.len(), names.len());
-        assert!(respells.iter().all(|event| event["dry_run"] == dry_run));
+        for old in &names {
+            let desired = if old == "FILE" { "file" } else { "é" };
+            assert!(
+                respells.iter().any(|event| {
+                    event["dry_run"] == dry_run
+                        && event["old_path"] == format!("parent/{}", old.to_string_lossy())
+                        && event["desired_path"] == format!("parent/{desired}")
+                }),
+                "{respells:?}"
+            );
+        }
         let summary = events
             .iter()
             .find(|event| event["type"] == "summary")
@@ -248,6 +315,151 @@ async fn pull_spelling_with_preview_protection_and_deletion_over_agent_pipes() {
             assert_eq!(inode, expected_inode);
         }
         fake.assert_reaped().await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn push_spelling_lookups_share_the_transport_with_bulk_additions() {
+    use std::fs;
+    let fake = FakeSsh::new("exec \"$SY_TEST_AGENT\" __serve");
+    let source = fake.root.path().join("source");
+    let destination = fake.root.path().join("destination");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(destination.join("OLD"), b"retained").unwrap();
+    if !destination.join("old").exists() {
+        eprintln!("fixture volume is case-sensitive");
+        return;
+    }
+    fs::write(source.join("old"), b"retained").unwrap();
+    for number in 0..65 {
+        fs::write(source.join(format!("new-{number:02}")), b"new").unwrap();
+    }
+    for dry_run in [true, false] {
+        let mut flags = vec!["--checksum", "--json", "--perf"];
+        if dry_run {
+            flags.push("--dry-run");
+        }
+        let output = fake.copy(&source, &destination, false, &flags).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events = assert_terminal_reports(&output, true);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "respell")
+                .count(),
+            1
+        );
+        assert_eq!(
+            fs::read_dir(&destination).unwrap().count(),
+            if dry_run { 1 } else { 66 }
+        );
+        assert_eq!(fs::metadata(destination.join("old")).unwrap().len(), 8);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn push_skipped_symlinks_and_directories_protect_destination_aliases() {
+    use std::{fs, os::unix::fs::symlink};
+    for (source_name, old_name) in [("link", "LINK"), ("LINK", "link")] {
+        let fake = FakeSsh::new("exec \"$SY_TEST_AGENT\" __serve");
+        let source = fake.root.path().join("source");
+        let destination = fake.root.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join(old_name), b"retained").unwrap();
+        if !destination.join(source_name).exists() {
+            eprintln!("fixture volume is case-sensitive");
+            return;
+        }
+        let skipped = source.join(source_name);
+        symlink("absent", &skipped).unwrap();
+        let exclude_directory = format!("--exclude={source_name}/");
+        for filter in ["--no-links", exclude_directory.as_str()] {
+            if filter != "--no-links" {
+                fs::remove_file(&skipped).unwrap();
+                fs::create_dir(&skipped).unwrap();
+                fs::write(skipped.join("pruned"), b"no copy").unwrap();
+            }
+            for dry_run in [true, false] {
+                let mut flags = vec![filter, "--delete", "--max-delete=0", "--json", "--perf"];
+                if dry_run {
+                    flags.push("--dry-run");
+                }
+                let output = fake.copy(&source, &destination, false, &flags).await;
+                assert!(
+                    output.status.success(),
+                    "{filter}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let events = assert_terminal_reports(&output, true);
+                let summary = events
+                    .iter()
+                    .find(|event| event["type"] == "summary")
+                    .unwrap();
+                assert_eq!(summary["files_deleted"], 0);
+                assert_eq!(fs::read(destination.join(old_name)).unwrap(), b"retained");
+                assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+                assert_eq!(
+                    fs::read_dir(&destination)
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .file_name(),
+                    old_name
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn push_refuses_directory_spelling_alias_in_preview_and_apply() {
+    use std::fs;
+    let fake = FakeSsh::new("exec \"$SY_TEST_AGENT\" __serve");
+    let source = fake.root.path().join("source");
+    let destination = fake.root.path().join("destination");
+    fs::create_dir_all(source.join("parent")).unwrap();
+    fs::create_dir_all(destination.join("PARENT")).unwrap();
+    if !destination.join("parent").exists() {
+        eprintln!("fixture volume is case-sensitive");
+        return;
+    }
+    fs::write(source.join("parent/file"), b"unchanged").unwrap();
+    fs::write(destination.join("PARENT/FILE"), b"unchanged").unwrap();
+    fs::write(source.join("a-new"), b"must not publish").unwrap();
+    for mode in ["-ni", "-i"] {
+        let output = fake
+            .copy(
+                &source,
+                &destination,
+                false,
+                &[mode, "--checksum", "--delete", "--max-delete=10"],
+            )
+            .await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("collision"),
+            "{stderr}"
+        );
+        let names: Vec<_> = fs::read_dir(&destination)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["PARENT"]);
+        let names: Vec<_> = fs::read_dir(destination.join("PARENT"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["FILE"]);
     }
 }
 

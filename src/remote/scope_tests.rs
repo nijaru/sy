@@ -76,7 +76,7 @@ async fn reject(selected: &Path, operation: Operation, kind: FrameKind, payload:
         let mut inbox = sender.open_stream().unwrap();
         let flags = match kind {
             FrameKind::Metadata | FrameKind::Mutation => FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
-            FrameKind::HashRequest | FrameKind::XattrRequest | FrameKind::AclRequest
+            FrameKind::NamespaceRequest | FrameKind::HashRequest | FrameKind::XattrRequest | FrameKind::AclRequest
             | FrameKind::BsdFlagsRequest => FrameFlags::FINAL,
             _ => FrameFlags::empty(),
         };
@@ -106,6 +106,51 @@ async fn reject(selected: &Path, operation: Operation, kind: FrameKind, payload:
     })
     .await
     .expect("scope refusal must close actors and drain owned work");
+}
+
+#[tokio::test]
+async fn entry_sessions_refuse_tree_spelling_even_when_desired_is_selected() {
+    let fixture = tempfile::tempdir().unwrap();
+    let selected = fixture.path().join("chosen");
+    std::fs::write(&selected, b"selected").unwrap();
+    let expected = identity(&selected, EntryKind::File);
+    let desired = wire_path(Path::new("chosen"));
+    let old = wire_path(Path::new("CHOSEN"));
+    for operation in [Operation::Push, Operation::PreviewPush] {
+        for request in [
+            WireNamespaceRequest::LookupSpelling(desired.clone()),
+            WireNamespaceRequest::ProveSpelling {
+                old: old.clone(),
+                desired: desired.clone(),
+                identity: expected,
+            },
+        ] {
+            reject(
+                &selected,
+                operation,
+                FrameKind::NamespaceRequest,
+                request.encode().unwrap(),
+            )
+            .await;
+        }
+    }
+    let mutation = WireMutation::respell_file(old, desired, expected);
+    reject(
+        &selected,
+        Operation::Push,
+        FrameKind::Mutation,
+        mutation.encode().unwrap(),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_dir(fixture.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name(),
+        "chosen"
+    );
 }
 
 #[tokio::test]

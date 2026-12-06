@@ -259,6 +259,8 @@ enum WalkCheck {
     Binding,
     Literal,
     WriteParent,
+    #[cfg(target_os = "macos")]
+    SpellingParent,
 }
 
 impl Catalogue {
@@ -449,6 +451,13 @@ impl Catalogue {
             if matches!(check, WalkCheck::Literal) {
                 if let Some(parent) = &fd {
                     verify_literal_name(parent.as_raw_fd(), name, &prefix.join(name))?;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if matches!(check, WalkCheck::SpellingParent) {
+                let parent = fd.as_ref().ok_or_else(invalid)?;
+                if super::spelling::native_spelling(parent.as_fd(), name)? != name {
+                    return Err(RootedFsError::DestinationChanged(prefix.join(name)));
                 }
             }
             prefix.push(name);
@@ -743,23 +752,28 @@ impl NamespaceQualification for DestinationNamespace {
     #[cfg(target_os = "macos")]
     fn prove_tree_spelling<'a>(
         &'a self,
-        old: &'a crate::engine::domain::Entry,
+        old: &'a RelativePath,
         desired: &'a RelativePath,
+        expected: EntryIdentity,
     ) -> BoxFuture<'a, NamespaceResult<()>> {
-        let observed = self.prefix.join(old.path.as_path());
+        let observed = self.prefix.join(old.as_path());
         let desired = self.prefix.join(desired.as_path());
-        let expected = old.identity;
         let owner = Arc::clone(&self.owner);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let mut catalogue = owner.lock().map_err(|_| invalid())?;
                 catalogue.operation(|c| {
                     let (parent, old_name, desired_name) = spelling_names(&observed, &desired)?;
-                    let (record, held) = c.walk(parent, false)?;
+                    let anchor = Arc::clone(&c.anchor);
+                    let (record, held) = c.walk_from_checked(
+                        Path::new(""),
+                        &anchor,
+                        parent,
+                        false,
+                        WalkCheck::SpellingParent,
+                    )?;
                     let held = held.ok_or_else(invalid)?;
                     qualify_spelling_pair(held.as_fd(), record.profile, old_name, desired_name)?;
-                    let expected = expected
-                        .ok_or_else(|| RootedFsError::DestinationChanged(observed.clone()))?;
                     super::spelling::prove_native_spelling(
                         held.as_fd(),
                         old_name,
@@ -1084,23 +1098,42 @@ impl RootedFs {
         verify_source: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         self.require_namespace_sealed()?;
+        self.verify_root_path_blocking()?;
         let (parent, old_name, desired_name) = spelling_names(old.as_path(), desired.as_path())?;
         let gate = self
             .namespace_creation_gate()?
             .ok_or(RootedFsError::NamespaceUnsealed)?;
         let _gate = gate.lock().map_err(|_| invalid())?;
-        let held = self
-            .open_qualified_namespace_directory(parent)?
+        let owner = self
+            .destination_namespace
+            .as_ref()
             .ok_or(RootedFsError::NamespaceUnsealed)?;
-        let profile = qualify_directory(held.as_fd(), DirectoryUse::Destination)?;
-        qualify_spelling_pair(held.as_fd(), profile, old_name, desired_name)?;
-        self.verify_namespace_directory(parent, held.as_raw_fd())?;
+        let walk_parent = || {
+            let mut c = owner.lock().map_err(|_| invalid())?;
+            c.operation(|c| {
+                c.walk_from_checked(
+                    &self.namespace_prefix,
+                    &self.root_fd,
+                    parent,
+                    false,
+                    WalkCheck::SpellingParent,
+                )
+            })
+        };
+        let (record, held) = walk_parent()?;
+        let held = held.ok_or(RootedFsError::NamespaceUnsealed)?;
+        qualify_spelling_pair(held.as_fd(), record.profile, old_name, desired_name)?;
+        let verify_parent = || {
+            let (record, _) = walk_parent()?;
+            record.verify(held.as_raw_fd(), parent)
+        };
         super::spelling::respell_native(held.as_fd(), old_name, desired_name, expected, || {
-            self.verify_namespace_directory(parent, held.as_raw_fd())?;
+            verify_parent()?;
             verify_source()?;
             self.admit_mutation_blocking()
         })?;
-        self.verify_namespace_directory(parent, held.as_raw_fd())
+        verify_parent()
+            .and_then(|()| self.verify_root_path_blocking())
             .map_err(|e| RootedFsError::NamespaceMutationUncertain {
                 operation: "native respelling (after rename)",
                 path: desired.as_path().to_path_buf(),

@@ -50,6 +50,11 @@ pub(crate) enum WireMutationAction {
         expected: [u8; 32],
         access: DirectoryAccess,
     },
+    /// Change the literal name of the observed DEST file; no SOURCE path.
+    RespellFile {
+        old: RelativeWirePath,
+        expected: [u8; 32],
+    },
 }
 
 impl WireMutationAction {
@@ -154,6 +159,21 @@ impl WireMutation {
         })
     }
 
+    pub(crate) const fn respell_file(
+        old: RelativeWirePath,
+        path: RelativeWirePath,
+        expected: [u8; 32],
+    ) -> Self {
+        Self {
+            action: WireMutationAction::RespellFile { old, expected },
+            path,
+        }
+    }
+
+    pub(crate) const fn is_respelling(&self) -> bool {
+        matches!(self.action, WireMutationAction::RespellFile { .. })
+    }
+
     pub fn copy_source(&self) -> Option<&RelativeWirePath> {
         match &self.action {
             WireMutationAction::CopyFile { source, .. } => Some(source),
@@ -190,6 +210,7 @@ pub(crate) enum WireMutationResult {
     Verified {
         binding: [u8; 32],
     },
+    Respelled,
 }
 
 impl WireMutationResult {
@@ -319,6 +340,7 @@ mod tests {
             WireMutation::remove_directory(path(), None),
             WireMutation::copy_file(path(), path(), [7; 32]),
             WireMutation::verify_publication(path(), [4; 32], WireEntryKind::Symlink).unwrap(),
+            WireMutation::respell_file(path(), path(), [7; 32]),
         ] {
             let encoded = mutation.encode().unwrap();
             for end in 0..encoded.len() {
@@ -332,7 +354,7 @@ mod tests {
                 mutation
             );
         }
-        for tag in 7_u32..=255 {
+        for tag in 8_u32..=255 {
             let payload = postcard::to_allocvec(&tag).unwrap();
             assert!(WireMutation::decode(&payload).is_err());
             assert!(postcard::from_bytes::<WireMutation>(&payload).is_err());
@@ -420,6 +442,7 @@ mod tests {
                 WireMutationResult::Verified { binding: [9; 32] },
                 postcard::to_allocvec(&(4_u32, [9_u8; 32])).unwrap(),
             ),
+            (WireMutationResult::Respelled, vec![5]),
         ] {
             assert_eq!(result.encode().unwrap().as_ref(), bytes);
             assert_eq!(WireMutationResult::decode(&bytes).unwrap(), result);
@@ -434,7 +457,7 @@ mod tests {
             trailing.push(0);
             assert!(WireMutationResult::decode(&trailing).is_err());
         }
-        for tag in 5_u32..=255 {
+        for tag in 6_u32..=255 {
             assert!(WireMutationResult::decode(&postcard::to_allocvec(&tag).unwrap()).is_err());
         }
         for tag in 3_u32..=255 {
@@ -553,9 +576,14 @@ mod tests {
         let bytes = symlink.encode().unwrap();
         assert_eq!(bytes.len(), MAX_MUTATION_CONTROL_BYTES);
         assert_eq!(WireMutation::decode(&bytes).unwrap(), symlink);
-        let copy = WireMutation::copy_file(maximum.clone(), maximum, [255; 32]);
-        assert_eq!(copy.encode().unwrap().len(), 2 * MAX_WIRE_PATH_BYTES + 39);
-        assert_eq!(WireMutation::decode(&copy.encode().unwrap()).unwrap(), copy);
+        for mutation in [
+            WireMutation::copy_file(maximum.clone(), maximum.clone(), [255; 32]),
+            WireMutation::respell_file(maximum.clone(), maximum, [255; 32]),
+        ] {
+            let bytes = mutation.encode().unwrap();
+            assert_eq!(bytes.len(), 2 * MAX_WIRE_PATH_BYTES + 39);
+            assert_eq!(WireMutation::decode(&bytes).unwrap(), mutation);
+        }
         let result = WireMutationResult::Published {
             kind: WireEntryKind::Symlink,
             identity: [255; 32],
@@ -666,6 +694,21 @@ mod tests {
             let bytes = mutation.encode().unwrap();
             prop_assert_eq!(WireMutation::decode(&bytes).unwrap(),mutation.clone());
             prop_assert_eq!(postcard::from_bytes::<WireMutation>(&bytes).unwrap(),mutation);
+        }
+
+        #[test]
+        fn respell_mutation_matches_v5_tag_and_round_trips(
+            old in prop::collection::vec(any::<u8>(), 1..1024),
+            desired in prop::collection::vec(any::<u8>(), 1..1024),
+            expected in any::<[u8; 32]>(),
+        ) {
+            let old = RelativeWirePath::from_components([old]).unwrap();
+            let desired = RelativeWirePath::from_components([desired]).unwrap();
+            let bytes = postcard::to_allocvec(&(7_u32, old.as_encoded(), expected, desired.as_encoded())).unwrap();
+            let mutation = WireMutation::respell_file(old, desired, expected);
+            let encoded = mutation.encode().unwrap();
+            prop_assert_eq!(encoded.as_ref(), bytes.as_slice());
+            prop_assert_eq!(WireMutation::decode(&bytes).unwrap(), mutation);
         }
 
         #[test]

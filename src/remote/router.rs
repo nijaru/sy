@@ -437,6 +437,11 @@ impl RouterSender {
         self.inner.config.idle_timeout.is_some()
     }
 
+    pub(super) fn spelling_lookup_window(&self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(self.inner.config.max_active_streams.min(16) as usize)
+            .expect("validated nonzero stream budget")
+    }
+
     /// Allocate and register a locally initiated non-zero stream.
     ///
     /// The wire assigns odd IDs to clients and even IDs to servers. v5.0 only

@@ -150,6 +150,10 @@ impl ClientRemoteHandle {
                 self.binding.ready().resolved,
                 crate::protocol::ResolvedOperand::Entry { .. }
             ),
+            self.binding
+                .ready()
+                .capabilities
+                .contains(CapabilitySet::TREE_SPELLING),
         )
         .await?
         .with_pending_copied_root(self.binding.ready().copied_root && self.binding.ready().pending);
@@ -681,6 +685,18 @@ impl ClientRemoteHandle {
     ) -> Result<EntryIdentity> {
         self.require_push(FrameKind::Mutation)?;
         Ok(request_create_directory_with_access(&self.sender, path, self.peer, private).await?)
+    }
+
+    pub(crate) async fn respell_file(
+        &self,
+        old: &RelativePath,
+        desired: &RelativePath,
+        expected: EntryIdentity,
+    ) -> Result<()> {
+        self.require_push(FrameKind::Mutation)?;
+        super::mutation::request_respell_file(&self.sender, old, desired, expected, self.peer)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn prepare_existing_directory(

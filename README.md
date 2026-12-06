@@ -301,16 +301,18 @@ snapshots or whole-run rollback. Full contracts and release gates live in
 
 ### Filename spelling on APFS
 
-Local sync and SSH pull can change an existing file's case or Unicode
-normalization on an APFS destination to match the source. Both names must
-resolve to the same single-link regular file, the parent spelling must already
-match, and the selected comparison must find no other update. Use `-ni` to
+Local sync, SSH pull, and SSH push with a supporting agent can change an
+existing file's case or Unicode normalization on an APFS destination to
+match the source. Both destination names must resolve to the same single-link
+regular file, the parent spelling must already match, and the selected
+comparison must find no other update. Use `-ni` to
 preview `old -> new`. The rename writes no file data and does not count toward
 `--max-delete`.
 
-This does not rename directories, selected files, or files on an SSH push
-destination. A spelling change cannot be combined with backups, hardlink
-preservation, extended metadata preservation, or source removal.
+This applies to regular files in tree syncs, not directory names or
+individually selected files. A spelling change cannot be combined with
+backups, hardlink preservation, extended metadata preservation, or source
+removal.
 
 ### Mounted destinations
 

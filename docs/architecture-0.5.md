@@ -170,14 +170,17 @@ Check destination name collisions using the supported filesystem's case and
 normalization behavior. Do not assume an OS-wide Unicode rule. Refuse ambiguous
 collisions before modifying their affected namespace, and run the same planning
 checks in dry-run mode without creating destination parents or staging there.
-For a local APFS destination (local sync or SSH pull), join only observed
+On APFS destinations (local sync, SSH pull or SSH push), join only observed
 single-link regular leaves under exact parents. Keep the exact-name streaming
 merge for local metadata scans; only original unmatched slots may be
 reclassified, before the delete plan is sealed. A held parent and native
 literal-name lookup must prove the alias before a single no-replace rename.
 For pull, revalidate the scanned SOURCE with a read-only metadata capture
-before local mutation admission; this does not pin or snapshot the remote
-name. Do not infer identity from a Unicode key or fall back to a two-hop rename.
+before local mutation admission. For push, the client revalidates the scanned
+local SOURCE before requesting the rename, and the agent re-proves the alias
+and destination identity under the sealed namespace. Neither check snapshots
+SOURCE. Do not infer identity from a Unicode key or fall back to a two-hop
+rename.
 
 Plan all destructive candidates and enforce requested deletion limits before
 performing destructive work. Filters and incomplete/unreadable source scope

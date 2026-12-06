@@ -414,6 +414,159 @@ async fn pull_respelling_rechecks_the_source_before_rename_or_deletion() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn push_respelling_rechecks_files_and_parent_spelling_before_rename_or_deletion() {
+    use std::fs;
+    use sy::engine::delete_plan::{DeleteLimit, DeletePolicy};
+
+    enum Change {
+        SourceFile,
+        DestinationFile,
+        ParentSpelling,
+    }
+    for change in [
+        Change::SourceFile,
+        Change::DestinationFile,
+        Change::ParentSpelling,
+    ] {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let parent = destination.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(source.path().join("parent")).unwrap();
+        let input = source.path().join("parent/file");
+        let old = parent.join("FILE");
+        let stale = destination.path().join("stale");
+        let time = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        for path in [&input, &old] {
+            fs::write(path, b"original").unwrap();
+            filetime::set_file_mtime(path, time).unwrap();
+        }
+        if !parent.join("file").exists() {
+            eprintln!("fixture volume is case-sensitive");
+            return;
+        }
+        fs::write(&stale, b"pending deletion").unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sy"))
+            .arg("__serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut session = ClientRemoteSession::connect(
+            child.stdout.take().unwrap(),
+            child.stdin.take().unwrap(),
+            sy::remote::operand::SessionQuery::Destination {
+                path: destination.path(),
+                source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                preview: false,
+                assume_exclusive_destination: false,
+                intent: Default::default(),
+            },
+            RouterConfig::default(),
+        )
+        .await
+        .unwrap();
+        let remote = session.request_handle();
+        let root = SourceRoot::open(source.path().to_path_buf()).await.unwrap();
+        let namespace = remote.begin_namespace_qualification().await.unwrap();
+        assert!(namespace.checks_tree_spelling());
+        let request = ScanRequest::default();
+        let plan = preflight_sync(
+            root.entries(request),
+            remote.scan(request).await.unwrap(),
+            ComparisonPolicy::default(),
+            Some(DeletePolicy {
+                limit: DeleteLimit::Count(1),
+                force: false,
+            }),
+            NamespacePreflight::new(namespace.as_ref()).with_tree_spelling(true),
+            |_| true,
+        )
+        .await
+        .unwrap();
+
+        let literal_parent = match change {
+            Change::SourceFile | Change::DestinationFile => {
+                // Replace the observed inode without changing size or mtime.
+                let changed = if matches!(change, Change::SourceFile) {
+                    &input
+                } else {
+                    &old
+                };
+                let replacement = changed.with_file_name("replacement");
+                fs::write(&replacement, b"new data").unwrap();
+                filetime::set_file_mtime(&replacement, time).unwrap();
+                fs::rename(&replacement, changed).unwrap();
+                "parent"
+            }
+            Change::ParentSpelling => {
+                fs::rename(&parent, destination.path().join("PARENT")).unwrap();
+                "PARENT"
+            }
+        };
+        let executor = SyncExecutor::new(
+            EndpointPair::Push {
+                source: root,
+                destination: remote,
+            },
+            Scheduler::new(ResourceBudget::remote(1)).unwrap(),
+        );
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            SyncController::new(executor, NonZeroUsize::MIN).execute(plan),
+        )
+        .await
+        .expect("push did not finish after a stale observation")
+        .unwrap_err();
+        let detail = error.to_string();
+        assert!(
+            detail.contains(if matches!(change, Change::SourceFile) {
+                "original source binding changed"
+            } else {
+                "destination entry changed"
+            }),
+            "{detail}"
+        );
+        let _ = session.shutdown().await;
+        let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .expect("agent did not exit")
+            .unwrap();
+        if !matches!(change, Change::SourceFile) {
+            assert!(
+                !output.status.success(),
+                "agent accepted a stale destination"
+            );
+        }
+        let names = fs::read_dir(destination.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            names,
+            [literal_parent.into(), "stale".into()]
+                .into_iter()
+                .collect()
+        );
+        let mut names = fs::read_dir(&parent).unwrap();
+        assert_eq!(names.next().unwrap().unwrap().file_name(), "FILE");
+        assert!(names.next().is_none());
+        assert_eq!(
+            fs::read(old).unwrap(),
+            if matches!(change, Change::DestinationFile) {
+                b"new data"
+            } else {
+                b"original"
+            }
+        );
+        assert_eq!(fs::read(stale).unwrap(), b"pending deletion");
+    }
+}
+
 #[tokio::test]
 async fn changed_small_source_is_refused_before_publication_over_process_pipes() {
     use futures::TryStreamExt;

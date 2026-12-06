@@ -15,7 +15,9 @@ async fn without_acls(
         writer,
         RouterConfig::default(),
     ));
-    let mut capabilities = process_capabilities() - CapabilitySet::ACL;
+    // This peer also predates the tree-spelling extension and expects Begun.
+    let mut capabilities =
+        process_capabilities() - (CapabilitySet::ACL | CapabilitySet::TREE_SPELLING);
     if !hardlinks {
         capabilities.remove(CapabilitySet::HARDLINK);
     }
@@ -179,6 +181,118 @@ async fn server_refuses_unnegotiated_acl_operations_before_dispatch() {
 }
 
 #[tokio::test]
+async fn legacy_push_namespace_refuses_spelling_without_disabling_ordinary_qualification() {
+    use crate::engine::namespace::{NamespaceParent, NamespaceQualification};
+    use crate::protocol::{WireMutation, WireNamespaceRequest};
+    use crate::remote::runtime::IncomingRequest;
+
+    let root = tempfile::tempdir().unwrap();
+    let (mut client, mut server) = without_acls(Operation::Push, root.path(), false).await;
+    let sender = client.sender();
+    let (qualification, begun) = tokio::join!(
+        crate::remote::namespace::begin(sender.clone(), Platform::current().os, false, false),
+        async {
+            let Some(IncomingRequest::NamespaceBegin(incoming)) =
+                server.next_request().await.unwrap()
+            else {
+                panic!("missing namespace begin");
+            };
+            let (_, inbox) = crate::remote::namespace::decode_request(incoming).unwrap();
+            server.begin_namespace(inbox).await
+        }
+    );
+    begun.unwrap();
+    let qualification = qualification.unwrap();
+    assert!(!qualification.checks_tree_spelling());
+    let (qualified, served) = tokio::join!(qualification.qualify(NamespaceParent::Root), async {
+        let Some(IncomingRequest::Namespace(incoming)) = server.next_request().await.unwrap()
+        else {
+            panic!("missing namespace qualification");
+        };
+        server.namespace_handler().unwrap().serve(incoming).await
+    });
+    qualified.unwrap();
+    served.unwrap();
+
+    let old = RelativeWirePath::from_components([b"OLD".as_slice()]).unwrap();
+    let desired = RelativeWirePath::from_components([b"old".as_slice()]).unwrap();
+    for request in [
+        WireNamespaceRequest::LookupSpelling(desired.clone()),
+        WireNamespaceRequest::ProveSpelling {
+            old: old.clone(),
+            desired: desired.clone(),
+            identity: [1; 32],
+        },
+    ] {
+        let inbox = sender.open_stream().unwrap();
+        sender
+            .send(
+                Frame::new(
+                    FrameKind::NamespaceRequest,
+                    FrameFlags::FINAL,
+                    inbox.stream_id(),
+                    request.encode().unwrap(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let Some(IncomingRequest::Namespace(incoming)) = server.next_request().await.unwrap()
+        else {
+            panic!("missing spelling request");
+        };
+        let error = server
+            .namespace_handler()
+            .unwrap()
+            .serve(incoming)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("tree spelling was not enabled"),
+            "{error}"
+        );
+    }
+
+    let mut inbox = sender.open_stream().unwrap();
+    sender
+        .send(
+            Frame::new(
+                FrameKind::Mutation,
+                FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
+                inbox.stream_id(),
+                WireMutation::respell_file(old, desired, [1; 32])
+                    .encode()
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let Some(IncomingRequest::Mutation(incoming)) = server.next_request().await.unwrap() else {
+        panic!("missing spelling mutation");
+    };
+    let error = server
+        .mutation_handler()
+        .unwrap()
+        .serve(incoming)
+        .await
+        .unwrap_err();
+    let frame = inbox.recv().await.unwrap().unwrap();
+    assert!(
+        error.to_string().contains("tree spelling was not enabled"),
+        "{error}"
+    );
+    assert_eq!(
+        crate::remote::router::stream_error(frame.frame()),
+        Some(error.to_string())
+    );
+    drop(frame);
+    drop(inbox);
+    server.shutdown().await.unwrap();
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn file_acl_refusal_joins_private_cleanup_before_readiness_or_group_adoption() {
     use crate::engine::namespace::{NamespaceParent, NamespaceQualification};
     use crate::protocol::{WireFileBegin, WireFileEnd};
@@ -191,7 +305,7 @@ async fn file_acl_refusal_joins_private_cleanup_before_readiness_or_group_adopti
         let sender = client.sender();
         // Use the real destination-namespace handshake before admitting a file.
         let (qualification, begun) = tokio::join!(
-            crate::remote::namespace::begin(sender.clone(), Platform::current().os, false),
+            crate::remote::namespace::begin(sender.clone(), Platform::current().os, false, false),
             async {
                 let Some(IncomingRequest::NamespaceBegin(incoming)) =
                     server.next_request().await.unwrap()
@@ -204,6 +318,7 @@ async fn file_acl_refusal_joins_private_cleanup_before_readiness_or_group_adopti
         );
         begun.unwrap();
         let qualification = qualification.unwrap();
+        assert!(!qualification.checks_tree_spelling());
         let (qualified, served) =
             tokio::join!(qualification.qualify(NamespaceParent::Root), async {
                 let Some(IncomingRequest::Namespace(incoming)) =
