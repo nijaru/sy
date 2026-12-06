@@ -205,15 +205,23 @@ impl Record {
         }
     }
     fn verify(&self, fd: RawFd, path: &Path) -> Result<()> {
-        let stat = stat_fd(fd)?;
-        if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-            return Err(invalid());
+        let static_profile = self.profile.has_static_directory_profile();
+        #[cfg(target_os = "linux")]
+        if let Some(mount_id) = self.profile.mount.mount_id.filter(|_| static_profile) {
+            // SAFETY: the caller retains this FD for the entire check.
+            let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+            if let Some(binding) = crate::fs_util::namespace::directory_binding(fd)? {
+                if !binding.is_directory {
+                    return Err(invalid());
+                }
+                if self.observed != Some(binding.inode) || binding.mount_id != mount_id {
+                    return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
+                }
+                return Ok(());
+            }
         }
-        let observed = Some((stat.st_dev as u64, stat.st_ino as u64));
-        if self.observed != observed {
-            return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
-        }
-        if self.profile.has_static_directory_profile() {
+        self.verify_inode(fd, path)?;
+        if static_profile {
             // Inode identity pins a volume-wide profile, but on Linux another
             // mount of that inode can still apply different mount options.
             #[cfg(target_os = "linux")]
@@ -238,6 +246,63 @@ impl Record {
             return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
         }
         Ok(())
+    }
+
+    fn verify_inode(&self, fd: RawFd, path: &Path) -> Result<()> {
+        let stat = stat_fd(fd)?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(invalid());
+        }
+        if self.observed != Some((stat.st_dev as u64, stat.st_ino as u64)) {
+            return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_verify_fixed_mode_fuse(&self, fd: BorrowedFd<'_>, path: &Path) -> Result<bool> {
+        if self.profile.mount.enforces_private_permissions
+            || !matches!(
+                self.profile.mount.class,
+                MountClass::Fuse | MountClass::Ntfs3g
+            )
+        {
+            return Ok(false);
+        }
+        let Some(profile) = crate::fs_util::namespace::fixed_mode_fuse_directory(fd)? else {
+            return Ok(false);
+        };
+        self.verify_inode(fd.as_raw_fd(), path)?;
+        if self.profile != profile {
+            return Err(RootedFsError::DestinationChanged(path.to_path_buf()));
+        }
+        Ok(true)
+    }
+
+    fn open_verified(
+        &self,
+        parent: RawFd,
+        name: &OsStr,
+        path: &Path,
+        _binding_only: bool,
+    ) -> Result<OwnedFd> {
+        #[cfg(target_os = "linux")]
+        if _binding_only
+            && !self.profile.mount.enforces_private_permissions
+            && matches!(
+                self.profile.mount.class,
+                MountClass::Fuse | MountClass::Ntfs3g
+            )
+        {
+            let fd = open_directory_binding_at(parent, name)
+                .map_err(|error| observed_open_error(error, path))?;
+            if self.try_verify_fixed_mode_fuse(fd.as_fd(), path)? {
+                return Ok(fd);
+            }
+        }
+        let fd = open_dir_at(parent, name).map_err(|error| observed_open_error(error, path))?;
+        self.verify(fd.as_raw_fd(), path)?;
+        Ok(fd)
     }
 }
 
@@ -1077,22 +1142,29 @@ fn walk_sealed_chain(
     steps: &[(OsString, Record)],
     need_fd: bool,
 ) -> Result<(Record, Option<OwnedFd>)> {
-    base_record.verify(held.as_raw_fd(), base)?;
+    #[cfg(target_os = "linux")]
+    let fixed_mode_fuse = base_record.try_verify_fixed_mode_fuse(held.as_fd(), base)?;
+    #[cfg(not(target_os = "linux"))]
+    let fixed_mode_fuse = false;
+    if !fixed_mode_fuse {
+        base_record.verify(held.as_raw_fd(), base)?;
+    }
     let mut current_fd: Option<OwnedFd> = None;
     let mut present = true;
     let mut prefix = base.to_path_buf();
     let mut last = base_record;
-    for (name, original) in steps {
+    for (i, (name, original)) in steps.iter().enumerate() {
         prefix.push(name);
         match (present, original.observed) {
             (true, Some(_)) => {
                 let parent_raw = current_fd
                     .as_ref()
                     .map_or(held.as_raw_fd(), |fd| fd.as_raw_fd());
-                let child = open_dir_at(parent_raw, name)
-                    .map_err(|error| observed_open_error(error, &prefix))?;
-                original.verify(child.as_raw_fd(), &prefix)?;
-                current_fd = Some(child);
+                // Only an observation can use O_PATH; a returned directory
+                // must still support regular reads and operations on its FD.
+                let binding_only = fixed_mode_fuse && (!need_fd || i + 1 < steps.len());
+                current_fd =
+                    Some(original.open_verified(parent_raw, name, &prefix, binding_only)?);
             }
             (true, None) => {
                 let parent_raw = current_fd

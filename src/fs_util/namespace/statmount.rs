@@ -1,5 +1,5 @@
 //! Fresh mount-level evidence for Linux FUSE, without scanning mountinfo.
-use super::{AsRawFd, BorrowedFd, MountClass};
+use super::{AsRawFd, BorrowedFd, MountCapabilities, MountClass};
 use linux_raw_sys::general::{
     __NR_statmount, mnt_id_req, statmount, STATMOUNT_FS_SUBTYPE, STATMOUNT_FS_TYPE,
     STATMOUNT_MNT_BASIC, STATMOUNT_MNT_OPTS, STATMOUNT_MNT_POINT, STATMOUNT_SB_BASIC,
@@ -30,11 +30,11 @@ impl Reply {
             .ok()
     }
 
-    fn fuse_without_private_permissions(&self, magic: u32, legacy_id: u64) -> Option<MountClass> {
+    fn fuse_without_private_permissions(&self, magic: u32) -> Option<MountCapabilities> {
         let info = &self.info;
         if info.mask & REQUIRED != REQUIRED
             || info.sb_magic != u64::from(magic)
-            || u64::from(info.mnt_id_old) != legacy_id
+            || info.mnt_id_old == 0
             || !self.string(info.mnt_point)?.starts_with('/')
         {
             return None;
@@ -61,15 +61,20 @@ impl Reply {
             ("fuse", _) => "fuse",
             _ => return None,
         };
-        Some(MountClass::linux(magic, mount_type))
+        // STATMOUNT_BY_FD names the held mount. Its legacy ID is the same
+        // kernel mount ID reported by STATX_MNT_ID and mountinfo.
+        Some(MountCapabilities::new(
+            MountClass::linux(magic, mount_type),
+            false,
+            Some(u64::from(info.mnt_id_old)),
+        ))
     }
 }
 
 pub(super) fn fuse_without_private_permissions(
     fd: BorrowedFd<'_>,
     magic: u32,
-    legacy_id: u64,
-) -> Option<MountClass> {
+) -> Option<MountCapabilities> {
     let request = mnt_id_req {
         size: std::mem::size_of::<mnt_id_req>() as u32,
         spare: fd.as_raw_fd() as u32, // mnt_fd in STATMOUNT_BY_FD mode
@@ -94,7 +99,7 @@ pub(super) fn fuse_without_private_permissions(
     {
         return None;
     }
-    reply.fuse_without_private_permissions(magic, legacy_id)
+    reply.fuse_without_private_permissions(magic)
 }
 
 #[cfg(test)]
@@ -116,17 +121,20 @@ mod tests {
         reply.info.fs_type = 12;
         reply.info.mnt_opts = 20;
         assert_eq!(
-            reply.fuse_without_private_permissions(FUSE_MAGIC, 52),
-            Some(MountClass::Ntfs3g)
+            reply.fuse_without_private_permissions(FUSE_MAGIC),
+            Some(MountCapabilities::new(MountClass::Ntfs3g, false, Some(52)))
         );
-        assert_eq!(reply.fuse_without_private_permissions(FUSE_MAGIC, 53), None);
+        assert_eq!(reply.fuse_without_private_permissions(0x9123_683e), None);
+        reply.info.mnt_id_old = 0;
+        assert_eq!(reply.fuse_without_private_permissions(FUSE_MAGIC), None);
+        reply.info.mnt_id_old = 52;
         reply.info.mnt_opts = 42;
-        assert_eq!(reply.fuse_without_private_permissions(FUSE_MAGIC, 52), None);
+        assert_eq!(reply.fuse_without_private_permissions(FUSE_MAGIC), None);
         reply.info.mnt_opts = 20;
         reply.info.mask &= !u64::from(STATMOUNT_MNT_POINT);
-        assert_eq!(reply.fuse_without_private_permissions(FUSE_MAGIC, 52), None);
+        assert_eq!(reply.fuse_without_private_permissions(FUSE_MAGIC), None);
         reply.info.mask = REQUIRED;
         reply.info.fs_type = 5120;
-        assert_eq!(reply.fuse_without_private_permissions(FUSE_MAGIC, 52), None);
+        assert_eq!(reply.fuse_without_private_permissions(FUSE_MAGIC), None);
     }
 }

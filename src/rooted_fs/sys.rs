@@ -41,15 +41,29 @@ pub(super) fn with_component<T>(
 
 #[cfg(unix)]
 pub(super) fn open_dir_at(parent: RawFd, component: &OsStr) -> Result<OwnedFd> {
+    open_dir_at_with_access(parent, component, libc::O_RDONLY)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn open_directory_binding_at(parent: RawFd, component: &OsStr) -> Result<OwnedFd> {
+    open_dir_at_with_access(parent, component, libc::O_PATH)
+}
+
+#[cfg(unix)]
+fn open_dir_at_with_access(
+    parent: RawFd,
+    component: &OsStr,
+    access: libc::c_int,
+) -> Result<OwnedFd> {
     with_component(component, |component| {
         let fd = unsafe {
             // SAFETY: `parent` remains open for this call and `component` is a live
-            // NUL-terminated single component. O_NOFOLLOW prevents a raced parent
-            // symlink from redirecting traversal.
+            // NUL-terminated single component. O_DIRECTORY|O_NOFOLLOW prevents a
+            // raced symlink from redirecting traversal, also with O_PATH.
             libc::openat(
                 parent,
                 component.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                access | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             )
         };
         if fd < 0 {

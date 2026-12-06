@@ -340,15 +340,6 @@ pub(crate) fn qualify_directory(
     usage: DirectoryUse,
 ) -> io::Result<DirectoryNamespace> {
     let stat = directory_statfs(fd)?;
-    let mut fsid = [0u8; 8];
-    // SAFETY: fsid is an initialized native fixed-size value; copy only its bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            (&stat.f_fsid as *const libc::fsid_t).cast::<u8>(),
-            fsid.as_mut_ptr(),
-            8,
-        )
-    };
     let mount = if matches!(usage, DirectoryUse::Destination) {
         linux_mount(fd, stat.f_type as u32)?
     } else {
@@ -379,10 +370,46 @@ pub(crate) fn qualify_directory(
     Ok(DirectoryNamespace {
         mount,
         semantics,
-        // GNU and musl disagree on f_type signedness; retain the same bits.
-        filesystem: [i128::from(stat.f_type) as u64, u64::from_ne_bytes(fsid), 0],
+        filesystem: linux_filesystem_key(&stat),
         inherits,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_filesystem_key(stat: &libc::statfs) -> [u64; 3] {
+    let mut fsid = [0u8; 8];
+    // SAFETY: fstatfs initialized this native fixed-size value.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&stat.f_fsid as *const libc::fsid_t).cast::<u8>(),
+            fsid.as_mut_ptr(),
+            8,
+        )
+    };
+    // GNU and musl disagree on f_type signedness; retain the same bits.
+    [i128::from(stat.f_type) as u64, u64::from_ne_bytes(fsid), 0]
+}
+
+/// Full directory profile from queries that also work on an O_PATH binding.
+/// An unavailable proof requires a normal readable directory, never the
+/// mountinfo/ACL fallback on a descriptor that cannot query ACLs.
+#[cfg(target_os = "linux")]
+pub(crate) fn fixed_mode_fuse_directory(
+    fd: BorrowedFd<'_>,
+) -> io::Result<Option<DirectoryNamespace>> {
+    const FUSE_MAGIC: u32 = 0x6573_5546;
+    let Some(mount) = statmount::fuse_without_private_permissions(fd, FUSE_MAGIC) else {
+        return Ok(None);
+    };
+    let stat = directory_statfs(fd)?;
+    Ok(
+        (stat.f_type as u32 == FUSE_MAGIC).then(|| DirectoryNamespace {
+            mount,
+            semantics: NamespaceSemantics::UNSPECIFIED,
+            inherits: false,
+            filesystem: linux_filesystem_key(&stat),
+        }),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -429,6 +456,49 @@ fn statx_mount_id(
     name: &std::ffi::CStr,
     flags: libc::c_int,
 ) -> io::Result<Option<u64>> {
+    Ok(read_statx(
+        parent,
+        name,
+        flags | libc::AT_STATX_DONT_SYNC,
+        libc::STATX_MNT_ID,
+    )?
+    .filter(|stat| stat.stx_mask & libc::STATX_MNT_ID != 0)
+    .map(|stat| stat.stx_mnt_id))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct LinuxDirectoryBinding {
+    pub(crate) inode: (u64, u64),
+    pub(crate) mount_id: u64,
+    pub(crate) is_directory: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn directory_binding(fd: BorrowedFd<'_>) -> io::Result<Option<LinuxDirectoryBinding>> {
+    const REQUIRED: libc::c_uint = libc::STATX_TYPE | libc::STATX_INO | libc::STATX_MNT_ID;
+    // Use the normal stat synchronization policy: this also replaces an fstat,
+    // not just the mount-only lookup.
+    Ok(
+        read_statx(fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH, REQUIRED)?
+            .filter(|stat| stat.stx_mask & REQUIRED == REQUIRED)
+            .map(|stat| LinuxDirectoryBinding {
+                inode: (
+                    libc::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+                    stat.stx_ino,
+                ),
+                mount_id: stat.stx_mnt_id,
+                is_directory: libc::mode_t::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFDIR,
+            }),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_statx(
+    parent: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mask: libc::c_uint,
+) -> io::Result<Option<libc::statx>> {
     let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
     // SAFETY: the path and output buffer are valid for the duration of statx.
     if unsafe {
@@ -436,8 +506,8 @@ fn statx_mount_id(
             libc::SYS_statx,
             parent,
             name.as_ptr(),
-            flags | libc::AT_STATX_DONT_SYNC,
-            libc::STATX_MNT_ID,
+            flags,
+            mask,
             stat.as_mut_ptr(),
         )
     } != 0
@@ -449,8 +519,7 @@ fn statx_mount_id(
         };
     }
     // SAFETY: successful statx initialized the result.
-    let stat = unsafe { stat.assume_init() };
-    Ok((stat.stx_mask & libc::STATX_MNT_ID != 0).then_some(stat.stx_mnt_id))
+    Ok(Some(unsafe { stat.assume_init() }))
 }
 
 #[cfg(target_os = "linux")]
@@ -466,21 +535,21 @@ pub(crate) fn has_deferred_unlink_semantics(fd: BorrowedFd<'_>) -> io::Result<bo
 #[cfg(target_os = "linux")]
 fn linux_mount(fd: BorrowedFd<'_>, magic: u32) -> io::Result<MountCapabilities> {
     let mut class = MountClass::linux(magic, "");
+    if class == MountClass::Fuse {
+        // One fresh FD query supplies both the mount ID and the negative
+        // permission evidence. Neither statx nor mountinfo is needed after it.
+        if let Some(mount) = statmount::fuse_without_private_permissions(fd, magic) {
+            return Ok(mount);
+        }
+    }
     let id = mount_id(fd)?;
     let mut permissions = true;
     if matches!(class, MountClass::Fuse | MountClass::Nfs) {
         use std::io::{BufRead, BufReader};
-        // Match kernel options by FD mount ID. FUSE flags qualify kernel
-        // mode enforcement; NFSv4 server ACLs cannot be proved from mode bits.
+        // FUSE flags qualify kernel mode enforcement; NFSv4 server ACLs
+        // cannot be proved from mode bits alone.
         permissions = false;
         if let (Some(id), Ok(table)) = (id, std::fs::File::open("/proc/self/mountinfo")) {
-            // Require the legacy inputs, then use a fresh descriptor query
-            // to avoid reading and parsing the table for fixed-mode FUSE.
-            if class == MountClass::Fuse {
-                if let Some(class) = statmount::fuse_without_private_permissions(fd, magic, id) {
-                    return Ok(MountCapabilities::new(class, false, Some(id)));
-                }
-            }
             for line in BufReader::new(table).lines() {
                 let line = line?;
                 let Some((mount, fs)) = line.split_once(" - ") else {
@@ -718,6 +787,46 @@ pub(crate) fn qualify_directory(
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn combined_directory_binding_matches_stat_and_mount() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("file");
+        std::fs::File::create(&path).unwrap();
+        for (path, is_directory) in [(fixture.path(), true), (path.as_path(), false)] {
+            let file = std::fs::File::open(path).unwrap();
+            let stat = file.metadata().unwrap();
+            let separate_mount = mount_id(file.as_fd()).unwrap();
+            // An older kernel or restrictive syscall filter may omit fields.
+            if let Some(binding) = directory_binding(file.as_fd()).unwrap() {
+                assert_eq!(binding.inode, (stat.dev(), stat.ino()));
+                assert_eq!(Some(binding.mount_id), separate_mount);
+                assert_eq!(binding.is_directory, is_directory);
+            }
+        }
+    }
+    #[test]
+    #[ignore = "requires Linux 7+ fixed-mode FUSE scratch in SY_TEST_FIXED_MODE_FUSE_ROOT"]
+    fn fixed_mode_fuse_binding_matches_readable_directory() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let root = std::env::var_os("SY_TEST_FIXED_MODE_FUSE_ROOT").expect("scratch FUSE root");
+        let fixture = tempfile::tempdir_in(root).unwrap();
+        let directory = std::fs::File::open(fixture.path()).unwrap();
+        let binding = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(fixture.path())
+            .unwrap();
+        let full = qualify_directory(directory.as_fd(), DirectoryUse::Destination).unwrap();
+        assert!(!full.mount.enforces_private_permissions);
+        assert_eq!(full.mount.mount_id, mount_id(directory.as_fd()).unwrap());
+        assert_eq!(
+            fixed_mode_fuse_directory(binding.as_fd()).unwrap(),
+            Some(full)
+        );
+    }
+
     #[test]
     fn opath_casefold_query_is_unknown_not_a_bad_descriptor() {
         use std::os::unix::fs::OpenOptionsExt;
