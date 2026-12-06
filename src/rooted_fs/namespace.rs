@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 const MAX_PATH: usize = 64 * 1024;
 const MAX_RECORD: usize = MAX_PATH + 128;
@@ -242,8 +242,9 @@ impl Record {
 }
 
 pub(super) struct Catalogue {
-    // Only mkdir preparation is serialized; byte transfers never hold this.
-    creation: Arc<Mutex<()>>,
+    // Single-level mkdirs under already observed parents can share the gate.
+    // Compound path creation and readers of pending ancestors exclude them.
+    creation: Arc<RwLock<()>>,
     anchor: Arc<OwnedFd>,
     mount_policy: DestinationMountPolicy,
     index: ScratchIndex<48>,
@@ -280,7 +281,7 @@ impl Catalogue {
             index.buffer_small_index()?;
         }
         let mut c = Self {
-            creation: Arc::new(Mutex::new(())),
+            creation: Arc::new(RwLock::new(())),
             anchor,
             mount_policy,
             index,
@@ -1178,7 +1179,7 @@ impl RootedFs {
         let gate = self
             .namespace_creation_gate()?
             .ok_or(RootedFsError::NamespaceUnsealed)?;
-        let _gate = gate.lock().map_err(|_| invalid())?;
+        let _gate = gate.write().map_err(|_| invalid())?;
         let owner = self
             .destination_namespace
             .as_ref()
@@ -1362,7 +1363,7 @@ impl RootedFs {
         .map_err(|e| RootedFsError::Worker(e.to_string()))?
     }
 
-    pub(super) fn namespace_creation_gate(&self) -> Result<Option<Arc<Mutex<()>>>> {
+    pub(super) fn namespace_creation_gate(&self) -> Result<Option<Arc<RwLock<()>>>> {
         self.destination_namespace
             .as_ref()
             .map(|owner| {
@@ -1388,6 +1389,20 @@ impl RootedFs {
         }
         Ok(())
     }
+    /// Snapshot the parent chain before choosing shared mkdir admission.
+    /// Observed records never go back to predictions. The native walk after
+    /// admission still has to prove the names, identity and profiles.
+    pub(super) fn mkdir_parent_is_observed(&self, path: &Path) -> Result<bool> {
+        let Some(owner) = &self.destination_namespace else {
+            return Ok(false);
+        };
+        let mut c = owner.lock().map_err(|_| invalid())?;
+        c.operation(|c| {
+            let (base, steps) = c.collect_sealed_chain(&self.namespace_prefix, path)?;
+            Ok(base.observed.is_some() && steps.iter().all(|(_, step)| step.observed.is_some()))
+        })
+    }
+
     /// On a sealed run the namespace walk opens and validates the exact
     /// parent the effect will use. Do not open a second unchecked cursor.
     pub(super) fn open_qualified_namespace_directory(
@@ -1459,7 +1474,7 @@ impl RootedFs {
         // A concurrent owned mkdir may still be advancing a predicted-absent
         // ancestor; synchronize on the creation gate before re-reading it.
         let gate = creation_gate.expect("predicted-absent chain returns creation gate");
-        let _creation = gate.lock().map_err(|_| invalid())?;
+        let _creation = gate.write().map_err(|_| invalid())?;
         self.resolve_qualified_namespace_directory_inner(path, false)
     }
 

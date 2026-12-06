@@ -298,6 +298,12 @@ impl RootedFs {
 /// Serialize mkdir receipts for the same native parent, including aliases.
 /// Stripes bound lock memory independently of the number of directories.
 pub(super) fn creation_lock(parent: RawFd) -> Result<std::sync::MutexGuard<'static, ()>> {
+    creation_stripe(parent)?
+        .lock()
+        .map_err(|_| RootedFsError::NamespaceCatalogueTerminal)
+}
+
+pub(super) fn creation_stripe(parent: RawFd) -> Result<&'static Mutex<()>> {
     const STRIPES: usize = 128;
     static LOCKS: [Mutex<()>; STRIPES] = [const { Mutex::new(()) }; STRIPES];
     let stat = stat_fd(parent)?;
@@ -305,9 +311,7 @@ pub(super) fn creation_lock(parent: RawFd) -> Result<std::sync::MutexGuard<'stat
     use std::hash::{Hash, Hasher};
     let mut hash = std::hash::DefaultHasher::new();
     (stat.st_dev, stat.st_ino).hash(&mut hash);
-    LOCKS[hash.finish() as usize % STRIPES]
-        .lock()
-        .map_err(|_| RootedFsError::NamespaceCatalogueTerminal)
+    Ok(&LOCKS[hash.finish() as usize % STRIPES])
 }
 
 #[cfg(test)]

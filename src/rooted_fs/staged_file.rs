@@ -20,6 +20,26 @@ impl RootedStagedFile {
         &mut self.file
     }
 
+    /// Check only the original held parent before ordinary remote publication.
+    /// The native commit still rewalks the sealed ancestry and refuses any
+    /// arrival at the destination before it publishes.
+    #[cfg(unix)]
+    pub(crate) fn verify_held_absence_blocking(&self) -> Result<()> {
+        if !matches!(
+            self.namespace.expected_destination,
+            HeldDestinationExpectation::Absent
+        ) {
+            return Err(RootedFsError::DestinationChanged(
+                self.namespace.destination_path.clone(),
+            ));
+        }
+        verify_absent_at(
+            self.namespace.parent_fd.as_raw_fd(),
+            &self.namespace.destination_name,
+            &self.namespace.destination_path,
+        )
+    }
+
     /// Duplicate the held descriptor for the async writer adapter. The
     /// duplicate refers to the same inode and open-file description; this
     /// transaction owner remains responsible for metadata and publication.

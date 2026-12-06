@@ -2548,7 +2548,7 @@ impl RootedFs {
         let gate = self.namespace_creation_gate()?;
         let _creation = gate
             .as_ref()
-            .map(|gate| gate.lock())
+            .map(|gate| gate.write())
             .transpose()
             .map_err(|_| RootedFsError::NamespaceCatalogueTerminal)?;
         // A confirmed owned mkdir advances the catalogue before another backup
@@ -2619,12 +2619,25 @@ impl RootedFs {
         } else {
             None
         };
-        let _gate = gate
+        let relative = path.as_path();
+        let parent_path = relative
+            .parent()
+            .ok_or(RootedFsError::InvalidRelativePath)?;
+        // A predicted parent may be in the middle of its own mkdir. Wait
+        // exclusively in that case; independent observed parents can proceed.
+        let shared = gate.is_some() && self.mkdir_parent_is_observed(parent_path)?;
+        let _shared = gate
             .as_ref()
-            .map(|gate| gate.lock())
+            .filter(|_| shared)
+            .map(|gate| gate.read())
             .transpose()
             .map_err(|_| RootedFsError::NamespaceCatalogueTerminal)?;
-        let relative = path.as_path();
+        let _exclusive = gate
+            .as_ref()
+            .filter(|_| !shared)
+            .map(|gate| gate.write())
+            .transpose()
+            .map_err(|_| RootedFsError::NamespaceCatalogueTerminal)?;
         self.with_directory_parent(path, pins, |parent, leaf| {
             let leaf_c = component_cstring(leaf)?;
             let _creation = dir_pins::creation_lock(parent.raw())?;

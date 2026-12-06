@@ -67,7 +67,7 @@ pub(crate) struct ReadyReconstruction {
 }
 
 impl PreparedReconstruction {
-    fn validate_blocking(&self) -> Result<()> {
+    fn validate_blocking(&self, commit_here: bool) -> Result<()> {
         if let Some(binding) = &self.pull_basis {
             self.rooted.verify_root_path_blocking()?;
             self.rooted
@@ -81,6 +81,23 @@ impl PreparedReconstruction {
                 expected.file_size(),
             )?;
         }
+        #[cfg(unix)]
+        if commit_here && self.destination.is_none() && self.copy_basis.is_none() {
+            // The original private stage owns the exact parent and absence
+            // expectation. Before immediately entering native publication,
+            // check that leaf directly instead of repeating its ancestry walk.
+            return self
+                .staged
+                .verify_held_absence_blocking()
+                .map_err(|error| match error {
+                    RootedFsError::DestinationChanged(path) => {
+                        RemoteTransferError::UnexpectedDestination { path }
+                    }
+                    other => other.into(),
+                });
+        }
+        #[cfg(not(unix))]
+        let _ = commit_here;
         validate_destination_state(&self.rooted, &self.relative, self.destination)?;
         if let Some(basis) = self.basis.as_ref() {
             validate_basis(
@@ -117,7 +134,14 @@ impl ReadyReconstruction {
     pub(crate) fn into_staged_blocking(
         self,
     ) -> Result<(RootedStagedFile, TransferSummary, Option<u32>)> {
-        if let Err(operation) = self.prepared.validate_blocking() {
+        self.into_validated_stage_blocking(false)
+    }
+
+    fn into_validated_stage_blocking(
+        self,
+        commit_here: bool,
+    ) -> Result<(RootedStagedFile, TransferSummary, Option<u32>)> {
+        if let Err(operation) = self.prepared.validate_blocking(commit_here) {
             return match self.abort_blocking() {
                 Ok(()) => Err(operation),
                 Err(abort) => Err(RemoteTransferError::ReconstructionAbortFailed {
@@ -139,7 +163,7 @@ impl ReadyReconstruction {
         admission: &Arc<PublicationAdmission>,
     ) -> Result<(TransferSummary, crate::rooted_fs::PublishedFileProof)> {
         let path = self.prepared.relative.clone();
-        let (staged, summary, final_flags) = self.into_staged_blocking()?;
+        let (staged, summary, final_flags) = self.into_validated_stage_blocking(true)?;
         let committed_failure =
             |error: RootedFsError| RemoteTransferError::PublishedButFinalizationFailed {
                 path: path.clone(),
@@ -275,7 +299,7 @@ pub(in crate::remote) fn prepare_pull_reconstruction_blocking(
     }
     prepared.basis = Some(reader);
     prepared.pull_basis = Some(binding);
-    prepared.validate_blocking()?;
+    prepared.validate_blocking(false)?;
     Ok(prepared)
 }
 
@@ -286,7 +310,7 @@ impl PreparedReconstruction {
         sender: mpsc::Sender<crate::protocol::SignatureBatch>,
     ) -> Result<(Self, crate::protocol::WireSignatureEnd)> {
         let produced = (|| {
-            self.validate_blocking()?;
+            self.validate_blocking(false)?;
             let expected = self
                 .copy_basis
                 .ok_or(RemoteTransferError::CopyWithoutBasis)?;
@@ -302,7 +326,7 @@ impl PreparedReconstruction {
                 sender,
             )
             .map_err(std::io::Error::other)?;
-            self.validate_blocking()?;
+            self.validate_blocking(false)?;
             if size != expected.file_size() {
                 return Err(RemoteTransferError::BasisChanged {
                     expected_size: expected.file_size(),
@@ -719,7 +743,7 @@ pub(super) fn populate_reconstruction(
                 if prepared.staged.staged_hash_blocking()?.as_bytes() != &digest {
                     return Err(RemoteTransferError::DigestMismatch);
                 }
-                prepared.validate_blocking()?;
+                prepared.validate_blocking(false)?;
                 let final_flags = begin.bsd_flags().or(prepared.retained_flags);
                 return Ok(ReadyReconstruction {
                     prepared,

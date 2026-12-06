@@ -1074,6 +1074,55 @@ async fn whole_create_refuses_existing_destination() {
     assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"keep");
 }
 
+#[tokio::test]
+async fn captured_create_refuses_to_publish_under_a_moved_parent() {
+    let fixture = tempfile::tempdir().unwrap();
+    let parent = fixture.path().join("parent");
+    let moved = fixture.path().join("moved");
+    std::fs::create_dir(&parent).unwrap();
+    let rooted = RootedFs::open(fixture.path().into()).await.unwrap();
+    let (rooted, qualification) = rooted.with_namespace_qualification().await.unwrap();
+    use crate::engine::namespace::{NamespaceParent, NamespaceQualification};
+    qualification
+        .qualify(NamespaceParent::Directory(
+            RelativePath::new("parent").unwrap(),
+        ))
+        .await
+        .unwrap();
+    qualification.seal().await.unwrap();
+    let relative = RelativePath::new("parent/file").unwrap();
+    let begin = WireFileBegin::whole(encode_relative_path(relative.as_path()).unwrap(), 3);
+    let (tx, rx) = mpsc::channel(2);
+    let worker = tokio::task::spawn_blocking(move || {
+        population::populate_reconstruction(
+            prepare_reconstruction(rooted, &relative, None)?,
+            begin,
+            rx,
+        )
+    });
+    tx.send(ReconstructionOp::Data(DataChunk::Plain(Bytes::from_static(b"new"))).into())
+        .await
+        .unwrap();
+    tx.send(ReconstructionOp::End(WireFileEnd::new(3, *blake3::hash(b"new").as_bytes())).into())
+        .await
+        .unwrap();
+    drop(tx);
+    let ready = worker.await.unwrap().unwrap();
+    std::fs::rename(&parent, &moved).unwrap();
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::write(parent.join("file"), b"keep").unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        ready.commit_blocking(&std::sync::Arc::new(
+            crate::endpoint::publication::PublicationAdmission::default(),
+        ))
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(parent.join("file")).unwrap(), b"keep");
+    assert!(!moved.join("file").exists());
+}
+
 /// The expectation must describe the scanned destination exactly.
 #[tokio::test]
 async fn update_with_wrong_destination_expectation_refuses() {

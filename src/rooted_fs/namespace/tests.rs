@@ -61,6 +61,55 @@ async fn concurrent_owned_directory_preparation_reuses_only_confirmed_progress()
 }
 
 #[tokio::test]
+async fn sealed_mkdirs_on_independent_observed_parents_can_overlap() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path();
+    std::fs::create_dir(path.join("a")).unwrap();
+    let root = RootedFs::open(path.to_path_buf()).await.unwrap();
+    let a = open_dir_at(root.root_fd.as_raw_fd(), OsStr::new("a")).unwrap();
+    let stripe = dir_pins::creation_stripe(a.as_raw_fd()).unwrap();
+    let other = (0..128)
+        .map(|i| format!("b{i}"))
+        .find(|name| {
+            std::fs::create_dir(path.join(name)).unwrap();
+            let dir = open_dir_at(root.root_fd.as_raw_fd(), OsStr::new(name)).unwrap();
+            !std::ptr::eq(stripe, dir_pins::creation_stripe(dir.as_raw_fd()).unwrap())
+        })
+        .expect("independent parents with distinct lock stripes");
+    let other_child = format!("{other}/child");
+    let (root, _proof) = qualify(root, &["a/child", &other_child]).await;
+    let gate = root.namespace_creation_gate().unwrap().unwrap();
+    let (reached, wait) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    root.pause_mutation_at(
+        0,
+        PublicationPause {
+            point: PublicationPausePoint::AfterAdmission,
+            reached,
+            resume: paused,
+        },
+    );
+    let first = root.clone();
+    let first = tokio::task::spawn_blocking(move || {
+        first.create_directory_pinned_blocking(&rel("a/child"), false, None)
+    });
+    let timeout = std::time::Duration::from_secs(5);
+    tokio::time::timeout(timeout, wait).await.unwrap().unwrap();
+    // A compound mkdir still needs exclusive access while the first runs.
+    let exclusive_is_blocked = matches!(gate.try_write(), Err(std::sync::TryLockError::WouldBlock));
+    let second = tokio::task::spawn_blocking(move || {
+        root.create_directory_pinned_blocking(&rel(&other_child), false, None)
+    });
+    let second = tokio::time::timeout(timeout, second).await;
+    resume.send(()).unwrap();
+    first.await.unwrap().unwrap();
+    second.unwrap().unwrap().unwrap();
+    assert!(exclusive_is_blocked);
+    assert!(path.join("a/child").is_dir());
+    assert!(path.join(other).join("child").is_dir());
+}
+
+#[tokio::test]
 async fn local_staging_creates_only_predicted_missing_parents() {
     let fixture = tempfile::tempdir().unwrap();
     let path = fixture.path();
