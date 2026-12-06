@@ -13,7 +13,7 @@ use crate::remote::path::{
 };
 use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, StreamInbox};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 #[derive(Debug, thiserror::Error)]
@@ -281,7 +281,7 @@ pub(super) async fn begin(
         selected_leaf,
         tree_spelling,
         pending_copied_root: false,
-        planning: tokio::sync::Mutex::new(PlanningCache::default()),
+        planning: Mutex::new(PlanningState::default()),
         #[cfg(unix)]
         mount_policy: Default::default(),
     })
@@ -296,7 +296,7 @@ pub(super) struct RemoteNamespaceQualification {
     selected_leaf: bool,
     tree_spelling: bool,
     pending_copied_root: bool,
-    planning: tokio::sync::Mutex<PlanningCache>,
+    planning: Mutex<PlanningState>,
     #[cfg(unix)]
     mount_policy: crate::rooted_fs::DestinationMountPolicy,
 }
@@ -313,6 +313,51 @@ struct PlanningCache {
     reservation: Option<super::scratch::ScratchReservation>,
     spool_bytes: u64,
     batches: u64,
+}
+
+enum PlanningState {
+    Ready(Box<PlanningCache>),
+    InFlight,
+    Sealed,
+    Failed,
+}
+
+impl Default for PlanningState {
+    fn default() -> Self {
+        Self::Ready(Box::default())
+    }
+}
+
+/// The single planning driver owns the cache through I/O. An error or a
+/// cancelled future must not make partially drained state available again.
+struct PlanningLease<'a> {
+    slot: &'a Mutex<PlanningState>,
+    cache: Option<Box<PlanningCache>>,
+}
+
+impl PlanningLease<'_> {
+    fn cache(&mut self) -> &mut PlanningCache {
+        self.cache.as_deref_mut().expect("active planning lease")
+    }
+
+    fn ready<T>(mut self, value: T) -> T {
+        let cache = self.cache.take().expect("active planning lease");
+        *self.slot.lock().unwrap() = PlanningState::Ready(cache);
+        value
+    }
+
+    fn seal(mut self) {
+        self.cache.take();
+        *self.slot.lock().unwrap() = PlanningState::Sealed;
+    }
+}
+
+impl Drop for PlanningLease<'_> {
+    fn drop(&mut self) {
+        if self.cache.is_some() {
+            *self.slot.lock().unwrap() = PlanningState::Failed;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -448,13 +493,34 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
         selected_leaf: false,
         tree_spelling: false,
         pending_copied_root: false,
-        planning: tokio::sync::Mutex::new(PlanningCache::default()),
+        planning: Mutex::new(PlanningState::default()),
         #[cfg(unix)]
         mount_policy: Default::default(),
     }
 }
 
 impl RemoteNamespaceQualification {
+    fn planning_lease(&self) -> Result<PlanningLease<'_>> {
+        let mut slot = self.planning.lock().unwrap();
+        let phase = match &*slot {
+            PlanningState::Ready(_) => {
+                let PlanningState::Ready(cache) =
+                    std::mem::replace(&mut *slot, PlanningState::InFlight)
+                else {
+                    unreachable!("the planning slot is locked")
+                };
+                return Ok(PlanningLease {
+                    slot: &self.planning,
+                    cache: Some(cache),
+                });
+            }
+            PlanningState::InFlight => "namespace planning operation already in flight",
+            PlanningState::Sealed => "namespace planning is already sealed",
+            PlanningState::Failed => "namespace planning has failed",
+        };
+        Err(ProtocolError::InvalidMessage(phase).into())
+    }
+
     pub(super) fn with_pending_copied_root(mut self, pending_copied_root: bool) -> Self {
         self.pending_copied_root = pending_copied_root;
         self
@@ -488,10 +554,12 @@ impl RemoteNamespaceQualification {
                 WireNamespaceParent::Directory(encode_relative_path(path.as_path())?)
             }
         };
-        let mut cache = self.planning.lock().await;
+        let mut lease = self.planning_lease()?;
+        let cache = lease.cache();
         if let Some((previous, profile)) = &cache.recent {
             if *previous == native_parent {
-                return Ok(*profile);
+                let profile = *profile;
+                return Ok(lease.ready(profile));
             }
         }
         if let Some(profile) = cache.profile {
@@ -503,11 +571,11 @@ impl RemoteNamespaceQualification {
                 }
             }
             cache.recent = Some((native_parent, profile));
-            return Ok(profile);
+            return Ok(lease.ready(profile));
         }
         if let Some(profile) = cache.profiles.get(&native_parent).copied() {
             cache.recent = Some((native_parent, profile));
-            return Ok(profile);
+            return Ok(lease.ready(profile));
         }
         let message = if self.backup {
             WireNamespaceRequest::QualifyBackup(parent)
@@ -532,7 +600,7 @@ impl RemoteNamespaceQualification {
             cache.profiles.insert(native_parent.clone(), profile);
         }
         cache.recent = Some((native_parent, profile));
-        Ok(profile)
+        Ok(lease.ready(profile))
     }
 
     async fn mount(
@@ -700,7 +768,8 @@ impl NamespaceQualification for RemoteNamespaceQualification {
     ) -> BoxFuture<'a, PreflightResult<()>> {
         Box::pin(async move {
             let parent = output_parent(path);
-            let mut cache = self.planning.lock().await;
+            let mut lease = self.planning_lease().map_err(qualification_error)?;
+            let cache = lease.cache();
             if cache.writable_parent.as_ref() != Some(&parent) {
                 let path = encode_relative_path(path.as_path())
                     .map_err(|e| qualification_error(e.into()))?;
@@ -718,7 +787,7 @@ impl NamespaceQualification for RemoteNamespaceQualification {
                 }
                 cache.writable_parent = Some(parent);
             }
-            Ok(())
+            Ok(lease.ready(()))
         })
     }
 
@@ -746,8 +815,8 @@ impl NamespaceQualification for RemoteNamespaceQualification {
         Box::pin(async move {
             // The native backup check reads through a registered input parent.
             // Unlike ordinary writes, it needs that authority before sealing.
-            let mut cache = self.planning.lock().await;
-            self.flush_parents(&mut cache)
+            let mut lease = self.planning_lease().map_err(qualification_error)?;
+            self.flush_parents(lease.cache())
                 .await
                 .map_err(qualification_error)?;
             let path = encode_relative_path(input.path.as_path())
@@ -762,7 +831,7 @@ impl NamespaceQualification for RemoteNamespaceQualification {
             .await
             .map_err(qualification_error)?
             {
-                WireNamespaceResult::BackupSize(size) => Ok(size),
+                WireNamespaceResult::BackupSize(size) => Ok(lease.ready(size)),
                 _ => Err(qualification_error(
                     ProtocolError::InvalidMessage("backup size check got wrong-phase reply").into(),
                 )),
@@ -799,10 +868,13 @@ impl NamespaceQualification for RemoteNamespaceQualification {
     fn seal(&self) -> futures::future::BoxFuture<'_, crate::engine::namespace::Result<()>> {
         Box::pin(async move {
             let result = async {
-                let mut cache = self.planning.lock().await;
-                self.flush_parents(&mut cache).await?;
+                let mut lease = self.planning_lease()?;
+                self.flush_parents(lease.cache()).await?;
                 match request(&self.sender, WireNamespaceRequest::Seal).await {
-                    Ok(WireNamespaceResult::Sealed) => Ok(()),
+                    Ok(WireNamespaceResult::Sealed) => {
+                        lease.seal();
+                        Ok(())
+                    }
                     Ok(_) => Err(ProtocolError::InvalidMessage(
                         "namespace seal got wrong-phase reply",
                     )
@@ -822,6 +894,18 @@ fn qualification_error(
     crate::engine::namespace::NamespacePreflightError::Io(std::io::Error::other(error))
 }
 
+struct NamespaceExchange<'a>(Option<&'a RouterSender>);
+
+impl Drop for NamespaceExchange<'_> {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0 {
+            sender.fail(Arc::new(super::router::RouterError::SessionFailed(
+                "namespace request ended without a trusted acknowledgement".into(),
+            )));
+        }
+    }
+}
+
 async fn request(
     sender: &RouterSender,
     request: WireNamespaceRequest,
@@ -829,14 +913,11 @@ async fn request(
     let payload = request.encode()?;
     let mut inbox = sender.open_stream()?;
     let id = inbox.stream_id();
-    sender
-        .send(Frame::new(
-            FrameKind::NamespaceRequest,
-            FrameFlags::FINAL,
-            id,
-            payload,
-        )?)
-        .await?;
+    let opener = Frame::new(FrameKind::NamespaceRequest, FrameFlags::FINAL, id, payload)?;
+    // Once we start sending, the peer may own a stream waiting for its ACK.
+    // Keep this guard live until the ACK actually flushes.
+    let mut exchange = NamespaceExchange(Some(sender));
+    sender.send(opener).await?;
     let frame = receive(&mut inbox, FrameKind::NamespaceResult).await?;
     if let Some(error) = super::router::stream_error(frame.frame()) {
         return Err(NamespaceRpcError::Peer(error));
@@ -857,6 +938,7 @@ async fn request(
             bytes::Bytes::new(),
         )?)
         .await?;
+    exchange.0 = None;
     Ok(reply)
 }
 
@@ -946,6 +1028,67 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn dropping_planning_while_ack_is_blocked_closes_admission() {
+        use crate::protocol::{read_frame, write_frame};
+        use crate::remote::router::{FrameRouter, RouterConfig, RouterRole};
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (io, mut peer) = tokio::io::duplex(4096);
+            let (reader, writer) = tokio::io::split(io);
+            let mut client =
+                FrameRouter::start(reader, writer, RouterRole::Client, RouterConfig::default())
+                    .unwrap();
+            let sender = client.sender();
+            let namespace = backup(sender.clone(), crate::protocol::Platform::current().os);
+            let block_ack = sender.hold_outbound_completion();
+            let mut profile = Box::pin(namespace.profile(NamespaceParent::Root));
+            assert!(futures::poll!(&mut profile).is_pending());
+            let opener = read_frame(&mut peer).await.unwrap();
+            let reply = WireNamespaceResult::Qualified(
+                NamespaceSemantics::BYTE_EXACT.into(),
+                crate::protocol::test_mount(),
+            );
+            write_frame(
+                &mut peer,
+                &Frame::new(
+                    FrameKind::NamespaceResult,
+                    FrameFlags::FINAL | FrameFlags::ACK_REQUIRED,
+                    opener.stream_id(),
+                    reply.encode().unwrap(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            // The router reads in order: Pong proves the result was routed.
+            write_frame(
+                &mut peer,
+                &Frame::control(FrameKind::Ping, bytes::Bytes::new()).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(read_frame(&mut peer).await.unwrap().kind(), FrameKind::Pong);
+            assert!(futures::poll!(&mut profile).is_pending());
+            assert!(namespace
+                .profile(NamespaceParent::Root)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("in flight"));
+            drop(profile);
+            drop(block_ack);
+            assert!(sender.open_stream().is_err());
+            assert!(matches!(
+                *namespace.planning.lock().unwrap(),
+                PlanningState::Failed
+            ));
+            assert!(client.finish().await.is_err());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1097,6 +1240,11 @@ mod tests {
                     .await
                     .unwrap();
                 namespace.seal().await.unwrap();
+                assert!(matches!(
+                    *namespace.planning.lock().unwrap(),
+                    PlanningState::Sealed
+                ));
+                assert!(namespace.qualify(NamespaceParent::Root).await.is_err());
                 assert_eq!(
                     directory_rpcs.load(Ordering::SeqCst),
                     if uniform { 0 } else { 96 }
