@@ -136,6 +136,8 @@ bitflags! {
         const NAMESPACE_SCAN_PROFILE_BATCHES = 1 << 23;
         /// ServerHello only: this agent has headroom for 128 PUSH operations.
         const WIDE_PUSH_WINDOW = 1 << 24;
+        /// The agent can enable predicted-absent parent batches on uniform trees.
+        const NAMESPACE_UNIFORM_NEW_PARENTS = 1 << 25;
     }
 }
 

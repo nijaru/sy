@@ -66,7 +66,13 @@ async fn begin_batch(
     peer: &mut DuplexStream,
 ) -> RemoteNamespaceQualification {
     let (namespace, ()) = tokio::join!(
-        begin(client.sender(), platform(), false, false, true),
+        begin(
+            client.sender(),
+            platform(),
+            false,
+            false,
+            CapabilitySet::NAMESPACE_PARENT_BATCH
+        ),
         async {
             let (id, request) = opener(peer).await;
             assert_eq!(request, WireNamespaceRequest::Begin);
@@ -260,6 +266,48 @@ async fn invalid_batch_results_are_never_acknowledged_or_installed() {
 }
 
 #[tokio::test]
+async fn uniform_new_parent_reply_requires_opt_in_and_a_present_tree() {
+    let old = CapabilitySet::NAMESPACE_PARENT_BATCH | CapabilitySet::NAMESPACE_NEW_PARENT_BATCH;
+    let current = old | CapabilitySet::NAMESPACE_UNIFORM_NEW_PARENTS;
+    tokio::time::timeout(DEADLINE, async {
+        for (selected, pending, capabilities, accepted) in [
+            (false, false, current, true),
+            (false, false, old, false),
+            (true, false, current, false),
+            (false, true, current, false),
+        ] {
+            let (mut client, mut peer) = raw_peer(RouterConfig::default());
+            let (result, ()) = tokio::join!(
+                begin(client.sender(), platform(), selected, pending, capabilities),
+                async {
+                    let (id, request) = opener(&mut peer).await;
+                    assert_eq!(request, WireNamespaceRequest::Begin);
+                    let reply_kind = WireNamespaceResult::BegunUniformNewParents;
+                    if accepted {
+                        reply(&mut peer, id, reply_kind).await;
+                    } else {
+                        send_result(&mut peer, id, reply_kind.encode().unwrap()).await;
+                    }
+                }
+            );
+            if accepted {
+                let namespace = result.unwrap();
+                assert!(namespace.wants_new_parents());
+                assert!(!namespace.wants_scanned_parents());
+                assert!(!namespace.wants_scan_profiles());
+                peer.shutdown().await.unwrap();
+                client.finish().await.unwrap();
+            } else {
+                assert!(result.is_err());
+                assert!(client.finish().await.is_err());
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn stop_between_batches_prevents_another_request() {
     tokio::time::timeout(DEADLINE, async {
         let (mut client, mut peer) = raw_peer(RouterConfig::default());
@@ -290,7 +338,17 @@ async fn batch_begin_requires_negotiation_and_tree_and_skips_local_idle_timeout(
             });
             let accepted = !selected_leaf && can_batch;
             let (result, ()) = tokio::join!(
-                begin(client.sender(), platform(), selected_leaf, false, can_batch),
+                begin(
+                    client.sender(),
+                    platform(),
+                    selected_leaf,
+                    false,
+                    if can_batch {
+                        CapabilitySet::NAMESPACE_PARENT_BATCH
+                    } else {
+                        CapabilitySet::empty()
+                    }
+                ),
                 async {
                     let (id, request) = opener(&mut peer).await;
                     assert_eq!(request, WireNamespaceRequest::Begin);
@@ -540,7 +598,7 @@ async fn failed_batch_has_no_prefix_and_successful_batch_cannot_authorize_a_repl
                 assert!(detail.contains("changed") && detail.contains('b'), "{detail}");
                 let _ = server.shutdown().await;
             });
-            let namespace = begin(client.sender(), platform(), false, false, true).await.unwrap();
+            let namespace = begin(client.sender(), platform(), false, false, CapabilitySet::NAMESPACE_PARENT_BATCH).await.unwrap();
             let batch = namespace.prime([rel("a"), rel("b"), rel("c")].into(), &PreflightStop::default(), ParentBatchKind::Observed).await;
             if replace_after_batch {
                 batch.unwrap();

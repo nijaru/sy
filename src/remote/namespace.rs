@@ -6,8 +6,8 @@ use crate::engine::namespace::{
     NamespaceParent, NamespaceQualification, NamespaceSemantics, SpellingLookup,
 };
 use crate::protocol::{
-    Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, RelativeWirePath, ResolvedOperand,
-    StreamId, WireMountCapabilities, WireNamespaceParent, WireNamespaceRequest,
+    CapabilitySet, Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, RelativeWirePath,
+    ResolvedOperand, StreamId, WireMountCapabilities, WireNamespaceParent, WireNamespaceRequest,
     WireNamespaceResult, MAX_NAMESPACE_PARENTS, MAX_NAMESPACE_PARENT_BYTES,
 };
 use crate::remote::path::{
@@ -264,11 +264,11 @@ impl NamespaceHandler {
         stream: StreamId,
         kind: ParentBatchKind,
     ) -> Result<WireNamespaceResult> {
-        if !self.parent_batch
-            || self.tree_spelling
-            || self.resolved != ResolvedOperand::Tree
-            || (matches!(kind, ParentBatchKind::New) && !self.new_parent_batch)
-        {
+        let enabled = match kind {
+            ParentBatchKind::Observed => self.parent_batch,
+            ParentBatchKind::New => self.new_parent_batch,
+        };
+        if !enabled || self.tree_spelling || self.resolved != ResolvedOperand::Tree {
             return Err(ProtocolError::InvalidMessage(
                 "parent batching was not enabled for this run",
             )
@@ -346,28 +346,40 @@ pub(super) async fn begin(
     sender: RouterSender,
     peer: PlatformOs,
     selected_leaf: bool,
-    negotiated_spelling: bool,
-    can_batch: bool,
+    pending_root: bool,
+    capabilities: CapabilitySet,
 ) -> Result<RemoteNamespaceQualification> {
-    let (tree_spelling, parent_batch) =
-        request_checked(&sender, WireNamespaceRequest::Begin, |reply| {
-            match reply {
-                WireNamespaceResult::Begun => Ok((false, false)),
-                WireNamespaceResult::BegunWithSpelling
-                    if negotiated_spelling && !selected_leaf && peer == PlatformOs::Macos =>
-                {
-                    Ok((true, false))
-                }
-                WireNamespaceResult::BegunNonUniform if can_batch && !selected_leaf => {
-                    // The peer may not have an idle timeout even if we do.
-                    Ok((false, !sender.has_idle_timeout()))
-                }
-                _ => Err(
-                    ProtocolError::InvalidMessage("namespace begin got wrong-phase reply").into(),
-                ),
+    let can_batch = !pending_root
+        && !selected_leaf
+        && capabilities.contains(CapabilitySet::NAMESPACE_PARENT_BATCH);
+    let can_batch_new = capabilities.contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH);
+    // The peer may not have an idle timeout even if we do.
+    let no_timeout = !sender.has_idle_timeout();
+    let (tree_spelling, parent_batch, new_parent_batch) =
+        request_checked(&sender, WireNamespaceRequest::Begin, |reply| match reply {
+            WireNamespaceResult::Begun => Ok((false, false, false)),
+            WireNamespaceResult::BegunWithSpelling
+                if capabilities.contains(CapabilitySet::TREE_SPELLING)
+                    && !selected_leaf
+                    && peer == PlatformOs::Macos =>
+            {
+                Ok((true, false, false))
             }
+            WireNamespaceResult::BegunNonUniform if can_batch => {
+                Ok((false, no_timeout, no_timeout && can_batch_new))
+            }
+            WireNamespaceResult::BegunUniformNewParents
+                if can_batch
+                    && can_batch_new
+                    && capabilities.contains(CapabilitySet::NAMESPACE_UNIFORM_NEW_PARENTS) =>
+            {
+                Ok((false, false, no_timeout))
+            }
+            _ => Err(ProtocolError::InvalidMessage("namespace begin got wrong-phase reply").into()),
         })
         .await?;
+    let scan_profiles =
+        parent_batch && capabilities.contains(CapabilitySet::NAMESPACE_SCAN_PROFILES);
     Ok(RemoteNamespaceQualification {
         sender,
         peer,
@@ -375,10 +387,11 @@ pub(super) async fn begin(
         selected_leaf,
         tree_spelling,
         parent_batch,
-        new_parent_batch: false,
-        scan_profiles: false,
-        scan_profile_batches: false,
-        seal_writes: false,
+        new_parent_batch,
+        scan_profiles,
+        scan_profile_batches: scan_profiles
+            && capabilities.contains(CapabilitySet::NAMESPACE_SCAN_PROFILE_BATCHES),
+        seal_writes: no_timeout && capabilities.contains(CapabilitySet::NAMESPACE_SEAL_WRITES),
         pending_copied_root: false,
         planning: Mutex::new(PlanningState::default()),
         #[cfg(unix)]
@@ -672,22 +685,6 @@ pub(super) fn backup(sender: RouterSender, peer: PlatformOs) -> RemoteNamespaceQ
 }
 
 impl RemoteNamespaceQualification {
-    pub(super) fn with_planning_capabilities(
-        mut self,
-        negotiated: crate::protocol::CapabilitySet,
-    ) -> Self {
-        use crate::protocol::CapabilitySet;
-        self.new_parent_batch =
-            self.parent_batch && negotiated.contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH);
-        self.scan_profiles =
-            self.parent_batch && negotiated.contains(CapabilitySet::NAMESPACE_SCAN_PROFILES);
-        self.scan_profile_batches = self.scan_profiles
-            && negotiated.contains(CapabilitySet::NAMESPACE_SCAN_PROFILE_BATCHES);
-        self.seal_writes = negotiated.contains(CapabilitySet::NAMESPACE_SEAL_WRITES)
-            && !self.sender.has_idle_timeout();
-        self
-    }
-
     fn planning_lease(&self) -> Result<PlanningLease<'_>> {
         let mut slot = self.planning.lock().unwrap();
         let phase = match &*slot {
@@ -750,6 +747,13 @@ impl RemoteNamespaceQualification {
                 return Ok(lease.ready(profile));
             }
         }
+        // Individually qualified parents are already registered natively,
+        // including proved-absent parents on a uniform destination.
+        if let Some(cached) = cache.profiles.get(&native_parent) {
+            let profile = cached.profile;
+            cache.recent = Some((native_parent, profile));
+            return Ok(lease.ready(profile));
+        }
         if let Some(profile) = cache.profile {
             if let WireNamespaceParent::Directory(path) = parent {
                 if let Some(full) = cache.uniform.push(path) {
@@ -758,11 +762,6 @@ impl RemoteNamespaceQualification {
                         .await?;
                 }
             }
-            cache.recent = Some((native_parent, profile));
-            return Ok(lease.ready(profile));
-        }
-        if let Some(cached) = cache.profiles.get(&native_parent) {
-            let profile = cached.profile;
             cache.recent = Some((native_parent, profile));
             return Ok(lease.ready(profile));
         }
@@ -1636,7 +1635,7 @@ mod tests {
                     crate::protocol::Platform::current().os,
                     false,
                     false,
-                    false,
+                    CapabilitySet::empty(),
                 )
                 .await
                 .unwrap();

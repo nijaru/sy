@@ -141,6 +141,8 @@ pub enum WireNamespaceResult {
     QualifiedParents(#[serde(deserialize_with = "decode_parent_profiles")] Vec<WireParentProfile>),
     /// The run can batch qualification of originally observed OLD parents.
     BegunNonUniform,
+    /// This uniform run accepts predicted-absent parent batches, not OLD batches.
+    BegunUniformNewParents,
 }
 
 pub type WireParentProfile = (WireNamespaceSemantics, WireMountCapabilities);
@@ -489,7 +491,8 @@ mod tests {
         assert!(WireNamespaceResult::decode(&[9]).is_err());
         assert!(WireNamespaceRequest::decode(&[12]).is_err());
         assert!(WireNamespaceResult::decode(&[11]).is_err());
-        for tag in 13_u32..=255 {
+        assert!(WireNamespaceRequest::decode(&[13]).is_err());
+        for tag in 14_u32..=255 {
             let payload = postcard::to_allocvec(&tag).unwrap();
             assert!(WireNamespaceResult::decode(&payload).is_err());
             assert!(WireNamespaceRequest::decode(&payload).is_err());
@@ -674,6 +677,7 @@ mod tests {
         for (reply, tag) in [
             (WireNamespaceResult::Begun, 0_u32),
             (WireNamespaceResult::BegunNonUniform, 12_u32),
+            (WireNamespaceResult::BegunUniformNewParents, 13_u32),
             (WireNamespaceResult::Sealed, 2_u32),
             (WireNamespaceResult::BackupAddressValidated, 3_u32),
         ] {

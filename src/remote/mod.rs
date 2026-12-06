@@ -210,7 +210,9 @@ where
 
     let mut capabilities = process_capabilities();
     if router_config.idle_timeout.is_some() {
-        capabilities.remove(CapabilitySet::NAMESPACE_SEAL_WRITES);
+        capabilities.remove(
+            CapabilitySet::NAMESPACE_SEAL_WRITES | CapabilitySet::NAMESPACE_UNIFORM_NEW_PARENTS,
+        );
     }
     if crate::resource::ProcessProfile::current() == crate::resource::ProcessProfile::Constrained {
         capabilities.insert(CapabilitySet::SERIAL_FILE_WINDOW);
@@ -514,7 +516,8 @@ fn process_capabilities() -> CapabilitySet {
             | CapabilitySet::NAMESPACE_NEW_PARENT_BATCH
             | CapabilitySet::NAMESPACE_SCAN_PROFILES
             | CapabilitySet::NAMESPACE_SEAL_WRITES
-            | CapabilitySet::NAMESPACE_SCAN_PROFILE_BATCHES,
+            | CapabilitySet::NAMESPACE_SCAN_PROFILE_BATCHES
+            | CapabilitySet::NAMESPACE_UNIFORM_NEW_PARENTS,
     );
     capabilities
 }

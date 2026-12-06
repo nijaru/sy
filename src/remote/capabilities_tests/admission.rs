@@ -24,7 +24,8 @@ async fn without_acls(
             | CapabilitySet::NAMESPACE_NEW_PARENT_BATCH
             | CapabilitySet::NAMESPACE_SCAN_PROFILES
             | CapabilitySet::NAMESPACE_SEAL_WRITES
-            | CapabilitySet::NAMESPACE_SCAN_PROFILE_BATCHES);
+            | CapabilitySet::NAMESPACE_SCAN_PROFILE_BATCHES
+            | CapabilitySet::NAMESPACE_UNIFORM_NEW_PARENTS);
     if !hardlinks {
         capabilities.remove(CapabilitySet::HARDLINK);
     }
@@ -244,7 +245,7 @@ async fn legacy_push_namespace_refuses_spelling_without_disabling_ordinary_quali
             Platform::current().os,
             false,
             false,
-            false
+            CapabilitySet::empty()
         ),
         async {
             let Some(IncomingRequest::NamespaceBegin(incoming)) =
@@ -365,7 +366,7 @@ async fn file_acl_refusal_joins_private_cleanup_before_readiness_or_group_adopti
                 Platform::current().os,
                 false,
                 false,
-                false
+                CapabilitySet::empty()
             ),
             async {
                 let Some(IncomingRequest::NamespaceBegin(incoming)) =

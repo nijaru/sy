@@ -159,19 +159,10 @@ impl ClientRemoteHandle {
                 self.binding.ready().resolved,
                 crate::protocol::ResolvedOperand::Entry { .. }
             ),
-            self.binding
-                .ready()
-                .capabilities
-                .contains(CapabilitySet::TREE_SPELLING),
-            !self.binding.ready().pending
-                && self
-                    .binding
-                    .ready()
-                    .capabilities
-                    .contains(CapabilitySet::NAMESPACE_PARENT_BATCH),
+            self.binding.ready().pending,
+            self.binding.ready().capabilities,
         )
         .await?
-        .with_planning_capabilities(self.binding.ready().capabilities)
         .with_pending_copied_root(self.binding.ready().copied_root && self.binding.ready().pending);
         #[cfg(unix)]
         let qualification =

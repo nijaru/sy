@@ -658,6 +658,7 @@ struct RunNamespace {
     authority: std::sync::Arc<dyn crate::engine::namespace::NamespaceQualification>,
     tree_spelling: bool,
     parent_batch: bool,
+    new_parent_batch: bool,
 }
 
 impl ServerRemoteSession {
@@ -807,10 +808,7 @@ impl ServerRemoteSession {
                 resolved: self.ready().resolved.clone(),
                 tree_spelling: run.tree_spelling,
                 parent_batch: run.parent_batch,
-                new_parent_batch: self
-                    .ready()
-                    .capabilities
-                    .contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH),
+                new_parent_batch: run.new_parent_batch,
                 seal_writes: self
                     .ready()
                     .capabilities
@@ -864,28 +862,30 @@ impl ServerRemoteSession {
                 crate::protocol::ResolvedOperand::Tree
             )
             && authority.checks_tree_spelling();
-        let parent_batch = !tree_spelling
-            && self
-                .ready()
-                .capabilities
-                .contains(CapabilitySet::NAMESPACE_PARENT_BATCH)
+        let capabilities = self.ready().capabilities;
+        let can_batch = !tree_spelling
+            && capabilities.contains(CapabilitySet::NAMESPACE_PARENT_BATCH)
             && matches!(self.operation(), Operation::Push | Operation::PreviewPush)
             && self.has_root()
-            && matches!(
-                self.ready().resolved,
-                crate::protocol::ResolvedOperand::Tree
-            )
-            && !self.sender().has_idle_timeout()
-            && authority.uniform_semantics().is_none();
+            && self.ready().resolved == crate::protocol::ResolvedOperand::Tree
+            && !self.sender().has_idle_timeout();
+        let parent_batch = can_batch && authority.uniform_semantics().is_none();
+        let new_parent_batch = can_batch
+            && capabilities.contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH)
+            && (parent_batch
+                || capabilities.contains(CapabilitySet::NAMESPACE_UNIFORM_NEW_PARENTS));
         self.namespace = Some(RunNamespace {
             authority: std::sync::Arc::new(authority),
             tree_spelling,
             parent_batch,
+            new_parent_batch,
         });
         let reply = if tree_spelling {
             WireNamespaceResult::BegunWithSpelling
         } else if parent_batch {
             WireNamespaceResult::BegunNonUniform
+        } else if new_parent_batch {
+            WireNamespaceResult::BegunUniformNewParents
         } else {
             WireNamespaceResult::Begun
         };

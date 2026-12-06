@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 struct Trace {
     batches: Vec<usize>,
     new_batches: Vec<usize>,
+    uniform_registrations: usize,
     new_waiting_for_ack: std::collections::HashSet<StreamId>,
     new_batch_peak: usize,
     batch_waiting_for_ack: Option<StreamId>,
@@ -32,6 +33,7 @@ async fn forward_requests<R, W>(
     mut writer: W,
     allow_new_parents: bool,
     allow_scan_profile_batches: bool,
+    allow_uniform_new_parents: bool,
 ) -> Trace
 where
     R: AsyncRead + Unpin,
@@ -45,6 +47,11 @@ where
         hello.capabilities.remove(
             CapabilitySet::NAMESPACE_NEW_PARENT_BATCH | CapabilitySet::NAMESPACE_SEAL_WRITES,
         );
+    }
+    if !allow_uniform_new_parents {
+        hello
+            .capabilities
+            .remove(CapabilitySet::NAMESPACE_UNIFORM_NEW_PARENTS);
     }
     if !allow_scan_profile_batches {
         hello
@@ -94,6 +101,9 @@ where
                     }
                     WireNamespaceRequest::Qualify(WireNamespaceParent::Root) => {
                         trace.single_root += 1
+                    }
+                    WireNamespaceRequest::QualifyUniform(paths) => {
+                        trace.uniform_registrations += paths.len();
                     }
                     WireNamespaceRequest::CheckParentsWrite(paths) => {
                         trace.write_paths.extend(paths);
@@ -203,7 +213,7 @@ async fn observed_parent_preflight_and_cancel_over_real_agent_pipes() {
             let (io, proxy) = tokio::io::duplex(4096);
             let (reader, writer) = tokio::io::split(io);
             let (proxy_read, proxy_write) = tokio::io::split(proxy);
-            let requests = tokio::spawn(forward_requests(proxy_read, child.stdin.take().unwrap(), true, batches));
+            let requests = tokio::spawn(forward_requests(proxy_read, child.stdin.take().unwrap(), true, batches, true));
             let (cancel_tx, cancel_rx) = oneshot::channel();
             let responses = tokio::spawn(forward_results(child.stdout.take().unwrap(), proxy_write, cancel.then_some(cancel_tx)));
             let mut session = ClientRemoteSession::connect(reader, writer,
@@ -290,9 +300,60 @@ async fn observed_parent_preflight_and_cancel_over_real_agent_pipes() {
 }
 
 #[tokio::test]
+async fn either_peer_idle_deadline_disables_new_parent_batches() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (client_deadline, server_deadline) in [(true, false), (false, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let (client, server) = tokio::io::duplex(4096);
+            let (client_read, client_write) = tokio::io::split(client);
+            let (server_read, server_write) = tokio::io::split(server);
+            let config = |deadline: bool| RouterConfig {
+                idle_timeout: deadline.then_some(Duration::from_secs(5)),
+                ..RouterConfig::default()
+            };
+            let agent = tokio::spawn(sy::remote::serve::serve_transport(
+                server_read,
+                server_write,
+                config(server_deadline),
+            ));
+            let mut session = ClientRemoteSession::connect(
+                client_read,
+                client_write,
+                sy::remote::operand::SessionQuery::Destination {
+                    assume_exclusive_destination: false,
+                    path: root.path(),
+                    source: sy::rooted_fs::operand::SourceShape::Directory { basename: None },
+                    preview: true,
+                    intent: Default::default(),
+                },
+                config(client_deadline),
+            )
+            .await
+            .unwrap();
+            let namespace = session
+                .request_handle()
+                .begin_namespace_qualification()
+                .await
+                .unwrap();
+            assert!(!namespace.wants_new_parents());
+            assert!(!namespace.wants_scanned_parents());
+            session.finish().await.unwrap();
+            agent.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .expect("idle deadline negotiation stalled");
+}
+
+#[tokio::test]
 async fn empty_destination_batches_new_parents_only_with_compatible_peer() {
     tokio::time::timeout(Duration::from_secs(45), async {
-        for (preview, allow_new_parents) in [(false, true), (true, true), (true, false)] {
+        for (preview, allow_new_parents, allow_uniform_new_parents) in [
+            (false, true, true),
+            (true, true, true),
+            (true, true, false), // Peer with only the non-uniform path.
+            (true, false, false),
+        ] {
             let fixture = tempfile::tempdir().unwrap();
             let destination = fixture.path().join("destination");
             let source = fixture.path().join("source");
@@ -318,6 +379,7 @@ async fn empty_destination_batches_new_parents_only_with_compatible_peer() {
                 child.stdin.take().unwrap(),
                 allow_new_parents,
                 true,
+                allow_uniform_new_parents,
             ));
             let responses = tokio::spawn(forward_results(
                 child.stdout.take().unwrap(),
@@ -342,7 +404,10 @@ async fn empty_destination_batches_new_parents_only_with_compatible_peer() {
             let namespace = remote.begin_namespace_qualification().await.unwrap();
             let non_uniform = namespace.wants_scanned_parents();
             let eligible = namespace.wants_new_parents();
-            assert_eq!(eligible, non_uniform && allow_new_parents);
+            assert_eq!(
+                eligible,
+                allow_new_parents && (non_uniform || allow_uniform_new_parents)
+            );
             let scan = ScanRequest {
                 metadata: EntryMetadataRequest {
                     unix_mode: true,
@@ -407,6 +472,7 @@ async fn empty_destination_batches_new_parents_only_with_compatible_peer() {
             }
             assert_eq!(trace.sealed_writes, eligible);
             if eligible {
+                assert_eq!(trace.uniform_registrations, 0);
                 assert_eq!(trace.write_paths.len(), 1);
                 assert_eq!(trace.write_paths[0].components().count(), 1);
             } else {
