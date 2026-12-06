@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Widen automatic scheduling for large fresh PUSHes over delayed connections
   when both processes have headroom. Explicit parallel limits and constrained
   agents still use their existing budgets.
+- Reuse absent-parent batches for compatible uniform destination trees such as
+  Btrfs. This replaces repeated parent registration and write checks without
+  changing the native seal or the fallback for older peers and idle deadlines.
+- On Linux, combine inode and mount checks for static directory profiles. A
+  validated fixed-mode FUSE mount reply supplies both the mount ID and options;
+  sealed ancestry checks can use path-only descriptors for observation.
 
 ### Fixed
 

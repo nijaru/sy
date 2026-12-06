@@ -417,6 +417,13 @@ Each row is the median of five interleaved runs with the same verification as
 above. The wide unchanged run was comparable to rsync on this fixture; rsync
 was still considerably faster on initial copies.
 
+A separate seven-run comparison on the wide tree tested fresh copies to both
+Btrfs and NTFS-3G at 30 ms added latency. Extending absent-parent batching to
+uniform destinations cut Btrfs PUSH from 3.73 s to 2.06 s (rsync: 0.36 s).
+On NTFS-3G, combining native queries cut zero-delay PUSH from 1.05 s to
+0.99 s (rsync: 0.38 s). These are process-pipe timings for small files, not
+live SSH timings or a claim of parity on fresh copies.
+
 To run the local benchmark harness:
 
 ```bash

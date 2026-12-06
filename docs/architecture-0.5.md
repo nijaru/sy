@@ -429,12 +429,14 @@ a complete trailer or no trailer, never a partial profile set. Older peers
 and scans too large for the trailer can batch verification of observed parents
 against their original bindings.
 After an empty destination scan, compatible peers can batch predictions for
-new parents, rejecting existing names along each predicted path. When every
-prefix below the held root is proved absent, those predicted parents share
-one root write-access check. Other parents qualify on demand. When both peers
-support it, a single final write batch can ride with Seal: every write check
-must pass before the native seal rechecks the recorded absences and profiles.
-An explicit idle deadline keeps the checks separate.
+new parents, rejecting existing names along each predicted path. A uniform
+run may opt into these batches separately from OLD profile batches, and uses
+individually verified predictions ahead of its default uniform hint. When
+every prefix below the held root is proved absent, those predicted parents
+share one root write-access check. Other parents qualify on demand. When
+both peers support it, a single final write batch can ride with Seal: every
+write check must pass before the native seal rechecks the recorded absences
+and profiles. An explicit idle deadline keeps the checks separate.
 Paths are protocol data, never SSH shell arguments. A SOURCE session rejects
 ordinary destination mutations; optional source removal needs explicit intent
 and its terminal phase. Single-directory creates under observed parent chains
