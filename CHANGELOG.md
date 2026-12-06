@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Carry up to 2,048 original directory profiles in the destination scan on
   compatible SSH peers. Wider trees can skip the extra parent lookup requests
   without skipping namespace seal checks.
+- Widen automatic scheduling for large fresh PUSHes over delayed connections
+  when both processes have headroom. Explicit parallel limits and constrained
+  agents still use their existing budgets.
 
 ### Fixed
 

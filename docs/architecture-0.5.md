@@ -457,8 +457,13 @@ required result; no second SOURCE proof exchange is added afterward.
 
 Multiplex independent files with bounded fairness. A constrained agent declares
 a one-file window in ServerHello, which the client applies before opening
-requests. Reserve/advertise receive capacity before producers send; metadata/control operations must not wait for
-buffers held by the work they resolve. Discovery capture releases network
+requests. An agent with headroom can advertise a 128-operation PUSH window.
+The client considers it only for automatic scheduling of a large, basic fresh
+copy. Both sides need descriptor and process headroom, and the shorter of the
+completed Namespace Begin and empty OLD scan requests must show delay. This
+changes scheduling and its byte budget, not namespace or staging authority.
+Reserve/advertise receive capacity before producers send; metadata/control
+operations must not wait for buffers held by the work they resolve. Discovery capture releases network
 permits continuously. A PULL source reports special files in scan order so the
 client can apply exclusions and protect excluded slots before planning writes.
 
