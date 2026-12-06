@@ -1,0 +1,243 @@
+//! Keep independent directory branches moving without changing the order in
+//! which receipts are written back to the journal.
+use super::{
+    checked_add, combine_owned_result, ControllerError, FinalizeMetadata, RelativePath, Result,
+};
+use crate::engine::directory::DirectoryPhase;
+use futures::future::BoxFuture;
+use std::collections::VecDeque;
+use tokio::task::{JoinError, JoinSet};
+
+// One journal record may cross this soft limit; its size is independently
+// bounded by the journal. Reserve for both the work and its receipt paths.
+const LOOKAHEAD_BYTES: usize = 1024 * 1024;
+
+pub(super) enum DirectoryJob<T> {
+    Waiting(BoxFuture<'static, Result<T>>),
+    Running,
+    Done(T),
+}
+
+pub(super) struct DirectorySlotKey {
+    path: RelativePath,
+    bytes: usize,
+}
+
+impl DirectorySlotKey {
+    pub(super) fn new(metadata: &FinalizeMetadata) -> Self {
+        Self {
+            path: metadata.path.clone(),
+            bytes: 3 * (path_bytes(&metadata.path) + path_bytes(&metadata.source_path)),
+        }
+    }
+}
+
+struct Slot<T> {
+    key: DirectorySlotKey,
+    job: DirectoryJob<T>,
+}
+
+pub(super) struct DirectoryWindow<T> {
+    slots: VecDeque<Slot<T>>,
+    tasks: JoinSet<(usize, Result<T>)>,
+    head: usize,
+    completed: u64,
+    bytes: usize,
+    width: usize,
+    lookahead: usize,
+}
+
+impl<T: Send + 'static> DirectoryWindow<T> {
+    pub(super) fn new(width: usize) -> Self {
+        Self {
+            slots: VecDeque::new(),
+            tasks: JoinSet::new(),
+            head: 0,
+            completed: 0,
+            bytes: 0,
+            width,
+            lookahead: width.saturating_mul(2).min(256),
+        }
+    }
+
+    pub(super) fn has_room(&self) -> bool {
+        self.slots.len() < self.lookahead && self.bytes < LOOKAHEAD_BYTES
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub(super) fn completed(&self) -> u64 {
+        self.completed
+    }
+
+    pub(super) fn push(&mut self, key: DirectorySlotKey, job: DirectoryJob<T>) {
+        self.bytes += key.bytes;
+        self.slots.push_back(Slot { key, job });
+    }
+
+    pub(super) fn pop_done(&mut self) -> Option<T> {
+        if !matches!(self.slots.front()?.job, DirectoryJob::Done(_)) {
+            return None;
+        }
+        let slot = self.slots.pop_front().expect("checked the first slot");
+        let DirectoryJob::Done(done) = slot.job else {
+            unreachable!("checked that the first slot completed");
+        };
+        self.head += 1;
+        self.bytes -= slot.key.bytes;
+        Some(done)
+    }
+
+    pub(super) async fn pump(
+        &mut self,
+        phase: &DirectoryPhase,
+        check_active: impl Fn() -> Result<()>,
+        wait_for_head: bool,
+    ) -> Result<()> {
+        loop {
+            while let Some(joined) = self.tasks.try_join_next() {
+                self.complete(joined)?;
+            }
+            self.start_ready(phase, &check_active)?;
+            if !wait_for_head
+                || matches!(
+                    self.slots.front().map(|slot| &slot.job),
+                    Some(DirectoryJob::Done(_))
+                )
+            {
+                return Ok(());
+            }
+            let joined = self.tasks.join_next().await.ok_or_else(|| {
+                ControllerError::Worker("directory window stopped with unfinished entries".into())
+            })?;
+            self.complete(joined)?;
+        }
+    }
+
+    fn start_ready(
+        &mut self,
+        phase: &DirectoryPhase,
+        check_active: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        for i in 0..self.slots.len() {
+            if self.tasks.len() == self.width {
+                break;
+            }
+            if !matches!(self.slots[i].job, DirectoryJob::Waiting(_)) {
+                continue;
+            }
+            let path = self.slots[i].key.path.as_path();
+            // The source journal is preorder for preparation, reverse preorder
+            // for finalization. A related earlier operation must finish first;
+            // no unread operation can be a predecessor in either direction.
+            if self.slots.iter().take(i).any(|earlier| {
+                !matches!(earlier.job, DirectoryJob::Done(_))
+                    && (path.starts_with(earlier.key.path.as_path())
+                        || earlier.key.path.as_path().starts_with(path))
+            }) {
+                continue;
+            }
+            check_active()?;
+            let DirectoryJob::Waiting(work) =
+                std::mem::replace(&mut self.slots[i].job, DirectoryJob::Running)
+            else {
+                unreachable!("checked that the slot is waiting");
+            };
+            let index = self.head + i;
+            self.tasks
+                .spawn(phase.scope(async move { (index, work.await) }));
+        }
+        Ok(())
+    }
+
+    fn complete(
+        &mut self,
+        joined: std::result::Result<(usize, Result<T>), JoinError>,
+    ) -> Result<()> {
+        let (index, result) = joined.map_err(|error| ControllerError::Worker(error.to_string()))?;
+        let slot = &mut self.slots[index - self.head];
+        debug_assert!(matches!(slot.job, DirectoryJob::Running));
+        slot.job = DirectoryJob::Done(result?);
+        self.completed = checked_add(self.completed, 1, "directory completion")?;
+        Ok(())
+    }
+
+    pub(super) async fn drain(&mut self, mut result: Result<()>) -> Result<()> {
+        // Do not poll queued work on failure or abort admitted native work.
+        while let Some(joined) = self.tasks.join_next().await {
+            result = combine_owned_result(result, self.complete(joined));
+        }
+        result
+    }
+}
+
+fn path_bytes(path: &RelativePath) -> usize {
+    path.as_path().as_os_str().as_encoded_bytes().len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    fn key(path: &str) -> DirectorySlotKey {
+        DirectorySlotKey {
+            path: RelativePath::new(path).unwrap(),
+            bytes: path.len(),
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_branch_bypasses_dependency_but_receipts_stay_ordered() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for (first, second) in [("a", "a/child"), ("a/child", "a")] {
+                let mut window = DirectoryWindow::new(2);
+                let phase = DirectoryPhase::new(2);
+                let (release, wait) = oneshot::channel();
+                let (dependent_started, mut dependent) = oneshot::channel();
+                let (independent_started, independent) = oneshot::channel();
+                window.push(
+                    key(first),
+                    DirectoryJob::Waiting(Box::pin(async {
+                        wait.await.unwrap();
+                        Ok(0)
+                    })),
+                );
+                window.push(
+                    key(second),
+                    DirectoryJob::Waiting(Box::pin(async {
+                        dependent_started.send(()).unwrap();
+                        Ok(1)
+                    })),
+                );
+                window.push(
+                    key("b"),
+                    DirectoryJob::Waiting(Box::pin(async {
+                        independent_started.send(()).unwrap();
+                        Ok(2)
+                    })),
+                );
+                window.pump(&phase, || Ok(()), false).await.unwrap();
+                independent.await.unwrap();
+                assert_eq!(
+                    dependent.try_recv().unwrap_err(),
+                    oneshot::error::TryRecvError::Empty
+                );
+                assert!(window.pop_done().is_none());
+                release.send(()).unwrap();
+                let mut receipts = Vec::new();
+                while !window.is_empty() {
+                    window.pump(&phase, || Ok(()), true).await.unwrap();
+                    receipts.extend(std::iter::from_fn(|| window.pop_done()));
+                }
+                dependent.await.unwrap();
+                assert_eq!(receipts, [0, 1, 2]);
+                phase.finish().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+}

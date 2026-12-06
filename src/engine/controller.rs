@@ -511,6 +511,8 @@ where
 }
 
 mod backup_preflight;
+mod directory_window;
+use directory_window::{DirectoryJob, DirectorySlotKey, DirectoryWindow};
 
 async fn collect_preflight_plan<F, Fut, D, DFut>(
     reconciler: &mut OrderedReconciler,
@@ -1858,29 +1860,35 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         summary: &mut SyncSummary,
     ) -> Result<()> {
         let phase = crate::engine::directory::DirectoryPhase::new(self.max_in_flight.get());
-        let mut workers = Vec::<DirectoryFinalizer<E::Error>>::new();
+        let mut window = DirectoryWindow::new(self.max_in_flight.get());
         let result = async {
-            while let Some(metadata) = finalize.next().await? {
-                self.check_active()?;
-                // Postorder guarantees that no more descendants can arrive.
-                // Wait for this parent's active descendants only.
-                while workers.len() >= self.max_in_flight.get()
-                    || workers
-                        .iter()
-                        .any(|worker| worker.path.as_path().starts_with(metadata.path.as_path()))
-                {
-                    collect_finalization(&mut workers, summary).await?;
+            let mut end = false;
+            while !end || !window.is_empty() {
+                let wait = end || !window.has_room();
+                window.pump(&phase, || self.check_active(), wait).await?;
+                while window.pop_done().is_some() {}
+                if end {
+                    continue;
                 }
                 self.check_active()?;
+                let Some(metadata) = finalize.next().await? else {
+                    end = true;
+                    continue;
+                };
                 let executor = Arc::clone(&self.executor);
+                let key = DirectorySlotKey::new(&metadata);
                 let path = metadata.path.clone();
-                let worker = tokio::spawn(
-                    phase.scope(async move { executor.execute_finalize(metadata).await }),
+                window.push(
+                    key,
+                    DirectoryJob::Waiting(Box::pin(async move {
+                        executor.execute_finalize(metadata).await.map_err(|error| {
+                            ControllerError::CommittedDirectoryFinalization {
+                                path,
+                                source: Box::new(error),
+                            }
+                        })
+                    })),
                 );
-                workers.push(DirectoryFinalizer { path, worker });
-            }
-            while !workers.is_empty() {
-                collect_finalization(&mut workers, summary).await?;
             }
             Ok(())
         }
@@ -1888,14 +1896,17 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         if result.is_err() {
             self.executor.cancel_mutations();
         }
-        // Never abort a worker: it may own non-abortable native metadata work.
-        let mut result = result;
-        while !workers.is_empty() {
-            result =
-                combine_owned_result(result, collect_finalization(&mut workers, summary).await);
-        }
+        let result = window.drain(result).await;
+        // Count admitted successes even when a failed predecessor withheld
+        // their receipts from the ordered prefix.
+        let count = checked_add(
+            summary.finalized_metadata,
+            window.completed(),
+            "finalized metadata",
+        )
+        .map(|finalized| summary.finalized_metadata = finalized);
         combine_owned_result(
-            result,
+            combine_owned_result(result, count),
             phase.finish().await.map_err(|error| {
                 ControllerError::backend("local directory finalization worker shutdown", error)
             }),
@@ -1920,12 +1931,23 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         let mut runtime_finalize = FinalizeJournal::new().await?;
         let mut next_directory = finalize.next_forward().await?;
         let mut destination_prepared = false;
-        // Retain receipts in admission (preorder) order, even when siblings
-        // finish out of order. Reverse replay therefore stays postorder.
-        let mut pending = std::collections::VecDeque::<PendingDirectory<E::Error>>::new();
+        let mut window = DirectoryWindow::new(self.max_in_flight.get());
         let result: Result<()> = async {
-            while let Some(operation) = reader.next_directory_prep().await? {
+            let mut end = false;
+            while !end || !window.is_empty() {
+                let wait = end || !window.has_room();
+                window.pump(&phase, || self.check_active(), wait).await?;
+                while let Some(record) = window.pop_done() {
+                    runtime_finalize.append(&record).await?;
+                }
+                if end {
+                    continue;
+                }
                 self.check_active()?;
+                let Some(operation) = reader.next_directory_prep().await? else {
+                    end = true;
+                    continue;
+                };
                 if !destination_prepared && matches!(operation, SyncOp::Create { .. }) {
                     self.executor
                         .prepare_destination_for_create(operation.path())
@@ -1966,46 +1988,41 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                     }
                     continue;
                 };
-                // A child cannot start while an ancestor is being created or
-                // narrowed. Independent siblings can occupy the full window.
-                while pending.len() >= self.max_in_flight.get() {
-                    collect_directory(&mut pending, &mut runtime_finalize).await?;
-                }
-                for ancestor in pending.iter_mut().filter(|pending| {
-                    pending.worker.is_some()
-                        && path.as_path().starts_with(pending.record.path.as_path())
-                }) {
-                    ancestor.join().await?;
-                }
-                self.check_active()?;
-                let worker = match (main, record.target) {
+                let key = DirectorySlotKey::new(&record);
+                let job = match (main, record.target) {
                     (Some(main), DirectoryTarget::Create)
                         if self.executor.is_directory_action(main.action()) =>
                     {
                         summary.main_operations =
                             checked_add(summary.main_operations, 1, "main operation")?;
                         let executor = Arc::clone(&self.executor);
-                        Some(tokio::spawn(
-                            phase.scope(async move { executor.execute(main).await }),
-                        ))
+                        DirectoryJob::Waiting(Box::pin(async move {
+                            let outcome = executor.execute(main).await.map_err(|error| {
+                                ControllerError::backend("directory preparation", error)
+                            })?;
+                            let WorkResult::DirectoryPrepared(identity) = outcome else {
+                                return Err(ControllerError::InvalidDirectoryReceipt(path));
+                            };
+                            Ok(with_prepared_identity(record, identity))
+                        }))
                     }
                     (None, DirectoryTarget::Observed(expected)) if record.unix_mode.is_some() => {
                         let executor = Arc::clone(&self.executor);
                         let allow_narrow = record.preserve_source;
-                        Some(tokio::spawn(phase.scope(async move {
-                            executor
+                        DirectoryJob::Waiting(Box::pin(async move {
+                            let identity = executor
                                 .prepare_existing_directory(&source, &path, expected, allow_narrow)
                                 .await
-                                .map(WorkResult::DirectoryPrepared)
-                        })))
+                                .map_err(|error| {
+                                    ControllerError::backend("directory preparation", error)
+                                })?;
+                            Ok(with_prepared_identity(record, identity))
+                        }))
                     }
-                    (None, DirectoryTarget::Observed(_)) => None,
+                    (None, DirectoryTarget::Observed(_)) => DirectoryJob::Done(record),
                     _ => return Err(ControllerError::InvalidDirectoryReceipt(path)),
                 };
-                pending.push_back(PendingDirectory { record, worker });
-            }
-            while !pending.is_empty() {
-                collect_directory(&mut pending, &mut runtime_finalize).await?;
+                window.push(key, job);
             }
             if let Some(record) = next_directory.take() {
                 return Err(ControllerError::InvalidDirectoryReceipt(record.path));
@@ -2016,14 +2033,8 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         if result.is_err() {
             self.executor.cancel_mutations();
         }
-        // Native mkdir work is non-abortable. Join every admitted task on all
-        // errors, including journal/reader failures and cancellation.
-        let mut result = result;
-        while let Some(mut pending) = pending.pop_front() {
-            result = combine_owned_result(result, pending.join().await);
-        }
         combine_owned_result(
-            result,
+            window.drain(result).await,
             phase.finish().await.map_err(|error| {
                 ControllerError::backend("local directory preparation worker shutdown", error)
             }),
@@ -2032,38 +2043,12 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
     }
 }
 
-struct PendingDirectory<E> {
-    record: FinalizeMetadata,
-    worker: Option<tokio::task::JoinHandle<std::result::Result<WorkResult, E>>>,
-}
-
-impl<E: std::error::Error + Send + Sync + 'static> PendingDirectory<E> {
-    async fn join(&mut self) -> Result<()> {
-        if let Some(worker) = self.worker.take() {
-            let result = worker
-                .await
-                .map_err(|error| ControllerError::Worker(error.to_string()))?
-                .map_err(|error| ControllerError::backend("directory preparation", error))?;
-            let WorkResult::DirectoryPrepared(identity) = result else {
-                return Err(ControllerError::InvalidDirectoryReceipt(
-                    self.record.path.clone(),
-                ));
-            };
-            self.record.target = DirectoryTarget::Observed(identity);
-        }
-        Ok(())
-    }
-}
-async fn collect_directory<E: std::error::Error + Send + Sync + 'static>(
-    pending: &mut std::collections::VecDeque<PendingDirectory<E>>,
-    journal: &mut FinalizeJournal,
-) -> Result<()> {
-    let Some(mut pending) = pending.pop_front() else {
-        return Err(ControllerError::Worker("missing directory worker".into()));
-    };
-    pending.join().await?;
-    journal.append(&pending.record).await?;
-    Ok(())
+fn with_prepared_identity(
+    mut record: FinalizeMetadata,
+    identity: crate::engine::domain::EntryIdentity,
+) -> FinalizeMetadata {
+    record.target = DirectoryTarget::Observed(identity);
+    record
 }
 
 fn directory_finalize_metadata(
@@ -2126,26 +2111,6 @@ fn directory_finalize_metadata(
         unix_mode,
         modified,
     }))
-}
-
-struct DirectoryFinalizer<E> {
-    path: RelativePath,
-    worker: tokio::task::JoinHandle<std::result::Result<(), E>>,
-}
-async fn collect_finalization<E: std::error::Error + Send + Sync + 'static>(
-    workers: &mut Vec<DirectoryFinalizer<E>>,
-    summary: &mut SyncSummary,
-) -> Result<()> {
-    let (result, index, _) =
-        futures::future::select_all(workers.iter_mut().map(|worker| &mut worker.worker)).await;
-    let path = workers.swap_remove(index).path;
-    let result = result.map_err(|error| ControllerError::Worker(error.to_string()))?;
-    result.map_err(|error| ControllerError::CommittedDirectoryFinalization {
-        path,
-        source: Box::new(error),
-    })?;
-    summary.finalized_metadata = checked_add(summary.finalized_metadata, 1, "finalized metadata")?;
-    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
