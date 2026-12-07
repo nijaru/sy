@@ -4,10 +4,9 @@ use super::domain::{
 use crate::endpoint::transfer::ModeIntent;
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::ops::Range;
 use std::path::PathBuf;
-use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt, BufWriter, SeekFrom,
-};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter, SeekFrom};
 
 const TRAILER_LEN: u64 = 4;
 const MAX_RECORD_PAYLOAD: usize = 1024 * 1024;
@@ -74,18 +73,64 @@ pub type Result<T> = std::result::Result<T, FinalizeJournalError>;
 const RESIDENT_BYTES: usize = 64 * 1024;
 
 enum Storage {
-    Memory(io::Cursor<Vec<u8>>),
-    File(tokio::fs::File),
+    Memory(Vec<u8>),
+    File {
+        file: tokio::fs::File,
+        bytes: Vec<u8>,
+        start: Option<u64>,
+    },
 }
 
-trait ReadSeek: AsyncRead + AsyncSeek + Send + Unpin {}
-impl<T: AsyncRead + AsyncSeek + Send + Unpin> ReadSeek for T {}
+#[derive(Clone, Copy)]
+enum Replay {
+    Forward,
+    Reverse,
+}
 
 impl Storage {
-    fn reader(&mut self) -> &mut dyn ReadSeek {
+    async fn read_range(
+        &mut self,
+        range: Range<u64>,
+        extent: u64,
+        direction: Replay,
+    ) -> Result<&[u8]> {
+        if range.start >= range.end || range.end > extent {
+            return Err(FinalizeJournalError::InvalidRecord(
+                "record extends outside journal",
+            ));
+        }
         match self {
-            Self::Memory(bytes) => bytes,
-            Self::File(file) => file,
+            Self::Memory(bytes) => Ok(&bytes[range.start as usize..range.end as usize]),
+            Self::File { file, bytes, start } => {
+                let from = if let Some(from) = (*start)
+                    .filter(|&from| range.start >= from && range.end - from <= bytes.len() as u64)
+                {
+                    from
+                } else {
+                    // Read ahead in replay order. Most records are served from
+                    // one bounded window; an oversized record fits on its own.
+                    let width = (RESIDENT_BYTES as u64).max(range.end - range.start);
+                    let (from, to) = match direction {
+                        Replay::Forward => {
+                            (range.start, extent.min(range.start.saturating_add(width)))
+                        }
+                        Replay::Reverse => (range.end.saturating_sub(width), range.end),
+                    };
+                    // A short read or cancelled refill must not certify any
+                    // part of the replacement window as readable.
+                    *start = None;
+                    file.seek(SeekFrom::Start(from)).await?;
+                    let len = (to - from) as usize;
+                    if len > bytes.capacity() {
+                        bytes.reserve_exact(len - bytes.len());
+                    }
+                    bytes.resize(len, 0);
+                    file.read_exact(bytes).await?;
+                    *start = Some(from);
+                    from
+                };
+                Ok(&bytes[(range.start - from) as usize..(range.end - from) as usize])
+            }
         }
     }
 }
@@ -201,13 +246,20 @@ impl FinalizeJournal {
         let (storage, length) = match self.writer {
             Writer::Memory(bytes) => {
                 let length = bytes.len() as u64;
-                (Storage::Memory(io::Cursor::new(bytes)), length)
+                (Storage::Memory(bytes), length)
             }
             Writer::File(mut file) => {
                 file.flush().await?;
                 let file = file.into_inner();
                 let length = file.metadata().await?.len();
-                (Storage::File(file), length)
+                (
+                    Storage::File {
+                        file,
+                        bytes: Vec::new(),
+                        start: None,
+                    },
+                    length,
+                )
             }
         };
         if length != self.end {
@@ -217,6 +269,7 @@ impl FinalizeJournal {
         }
         Ok(FinalizeJournalReader {
             storage,
+            extent: self.end,
             cursor: self.end,
             remaining: self.records,
             forward_cursor: 0,
@@ -226,6 +279,7 @@ impl FinalizeJournal {
 
 pub struct FinalizeJournalReader {
     storage: Storage,
+    extent: u64,
     cursor: u64,
     remaining: usize,
     forward_cursor: u64,
@@ -253,26 +307,22 @@ impl FinalizeJournalReader {
     /// Consume preparation requests in the same order as the semantic plan.
     pub async fn next_forward(&mut self) -> Result<Option<FinalizeMetadata>> {
         if self.remaining == 0 {
+            if self.forward_cursor != self.extent {
+                return Err(FinalizeJournalError::InvalidRecord(
+                    "trailing bytes after final record",
+                ));
+            }
             return Ok(None);
         }
-        let file = self.storage.reader();
-        file.seek(SeekFrom::Start(self.forward_cursor)).await?;
-        let len = file.read_u32().await? as usize;
-        if len == 0 || len > MAX_RECORD_PAYLOAD {
-            return Err(FinalizeJournalError::InvalidRecord(
-                "invalid forward record length",
-            ));
-        }
-        let mut payload = vec![0; len];
-        file.read_exact(&mut payload).await?;
-        if file.read_u32().await? as usize != len {
-            return Err(FinalizeJournalError::InvalidRecord(
-                "mismatched record lengths",
-            ));
-        }
-        self.forward_cursor += len as u64 + 2 * TRAILER_LEN;
+        let header = self.forward_cursor;
+        let len = self.record_length_at(header, Replay::Forward).await?;
+        let end = header.checked_add(len + 2 * TRAILER_LEN).ok_or(
+            FinalizeJournalError::InvalidRecord("record length overflow"),
+        )?;
+        let record = self.read_record(header..end, len, Replay::Forward).await?;
+        self.forward_cursor = end;
         self.remaining -= 1;
-        Ok(Some(decode_metadata(&payload)?))
+        Ok(Some(record))
     }
 
     pub async fn next(&mut self) -> Result<Option<FinalizeMetadata>> {
@@ -295,55 +345,64 @@ impl FinalizeJournalReader {
             ));
         }
 
-        let file = self.storage.reader();
-        file.seek(SeekFrom::Start(self.cursor - TRAILER_LEN))
+        let trailer = self.cursor - TRAILER_LEN;
+        let len = self.record_length_at(trailer, Replay::Reverse).await?;
+        let header =
+            trailer
+                .checked_sub(len + TRAILER_LEN)
+                .ok_or(FinalizeJournalError::InvalidRecord(
+                    "record extends before journal start",
+                ))?;
+        let record = self
+            .read_record(header..self.cursor, len, Replay::Reverse)
             .await?;
-        let payload_len = file.read_u32().await? as usize;
-        if payload_len == 0 {
+        self.cursor = header;
+        self.remaining -= 1;
+        Ok(Some(record))
+    }
+
+    async fn record_length_at(&mut self, offset: u64, direction: Replay) -> Result<u64> {
+        let end = offset
+            .checked_add(TRAILER_LEN)
+            .ok_or(FinalizeJournalError::InvalidRecord(
+                "record length overflow",
+            ))?;
+        let bytes = self
+            .storage
+            .read_range(offset..end, self.extent, direction)
+            .await?;
+        let len = u32::from_be_bytes(bytes.try_into().expect("record length width")) as usize;
+        if len == 0 {
             return Err(FinalizeJournalError::InvalidRecord("empty record"));
         }
-        if payload_len > MAX_RECORD_PAYLOAD {
+        if len > MAX_RECORD_PAYLOAD {
             return Err(FinalizeJournalError::RecordTooLarge {
-                actual: payload_len,
+                actual: len,
                 maximum: MAX_RECORD_PAYLOAD,
             });
         }
+        Ok(len as u64)
+    }
 
-        let total_len = u64::try_from(payload_len)
-            .map_err(|_| FinalizeJournalError::InvalidRecord("record length overflow"))?
-            .checked_add(TRAILER_LEN)
-            .ok_or(FinalizeJournalError::InvalidRecord(
-                "record total length overflow",
-            ))?;
-        let start =
-            self.cursor
-                .checked_sub(total_len)
-                .ok_or(FinalizeJournalError::InvalidRecord(
-                    "record extends before file start",
-                ))?;
-
-        file.seek(SeekFrom::Start(start)).await?;
-        let mut payload = vec![0_u8; payload_len];
-        file.read_exact(&mut payload).await?;
-        let metadata = decode_metadata(&payload)?;
-        let header = start
-            .checked_sub(TRAILER_LEN)
-            .ok_or(FinalizeJournalError::InvalidRecord("missing record header"))?;
-        file.seek(SeekFrom::Start(header)).await?;
-        if file.read_u32().await? as usize != payload_len {
+    async fn read_record(
+        &mut self,
+        range: Range<u64>,
+        len: u64,
+        direction: Replay,
+    ) -> Result<FinalizeMetadata> {
+        let bytes = self
+            .storage
+            .read_range(range, self.extent, direction)
+            .await?;
+        let (header, rest) = bytes.split_at(TRAILER_LEN as usize);
+        let (payload, trailer) = rest.split_at(len as usize);
+        let expected = (len as u32).to_be_bytes();
+        if header != expected || trailer != expected {
             return Err(FinalizeJournalError::InvalidRecord(
                 "mismatched record lengths",
             ));
         }
-
-        self.cursor = header;
-        self.remaining =
-            self.remaining
-                .checked_sub(1)
-                .ok_or(FinalizeJournalError::InvalidRecord(
-                    "journal contains more records than expected",
-                ))?;
-        Ok(Some(metadata))
+        decode_metadata(payload)
     }
 }
 
@@ -743,6 +802,15 @@ mod tests {
             records.push(metadata);
             assert!(records.len() <= RESIDENT_BYTES / (2 * TRAILER_LEN as usize));
         }
+        let mut wide = records[0].clone();
+        wide.path = path(&format!("{}large", "segment/".repeat(9_000)));
+        journal.append(&wide).await.unwrap();
+        records.push(wide);
+        let mut tail = records[0].clone();
+        tail.path = path("after-large-record");
+        journal.append(&tail).await.unwrap();
+        records.push(tail);
+
         let mut reader = journal.seal().await.unwrap();
         let mut reverse = records.iter().rev();
         reader
@@ -757,6 +825,42 @@ mod tests {
             assert_eq!(reader.next_forward().await.unwrap(), Some(record));
         }
         assert!(reader.next_forward().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_refill_never_caches_partial_bytes() {
+        let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+        let mut storage = Storage::File {
+            file,
+            bytes: Vec::new(),
+            start: None,
+        };
+        let extent = (2 * RESIDENT_BYTES) as u64;
+        let Storage::File { file, .. } = &mut storage else {
+            unreachable!()
+        };
+        file.set_len(extent).await.unwrap();
+        assert_eq!(
+            storage
+                .read_range(0..4, extent, Replay::Forward)
+                .await
+                .unwrap(),
+            [0; 4]
+        );
+        let Storage::File { file, .. } = &mut storage else {
+            unreachable!()
+        };
+        file.set_len(RESIDENT_BYTES as u64 + 2).await.unwrap();
+        for _ in 0..2 {
+            assert!(storage
+                .read_range(
+                    RESIDENT_BYTES as u64..RESIDENT_BYTES as u64 + 4,
+                    extent,
+                    Replay::Forward
+                )
+                .await
+                .is_err());
+        }
     }
 
     #[tokio::test]
@@ -779,7 +883,7 @@ mod tests {
         let Storage::Memory(bytes) = &mut reader.storage else {
             panic!("one record should be resident");
         };
-        bytes.get_mut()[end - TRAILER_LEN as usize..end].copy_from_slice(&u32::MAX.to_be_bytes());
+        bytes[end - TRAILER_LEN as usize..end].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(matches!(
             reader.next().await.unwrap_err(),
             FinalizeJournalError::RecordTooLarge { .. }
