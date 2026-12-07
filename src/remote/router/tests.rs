@@ -13,6 +13,79 @@ fn frame(kind: FrameKind, stream_id: StreamId, payload: &'static [u8]) -> Frame 
     .unwrap()
 }
 
+#[test]
+fn read_ahead_needs_a_short_namespace_turn() {
+    let namespace = Some(FrameKind::NamespaceRequest);
+    assert_eq!(
+        read_ahead_capacity(Some(Duration::ZERO), namespace),
+        READ_AHEAD_BYTES
+    );
+    assert_eq!(read_ahead_capacity(Some(READ_AHEAD_STARTUP), namespace), 1);
+    assert_eq!(read_ahead_capacity(None, namespace), 1);
+    assert_eq!(
+        read_ahead_capacity(Some(Duration::ZERO), Some(FrameKind::ScanRequest)),
+        1
+    );
+}
+
+#[tokio::test]
+async fn push_startup_probe_replays_the_first_header_and_preserves_eof() {
+    for lag in [Duration::ZERO, Duration::from_millis(30)] {
+        let (mut peer, transport) = tokio::io::duplex(128);
+        let (reader, writer) = tokio::io::split(transport);
+        let config = RouterConfig::default();
+        let mut router = FrameRouter::start_with_signature_credit(
+            reader,
+            writer,
+            RouterRole::Server,
+            config,
+            config.signature_upload_credit(),
+            config.signature_builder_window(),
+            Some(std::time::Instant::now() - lag),
+        )
+        .unwrap();
+        let first = frame(FrameKind::NamespaceRequest, StreamId::new(1), b"first");
+        let second = frame(FrameKind::ScanRequest, StreamId::new(3), b"second");
+        write_frame(&mut peer, &first).await.unwrap();
+        write_frame(&mut peer, &second).await.unwrap();
+        for expected in [first, second] {
+            let received = router.incoming().recv().await.unwrap().unwrap();
+            assert_eq!(received.first.frame().stream_id(), expected.stream_id());
+            assert_eq!(received.first.frame().kind(), expected.kind());
+            assert_eq!(received.first.frame().payload(), expected.payload());
+        }
+        // EOF closes unopened request admission; let the server consume the
+        // queued openers before the peer shuts down its write half.
+        peer.shutdown().await.unwrap();
+        assert!(router.incoming().recv().await.unwrap().is_none());
+        router.finish().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn push_startup_probe_refuses_a_truncated_first_header() {
+    let config = RouterConfig::default();
+    let mut router = FrameRouter::start_with_signature_credit(
+        std::io::Cursor::new([0; 5]),
+        tokio::io::sink(),
+        RouterRole::Server,
+        config,
+        config.signature_upload_credit(),
+        config.signature_builder_window(),
+        Some(std::time::Instant::now()),
+    )
+    .unwrap();
+    let Err(error) = router.incoming().recv().await else {
+        panic!("partial first header must not become clean EOF or a request");
+    };
+    assert!(matches!(
+        error.as_ref(),
+        RouterError::Protocol(crate::protocol::ProtocolError::Io(error))
+            if error.kind() == std::io::ErrorKind::UnexpectedEof
+    ));
+    assert!(router.shutdown().await.is_err());
+}
+
 #[tokio::test]
 async fn shutdown_reports_both_actor_failures_without_rejoining_consumed_handles() {
     let mut router = FrameRouter::start(

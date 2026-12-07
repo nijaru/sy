@@ -40,9 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reuse absent-parent batches for compatible uniform destination trees such as
   Btrfs. This replaces repeated parent registration and write checks without
   changing the native seal or the fallback for older peers and idle deadlines.
-- On Linux, combine inode and mount checks for static directory profiles. A
-  validated fixed-mode FUSE mount reply supplies both the mount ID and options;
-  sealed ancestry checks can use path-only descriptors for observation.
+- On Linux, combine inode and mount checks for static directory profiles and
+  retained directory pins. A validated fixed-mode FUSE mount reply supplies
+  both the mount ID and options; sealed ancestry checks can use path-only
+  descriptors for observation. Replay sealed paths without duplicating their
+  component names or hashing the same parent twice.
+- Read ahead by up to 8 KiB once file traffic starts on short-turn tree PUSH
+  sessions. Discovery, slower sessions, and sessions with explicit idle
+  deadlines keep the existing read pattern. No wire change.
 
 ### Fixed
 

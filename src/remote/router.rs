@@ -17,6 +17,8 @@ use tokio::task::JoinHandle;
 
 const BYTE_QUANTUM: u64 = 64 * 1024;
 const COALESCE_BYTES: usize = 256 * 1024;
+const READ_AHEAD_BYTES: usize = 8 * 1024;
+const READ_AHEAD_STARTUP: std::time::Duration = std::time::Duration::from_millis(12);
 const COALESCE_FRAMES: usize = 32;
 const MIN_COMPLETION_FRAMES: usize = 64;
 const COMPLETION_QUANTUM: u64 = 4 * 1024;
@@ -992,6 +994,7 @@ impl FrameRouter {
             config,
             config.signature_upload_credit(),
             config.signature_builder_window(),
+            None,
         )
     }
 
@@ -1002,6 +1005,7 @@ impl FrameRouter {
         config: RouterConfig,
         signature_credit: u8,
         signature_builder_window: u8,
+        push_ready_at: Option<std::time::Instant>,
     ) -> Result<Self, RouterError>
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -1074,7 +1078,7 @@ impl FrameRouter {
         };
         let reader_task = tokio::spawn(async move {
             let mut lifetime = reader_lifetime;
-            let result = reader_loop(reader, &reader_sender, reader_terminal).await;
+            let result = reader_loop(reader, &reader_sender, reader_terminal, push_ready_at).await;
             if let Err(error) = &result {
                 reader_sender.fail(Arc::clone(error));
             }
@@ -1189,10 +1193,45 @@ async fn failed(terminal: &mut watch::Receiver<Option<Terminal>>) -> SharedRoute
     }
 }
 
+// Read-ahead can change scheduling pressure during discovery. Switch once,
+// for fast sessions, when validated PUSH file traffic actually starts. The
+// buffer is always empty until then, so bypassing it never skips any bytes.
+struct InboundReader<R> {
+    io: tokio::io::BufReader<R>,
+    file_traffic: bool,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for InboundReader<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let reader = self.get_mut();
+        if reader.file_traffic {
+            std::pin::Pin::new(&mut reader.io).poll_read(cx, buf)
+        } else {
+            std::pin::Pin::new(reader.io.get_mut()).poll_read(cx, buf)
+        }
+    }
+}
+
+fn read_ahead_capacity(elapsed: Option<std::time::Duration>, first: Option<FrameKind>) -> usize {
+    if elapsed.is_some_and(|elapsed| elapsed < READ_AHEAD_STARTUP)
+        && first == Some(FrameKind::NamespaceRequest)
+    {
+        READ_AHEAD_BYTES
+    } else {
+        // Tokio bypasses the buffer for all nonempty reads at this size.
+        1
+    }
+}
+
 async fn reader_loop<R>(
     reader: R,
     sender: &RouterSender,
     mut terminal: watch::Receiver<Option<Terminal>>,
+    push_ready_at: Option<std::time::Instant>,
 ) -> Result<(), SharedRouterError>
 where
     R: AsyncRead + Unpin,
@@ -1200,11 +1239,33 @@ where
     let inner = &sender.inner;
     let timed = inner.config.idle_timeout.is_some();
     let idle = &inner.idle;
-    let mut reader = Transport {
-        io: reader,
-        idle: timed.then(|| inner.idle.clone()),
-    };
     let receive = async {
+        let mut io = reader;
+        let mut first = if push_ready_at.is_some() {
+            // No body or route is admitted by the probe. Keep it as the next
+            // header and apply the ordinary validation and permit rules below.
+            let Some(header) = read_frame_header(&mut io)
+                .await
+                .map_err(RouterError::from)
+                .map_err(Arc::new)?
+            else {
+                return Ok(());
+            };
+            Some(header)
+        } else {
+            None
+        };
+        let capacity = read_ahead_capacity(
+            push_ready_at.map(|ready| ready.elapsed()),
+            first.map(|header| header.kind),
+        );
+        let mut reader = Transport {
+            io: InboundReader {
+                io: tokio::io::BufReader::with_capacity(capacity, io),
+                file_traffic: false,
+            },
+            idle: timed.then(|| inner.idle.clone()),
+        };
         // One unadmitted bulk frame allows us to read EOF and bounded
         // completion/control traffic while the regular budget is full.
         let mut pending = PendingInbound::default();
@@ -1214,9 +1275,14 @@ where
             } else if timed {
                 idle.phase(Phase::Boundary);
             }
-            let header = pending
-                .read_while_draining(inner, read_frame_header(&mut reader))
-                .await?;
+            let header = match first.take() {
+                Some(header) => Some(header),
+                None => {
+                    pending
+                        .read_while_draining(inner, read_frame_header(&mut reader))
+                        .await?
+                }
+            };
             let Some(header) = header else {
                 if pending.frame.is_some() {
                     return Err(Arc::new(RouterError::CapacityExhausted("inbound at EOF")));
@@ -1238,6 +1304,12 @@ where
             }
             let refused =
                 validate_inbound_header(inner, header, follows_parked).map_err(Arc::new)?;
+            if refused.is_none()
+                && capacity == READ_AHEAD_BYTES
+                && header.kind == FrameKind::FileBegin
+            {
+                reader.io.file_traffic = true;
+            }
             if header.stream_id.is_control() {
                 if timed {
                     idle.phase(Phase::Control);

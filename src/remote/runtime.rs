@@ -184,6 +184,7 @@ impl ClientRemoteSession {
             config,
             negotiated.ready.signature_upload_credit,
             negotiated.ready.signature_builder_window,
+            None,
         )?;
         Ok(Self {
             operation: query.operation(),
@@ -677,6 +678,15 @@ impl ServerRemoteSession {
         )
         .await
         .map_err(|_| RemoteSessionError::HandshakeTimeout)??;
+        // The client waits for SessionReady before opening namespace work.
+        // This elapsed time is only a conservative transport tuning hint.
+        let push_ready_at = (config.idle_timeout.is_none()
+            && opened.operation == Operation::Push
+            && matches!(opened.rooted, SessionRoot::Present(_))
+            && opened.ready.resolved == crate::protocol::ResolvedOperand::Tree
+            && crate::resource::ProcessProfile::current()
+                == crate::resource::ProcessProfile::Normal)
+            .then(std::time::Instant::now);
         if opened.operation != Operation::Pull {
             let mut destination = match opened.rooted {
                 SessionRoot::Present(rooted) => {
@@ -703,6 +713,7 @@ impl ServerRemoteSession {
             config,
             opened.ready.signature_upload_credit,
             opened.ready.signature_builder_window,
+            push_ready_at,
         )?;
         match &mut opened.rooted {
             SessionRoot::Present(rooted) => {
