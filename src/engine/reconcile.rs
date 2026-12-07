@@ -154,6 +154,7 @@ pub(super) struct SpellingScope<'a> {
 pub struct OrderedReconciler {
     source: OrderedInput,
     destination: OrderedInput,
+    pub(super) captured_source_parents: Option<super::namespace::ScannedParents>,
     source_head: Option<Entry>,
     destination_head: Option<Entry>,
     source_finished: bool,
@@ -181,6 +182,7 @@ impl OrderedReconciler {
         Self {
             source: OrderedInput::new(Side::Source, source, source_path),
             destination: OrderedInput::new(Side::Destination, destination, destination_path),
+            captured_source_parents: None,
             source_head: None,
             destination_head: None,
             source_finished: false,

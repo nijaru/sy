@@ -4,11 +4,16 @@ use crate::cli::SymlinkMode;
 use crate::error::{Result, SyncError};
 use crate::sync::scanner::ScanOptions;
 use crate::sync::{SyncConfig, SyncStats};
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
-use sy::engine::controller::{preflight_with_options, PlanOptions, PreflightStop, SyncController};
+use sy::engine::controller::{
+    capture_push_source, preflight_with_options, CapturedSource, ControllerError, PlanOptions,
+    PreflightStop, SyncController,
+};
 use sy::engine::executor::SyncExecutor;
+use sy::engine::reconcile::{OrderedReconciler, PlanningPhase};
 use sy::engine::scheduler::{ResourceBudget, Scheduler};
 use sy::remote::hash::{hash_rooted_file, RemoteHashError};
 use sy::remote::router::RouterConfig;
@@ -212,6 +217,35 @@ fn push_budget(
     Ok(ResourceBudget::remote(active_files))
 }
 
+async fn discover_push_inputs<T>(
+    source: impl Future<Output = std::result::Result<CapturedSource, ControllerError>>,
+    destination: impl Future<Output = Result<T>>,
+    stop_scan: &tokio::sync::watch::Sender<bool>,
+) -> Result<(CapturedSource, T)> {
+    // A destination failure wakes the watched SOURCE stream. Keep polling
+    // both owners: a short-circuiting join can drop an admitted scanner or
+    // abandon a remote capture before it retires its stream.
+    let (source, destination) = tokio::join!(source, async {
+        let result = destination.await;
+        if result.is_err() {
+            stop_scan.send_replace(true);
+        }
+        result
+    });
+    match (source, destination) {
+        (Ok(source), Ok(destination)) => Ok((source, destination)),
+        (Err(source), Ok(_)) => Err(map_controller_error(source)),
+        (Ok(_), Err(destination)) => Err(destination),
+        (Err(source), Err(destination)) => Err(map_controller_error(ControllerError::OwnedDrain {
+            operation: Box::new(ControllerError::Backend {
+                phase: "destination discovery",
+                source: Box::new(destination),
+            }),
+            source: Box::new(source),
+        })),
+    }
+}
+
 async fn execute_bound(
     source_authority: sy::endpoint::source_root::SourceRoot,
     destination_root: &Path,
@@ -264,13 +298,86 @@ async fn execute_bound(
     let (plan, empty_destination_delay) = ssh_run
         .interrupt
         .during_preflight(stop_work, async {
-            let begin_started = Instant::now();
-            let namespace = remote
-                .begin_namespace_qualification()
-                .await
-                .map_err(map_io)?;
-            let begin_elapsed = begin_started.elapsed();
-            let backup_namespace = remote.backup_namespace_qualification().map_err(map_io)?;
+            let overlap = sy::resource::ProcessProfile::current()
+                == sy::resource::ProcessProfile::Normal
+                && matches!(scope, sy::engine::domain::SyncScope::Tree);
+            reporter.start(source_root, destination_root, &scope, config.diff_mode);
+            let start_source = || match &scope {
+                sy::engine::domain::SyncScope::Tree => {
+                    source_authority.filtered_entries(source_request, config.filter_engine.clone())
+                }
+                sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => {
+                    source_authority.selected_entries(source.clone(), source_request, false)
+                }
+            };
+            let scan_destination = async {
+                let begin_started = Instant::now();
+                let namespace = remote
+                    .begin_namespace_qualification()
+                    .await
+                    .map_err(map_io)?;
+                let begin_elapsed = begin_started.elapsed();
+                let backup_namespace = remote.backup_namespace_qualification().map_err(map_io)?;
+                let selected = match &scope {
+                    sy::engine::domain::SyncScope::Tree => None,
+                    sy::engine::domain::SyncScope::SelectedLeaf { destination, .. } => {
+                        Some(destination.clone())
+                    }
+                };
+                let mut progress = reporter.planning_observer();
+                let mut parents = sy::engine::namespace::ScannedParents::new(namespace.as_ref());
+                let mut old_is_empty = true;
+                let scan_request_started = Instant::now();
+                let destination = remote
+                    .scan_for_planning(
+                        destination_scan_request(config),
+                        selected,
+                        namespace.as_ref(),
+                        |entry| {
+                            old_is_empty = false;
+                            parents.observe(&entry.path);
+                            progress(
+                                sy::engine::reconcile::PlanningPhase::DestinationDiscovery,
+                                entry.path.as_path(),
+                            );
+                        },
+                    )
+                    .await
+                    .map_err(map_io)?;
+                // Use the faster of two small completed requests on this session.
+                // This is observed request delay, not SSH startup or a link RTT.
+                let empty_destination_delay =
+                    old_is_empty.then(|| begin_elapsed.min(scan_request_started.elapsed()));
+                Ok((
+                    destination,
+                    namespace,
+                    backup_namespace,
+                    parents,
+                    old_is_empty,
+                    empty_destination_delay,
+                ))
+            };
+            let (source, old) = if overlap {
+                let mut progress = reporter.planning_observer();
+                let capture = capture_push_source(
+                    stop.watch(start_source()),
+                    config.filter_engine.is_empty(),
+                    |entry| progress(PlanningPhase::SourceDiscovery, entry.path.as_path()),
+                );
+                let (source, old) =
+                    discover_push_inputs(capture, scan_destination, &stop_scan).await?;
+                (Some(source), old)
+            } else {
+                (None, scan_destination.await?)
+            };
+            let (
+                destination,
+                namespace,
+                backup_namespace,
+                parents,
+                old_is_empty,
+                empty_destination_delay,
+            ) = old;
             let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref())
                 .with_tree_spelling(
                     !config.remove_source_files
@@ -288,45 +395,6 @@ async fn execute_bound(
                     potential_hardlinks: config.preserve.hardlinks,
                 });
             }
-            reporter.start(source_root, destination_root, &scope, config.diff_mode);
-            let selected = match &scope {
-                sy::engine::domain::SyncScope::Tree => None,
-                sy::engine::domain::SyncScope::SelectedLeaf { destination, .. } => {
-                    Some(destination.clone())
-                }
-            };
-            let mut progress = reporter.planning_observer();
-            let mut parents = sy::engine::namespace::ScannedParents::new(namespace.as_ref());
-            let mut old_is_empty = true;
-            let scan_request_started = Instant::now();
-            let destination = remote
-                .scan_for_planning(
-                    destination_scan_request(config),
-                    selected,
-                    namespace.as_ref(),
-                    |entry| {
-                        old_is_empty = false;
-                        parents.observe(&entry.path);
-                        progress(
-                            sy::engine::reconcile::PlanningPhase::DestinationDiscovery,
-                            entry.path.as_path(),
-                        );
-                    },
-                )
-                .await
-                .map_err(map_io)?;
-            // Use the faster of two small completed requests on this session.
-            // This is observed request delay, not SSH startup or a link RTT.
-            let empty_destination_delay =
-                old_is_empty.then(|| begin_elapsed.min(scan_request_started.elapsed()));
-            let source = match &scope {
-                sy::engine::domain::SyncScope::Tree => {
-                    source_authority.filtered_entries(source_request, config.filter_engine.clone())
-                }
-                sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => {
-                    source_authority.selected_entries(source.clone(), source_request, false)
-                }
-            };
             let min_size = config.min_size;
             let max_size = config.max_size;
             let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
@@ -346,13 +414,15 @@ async fn execute_bound(
                 ),
             ));
             let hash_remote = remote.clone();
+            let destination = stop.watch(destination);
+            let reconciler = match source {
+                Some(source) => source.with_destination(destination, scope),
+                None => {
+                    OrderedReconciler::with_scope(stop.watch(start_source()), destination, scope)
+                }
+            };
             let mut plan = preflight_with_options(
-                sy::engine::reconcile::OrderedReconciler::with_scope(
-                    stop.watch(source),
-                    stop.watch(destination),
-                    scope,
-                )
-                .with_progress(reporter.planning_observer()),
+                reconciler.with_progress(reporter.planning_observer()),
                 PlanOptions {
                     comparison: comparison_policy(config),
                     delete: delete_policy(&config.delete),
@@ -475,6 +545,40 @@ async fn execute_bound(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn destination_discovery_failure_stops_the_overlapping_source_scan() {
+        use futures::StreamExt;
+        let (stop_scan, stop) = PreflightStop::channel();
+        let (seen, observed) = tokio::sync::oneshot::channel();
+        let mut seen = Some(seen);
+        let entries = sy::engine::reconcile::EntryStream::new(
+            futures::stream::iter([Ok(sy::engine::domain::Entry::file(
+                sy::engine::domain::RelativePath::new("file").unwrap(),
+                1,
+                sy::engine::domain::Timestamp::UNIX_EPOCH,
+            ))])
+            .chain(futures::stream::pending()),
+        );
+        let source = capture_push_source(stop.watch(entries), false, |_| {
+            seen.take().unwrap().send(()).unwrap();
+        });
+        let destination = async {
+            observed.await.unwrap();
+            Err::<(), _>(SyncError::Config("destination discovery refused".into()))
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            discover_push_inputs(source, destination, &stop_scan),
+        )
+        .await
+        .unwrap();
+        let Err(error) = result else {
+            panic!("destination failure must stop both discovery inputs");
+        };
+        assert!(*stop_scan.borrow());
+        assert!(error.to_string().contains("destination discovery refused"));
+    }
 
     #[test]
     fn larger_push_budget_requires_a_delayed_empty_tree_and_automatic_admission() {

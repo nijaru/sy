@@ -372,6 +372,12 @@ impl ScannedParents {
         }
     }
 
+    pub(super) fn observe_source_directory(&mut self, entry: &super::domain::Entry) {
+        if entry.is_directory() && !entry.is_protected() {
+            self.insert(entry.path.clone());
+        }
+    }
+
     pub(super) fn insert(&mut self, parent: RelativePath) {
         let Some(paths) = &mut self.paths else { return };
         if paths.contains(&parent) {

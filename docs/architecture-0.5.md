@@ -155,9 +155,11 @@ before execution where needed for hardlink planning,
 destination-name collisions, deletion limits, or to release network receive
 capacity before comparison issues another RPC. These are specific dependencies,
 not a requirement to materialize every scan or every action on disk. Capture
-must observe producer completion, not just iterator EOF. Report phase, counts,
-and current activity without guessing totals. Any pipelining must preserve the
-same deletion and collision guarantees.
+must observe producer completion, not just iterator EOF. A tree PUSH can overlap
+its bounded SOURCE capture with read-only destination setup and discovery.
+Keep both owners through completion or drain; neither scan authorizes writes.
+Report phase, counts, and current activity without guessing totals. Pipelining
+must preserve the same deletion and collision guarantees.
 
 The merge planner records compact actions and dependencies, not open descriptors
 for every entry. Scratch may scale with entry count; RAM, descriptors and active

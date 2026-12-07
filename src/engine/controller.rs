@@ -476,6 +476,68 @@ impl PreflightStop {
     }
 }
 
+/// Completed SOURCE discovery and the bounded parent hints from that capture.
+/// It is planning input only, not authority to publish or retire a name.
+pub struct CapturedSource {
+    entries: EntryStream,
+    parents: crate::engine::namespace::ScannedParents,
+}
+
+impl CapturedSource {
+    pub fn with_destination(
+        self,
+        destination: EntryStream,
+        scope: crate::engine::domain::SyncScope,
+    ) -> OrderedReconciler {
+        let mut reconciler = OrderedReconciler::with_scope(self.entries, destination, scope);
+        reconciler.captured_source_parents = Some(self.parents);
+        reconciler
+    }
+}
+
+/// Capture SOURCE before OLD discovery completes, without holding any native
+/// scan worker past EOF or an early capture error.
+pub async fn capture_push_source(
+    mut source: EntryStream,
+    collect_parents: bool,
+    mut observe: impl FnMut(&Entry),
+) -> Result<CapturedSource> {
+    use crate::engine::reconcile::Side;
+    let mut parents = if collect_parents {
+        crate::engine::namespace::ScannedParents::collecting()
+    } else {
+        crate::engine::namespace::ScannedParents::default()
+    };
+    if let Err(source_error) = source
+        .capture(|entry| {
+            observe(entry);
+            if collect_parents {
+                parents.observe_source_directory(entry);
+            }
+        })
+        .await
+    {
+        let operation = EngineError::Endpoint {
+            side: Side::Source,
+            source: source_error,
+        };
+        return match source.close().await {
+            Ok(()) => Err(operation.into()),
+            Err(source) => Err(ControllerError::PreflightDrain {
+                operation: Box::new(operation.into()),
+                drain: EngineError::Endpoint {
+                    side: Side::Source,
+                    source,
+                },
+            }),
+        };
+    }
+    Ok(CapturedSource {
+        entries: source,
+        parents,
+    })
+}
+
 pub async fn preflight_with_options<F, Fut, D, DFut>(
     mut reconciler: OrderedReconciler,
     options: PlanOptions,
@@ -542,19 +604,20 @@ where
         stop,
     } = options;
     let qualification = namespace.destination;
+    let captured_source_parents = reconciler.captured_source_parents.take();
     let mut new_parents = (namespace.prime_new_parents
         && !policy.existing_only
         && !reconciler.is_selected_leaf()
         && qualification.wants_new_parents())
-    .then(crate::engine::namespace::ScannedParents::collecting);
+    .then(|| {
+        captured_source_parents.unwrap_or_else(crate::engine::namespace::ScannedParents::collecting)
+    });
     reconciler
         .capture_inputs(
             policy.mode == crate::engine::planner::ComparisonMode::Checksum,
             |entry| {
                 if let Some(parents) = &mut new_parents {
-                    if entry.is_directory() && !entry.is_protected() {
-                        parents.insert(entry.path.clone());
-                    }
+                    parents.observe_source_directory(entry);
                 }
             },
         )

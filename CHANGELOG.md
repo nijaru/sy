@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Read ahead by up to 8 KiB once file traffic starts on short-turn tree PUSH
   sessions. Discovery, slower sessions, and sessions with explicit idle
   deadlines keep the existing read pattern. No wire change.
+- Overlap source discovery with destination setup and scanning on tree pushes
+  when the client has resource headroom. Both scans still finish before entry
+  comparison, and the native namespace seal still precedes writes. No wire change.
 
 ### Fixed
 

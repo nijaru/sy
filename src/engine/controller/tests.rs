@@ -33,6 +33,66 @@ fn entries(values: Vec<Entry>) -> EntryStream {
 }
 
 #[tokio::test]
+async fn cancelled_push_source_capture_joins_the_native_worker() {
+    let (cancel, stop) = PreflightStop::channel();
+    let (queued, ready) = tokio::sync::oneshot::channel();
+    let source = EntryStream::spawn_blocking(1, move |sender| {
+        sender.blocking_send(Ok(file("a", 8, 1))).unwrap();
+        queued.send(()).unwrap();
+        futures::executor::block_on(sender.closed());
+        Err(std::io::Error::other("native scan cleanup failed").into())
+    });
+    ready.await.unwrap();
+    cancel.send_replace(true);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        capture_push_source(stop.watch(source), false, |_| {}),
+    )
+    .await
+    .unwrap();
+    let Err(ControllerError::PreflightDrain { drain, .. }) = result else {
+        panic!("cancelled capture must surface the worker's cleanup failure");
+    };
+    assert!(matches!(drain, EngineError::Endpoint { source, .. }
+        if source.to_string() == "native scan cleanup failed"));
+}
+
+#[tokio::test]
+async fn captured_push_source_keeps_parent_hints_with_the_original_entries() {
+    let mut discoveries = 0;
+    let captured = capture_push_source(
+        entries(vec![
+            directory("a", 0o755),
+            file("a/b", 8, 1),
+            Entry::protected(path("pruned"), EntryKind::Directory),
+        ]),
+        true,
+        |_| discoveries += 1,
+    )
+    .await
+    .unwrap();
+    let mut merged =
+        captured.with_destination(entries(Vec::new()), crate::engine::domain::SyncScope::Tree);
+    assert_eq!(discoveries, 3);
+    assert_eq!(
+        merged
+            .captured_source_parents
+            .take()
+            .unwrap()
+            .into_paths()
+            .unwrap(),
+        [path("a")].into(),
+    );
+    merged
+        .capture_inputs(false, |_| panic!("capture must not run twice"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(merged.next().await.unwrap(), Some(ReconcileItem::SourceOnly { source, .. }) if source.path == path("a"))
+    );
+}
+
+#[tokio::test]
 async fn preflight_finishes_both_discovery_streams_before_comparison() {
     let source_done = Arc::new(AtomicBool::new(false));
     let destination_done = Arc::new(AtomicBool::new(false));
