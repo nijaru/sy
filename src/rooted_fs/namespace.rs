@@ -452,22 +452,18 @@ impl Catalogue {
         self.count = count;
         Ok(())
     }
-    fn collect_sealed_chain(
-        &mut self,
-        base: &Path,
-        path: &Path,
-    ) -> Result<(Record, Vec<(OsString, Record)>)> {
+    fn collect_sealed_chain(&mut self, base: &Path, path: &Path) -> Result<(Record, Vec<Record>)> {
         bounded(base)?;
         bounded(path)?;
         bounded(&base.join(path))?;
         let mut prefix = base.to_path_buf();
-        let base_record = self.get(key(&prefix))?.ok_or_else(invalid)?;
+        let mut parent_key = key(base);
+        let base_record = self.get(parent_key)?.ok_or_else(invalid)?;
         let mut steps = Vec::new();
         for part in path.components() {
             let Component::Normal(name) = part else {
                 return Err(RootedFsError::InvalidRelativePath);
             };
-            let parent_key = key(&prefix);
             prefix.push(name);
             let k = key(&prefix);
             let next = self
@@ -476,7 +472,8 @@ impl Catalogue {
             if next.parent != parent_key || next.name != name {
                 return Err(invalid());
             }
-            steps.push((name.to_owned(), next));
+            steps.push(next);
+            parent_key = k;
         }
         Ok((base_record, steps))
     }
@@ -542,14 +539,14 @@ impl Catalogue {
         bounded(path)?;
         bounded(&base.join(path))?;
         let mut prefix = base.to_path_buf();
-        let mut record = self.get(key(&prefix))?.ok_or_else(invalid)?;
+        let mut parent_key = key(base);
+        let mut record = self.get(parent_key)?.ok_or_else(invalid)?;
         record.verify(held.as_raw_fd(), &prefix)?;
         let mut fd = Some(held.try_clone()?);
         for part in path.components() {
             let Component::Normal(name) = part else {
                 return Err(RootedFsError::InvalidRelativePath);
             };
-            let parent_key = key(&prefix);
             if matches!(check, WalkCheck::Literal) {
                 if let Some(parent) = &fd {
                     verify_literal_name(parent.as_raw_fd(), name, &prefix.join(name))?;
@@ -624,6 +621,7 @@ impl Catalogue {
                 }
             }
             record = next;
+            parent_key = k;
             fd = child;
         }
         if matches!(check, WalkCheck::WriteParent) {
@@ -1135,13 +1133,18 @@ fn verify_literal_name(parent: RawFd, name: &OsStr, path: &Path) -> Result<Optio
     Ok(Some(observed))
 }
 
+enum SealedWalk {
+    Open,
+    VerifyHeld(RawFd),
+}
+
 fn walk_sealed_chain(
     base: &Path,
     held: &OwnedFd,
     base_record: &Record,
-    steps: &[(OsString, Record)],
-    need_fd: bool,
-) -> Result<(Record, Option<OwnedFd>)> {
+    steps: &[Record],
+    target: SealedWalk,
+) -> Result<Option<OwnedFd>> {
     #[cfg(target_os = "linux")]
     let fixed_mode_fuse = base_record.try_verify_fixed_mode_fuse(held.as_fd(), base)?;
     #[cfg(not(target_os = "linux"))]
@@ -1149,11 +1152,12 @@ fn walk_sealed_chain(
     if !fixed_mode_fuse {
         base_record.verify(held.as_raw_fd(), base)?;
     }
+    let need_fd = matches!(target, SealedWalk::Open);
     let mut current_fd: Option<OwnedFd> = None;
     let mut present = true;
     let mut prefix = base.to_path_buf();
-    let mut last = base_record;
-    for (i, (name, original)) in steps.iter().enumerate() {
+    for (i, original) in steps.iter().enumerate() {
+        let name = &original.name;
         prefix.push(name);
         match (present, original.observed) {
             (true, Some(_)) => {
@@ -1179,17 +1183,23 @@ fn walk_sealed_chain(
             (false, None) => {}
             (false, Some(_)) => return Err(invalid()),
         }
-        last = original;
     }
-    let fd = if present && need_fd {
-        Some(match current_fd {
+    match target {
+        SealedWalk::Open if present => Ok(Some(match current_fd {
             Some(fd) => fd,
             None => held.try_clone()?,
-        })
-    } else {
-        None
-    };
-    Ok((last.clone(), fd))
+        })),
+        SealedWalk::Open => Ok(None),
+        SealedWalk::VerifyHeld(effect) => {
+            if !(steps.is_empty() && effect == held.as_raw_fd()) {
+                steps
+                    .last()
+                    .unwrap_or(base_record)
+                    .verify(effect, &prefix)?;
+            }
+            Ok(None)
+        }
+    }
 }
 
 fn poison_catalogue(owner: &Shared) {
@@ -1471,7 +1481,7 @@ impl RootedFs {
         let mut c = owner.lock().map_err(|_| invalid())?;
         c.operation(|c| {
             let (base, steps) = c.collect_sealed_chain(&self.namespace_prefix, path)?;
-            Ok(base.observed.is_some() && steps.iter().all(|(_, step)| step.observed.is_some()))
+            Ok(base.observed.is_some() && steps.iter().all(|step| step.observed.is_some()))
         })
     }
 
@@ -1517,7 +1527,7 @@ impl RootedFs {
             let (base_record, steps) =
                 c.operation(|c| c.collect_sealed_chain(&self.namespace_prefix, path))?;
             let all_observed = base_record.observed.is_some()
-                && steps.iter().all(|(_, record)| record.observed.is_some());
+                && steps.iter().all(|record| record.observed.is_some());
             if all_observed {
                 (Some((base_record, steps)), None)
             } else {
@@ -1525,12 +1535,12 @@ impl RootedFs {
             }
         };
         if let Some((base_record, steps)) = chain {
-            let (_, directory) = match walk_sealed_chain(
+            let directory = match walk_sealed_chain(
                 &self.namespace_prefix,
                 &self.root_fd,
                 &base_record,
                 &steps,
-                true,
+                SealedWalk::Open,
             ) {
                 Ok(resolved) => resolved,
                 Err(error) => {
@@ -1571,12 +1581,12 @@ impl RootedFs {
             }
             c.operation(|c| c.collect_sealed_chain(&self.namespace_prefix, path))?
         };
-        let (_, directory) = match walk_sealed_chain(
+        let directory = match walk_sealed_chain(
             &self.namespace_prefix,
             &self.root_fd,
             &base_record,
             &steps,
-            true,
+            SealedWalk::Open,
         ) {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -1611,20 +1621,13 @@ impl RootedFs {
                 }
                 c.operation(|c| c.collect_sealed_chain(&self.namespace_prefix, path))?
             };
-            let verified = (|| {
-                let (record, _) = walk_sealed_chain(
-                    &self.namespace_prefix,
-                    &self.root_fd,
-                    &base_record,
-                    &steps,
-                    false,
-                )?;
-                if !(steps.is_empty() && held == self.root_fd.as_raw_fd()) {
-                    record.verify(held, &self.namespace_prefix.join(path))?;
-                }
-                Ok(())
-            })();
-            if let Err(error) = verified {
+            if let Err(error) = walk_sealed_chain(
+                &self.namespace_prefix,
+                &self.root_fd,
+                &base_record,
+                &steps,
+                SealedWalk::VerifyHeld(held),
+            ) {
                 poison_catalogue(owner);
                 return Err(error);
             }

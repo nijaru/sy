@@ -51,17 +51,7 @@ impl DirPin {
             .as_path()
             .file_name()
             .ok_or(RootedFsError::InvalidRelativePath)?;
-        if !stat_at_optional(parent, name)?
-            .is_some_and(|stat| staging::same_inode(&self.identity, &stat))
-        {
-            return Err(RootedFsError::DestinationChanged(
-                self.path.as_path().to_owned(),
-            ));
-        }
-        #[cfg(target_os = "linux")]
-        if !with_component(name, |name| {
-            Ok(crate::fs_util::namespace::named_mount_id(parent, name)? == Some(self.mount_id))
-        })? {
+        if !self.matches_named(parent, name)? {
             return Err(RootedFsError::DestinationChanged(
                 self.path.as_path().to_owned(),
             ));
@@ -70,6 +60,34 @@ impl DirPin {
             rooted.verify_namespace_child(self.path.as_path(), self.raw())?;
         }
         Ok(())
+    }
+
+    fn matches_named(&self, parent: RawFd, name: &OsStr) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        match with_component(name, |name| {
+            Ok(crate::fs_util::namespace::named_directory_binding(
+                parent, name,
+            )?)
+        }) {
+            Ok(Some(named)) => {
+                return Ok(named.is_directory
+                    && named.inode == (self.identity.st_dev, self.identity.st_ino)
+                    && named.mount_id == self.mount_id);
+            }
+            Ok(None) => {} // Incomplete statx support: keep the two old observations.
+            Err(RootedFsError::Io(error)) if error.raw_os_error() == Some(libc::ENOENT) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
+        let matches = stat_at_optional(parent, name)?
+            .is_some_and(|stat| staging::same_inode(&self.identity, &stat));
+        #[cfg(target_os = "linux")]
+        let matches = matches
+            && with_component(name, |name| {
+                Ok(crate::fs_util::namespace::named_mount_id(parent, name)? == Some(self.mount_id))
+            })?;
+        Ok(matches)
     }
 
     pub(super) fn raw(&self) -> RawFd {

@@ -447,7 +447,11 @@ pub(crate) fn named_mount_id(
     parent: std::os::fd::RawFd,
     name: &std::ffi::CStr,
 ) -> io::Result<Option<u64>> {
-    statx_mount_id(parent, name, libc::AT_SYMLINK_NOFOLLOW)
+    statx_mount_id(
+        parent,
+        name,
+        libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -475,21 +479,42 @@ pub(crate) struct LinuxDirectoryBinding {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn directory_binding(fd: BorrowedFd<'_>) -> io::Result<Option<LinuxDirectoryBinding>> {
-    const REQUIRED: libc::c_uint = libc::STATX_TYPE | libc::STATX_INO | libc::STATX_MNT_ID;
-    // Use the normal stat synchronization policy: this also replaces an fstat,
-    // not just the mount-only lookup.
-    Ok(
-        read_statx(fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH, REQUIRED)?
-            .filter(|stat| stat.stx_mask & REQUIRED == REQUIRED)
-            .map(|stat| LinuxDirectoryBinding {
-                inode: (
-                    libc::makedev(stat.stx_dev_major, stat.stx_dev_minor),
-                    stat.stx_ino,
-                ),
-                mount_id: stat.stx_mnt_id,
-                is_directory: libc::mode_t::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFDIR,
-            }),
+    statx_directory_binding(fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn named_directory_binding(
+    parent: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+) -> io::Result<Option<LinuxDirectoryBinding>> {
+    // Like fstatat on Linux, inspect the terminal binding without triggering
+    // an automount that may have replaced the originally observed directory.
+    statx_directory_binding(
+        parent,
+        name,
+        libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
     )
+}
+
+#[cfg(target_os = "linux")]
+fn statx_directory_binding(
+    parent: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> io::Result<Option<LinuxDirectoryBinding>> {
+    const REQUIRED: libc::c_uint = libc::STATX_TYPE | libc::STATX_INO | libc::STATX_MNT_ID;
+    // Use the normal stat synchronization policy to replace both the inode
+    // observation and the mount-ID lookup with one no-follow observation.
+    Ok(read_statx(parent, name, flags, REQUIRED)?
+        .filter(|stat| stat.stx_mask & REQUIRED == REQUIRED)
+        .map(|stat| LinuxDirectoryBinding {
+            inode: (
+                libc::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+                stat.stx_ino,
+            ),
+            mount_id: stat.stx_mnt_id,
+            is_directory: libc::mode_t::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFDIR,
+        }))
 }
 
 #[cfg(target_os = "linux")]
