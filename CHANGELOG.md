@@ -16,9 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   work; both peers need the new capabilities to use these paths.
 - Skip journal and directory metadata work on unchanged pushes when no
   requested preservation or later work needs it.
-- Keep independent directory branches moving during creation and
-  finalization. Reuse native staging and publication checks on regular
-  pushes without relaxing destination custody.
+- Look farther ahead for independent directory branches during creation and
+  finalization without increasing active workers or the retained path budget.
+  Replay spilled directory metadata in blocks instead of seeking for each record.
+- Reuse native staging and publication checks on regular pushes without
+  relaxing destination custody.
 - Buffer small agent namespace catalogues within the existing spill limits.
   Reuse the root write check when an empty target's child directories are
   proved absent. On Linux 7.0 and later, query FUSE mount options by descriptor

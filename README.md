@@ -424,6 +424,11 @@ On NTFS-3G, combining native queries cut zero-delay PUSH from 1.05 s to
 0.99 s (rsync: 0.38 s). These are process-pipe timings for small files, not
 live SSH timings or a claim of parity on fresh copies.
 
+In another paired run on the wide tree, more directory lookahead and buffered
+journal replay cut fresh PUSH at +30 ms from 2.37 to 2.08 s on Btrfs and from
+2.70 to 2.45 s on NTFS-3G. Rsync took 0.39 and 0.56 s respectively. The change
+keeps the same limit on active operations and does not change the protocol.
+
 To run the local benchmark harness:
 
 ```bash

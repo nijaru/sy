@@ -351,7 +351,11 @@ or cross-host mutation grants to make ordinary destination retirement possible.
 The coordinator bounds queued tasks before spawning them. Separately budget
 filesystem work, resident buffers/signatures, CPU work and network streams.
 Do not rely on Tokio's large default blocking queue as a resource policy.
-Only the active working set retains stages and descriptors.
+Only the active working set retains stages and descriptors. Directory replay
+looks ahead within separate entry and path-byte limits, without increasing
+the number of active tasks. Independent branches may run concurrently, but
+related actions and receipts keep journal order. Spilled finalization records
+replay through a bounded read window that still validates each record.
 
 Cancellation closes new work/publication admission promptly. A running native
 worker still owns its descriptors and cleanup; cancelling an await does not
