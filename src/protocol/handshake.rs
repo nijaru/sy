@@ -138,6 +138,7 @@ bitflags! {
         const WIDE_PUSH_WINDOW = 1 << 24;
         /// The agent can enable predicted-absent parent batches on uniform trees.
         const NAMESPACE_UNIFORM_NEW_PARENTS = 1 << 25;
+        const MKDIR_CHAINS = 1 << 26;
     }
 }
 

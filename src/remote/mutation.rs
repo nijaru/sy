@@ -11,6 +11,9 @@ use crate::remote::router::{IncomingStream, RouterSender, SharedRouterError, Str
 use crate::rooted_fs::{DirectoryAccess, RootedFs, RootedFsError};
 use std::path::Path;
 
+#[path = "mutation/directory_chain.rs"]
+pub(super) mod directory_chain;
+
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteMutationError {
     #[error(transparent)]
@@ -48,6 +51,14 @@ pub enum RemoteMutationError {
 
     #[error("namespace mutation acknowledgement has invalid payload kind, size, or flags")]
     InvalidAck,
+
+    #[error("directory chain '{head}' through '{last}' has unconfirmed outcomes: {source}")]
+    DirectoryChainUnconfirmed {
+        head: RelativePath,
+        last: RelativePath,
+        #[source]
+        source: Box<RemoteMutationError>,
+    },
 
     #[error("spelling change '{old}' -> '{desired}' may have committed: {source}")]
     RespellUnconfirmed {
@@ -287,6 +298,7 @@ pub(super) async fn serve_incoming_mutation_rooted(
     sender: &RouterSender,
     peer: PlatformOs,
     tree_spelling: bool,
+    directory_chains: bool,
 ) -> Result<()> {
     ensure_compatible_path_encoding(peer)?;
     let IncomingStream {
@@ -314,8 +326,18 @@ pub(super) async fn serve_incoming_mutation_rooted(
             .await;
         return Err(error.into());
     }
+    let (path, action) = mutation.into_parts();
+    if let WireMutationAction::CreateDirectoryChain { last } = action {
+        if !directory_chains {
+            return Err(
+                ProtocolError::InvalidMessage("directory chains not enabled in this run").into(),
+            );
+        }
+        let head = decode_relative_path(path, peer)?;
+        let last = decode_relative_path(last, peer)?;
+        return directory_chain::serve(rooted, sender, stream_id, head, last).await;
+    }
     let result = tokio::task::spawn_blocking(move || {
-        let (path, action) = mutation.into_parts();
         let relative = decode_relative_path(path, peer)?;
         apply_mutation(&rooted, relative, action, peer)
     })
@@ -353,6 +375,9 @@ fn apply_mutation(
     peer: PlatformOs,
 ) -> Result<WireMutationResult> {
     match action {
+        WireMutationAction::CreateDirectoryChain { .. } => {
+            Err(ProtocolError::InvalidMessage("directory chain bypassed batch handler").into())
+        }
         WireMutationAction::CreateDirectory { private } => {
             let identity = rooted.create_directory_with_access_blocking(&path, private)?;
             Ok(WireMutationResult::DirectoryPrepared(*identity.as_bytes()))
@@ -456,6 +481,14 @@ fn domain_kind(kind: WireEntryKind) -> EntryKind {
 }
 
 async fn receive_ack(inbox: &mut StreamInbox, stream_id: StreamId) -> Result<WireMutationResult> {
+    let routed = receive_ack_frame(inbox, stream_id).await?;
+    Ok(WireMutationResult::decode(routed.frame().payload())?)
+}
+
+async fn receive_ack_frame(
+    inbox: &mut StreamInbox,
+    stream_id: StreamId,
+) -> Result<crate::remote::router::RoutedFrame> {
     let routed = inbox
         .recv()
         .await?
@@ -470,7 +503,7 @@ async fn receive_ack(inbox: &mut StreamInbox, stream_id: StreamId) -> Result<Wir
     if frame.kind() != FrameKind::Ack || !frame.flags().is_empty() {
         return Err(RemoteMutationError::InvalidAck);
     }
-    Ok(WireMutationResult::decode(frame.payload())?)
+    Ok(routed)
 }
 
 fn require_stream(frame: &Frame, stream_id: StreamId) -> Result<()> {
@@ -680,9 +713,16 @@ mod tests {
         let server_task = tokio::spawn(async move {
             for _ in 0..5 {
                 let incoming = server.incoming().recv().await.unwrap().unwrap();
-                serve_incoming_mutation_rooted(rooted.clone(), incoming, &sender, peer, false)
-                    .await
-                    .unwrap();
+                serve_incoming_mutation_rooted(
+                    rooted.clone(),
+                    incoming,
+                    &sender,
+                    peer,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
             }
         });
 
@@ -793,9 +833,10 @@ mod tests {
                 let peer = Platform::current().os;
                 let server_task = tokio::spawn(async move {
                     let incoming = server.incoming().recv().await.unwrap().unwrap();
-                    let result =
-                        serve_incoming_mutation_rooted(rooted, incoming, &sender, peer, false)
-                            .await;
+                    let result = serve_incoming_mutation_rooted(
+                        rooted, incoming, &sender, peer, false, false,
+                    )
+                    .await;
                     drop(server);
                     drop(sender);
                     result
@@ -1077,7 +1118,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let incoming = server.incoming().recv().await.unwrap().unwrap();
             let result =
-                serve_incoming_mutation_rooted(rooted, incoming, &sender, peer, false).await;
+                serve_incoming_mutation_rooted(rooted, incoming, &sender, peer, false, false).await;
             drop(server);
             drop(sender);
             result
@@ -1115,9 +1156,10 @@ async fn backup_refusal_is_flushed_with_the_native_error() {
     let peer = crate::protocol::Platform::current().os;
     let server = tokio::spawn(async move {
         let incoming = server.incoming().recv().await.unwrap().unwrap();
-        let error = serve_incoming_mutation_rooted(rooted, incoming, &server.sender(), peer, false)
-            .await
-            .unwrap_err();
+        let error =
+            serve_incoming_mutation_rooted(rooted, incoming, &server.sender(), peer, false, false)
+                .await
+                .unwrap_err();
         server.shutdown().await.unwrap();
         error
     });

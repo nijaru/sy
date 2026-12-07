@@ -455,8 +455,17 @@ ordinary destination mutations; optional source removal needs explicit intent
 and its terminal phase. Single-directory creates under observed parent chains
 can overlap on independent native parents. A per-parent lock serializes sibling
 creation, and compound creation or work under pending ancestors still excludes
-all overlapping directory creation in that catalogue. Copied-root controls are
-pathless and role-checked:
+all overlapping directory creation in that catalogue. For delayed pushes to
+an existing empty tree, compatible peers can run up to 16 related creates in
+one request. The client groups contiguous direct descendants from its sealed
+plan; the agent validates the exact chain before taking per-directory native
+admission. Independent chains can overlap. A receipt confirms an ordered
+prefix and records where execution stopped. Without a trusted receipt, the
+chain is unconfirmed and is not replayed. Preparation still drains before
+file work; child-before-parent metadata finalization is unchanged. Shallow
+plans, constrained peers, and older peers keep individual requests.
+
+Copied-root controls are pathless and role-checked:
 PULL reads metadata from its held SOURCE, and PUSH prepares and finalizes its
 copied destination at drained barriers. A PUSH peer cannot use an ordinary
 first-child acquisition to bypass copied-root preparation. Session-scoped operation IDs are handles, not global

@@ -222,6 +222,9 @@ where
     {
         capabilities.insert(CapabilitySet::WIDE_PUSH_WINDOW);
     }
+    if !capabilities.contains(CapabilitySet::WIDE_PUSH_WINDOW) {
+        capabilities.remove(CapabilitySet::MKDIR_CHAINS);
+    }
     let server = ServerHello::new(
         SUPPORTED_VERSIONS.max,
         capabilities,
@@ -505,6 +508,9 @@ fn process_capabilities() -> CapabilitySet {
     // macOS implements them; elsewhere `-F` is refused up front.
     if supports_bsd_flags(os) {
         capabilities.insert(CapabilitySet::BSD_FLAGS);
+    }
+    if cfg!(unix) {
+        capabilities.insert(CapabilitySet::MKDIR_CHAINS);
     }
     // Compressed Data frames are decodable wherever zstd is linked, which is
     // everywhere this crate builds.

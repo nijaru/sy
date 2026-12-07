@@ -21,6 +21,7 @@ pub(super) enum DirectoryJob<T> {
 pub(super) struct DirectorySlotKey {
     path: RelativePath,
     bytes: usize,
+    entries: usize,
 }
 
 impl DirectorySlotKey {
@@ -28,6 +29,7 @@ impl DirectorySlotKey {
         Self {
             path: metadata.path.clone(),
             bytes: 3 * (path_bytes(&metadata.path) + path_bytes(&metadata.source_path)),
+            entries: 1,
         }
     }
 }
@@ -44,6 +46,7 @@ pub(super) struct DirectoryWindow<T> {
     next_candidate: usize,
     completed: u64,
     bytes: usize,
+    entries: usize,
     width: usize,
     lookahead: usize,
 }
@@ -57,6 +60,7 @@ impl<T: Send + 'static> DirectoryWindow<T> {
             next_candidate: 0,
             completed: 0,
             bytes: 0,
+            entries: 0,
             width,
             // Depth-first journals often put a chain of dependencies ahead
             // of an independent branch. Look further without admitting more
@@ -66,7 +70,23 @@ impl<T: Send + 'static> DirectoryWindow<T> {
     }
 
     pub(super) fn has_room(&self) -> bool {
-        self.slots.len() < self.lookahead && self.bytes < LOOKAHEAD_BYTES
+        self.entries < self.lookahead && self.bytes < LOOKAHEAD_BYTES
+    }
+
+    pub(super) fn extend_chain_key(
+        &self,
+        key: &mut DirectorySlotKey,
+        metadata: &FinalizeMetadata,
+    ) -> bool {
+        let extra = 3 * (path_bytes(&metadata.path) + path_bytes(&metadata.source_path));
+        if self.entries + key.entries >= self.lookahead
+            || self.bytes + key.bytes + extra > LOOKAHEAD_BYTES
+        {
+            return false;
+        }
+        key.entries += 1;
+        key.bytes += extra;
+        true
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -80,6 +100,7 @@ impl<T: Send + 'static> DirectoryWindow<T> {
     pub(super) fn push(&mut self, key: DirectorySlotKey, job: DirectoryJob<T>) {
         debug_assert!(self.has_room());
         self.bytes += key.bytes;
+        self.entries += key.entries;
         self.slots.push_back(Slot { key, job });
     }
 
@@ -94,6 +115,7 @@ impl<T: Send + 'static> DirectoryWindow<T> {
         self.head += 1;
         self.next_candidate = self.next_candidate.saturating_sub(1);
         self.bytes -= slot.key.bytes;
+        self.entries -= slot.key.entries;
         Some(done)
     }
 
@@ -169,7 +191,11 @@ impl<T: Send + 'static> DirectoryWindow<T> {
         // Appending jobs cannot unblock earlier entries. Only a completion
         // can change their readiness, so avoid rescanning on each append.
         self.next_candidate = 0;
-        self.completed = checked_add(self.completed, 1, "directory completion")?;
+        self.completed = checked_add(
+            self.completed,
+            slot.key.entries as u64,
+            "directory completion",
+        )?;
         Ok(())
     }
 
@@ -195,6 +221,7 @@ mod tests {
         DirectorySlotKey {
             path: RelativePath::new(path).unwrap(),
             bytes: path.len(),
+            entries: 1,
         }
     }
 

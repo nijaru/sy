@@ -54,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Limit concurrent native commits for small new files on short-turn Linux
   PUSHes to fixed-mode NTFS-3G. File transfer credit and publication checks
   are unchanged.
+- Reduce mkdir round trips on delayed fresh PUSHes of deep trees with
+  compatible peers. The receiver runs short parent-to-child chains with the
+  same native checks for every directory. Older peers keep individual requests.
 
 ### Fixed
 

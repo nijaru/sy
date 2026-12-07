@@ -508,6 +508,21 @@ async fn execute_bound(
     let max_in_flight = NonZeroUsize::new(budget.active_files as usize).ok_or_else(|| {
         SyncError::Config("parallel transfer count must be greater than zero".to_string())
     })?;
+    let directory_chains = plan.has_deep_directory_creates()
+        && remote.supports_directory_chains()
+        && sy::resource::ProcessProfile::supports_wide_push()
+        && empty_destination_delay
+            .is_some_and(|delay| delay >= std::time::Duration::from_millis(20))
+        && config.automatic_parallel
+        && config.timeout.is_none()
+        && config.backup.is_none()
+        && !config.delete.is_enabled()
+        && !config.remove_source_files
+        && !config.preserve.permissions
+        && !config.preserve.hardlinks
+        && !config.preserve.xattrs
+        && !config.preserve.acls
+        && !config.preserve.flags;
     let scheduler = Scheduler::new(budget).map_err(map_io)?;
     let executor = SyncExecutor::new(
         sy::endpoint::execution::EndpointPair::Push {
@@ -521,6 +536,7 @@ async fn execute_bound(
     .with_delta_bandwidth_hint(config.bwlimit)
     .with_backup(backup_plan)
     .with_compression(compression_policy(config))
+    .with_directory_chains(directory_chains)
     .with_hardlinks(config.preserve.hardlinks)
     .with_xattrs(config.preserve.xattrs)
     .with_acls(config.preserve.acls)

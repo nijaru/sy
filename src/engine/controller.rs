@@ -191,6 +191,7 @@ pub struct SyncPlan {
     finalize: FinalizeJournalReader,
     semantic_summary: SyncSummary,
     has_directory_operations: bool,
+    has_deep_directory_creates: bool,
     first_create: Option<RelativePath>,
     operations: u64,
     delete: Option<DeletePlan>,
@@ -289,6 +290,10 @@ impl SyncPlan {
 
     pub(crate) const fn planned_file_creates(&self) -> u64 {
         self.semantic_summary.files_created
+    }
+
+    pub(crate) const fn has_deep_directory_creates(&self) -> bool {
+        self.has_deep_directory_creates
     }
 
     pub fn eligible_destination_entries(&self) -> u64 {
@@ -657,6 +662,7 @@ where
     let mut operations = 0_u64;
     let mut semantic_summary = SyncSummary::default();
     let mut has_directory_operations = false;
+    let mut has_deep_directory_creates = false;
     let mut first_create = None;
     let mut active_replaced_dir: Option<(RelativePath, u64)> = None;
     let mut unsupported_nonempty = None;
@@ -1058,6 +1064,12 @@ where
             finalize.append(&meta).await?;
         }
         has_directory_operations |= operation.source().is_directory();
+        if !has_deep_directory_creates
+            && operation.source().is_directory()
+            && matches!(operation, SyncOp::Create { .. })
+        {
+            has_deep_directory_creates = operation.path().as_path().components().nth(11).is_some();
+        }
         // Both names already participated in collision checking. Execution
         // needs neither the unchanged leaf nor a placeholder journal record.
         if retain_unchanged_leaves || operation.source().is_directory() || !is_unchanged {
@@ -1105,6 +1117,7 @@ where
             finalize: finalize.seal().await?,
             semantic_summary,
             has_directory_operations,
+            has_deep_directory_creates,
             first_create,
             operations,
             delete,
@@ -1274,6 +1287,18 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
         policy: ExecutionPolicy,
     ) -> std::result::Result<Option<WorkItem<Self::Action>>, Self::Error>;
     fn is_directory_action(&self, action: &Self::Action) -> bool;
+
+    #[doc(hidden)]
+    fn uses_directory_chains(&self) -> bool {
+        false
+    }
+    #[doc(hidden)]
+    fn execute_directory_chain(
+        &self,
+        _items: Vec<WorkItem<Self::Action>>,
+    ) -> impl Future<Output = std::result::Result<Vec<EntryIdentity>, Self::Error>> + Send {
+        async { unreachable!("executor did not enable directory chains") }
+    }
 
     /// Both source and destination parents form the batch key (selected leaf
     /// operands can have different names). None uses the ordinary executor.
@@ -1596,6 +1621,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             mut finalize,
             semantic_summary,
             has_directory_operations,
+            has_deep_directory_creates: _,
             first_create,
             operations,
             delete,
@@ -1996,7 +2022,10 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
     ) -> Result<FinalizeJournalReader> {
         let phase = crate::engine::directory::DirectoryPhase::new(self.max_in_flight.get());
         let mut runtime_finalize = FinalizeJournal::new().await?;
+        use crate::protocol::directory_chain::{MAX_CHAIN_PATH_BYTES, MAX_DIRECTORY_CHAIN};
         let mut next_directory = finalize.next_forward().await?;
+        let mut next_operation = None;
+        let chains = self.executor.uses_directory_chains();
         let mut destination_prepared = false;
         let mut window = DirectoryWindow::new(self.max_in_flight.get());
         let result: Result<()> = async {
@@ -2004,14 +2033,27 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             while !end || !window.is_empty() {
                 let wait = end || !window.has_room();
                 window.pump(&phase, || self.check_active(), wait).await?;
-                while let Some(record) = window.pop_done() {
-                    runtime_finalize.append(&record).await?;
+                while let Some(done) = window.pop_done() {
+                    match done {
+                        PreparedDirectories::One(record) => {
+                            runtime_finalize.append(&record).await?
+                        }
+                        PreparedDirectories::Chain(records) => {
+                            for record in records {
+                                runtime_finalize.append(&record).await?;
+                            }
+                        }
+                    }
                 }
                 if end || !window.has_room() {
                     continue;
                 }
                 self.check_active()?;
-                let Some(operation) = reader.next_directory_prep().await? else {
+                let operation = match next_operation.take() {
+                    Some(operation) => Some(operation),
+                    None => reader.next_directory_prep().await?,
+                };
+                let Some(operation) = operation else {
                     end = true;
                     continue;
                 };
@@ -2055,23 +2097,100 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                     }
                     continue;
                 };
-                let key = DirectorySlotKey::new(&record);
+                let mut key = DirectorySlotKey::new(&record);
                 let job = match (main, record.target) {
                     (Some(main), DirectoryTarget::Create)
                         if self.executor.is_directory_action(main.action()) =>
                     {
+                        let mut children = Vec::new();
+                        if chains && chain_path_fits(&path, MAX_CHAIN_PATH_BYTES) {
+                            // Only a contiguous direct descent may leave the
+                            // client's dependency window as a single job.
+                            let mut previous = &path;
+                            while children.len() < MAX_DIRECTORY_CHAIN - 1 {
+                                let Some(child) = reader.next_directory_prep().await? else {
+                                    break;
+                                };
+                                let child_path = child.path();
+                                let record = next_directory.as_ref().filter(|record| {
+                                    &record.path == child_path
+                                        && record.target == DirectoryTarget::Create
+                                });
+                                if !matches!(child, SyncOp::Create { .. })
+                                    || !child.source().is_directory()
+                                    || child_path.as_path().parent() != Some(previous.as_path())
+                                    || !chain_path_fits(child_path, MAX_CHAIN_PATH_BYTES)
+                                    || !record.is_some_and(|record| {
+                                        window.extend_chain_key(&mut key, record)
+                                    })
+                                {
+                                    next_operation = Some(child);
+                                    break;
+                                }
+                                let child_path = child_path.clone();
+                                let child_work = self
+                                    .executor
+                                    .lower(child, policy)
+                                    .map_err(|error| {
+                                        ControllerError::backend("directory preparation", error)
+                                    })?
+                                    .filter(|item| self.executor.is_directory_action(item.action()))
+                                    .ok_or_else(|| {
+                                        ControllerError::InvalidDirectoryReceipt(child_path.clone())
+                                    })?;
+                                let child_record = next_directory
+                                    .take()
+                                    .expect("matched next directory record");
+                                next_directory = finalize.next_forward().await?;
+                                children.push((child_work, child_record));
+                                previous = &children.last().expect("just pushed child").1.path;
+                            }
+                        }
+                        let count = 1 + children.len();
                         summary.main_operations =
-                            checked_add(summary.main_operations, 1, "main operation")?;
+                            checked_add(summary.main_operations, count as u64, "main operation")?;
                         let executor = Arc::clone(&self.executor);
-                        DirectoryJob::Waiting(Box::pin(async move {
-                            let outcome = executor.execute(main).await.map_err(|error| {
-                                ControllerError::backend("directory preparation", error)
-                            })?;
-                            let WorkResult::DirectoryPrepared(identity) = outcome else {
-                                return Err(ControllerError::InvalidDirectoryReceipt(path));
-                            };
-                            Ok(with_prepared_identity(record, identity))
-                        }))
+                        if children.is_empty() {
+                            // Keep the scalar job's allocation independent of
+                            // the larger chain future on the common path.
+                            DirectoryJob::Waiting(Box::pin(async move {
+                                let outcome = executor.execute(main).await.map_err(|error| {
+                                    ControllerError::backend("directory preparation", error)
+                                })?;
+                                let WorkResult::DirectoryPrepared(identity) = outcome else {
+                                    return Err(ControllerError::InvalidDirectoryReceipt(path));
+                                };
+                                Ok(PreparedDirectories::One(with_prepared_identity(
+                                    record, identity,
+                                )))
+                            }))
+                        } else {
+                            DirectoryJob::Waiting(Box::pin(async move {
+                                let (items, records): (Vec<_>, Vec<_>) =
+                                    std::iter::once((main, record)).chain(children).unzip();
+                                let identities = executor
+                                    .execute_directory_chain(items)
+                                    .await
+                                    .map_err(|error| {
+                                        ControllerError::backend(
+                                            "directory chain preparation",
+                                            error,
+                                        )
+                                    })?;
+                                if identities.len() != records.len() {
+                                    return Err(ControllerError::InvalidDirectoryReceipt(path));
+                                }
+                                Ok(PreparedDirectories::Chain(
+                                    records
+                                        .into_iter()
+                                        .zip(identities)
+                                        .map(|(record, identity)| {
+                                            with_prepared_identity(record, identity)
+                                        })
+                                        .collect(),
+                                ))
+                            }))
+                        }
                     }
                     (None, DirectoryTarget::Observed(expected)) if record.unix_mode.is_some() => {
                         let executor = Arc::clone(&self.executor);
@@ -2083,10 +2202,14 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                                 .map_err(|error| {
                                     ControllerError::backend("directory preparation", error)
                                 })?;
-                            Ok(with_prepared_identity(record, identity))
+                            Ok(PreparedDirectories::One(with_prepared_identity(
+                                record, identity,
+                            )))
                         }))
                     }
-                    (None, DirectoryTarget::Observed(_)) => DirectoryJob::Done(record),
+                    (None, DirectoryTarget::Observed(_)) => {
+                        DirectoryJob::Done(PreparedDirectories::One(record))
+                    }
                     _ => return Err(ControllerError::InvalidDirectoryReceipt(path)),
                 };
                 window.push(key, job);
@@ -2108,6 +2231,17 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         )?;
         Ok(runtime_finalize.seal().await?)
     }
+}
+
+enum PreparedDirectories {
+    One(FinalizeMetadata),
+    Chain(Vec<FinalizeMetadata>),
+}
+
+fn chain_path_fits(path: &RelativePath, wire_max: usize) -> bool {
+    // Allow for a length and count on top of native path components; the
+    // wire encoder independently applies the exact byte limit.
+    path.as_path().as_os_str().as_encoded_bytes().len() <= (wire_max - 2) / 3
 }
 
 fn with_prepared_identity(

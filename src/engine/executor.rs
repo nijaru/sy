@@ -92,6 +92,12 @@ pub enum ExecutionError {
     CopiedRootExtendedMetadata,
     #[error("SOURCE copied directory permissions changed during synchronization")]
     CopiedRootModeChanged,
+    #[error("directory chain stopped at '{path}' after {confirmed} confirmed mkdirs; {detail}; later members did not run")]
+    DirectoryChainStopped {
+        path: RelativePath,
+        confirmed: usize,
+        detail: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, ExecutionError>;
@@ -105,6 +111,7 @@ pub struct SyncExecutor {
     rate_limiter: Option<Arc<crate::sync::ratelimit::RateLimiter>>,
     remove_source_files: bool,
     hardlinks: bool,
+    directory_chains: bool,
     source_removals: crate::engine::source_removals::SourceRemovalJournal,
     xattrs: bool,
     acls: bool,
@@ -128,6 +135,7 @@ impl SyncExecutor {
             rate_limiter: None,
             remove_source_files: false,
             hardlinks: false,
+            directory_chains: false,
             source_removals: Default::default(),
             xattrs: false,
             acls: false,
@@ -138,6 +146,11 @@ impl SyncExecutor {
             compression: None,
             reporter: None,
         }
+    }
+
+    pub(crate) fn with_directory_chains(mut self, enabled: bool) -> Self {
+        self.directory_chains = enabled;
+        self
     }
 
     pub fn with_backup(mut self, backup: Option<FileBackup>) -> Self {
@@ -720,6 +733,98 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
     }
     fn is_directory_action(&self, action: &Action) -> bool {
         matches!(action, Action::CreateDirectory { .. })
+    }
+
+    fn uses_directory_chains(&self) -> bool {
+        self.directory_chains
+            && matches!(&self.endpoints, EndpointPair::Push { destination, .. }
+            if destination.supports_directory_chains())
+    }
+
+    async fn execute_directory_chain(
+        &self,
+        items: Vec<WorkItem<Action>>,
+    ) -> Result<Vec<EntryIdentity>> {
+        use crate::engine::directory::{DirectoryError, DirectoryOptions};
+        use crate::protocol::directory_chain::{ChainStop, MAX_DIRECTORY_CHAIN};
+        let EndpointPair::Push { destination, .. } = &self.endpoints else {
+            return Err(DirectoryError::InvalidShape.into());
+        };
+        if !(2..=MAX_DIRECTORY_CHAIN).contains(&items.len()) {
+            return Err(DirectoryError::InvalidShape.into());
+        }
+        // One transport turn and one sequential native worker; all member
+        // records and receipts are charged to the controller's lookahead.
+        let resources = items[0].resources();
+        let _permit = self.scheduler.acquire(resources).await?;
+        self.endpoints.validate_destination().await?;
+        let mut paths = Vec::with_capacity(items.len());
+        for item in items {
+            let action = item.into_action();
+            action.validate()?;
+            let Action::CreateDirectory {
+                source,
+                destination_path,
+                private: false,
+            } = action
+            else {
+                return Err(DirectoryError::InvalidShape.into());
+            };
+            if paths
+                .last()
+                .is_some_and(|last| destination_path.parent().as_ref() != Some(last))
+            {
+                return Err(DirectoryError::InvalidShape.into());
+            }
+            let _prepared = crate::engine::directory::prepare_create(
+                self.endpoints.source(),
+                self.endpoints.destination(),
+                &source,
+                &destination_path,
+                false,
+                DirectoryOptions {
+                    admission: Arc::clone(&self.run_admission),
+                    capture: self.capture(),
+                },
+            )
+            .await?;
+            paths.push(destination_path);
+        }
+        let _work = self
+            .run_admission
+            .admit()
+            .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
+        let receipt = destination
+            .create_directory_chain(&paths[0], &paths[paths.len() - 1], paths.len())
+            .await?;
+        let count = receipt.confirmed().len();
+        if let Some(reporter) = &self.reporter {
+            for path in &paths[..count] {
+                reporter.created(
+                    crate::sync::output::ItemizeKind::Directory,
+                    path.as_path(),
+                    0,
+                    0,
+                );
+            }
+        }
+        if let Some(stop) = receipt.stop {
+            let path = paths.swap_remove(count);
+            let detail = match stop {
+                ChainStop::Cancelled => "mkdir was not admitted".to_owned(),
+                ChainStop::Unconfirmed(reason) => format!("mkdir is unconfirmed: {reason}"),
+            };
+            return Err(ExecutionError::DirectoryChainStopped {
+                path,
+                confirmed: count,
+                detail,
+            });
+        }
+        Ok(receipt
+            .confirmed()
+            .iter()
+            .map(|id| EntryIdentity::from_bytes(*id))
+            .collect())
     }
     async fn prepare_destination_for_create(&self, create: &RelativePath) -> Result<()> {
         self.acquire_destination_for_create(create).await

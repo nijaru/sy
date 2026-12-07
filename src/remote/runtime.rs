@@ -581,6 +581,7 @@ pub struct ServerMutationHandler {
     sender: RouterSender,
     peer: PlatformOs,
     tree_spelling: bool,
+    directory_chains: bool,
 }
 
 impl ServerMutationHandler {
@@ -591,6 +592,7 @@ impl ServerMutationHandler {
             &self.sender,
             self.peer,
             self.tree_spelling,
+            self.directory_chains,
         )
         .await
     }
@@ -971,6 +973,18 @@ impl ServerRemoteSession {
             peer: self.opened.client.platform.os,
             tree_spelling: self.operation() == Operation::Push
                 && self.namespace.as_ref().is_some_and(|run| run.tree_spelling),
+            directory_chains: self.operation() == Operation::Push
+                && self.opened.ready.resolved == crate::protocol::ResolvedOperand::Tree
+                && !self.opened.ready.pending
+                && !self.opened.ready.copied_root
+                && !self.opened.serial_file_window
+                && !self.sender().has_idle_timeout()
+                && self.namespace.is_some()
+                && self
+                    .opened
+                    .ready
+                    .capabilities
+                    .contains(CapabilitySet::MKDIR_CHAINS),
         })
     }
 

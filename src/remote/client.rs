@@ -133,6 +133,17 @@ impl ClientRemoteHandle {
         self.wide_push_window && !self.serial_file_window
     }
 
+    pub(crate) fn supports_directory_chains(&self) -> bool {
+        let binding = self.binding();
+        binding.capabilities.contains(CapabilitySet::MKDIR_CHAINS)
+            && self.supports_wide_push()
+            && self.operation == Operation::Push
+            && !binding.pending
+            && !binding.copied_root
+            && binding.resolved == crate::protocol::ResolvedOperand::Tree
+            && !self.sender.has_idle_timeout()
+    }
+
     /// Close remote admission and unblock outstanding requests. The session
     /// owner must still drain local work and join the transport.
     pub fn cancel_requests(&self) {
@@ -745,6 +756,27 @@ impl ClientRemoteHandle {
         super::mutation::request_respell_file(&self.sender, old, desired, expected, self.peer)
             .await?;
         Ok(())
+    }
+
+    pub(crate) async fn create_directory_chain(
+        &self,
+        head: &RelativePath,
+        last: &RelativePath,
+        count: usize,
+    ) -> Result<crate::protocol::directory_chain::DirectoryChainReceipt> {
+        use crate::protocol::ProtocolError;
+        if !self.supports_directory_chains() {
+            return Err(
+                crate::remote::RemoteError::from(ProtocolError::InvalidMessage(
+                    "directory chains not enabled in this run",
+                ))
+                .into(),
+            );
+        }
+        Ok(
+            super::mutation::directory_chain::request(&self.sender, head, last, count, self.peer)
+                .await?,
+        )
     }
 
     pub(crate) async fn prepare_existing_directory(

@@ -55,6 +55,10 @@ pub(crate) enum WireMutationAction {
         old: RelativeWirePath,
         expected: [u8; 32],
     },
+    /// Exact endpoint of a direct descent from the request's head path.
+    CreateDirectoryChain {
+        last: RelativeWirePath,
+    },
 }
 
 impl WireMutationAction {
@@ -83,6 +87,28 @@ impl WireMutation {
             action: WireMutationAction::CreateDirectory { private },
             path,
         }
+    }
+
+    pub(crate) const fn create_directory_chain(
+        path: RelativeWirePath,
+        last: RelativeWirePath,
+    ) -> Self {
+        Self {
+            action: WireMutationAction::CreateDirectoryChain { last },
+            path,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let WireMutationAction::CreateDirectoryChain { last } = &self.action {
+            let max = super::directory_chain::MAX_CHAIN_PATH_BYTES;
+            if self.path.as_encoded().len() > max || last.as_encoded().len() > max {
+                return Err(ProtocolError::InvalidMessage(
+                    "directory chain path exceeds its byte bound",
+                ));
+            }
+        }
+        self.action.validate()
     }
 
     pub(crate) const fn prepare_existing_directory(
@@ -186,13 +212,13 @@ impl WireMutation {
     }
 
     pub fn encode(&self) -> Result<Bytes> {
-        self.action.validate()?;
+        self.validate()?;
         encode_control(self, MAX_MUTATION_CONTROL_BYTES)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
         let mutation: Self = decode_control(payload, MAX_MUTATION_CONTROL_BYTES)?;
-        mutation.action.validate()?;
+        mutation.validate()?;
         Ok(mutation)
     }
 }

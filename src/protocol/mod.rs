@@ -18,6 +18,7 @@ mod metadata_capture;
 pub(crate) use metadata_capture::{
     WireMetadataCapture, WireMetadataCaptureResult, WireMetadataKind, METADATA_CAPTURE,
 };
+pub(crate) mod directory_chain;
 mod mutation;
 mod namespace;
 mod path;

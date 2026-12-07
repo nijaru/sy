@@ -13,6 +13,8 @@ struct Finalizer {
     fail_create: bool,
     cancelled: AtomicBool,
     created: Mutex<Vec<RelativePath>>,
+    chains: bool,
+    chain_sizes: Mutex<Vec<usize>>,
 }
 
 impl SyncPlanExecutor for Finalizer {
@@ -30,6 +32,23 @@ impl SyncPlanExecutor for Finalizer {
     }
     fn cancel_mutations(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+    }
+    fn uses_directory_chains(&self) -> bool {
+        self.chains
+    }
+    async fn execute_directory_chain(
+        &self,
+        items: Vec<WorkItem<RelativePath>>,
+    ) -> std::io::Result<Vec<EntryIdentity>> {
+        self.chain_sizes.lock().unwrap().push(items.len());
+        let mut identities = Vec::new();
+        for item in items {
+            let WorkResult::DirectoryPrepared(identity) = self.execute(item).await? else {
+                unreachable!();
+            };
+            identities.push(identity);
+        }
+        Ok(identities)
     }
     async fn prepare_existing_directory(
         &self,
@@ -324,6 +343,67 @@ async fn sibling_creates_overlap_parents_complete_first_and_receipts_remain_preo
             );
         }
     }
+}
+
+#[tokio::test]
+async fn chain_preparation_preserves_order_and_bounds_across_forks() {
+    let mut first = String::from("root");
+    let mut names = vec![first.clone()];
+    for _ in 0..17 {
+        first.push_str("/a");
+        names.push(first.clone());
+    }
+    names.extend(
+        ["root/b", "root/b/a", "root/c"]
+            .into_iter()
+            .map(String::from),
+    );
+    let borrowed: Vec<_> = names.iter().map(String::as_str).collect();
+    let (mut plan, mut finalize) = directory_plan(&borrowed).await;
+    let executor = Arc::new(Finalizer {
+        chains: true,
+        ..Default::default()
+    });
+    let execution = ControllerExecution {
+        executor: executor.clone(),
+        max_in_flight: NonZeroUsize::new(2).unwrap(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    let mut summary = SyncSummary::default();
+    let mut runtime = execution
+        .prepare_directories(
+            &mut plan,
+            &mut finalize,
+            ExecutionPolicy::default(),
+            &mut summary,
+        )
+        .await
+        .unwrap();
+    let mut reverse = Vec::new();
+    runtime
+        .validate_records(|record| {
+            assert_eq!(
+                record.target,
+                DirectoryTarget::Observed(EntryIdentity::from_bytes([1; 32]))
+            );
+            reverse.push(record.path);
+            futures::future::ready(Ok::<_, FinalizeJournalError>(()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        reverse,
+        names
+            .into_iter()
+            .rev()
+            .map(|name| RelativePath::new(name).unwrap())
+            .collect::<Vec<_>>()
+    );
+    let mut sizes = executor.chain_sizes.lock().unwrap().clone();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [2, 2, 16]);
+    assert_eq!(summary.main_operations, 21);
+    assert_eq!(executor.active.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
