@@ -144,6 +144,14 @@ impl ClientRemoteHandle {
             && !self.sender.has_idle_timeout()
     }
 
+    pub(crate) fn supports_finalize_chains(&self) -> bool {
+        self.supports_directory_chains()
+            && self
+                .binding()
+                .capabilities
+                .contains(CapabilitySet::FINALIZE_CHAINS)
+    }
+
     /// Close remote admission and unblock outstanding requests. The session
     /// owner must still drain local work and join the transport.
     pub fn cancel_requests(&self) {
@@ -777,6 +785,30 @@ impl ClientRemoteHandle {
             super::mutation::directory_chain::request(&self.sender, head, last, count, self.peer)
                 .await?,
         )
+    }
+
+    pub(crate) async fn finalize_directory_chain(
+        &self,
+        shallowest: &RelativePath,
+        deepest: &RelativePath,
+        items: Vec<crate::protocol::directory_chain::FinalizeChainMember>,
+    ) -> Result<crate::protocol::directory_chain::FinalizeChainReceipt> {
+        if !self.supports_finalize_chains() {
+            return Err(crate::remote::RemoteError::from(
+                crate::protocol::ProtocolError::InvalidMessage(
+                    "finalizer chains not enabled in this run",
+                ),
+            )
+            .into());
+        }
+        Ok(super::mutation::directory_chain::request_finalize(
+            &self.sender,
+            shallowest,
+            deepest,
+            items,
+            self.peer,
+        )
+        .await?)
     }
 
     pub(crate) async fn prepare_existing_directory(

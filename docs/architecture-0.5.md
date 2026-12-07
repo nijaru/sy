@@ -462,8 +462,14 @@ plan; the agent validates the exact chain before taking per-directory native
 admission. Independent chains can overlap. A receipt confirms an ordered
 prefix and records where execution stopped. Without a trusted receipt, the
 chain is unconfirmed and is not replayed. Preparation still drains before
-file work; child-before-parent metadata finalization is unchanged. Shallow
-plans, constrained peers, and older peers keep individual requests.
+file work. After the file, staging and deletion barriers, a separately
+negotiated timestamp-only chain can finalize up to 16 directories in
+child-to-parent order. The controller waits for other descendants of the
+shallowest member and captures each SOURCE timestamp before sending the
+chain. Each receiver operation proves its own observed destination identity
+and obtains native admission; receipts confirm only the completed prefix.
+Shallow plans, constrained peers, older peers and stronger preservation
+keep individual requests.
 
 Copied-root controls are pathless and role-checked:
 PULL reads metadata from its held SOURCE, and PUSH prepares and finalizes its

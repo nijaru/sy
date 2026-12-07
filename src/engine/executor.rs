@@ -92,8 +92,9 @@ pub enum ExecutionError {
     CopiedRootExtendedMetadata,
     #[error("SOURCE copied directory permissions changed during synchronization")]
     CopiedRootModeChanged,
-    #[error("directory chain stopped at '{path}' after {confirmed} confirmed mkdirs; {detail}; later members did not run")]
+    #[error("{operation} chain stopped at '{path}' after {confirmed} confirmed operations; {detail}; later members did not run")]
     DirectoryChainStopped {
+        operation: &'static str,
         path: RelativePath,
         confirmed: usize,
         detail: String,
@@ -642,6 +643,77 @@ impl SyncExecutor {
         )
         .await?)
     }
+    async fn finalize_chain(
+        &self,
+        items: Vec<crate::engine::finalize_journal::FinalizeMetadata>,
+    ) -> Result<()> {
+        use crate::engine::directory::{DirectoryError, DirectoryOptions};
+        use crate::protocol::directory_chain::{
+            ChainStop, FinalizeChainMember, MAX_DIRECTORY_CHAIN,
+        };
+        let EndpointPair::Push { destination, .. } = &self.endpoints else {
+            return Err(DirectoryError::InvalidShape.into());
+        };
+        if !(2..=MAX_DIRECTORY_CHAIN).contains(&items.len())
+            || items
+                .windows(2)
+                .any(|pair| pair[0].path.as_path().parent() != Some(pair[1].path.as_path()))
+        {
+            return Err(DirectoryError::InvalidShape.into());
+        }
+        let _permit = self
+            .scheduler
+            .acquire(ResourceRequest {
+                metadata_ops: 1,
+                network_writes: self.endpoints.network_writes(),
+                ..Default::default()
+            })
+            .await?;
+        self.endpoints.validate_destination().await?;
+        let mut paths = Vec::with_capacity(items.len());
+        let mut members = Vec::with_capacity(items.len());
+        for metadata in items {
+            paths.push(metadata.path.clone());
+            let (identity, modified) = crate::engine::directory::prepare_finalize(
+                self.endpoints.source(),
+                self.endpoints.destination(),
+                metadata,
+                DirectoryOptions {
+                    admission: Arc::clone(&self.run_admission),
+                    capture: self.capture(),
+                },
+            )
+            .await?
+            .into_timestamp()?;
+            members.push(FinalizeChainMember {
+                identity: *identity.as_bytes(),
+                modified,
+            });
+        }
+        let _work = self
+            .run_admission
+            .admit()
+            .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
+        let receipt = destination
+            .finalize_directory_chain(&paths[paths.len() - 1], &paths[0], members)
+            .await?;
+        if let Some(stop) = receipt.stop {
+            let confirmed = usize::from(receipt.completed);
+            let path = paths.swap_remove(confirmed);
+            let detail = match stop {
+                ChainStop::Cancelled => "finalizer was not admitted".to_owned(),
+                ChainStop::Unconfirmed(reason) => format!("finalizer is unconfirmed: {reason}"),
+            };
+            return Err(ExecutionError::DirectoryChainStopped {
+                operation: "directory finalization",
+                path,
+                confirmed,
+                detail,
+            });
+        }
+        Ok(())
+    }
+
     pub async fn execute_finalize(
         &self,
         metadata: crate::engine::finalize_journal::FinalizeMetadata,
@@ -815,6 +887,7 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
                 ChainStop::Unconfirmed(reason) => format!("mkdir is unconfirmed: {reason}"),
             };
             return Err(ExecutionError::DirectoryChainStopped {
+                operation: "mkdir",
                 path,
                 confirmed: count,
                 detail,
@@ -967,6 +1040,17 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
         metadata: crate::engine::finalize_journal::FinalizeMetadata,
     ) -> Result<()> {
         Self::execute_finalize(self, metadata).await
+    }
+    fn uses_finalize_chains(&self) -> bool {
+        self.directory_chains
+            && matches!(&self.endpoints, EndpointPair::Push { destination, .. }
+            if destination.supports_finalize_chains())
+    }
+    async fn execute_finalize_chain(
+        &self,
+        items: Vec<crate::engine::finalize_journal::FinalizeMetadata>,
+    ) -> Result<()> {
+        self.finalize_chain(items).await
     }
     async fn execute_hardlink_group(
         &self,

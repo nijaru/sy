@@ -565,6 +565,19 @@ impl PreparedDirectory<'_> {
     }
 }
 impl PreparedDirectoryMetadata<'_> {
+    pub(crate) fn into_timestamp(self) -> Result<(EntryIdentity, Timestamp)> {
+        if self.update.unix_mode.is_some()
+            || !self.update.preservation.is_empty()
+            || self.update.flags.is_some()
+        {
+            return Err(DirectoryError::InvalidShape);
+        }
+        Ok((
+            self.expected,
+            self.update.modified.ok_or(DirectoryError::InvalidShape)?,
+        ))
+    }
+
     pub(crate) async fn publish(self) -> Result<()> {
         let _work = self
             .admission

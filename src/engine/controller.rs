@@ -1383,6 +1383,20 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
         &self,
         metadata: FinalizeMetadata,
     ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send;
+    fn uses_finalize_chains(&self) -> bool {
+        false
+    }
+    fn execute_finalize_chain(
+        &self,
+        items: Vec<FinalizeMetadata>,
+    ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send {
+        async move {
+            for item in items {
+                self.execute_finalize(item).await?;
+            }
+            Ok(())
+        }
+    }
     fn finish_deferred_source_removals(
         &self,
     ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send;
@@ -1952,8 +1966,17 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         finalize: &mut FinalizeJournalReader,
         summary: &mut SyncSummary,
     ) -> Result<()> {
+        use crate::protocol::directory_chain::{MAX_CHAIN_PATH_BYTES, MAX_DIRECTORY_CHAIN};
         let phase = crate::engine::directory::DirectoryPhase::new(self.max_in_flight.get());
         let mut window = DirectoryWindow::new(self.max_in_flight.get());
+        let chains = self.executor.uses_finalize_chains();
+        let eligible = |metadata: &FinalizeMetadata| {
+            matches!(metadata.target, DirectoryTarget::Observed(_))
+                && metadata.unix_mode.is_none()
+                && metadata.modified.is_some()
+                && chain_path_fits(&metadata.path, MAX_CHAIN_PATH_BYTES)
+        };
+        let mut deferred = None;
         let result = async {
             let mut end = false;
             while !end || !window.is_empty() {
@@ -1964,24 +1987,51 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                     continue;
                 }
                 self.check_active()?;
-                let Some(metadata) = finalize.next().await? else {
+                let metadata = match deferred.take() {
+                    Some(item) => Some(item),
+                    None => finalize.next().await?,
+                };
+                let Some(metadata) = metadata else {
                     end = true;
                     continue;
                 };
                 let executor = Arc::clone(&self.executor);
-                let key = DirectorySlotKey::new(&metadata);
+                let mut key = DirectorySlotKey::new(&metadata);
                 let path = metadata.path.clone();
-                window.push(
-                    key,
+                let mut tail: Vec<FinalizeMetadata> = Vec::new();
+                if chains && eligible(&metadata) {
+                    while tail.len() < MAX_DIRECTORY_CHAIN - 1 {
+                        let Some(next) = finalize.next().await? else {
+                            break;
+                        };
+                        if key.path.as_path().parent() != Some(next.path.as_path())
+                            || !eligible(&next)
+                            || !window.extend_chain_key(&mut key, &next)
+                        {
+                            deferred = Some(next);
+                            break;
+                        }
+                        // An earlier sibling may block the shallowest member
+                        // even if it is unrelated to the deepest member.
+                        key.path = next.path.clone();
+                        tail.push(next);
+                    }
+                }
+                let error = move |error| ControllerError::CommittedDirectoryFinalization {
+                    path,
+                    source: Box::new(error),
+                };
+                let job = if tail.is_empty() {
                     DirectoryJob::Waiting(Box::pin(async move {
-                        executor.execute_finalize(metadata).await.map_err(|error| {
-                            ControllerError::CommittedDirectoryFinalization {
-                                path,
-                                source: Box::new(error),
-                            }
-                        })
-                    })),
-                );
+                        executor.execute_finalize(metadata).await.map_err(error)
+                    }))
+                } else {
+                    DirectoryJob::Waiting(Box::pin(async move {
+                        let items = std::iter::once(metadata).chain(tail).collect();
+                        executor.execute_finalize_chain(items).await.map_err(error)
+                    }))
+                };
+                window.push(key, job);
             }
             Ok(())
         }

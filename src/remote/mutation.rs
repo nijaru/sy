@@ -1,7 +1,7 @@
 use crate::engine::domain::{EntryIdentity, EntryKind, RelativePath, RemovalOutcome, Timestamp};
 use crate::protocol::{
-    Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, StreamId, WireEntryKind, WireMutation,
-    WireMutationAction, WireMutationResult,
+    CapabilitySet, Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, StreamId,
+    WireEntryKind, WireMutation, WireMutationAction, WireMutationResult,
 };
 use crate::remote::path::{
     decode_native_target, decode_relative_path, encode_native_target, encode_relative_path,
@@ -30,6 +30,9 @@ pub enum RemoteMutationError {
 
     #[error("remote namespace mutation failed: {0}")]
     Peer(String),
+
+    #[error(transparent)]
+    Finalize(Box<super::metadata::RemoteMetadataError>),
 
     #[error("namespace mutation worker failed: {0}")]
     Worker(String),
@@ -298,7 +301,7 @@ pub(super) async fn serve_incoming_mutation_rooted(
     sender: &RouterSender,
     peer: PlatformOs,
     tree_spelling: bool,
-    directory_chains: bool,
+    directory_chains: CapabilitySet,
 ) -> Result<()> {
     ensure_compatible_path_encoding(peer)?;
     let IncomingStream {
@@ -328,7 +331,7 @@ pub(super) async fn serve_incoming_mutation_rooted(
     }
     let (path, action) = mutation.into_parts();
     if let WireMutationAction::CreateDirectoryChain { last } = action {
-        if !directory_chains {
+        if !directory_chains.contains(CapabilitySet::MKDIR_CHAINS) {
             return Err(
                 ProtocolError::InvalidMessage("directory chains not enabled in this run").into(),
             );
@@ -336,6 +339,19 @@ pub(super) async fn serve_incoming_mutation_rooted(
         let head = decode_relative_path(path, peer)?;
         let last = decode_relative_path(last, peer)?;
         return directory_chain::serve(rooted, sender, stream_id, head, last).await;
+    }
+    if let WireMutationAction::FinalizeDirectoryChain { deepest, items } = action {
+        if !directory_chains.contains(CapabilitySet::FINALIZE_CHAINS) {
+            return Err(
+                ProtocolError::InvalidMessage("finalizer chains not enabled in this run").into(),
+            );
+        }
+        let shallowest = decode_relative_path(path, peer)?;
+        let deepest = decode_relative_path(deepest, peer)?;
+        return directory_chain::serve_finalize(
+            rooted, sender, stream_id, shallowest, deepest, items,
+        )
+        .await;
     }
     let result = tokio::task::spawn_blocking(move || {
         let relative = decode_relative_path(path, peer)?;
@@ -375,7 +391,8 @@ fn apply_mutation(
     peer: PlatformOs,
 ) -> Result<WireMutationResult> {
     match action {
-        WireMutationAction::CreateDirectoryChain { .. } => {
+        WireMutationAction::CreateDirectoryChain { .. }
+        | WireMutationAction::FinalizeDirectoryChain { .. } => {
             Err(ProtocolError::InvalidMessage("directory chain bypassed batch handler").into())
         }
         WireMutationAction::CreateDirectory { private } => {
@@ -719,7 +736,7 @@ mod tests {
                     &sender,
                     peer,
                     false,
-                    false,
+                    CapabilitySet::empty(),
                 )
                 .await
                 .unwrap();
@@ -834,7 +851,12 @@ mod tests {
                 let server_task = tokio::spawn(async move {
                     let incoming = server.incoming().recv().await.unwrap().unwrap();
                     let result = serve_incoming_mutation_rooted(
-                        rooted, incoming, &sender, peer, false, false,
+                        rooted,
+                        incoming,
+                        &sender,
+                        peer,
+                        false,
+                        CapabilitySet::empty(),
                     )
                     .await;
                     drop(server);
@@ -1117,8 +1139,15 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let incoming = server.incoming().recv().await.unwrap().unwrap();
-            let result =
-                serve_incoming_mutation_rooted(rooted, incoming, &sender, peer, false, false).await;
+            let result = serve_incoming_mutation_rooted(
+                rooted,
+                incoming,
+                &sender,
+                peer,
+                false,
+                CapabilitySet::empty(),
+            )
+            .await;
             drop(server);
             drop(sender);
             result
@@ -1156,10 +1185,16 @@ async fn backup_refusal_is_flushed_with_the_native_error() {
     let peer = crate::protocol::Platform::current().os;
     let server = tokio::spawn(async move {
         let incoming = server.incoming().recv().await.unwrap().unwrap();
-        let error =
-            serve_incoming_mutation_rooted(rooted, incoming, &server.sender(), peer, false, false)
-                .await
-                .unwrap_err();
+        let error = serve_incoming_mutation_rooted(
+            rooted,
+            incoming,
+            &server.sender(),
+            peer,
+            false,
+            CapabilitySet::empty(),
+        )
+        .await
+        .unwrap_err();
         server.shutdown().await.unwrap();
         error
     });

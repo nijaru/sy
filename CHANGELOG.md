@@ -56,7 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are unchanged.
 - Reduce mkdir round trips on delayed fresh PUSHes of deep trees with
   compatible peers. The receiver runs short parent-to-child chains with the
-  same native checks for every directory. Older peers keep individual requests.
+  same native checks for every directory. Timestamp-only finalization on
+  these pushes also groups short child-to-parent chains. Older peers keep
+  individual requests.
 
 ### Fixed
 

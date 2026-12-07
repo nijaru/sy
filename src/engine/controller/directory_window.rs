@@ -19,7 +19,7 @@ pub(super) enum DirectoryJob<T> {
 }
 
 pub(super) struct DirectorySlotKey {
-    path: RelativePath,
+    pub(super) path: RelativePath,
     bytes: usize,
     entries: usize,
 }

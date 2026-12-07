@@ -155,20 +155,15 @@ pub async fn serve(
     let expected = EntryIdentity::from_bytes(request.identity);
     let preservation = from_wire(request.preservation)?;
     drop(incoming);
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        rooted.verify_root_path_blocking()?;
-        rooted.finalize_directory_blocking(
+    tokio::task::spawn_blocking(move || {
+        apply(
+            &rooted,
             &path,
             expected,
             request.mode,
             request.modified,
             &preservation,
-        )?;
-        crate::endpoint::local::verify_committed_root(
-            &rooted,
-            &rooted.root_path().join(path.as_path()),
-        )?;
-        Ok(())
+        )
     })
     .await
     .map_err(|error| RemoteMetadataError::Worker(error.to_string()))??;
@@ -180,5 +175,22 @@ pub async fn serve(
             Bytes::new(),
         )?)
         .await?;
+    Ok(())
+}
+
+pub(super) fn apply(
+    rooted: &RootedFs,
+    path: &RelativePath,
+    expected: EntryIdentity,
+    mode: Option<u32>,
+    modified: Option<Timestamp>,
+    preservation: &DirectoryPreservation,
+) -> Result<()> {
+    rooted.verify_root_path_blocking()?;
+    rooted.finalize_directory_blocking(path, expected, mode, modified, preservation)?;
+    crate::endpoint::local::verify_committed_root(
+        rooted,
+        &rooted.root_path().join(path.as_path()),
+    )?;
     Ok(())
 }

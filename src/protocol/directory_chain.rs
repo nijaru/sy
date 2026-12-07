@@ -1,6 +1,7 @@
 //! Bounded receipts for an ordered chain of new directories.
 use super::codec::{decode_control, encode_control};
 use super::{ProtocolError, Result};
+use crate::engine::domain::Timestamp;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,78 @@ impl DirectoryChainReceipt {
             ));
         }
         Ok(receipt)
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FinalizeChainMember {
+    pub identity: [u8; 32],
+    pub modified: Timestamp,
+}
+
+pub(super) fn decode_members<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<FinalizeChainMember>, D::Error> {
+    struct Members;
+    impl<'de> serde::de::Visitor<'de> for Members {
+        type Value = Vec<FinalizeChainMember>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "two to {MAX_DIRECTORY_CHAIN} exact directory timestamps")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let bad_count = || serde::de::Error::custom("invalid finalizer chain count");
+            if seq
+                .size_hint()
+                .is_some_and(|n| !(2..=MAX_DIRECTORY_CHAIN).contains(&n))
+            {
+                return Err(bad_count());
+            }
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element()? {
+                if items.len() == MAX_DIRECTORY_CHAIN {
+                    return Err(bad_count());
+                }
+                items.push(item);
+            }
+            if items.len() < 2 {
+                return Err(bad_count());
+            }
+            Ok(items)
+        }
+    }
+    deserializer.deserialize_seq(Members)
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FinalizeChainReceipt {
+    pub completed: u8,
+    pub stop: Option<ChainStop>,
+}
+
+impl FinalizeChainReceipt {
+    const MAX_BYTES: usize = MAX_CHAIN_STOP_BYTES + 8;
+
+    pub(crate) fn encode(&self) -> Result<Bytes> {
+        encode_control(self, Self::MAX_BYTES)
+    }
+
+    pub(crate) fn decode(payload: &[u8], expected: usize) -> Result<Self> {
+        let value: Self = decode_control(payload, Self::MAX_BYTES)?;
+        let done = usize::from(value.completed);
+        if !(2..=MAX_DIRECTORY_CHAIN).contains(&expected)
+            || done > expected
+            || (done == expected) != value.stop.is_none()
+            || matches!(&value.stop, Some(ChainStop::Unconfirmed(detail))
+                if detail.len() > MAX_CHAIN_STOP_BYTES || detail.chars().any(char::is_control))
+        {
+            return Err(ProtocolError::InvalidMessage(
+                "invalid finalizer chain receipt",
+            ));
+        }
+        Ok(value)
     }
 }
 

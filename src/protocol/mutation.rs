@@ -59,6 +59,11 @@ pub(crate) enum WireMutationAction {
     CreateDirectoryChain {
         last: RelativeWirePath,
     },
+    FinalizeDirectoryChain {
+        deepest: RelativeWirePath,
+        #[serde(deserialize_with = "super::directory_chain::decode_members")]
+        items: Vec<super::directory_chain::FinalizeChainMember>,
+    },
 }
 
 impl WireMutationAction {
@@ -99,14 +104,42 @@ impl WireMutation {
         }
     }
 
+    pub(crate) fn finalize_directory_chain(
+        path: RelativeWirePath,
+        deepest: RelativeWirePath,
+        items: Vec<super::directory_chain::FinalizeChainMember>,
+    ) -> Self {
+        Self {
+            action: WireMutationAction::FinalizeDirectoryChain { deepest, items },
+            path,
+        }
+    }
+
     fn validate(&self) -> Result<()> {
-        if let WireMutationAction::CreateDirectoryChain { last } = &self.action {
-            let max = super::directory_chain::MAX_CHAIN_PATH_BYTES;
-            if self.path.as_encoded().len() > max || last.as_encoded().len() > max {
-                return Err(ProtocolError::InvalidMessage(
-                    "directory chain path exceeds its byte bound",
-                ));
+        use super::directory_chain::{MAX_CHAIN_PATH_BYTES, MAX_DIRECTORY_CHAIN};
+        let endpoint = match &self.action {
+            WireMutationAction::CreateDirectoryChain { last } => Some(last),
+            WireMutationAction::FinalizeDirectoryChain { deepest, items } => {
+                if !(2..=MAX_DIRECTORY_CHAIN).contains(&items.len())
+                    || items
+                        .iter()
+                        .any(|item| item.modified.to_system_time().is_none())
+                {
+                    return Err(ProtocolError::InvalidMessage(
+                        "invalid finalizer chain items",
+                    ));
+                }
+                Some(deepest)
             }
+            _ => None,
+        };
+        if endpoint.is_some_and(|endpoint| {
+            self.path.as_encoded().len() > MAX_CHAIN_PATH_BYTES
+                || endpoint.as_encoded().len() > MAX_CHAIN_PATH_BYTES
+        }) {
+            return Err(ProtocolError::InvalidMessage(
+                "directory chain path exceeds its byte bound",
+            ));
         }
         self.action.validate()
     }

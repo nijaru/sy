@@ -15,6 +15,7 @@ struct Finalizer {
     created: Mutex<Vec<RelativePath>>,
     chains: bool,
     chain_sizes: Mutex<Vec<usize>>,
+    finalize_sizes: Mutex<Vec<usize>>,
 }
 
 impl SyncPlanExecutor for Finalizer {
@@ -109,6 +110,16 @@ impl SyncPlanExecutor for Finalizer {
         self.finished.lock().unwrap().push(metadata.path);
         Ok(())
     }
+    fn uses_finalize_chains(&self) -> bool {
+        self.chains
+    }
+    async fn execute_finalize_chain(&self, items: Vec<FinalizeMetadata>) -> std::io::Result<()> {
+        self.finalize_sizes.lock().unwrap().push(items.len());
+        for item in items {
+            self.execute_finalize(item).await?;
+        }
+        Ok(())
+    }
     async fn finish_deferred_source_removals(&self) -> std::io::Result<()> {
         Ok(())
     }
@@ -174,6 +185,52 @@ async fn independent_finalizers_overlap_but_ancestors_wait_for_slow_children() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn finalizer_chain_waits_for_siblings_of_its_deepest_item() {
+    let executor = Arc::new(Finalizer {
+        chains: true,
+        ..Default::default()
+    });
+    let execution = ControllerExecution {
+        executor: executor.clone(),
+        max_in_flight: NonZeroUsize::new(2).unwrap(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    let mut journal = FinalizeJournal::new().await.unwrap();
+    for name in [
+        "root",
+        "root/branch",
+        "root/branch/fast",
+        "root/branch/slow",
+    ] {
+        let mut record = metadata(name);
+        record.target = DirectoryTarget::Observed(EntryIdentity::from_bytes([1; 32]));
+        record.unix_mode = None;
+        record.modified = Some(crate::engine::finalize_journal::TimeIntent::Exact(
+            crate::engine::domain::Timestamp::UNIX_EPOCH,
+        ));
+        journal.append(&record).await.unwrap();
+    }
+    let mut summary = SyncSummary::default();
+    execution
+        .finalize_directories(&mut journal.seal().await.unwrap(), &mut summary)
+        .await
+        .unwrap();
+    assert_eq!(summary.finalized_metadata, 4);
+    assert_eq!(*executor.finalize_sizes.lock().unwrap(), [3]);
+    let finished = executor.finished.lock().unwrap();
+    assert_eq!(
+        *finished,
+        [
+            "root/branch/slow",
+            "root/branch/fast",
+            "root/branch",
+            "root"
+        ]
+        .map(|p| RelativePath::new(p).unwrap())
+    );
 }
 
 #[tokio::test]

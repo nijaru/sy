@@ -1,6 +1,9 @@
 use super::{receive_ack_frame, send_mutation, RemoteMutationError, Result};
 use crate::engine::domain::RelativePath;
-use crate::protocol::directory_chain::{ChainStop, DirectoryChainReceipt, MAX_DIRECTORY_CHAIN};
+use crate::protocol::directory_chain::{
+    ChainStop, DirectoryChainReceipt, FinalizeChainMember, FinalizeChainReceipt,
+    MAX_DIRECTORY_CHAIN,
+};
 use crate::protocol::{
     Frame, FrameFlags, FrameKind, PlatformOs, ProtocolError, StreamId, WireMutation,
 };
@@ -100,6 +103,97 @@ pub(super) async fn serve(
     failure.map_or(Ok(()), |error| Err(error.into()))
 }
 
+pub(in crate::remote) async fn request_finalize(
+    sender: &RouterSender,
+    shallowest: &RelativePath,
+    deepest: &RelativePath,
+    items: Vec<FinalizeChainMember>,
+    peer: PlatformOs,
+) -> Result<FinalizeChainReceipt> {
+    ensure_compatible_path_encoding(peer)?;
+    let count = items.len();
+    let mutation = WireMutation::finalize_directory_chain(
+        encode_relative_path(shallowest.as_path())?,
+        encode_relative_path(deepest.as_path())?,
+        items,
+    );
+    let result = async {
+        let mut inbox = send_mutation(sender, mutation).await?;
+        let stream_id = inbox.stream_id();
+        let frame = receive_ack_frame(&mut inbox, stream_id).await?;
+        Ok(FinalizeChainReceipt::decode(
+            frame.frame().payload(),
+            count,
+        )?)
+    };
+    result
+        .await
+        .map_err(|source| RemoteMutationError::DirectoryChainUnconfirmed {
+            head: deepest.clone(),
+            last: shallowest.clone(),
+            source: Box::new(source),
+        })
+}
+
+pub(super) async fn serve_finalize(
+    rooted: RootedFs,
+    sender: &RouterSender,
+    stream: StreamId,
+    shallowest: RelativePath,
+    deepest: RelativePath,
+    items: Vec<FinalizeChainMember>,
+) -> Result<()> {
+    let paths = paths(shallowest, deepest)?;
+    if paths.len() != items.len() {
+        return Err(
+            ProtocolError::InvalidMessage("finalizer chain count does not match path").into(),
+        );
+    }
+    let (receipt, failure) = tokio::task::spawn_blocking(move || {
+        let mut receipt = FinalizeChainReceipt::default();
+        for (path, item) in paths.into_iter().rev().zip(items) {
+            let result = super::super::directory::apply(
+                &rooted,
+                &path,
+                crate::engine::domain::EntryIdentity::from_bytes(item.identity),
+                None,
+                Some(item.modified),
+                &Default::default(),
+            );
+            if let Err(error) = result {
+                receipt.stop = Some(
+                    if matches!(
+                        error,
+                        super::super::metadata::RemoteMetadataError::RootedFs(
+                            RootedFsError::CommitCancelled
+                        )
+                    ) {
+                        ChainStop::Cancelled
+                    } else {
+                        ChainStop::unconfirmed(&error.to_string())
+                    },
+                );
+                return (receipt, Some(error));
+            }
+            receipt.completed += 1;
+        }
+        (receipt, None)
+    })
+    .await
+    .map_err(|error| RemoteMutationError::Worker(error.to_string()))?;
+    sender
+        .send(Frame::new(
+            FrameKind::Ack,
+            FrameFlags::empty(),
+            stream,
+            receipt.encode()?,
+        )?)
+        .await?;
+    failure.map_or(Ok(()), |error| {
+        Err(RemoteMutationError::Finalize(Box::new(error)))
+    })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -128,6 +222,81 @@ mod tests {
             "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r",
         ] {
             assert!(paths(rel("a/b"), rel(tail)).is_err(), "{tail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn finalizer_chain_reports_prefix_and_joins_the_admitted_timestamp() {
+        use crate::engine::domain::Timestamp;
+        use crate::protocol::CapabilitySet;
+        for disconnect in [false, true] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let root = tempfile::tempdir().unwrap();
+                let shallowest = rel("a");
+                let parent = rel("a/b");
+                let deepest = rel("a/b/c");
+                let (mut rooted, authority) = RootedFs::open(root.path().into()).await.unwrap()
+                    .with_namespace_qualification().await.unwrap();
+                authority.wire_qualify_new_parent(&deepest).await.unwrap();
+                authority.seal().await.unwrap();
+                let modified = Timestamp::new(1_700_000_123, 0).unwrap();
+                let items = [&shallowest, &parent, &deepest].into_iter().map(|path| {
+                    let identity = rooted.create_directory_with_access_blocking(path, false).unwrap();
+                    FinalizeChainMember { identity: *identity.as_bytes(), modified }
+                }).collect::<Vec<_>>().into_iter().rev().collect();
+                let (client, server) = tokio::io::duplex(4096);
+                let (cr, cw) = tokio::io::split(client);
+                let (sr, sw) = tokio::io::split(server);
+                let client = FrameRouter::start(cr, cw, RouterRole::Client, RouterConfig::default()).unwrap();
+                let mut server = FrameRouter::start(sr, sw, RouterRole::Server, RouterConfig::default()).unwrap();
+                let cs = client.sender();
+                let ss = server.sender();
+                let run = Arc::new(PublicationAdmission::default());
+                rooted.bind_session_mutations(ss.publication_admission(), false);
+                rooted.bind_run_mutations(Arc::clone(&run));
+                let (reached, paused) = tokio::sync::oneshot::channel();
+                let (resume, wait) = std::sync::mpsc::channel();
+                rooted.pause_mutation_at(1, PublicationPause {
+                    point: if disconnect { PublicationPausePoint::AfterAdmission } else { PublicationPausePoint::BeforeAdmission },
+                    reached,
+                    resume: wait,
+                });
+                let peer = Platform::current().os;
+                let task = tokio::spawn({
+                    let ss = ss.clone();
+                    async move {
+                        let incoming = server.incoming().recv().await.unwrap().unwrap();
+                        super::super::serve_incoming_mutation_rooted(rooted, incoming, &ss, peer, false, CapabilitySet::FINALIZE_CHAINS).await
+                    }
+                });
+                let result = request_finalize(&cs, &shallowest, &deepest, items, peer);
+                tokio::pin!(result);
+                tokio::select! {
+                    reached = paused => reached.unwrap(),
+                    actual = &mut result => panic!("finalizer returned before second admission: {actual:?}"),
+                }
+                let changed = |path: &RelativePath| {
+                    std::fs::metadata(root.path().join(path.as_path())).unwrap().modified().unwrap()
+                        == modified.to_system_time().unwrap()
+                };
+                assert!(changed(&deepest));
+                assert!(!changed(&parent));
+                if disconnect {
+                    ss.fail(Arc::new(RouterError::WriterClosed));
+                } else {
+                    run.close();
+                }
+                resume.send(()).unwrap();
+                let result = result.await;
+                assert!(task.await.unwrap().is_err());
+                assert_eq!(changed(&parent), disconnect);
+                assert!(!changed(&shallowest));
+                if disconnect {
+                    assert!(matches!(result, Err(RemoteMutationError::DirectoryChainUnconfirmed { .. })));
+                } else {
+                    assert_eq!(result.unwrap(), FinalizeChainReceipt { completed: 1, stop: Some(ChainStop::Cancelled) });
+                }
+            }).await.unwrap();
         }
     }
 
@@ -166,7 +335,7 @@ mod tests {
                     let ss = ss.clone();
                     async move {
                         let incoming = server.incoming().recv().await.unwrap().unwrap();
-                        super::super::serve_incoming_mutation_rooted(rooted, incoming, &ss, peer, false, true).await
+                        super::super::serve_incoming_mutation_rooted(rooted, incoming, &ss, peer, false, crate::protocol::CapabilitySet::MKDIR_CHAINS).await
                     }
                 });
                 let request = request(&cs, &head, &last, 3, peer);
