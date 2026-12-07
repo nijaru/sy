@@ -226,6 +226,13 @@ It retains no active SOURCE reader or bulk producer. Publication cannot reopen
 SOURCE reads implicitly. Preparation failure aborts that operation's private
 stage and leaves the old regular destination intact.
 
+The receiver can bound joined native commit work separately from transfer
+credit. Only an admitted file stream with a prepared stage and explicit
+publish request can wait for a commit slot. A slot grants no mutation authority:
+the native owner still takes late admission and proves the same bindings.
+On disconnect, join cleanup for waiting stages and keep ownership of already
+admitted commits. A commit slot need not be held while sending the receipt.
+
 Open the actual source read handle and capture its current version before bytes
 and requested preservation are read; verify it afterward. Use that handle for
 both bytes and metadata. Discovery supplies a candidate, not an immutable

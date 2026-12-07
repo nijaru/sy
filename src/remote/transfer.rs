@@ -19,7 +19,7 @@ use std::io::{self, Read};
 #[cfg(test)]
 use std::io::{Seek, Write};
 use std::path::PathBuf;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 pub(crate) const PRODUCER_QUEUE_DEPTH: usize = 8;
 pub(crate) mod population;
@@ -1016,6 +1016,27 @@ pub async fn serve_incoming_file_rooted(
     group_scope: Option<crate::protocol::ResolvedOperand>,
     acls_supported: bool,
 ) -> Result<TransferSummary> {
+    serve_incoming_file_with_commit_slots(
+        rooted,
+        incoming,
+        sender,
+        peer,
+        group_scope,
+        acls_supported,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn serve_incoming_file_with_commit_slots(
+    rooted: RootedFs,
+    incoming: IncomingStream,
+    sender: &RouterSender,
+    peer: PlatformOs,
+    group_scope: Option<crate::protocol::ResolvedOperand>,
+    acls_supported: bool,
+    slots: Option<&Semaphore>,
+) -> Result<TransferSummary> {
     let IncomingStream { first, mut inbox } = incoming;
     let stream_id = inbox.stream_id();
     let ready = async {
@@ -1039,8 +1060,9 @@ pub async fn serve_incoming_file_rooted(
             return Err(error);
         }
     };
+    let slots = slots.filter(|_| ready.uses_small_commit_slots());
     let (summary, publication) =
-        publish_ready_reconstruction(ready, &mut inbox, sender, peer, group_scope).await?;
+        publish_ready_reconstruction(ready, &mut inbox, sender, peer, group_scope, slots).await?;
     if let Some(publication) = publication {
         // Native work is complete even if the final flush is still pending.
         inbox.retire_admission();
@@ -1056,12 +1078,30 @@ pub async fn serve_incoming_file_rooted(
     Ok(summary)
 }
 
+async fn abort_ready_after(
+    ready: population::ReadyReconstruction,
+    operation: RemoteTransferError,
+) -> RemoteTransferError {
+    let aborted = tokio::task::spawn_blocking(move || ready.abort_blocking())
+        .await
+        .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))
+        .and_then(|result| result);
+    match aborted {
+        Ok(()) => operation,
+        Err(abort) => RemoteTransferError::ReconstructionAbortFailed {
+            operation: Box::new(operation),
+            abort: Box::new(abort),
+        },
+    }
+}
+
 async fn publish_ready_reconstruction(
     ready: population::ReadyReconstruction,
     inbox: &mut StreamInbox,
     sender: &RouterSender,
     peer: PlatformOs,
     group_scope: Option<crate::protocol::ResolvedOperand>,
+    slots: Option<&Semaphore>,
 ) -> Result<(
     TransferSummary,
     Option<crate::rooted_fs::PublishedFileProof>,
@@ -1116,17 +1156,7 @@ async fn publish_ready_reconstruction(
         });
     }
     if let Err(operation) = requested {
-        let aborted = tokio::task::spawn_blocking(move || ready.abort_blocking())
-            .await
-            .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))
-            .and_then(|result| result);
-        return match aborted {
-            Ok(()) => Err(operation),
-            Err(abort) => Err(RemoteTransferError::ReconstructionAbortFailed {
-                operation: Box::new(operation),
-                abort: Box::new(abort),
-            }),
-        };
+        return Err(abort_ready_after(ready, operation).await);
     }
     if let Some(scope) = group_scope.filter(|_| {
         requested
@@ -1138,11 +1168,7 @@ async fn publish_ready_reconstruction(
             .map(|summary| (summary, None))
             .map_err(|error| RemoteTransferError::Group(Box::new(error)));
     }
-    let admission = sender.publication_admission();
-    let committed = tokio::task::spawn_blocking(move || ready.commit_blocking(&admission))
-        .await
-        .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))?;
-    match committed {
+    match run_ready_commit(ready, sender, slots).await? {
         Ok((summary, proof)) => Ok((summary, Some(proof))),
         Err(error) => {
             let (flags, detail) = match &error {
@@ -1158,6 +1184,35 @@ async fn publish_ready_reconstruction(
             Err(error)
         }
     }
+}
+
+// The outer error is a queue cancellation or worker join failure. Only the
+// inner result comes from native publication and drives its receipt flags.
+async fn run_ready_commit(
+    ready: population::ReadyReconstruction,
+    sender: &RouterSender,
+    slots: Option<&Semaphore>,
+) -> Result<Result<(TransferSummary, crate::rooted_fs::PublishedFileProof)>> {
+    // Only already admitted file streams can wait here, after consuming the
+    // publish request. A slot is not native mutation admission. Keep it
+    // through the joined commit, but not through reply queuing or flushing.
+    let _slot = if let Some(slots) = slots {
+        let permit = tokio::select! {
+            biased;
+            error = sender.closed() => Err(RemoteTransferError::Router(error)),
+            permit = slots.acquire() => Ok(permit.expect("commit slots never close")),
+        };
+        match permit {
+            Ok(permit) => Some(permit),
+            Err(operation) => return Err(abort_ready_after(ready, operation).await),
+        }
+    } else {
+        None
+    };
+    let admission = sender.publication_admission();
+    tokio::task::spawn_blocking(move || ready.commit_blocking(&admission))
+        .await
+        .map_err(|error| RemoteTransferError::ReconstructionJoin(error.to_string()))
 }
 
 #[cfg(test)]

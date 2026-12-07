@@ -42,7 +42,7 @@ use crate::remote::signature::{
     RemoteSignatureError, SignatureEvent, SignatureStream,
 };
 use crate::remote::transfer::{
-    request_file_transfer, serve_incoming_file_rooted, RemoteTransferError,
+    request_file_transfer, serve_incoming_file_with_commit_slots, RemoteTransferError,
 };
 use crate::remote::xattr::{request_read_xattrs, serve_incoming_xattr_rooted, RemoteXattrError};
 use crate::remote::{server_handshake_with, OpenedServerSession, SessionRoot};
@@ -537,6 +537,7 @@ pub struct ServerFileHandler {
     peer: PlatformOs,
     group_scope: Option<crate::protocol::ResolvedOperand>,
     acls_supported: bool,
+    commit_slots: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
 impl ServerFileHandler {
@@ -544,13 +545,14 @@ impl ServerFileHandler {
         &self,
         incoming: IncomingStream,
     ) -> crate::remote::transfer::Result<TransferSummary> {
-        serve_incoming_file_rooted(
+        serve_incoming_file_with_commit_slots(
             self.rooted.clone(),
             incoming,
             &self.sender,
             self.peer,
             self.group_scope.clone(),
             self.acls_supported,
+            self.commit_slots.as_deref(),
         )
         .await
     }
@@ -656,6 +658,7 @@ pub struct ServerRemoteSession {
 }
 
 struct RunNamespace {
+    commit_slots: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     authority: std::sync::Arc<dyn crate::engine::namespace::NamespaceQualification>,
     tree_spelling: bool,
     parent_batch: bool,
@@ -885,7 +888,13 @@ impl ServerRemoteSession {
             && capabilities.contains(CapabilitySet::NAMESPACE_NEW_PARENT_BATCH)
             && (parent_batch
                 || capabilities.contains(CapabilitySet::NAMESPACE_UNIFORM_NEW_PARENTS));
+        // Small fixed-mode NTFS creates compete in the native worker, not
+        // for stream credit. Rebuild this lane only with the run authority,
+        // after the previous handlers have drained. No negotiated wire change.
+        let commit_slots = (cfg!(target_os = "linux") && self.sender().short_push_turn())
+            .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
         self.namespace = Some(RunNamespace {
+            commit_slots,
             authority: std::sync::Arc::new(authority),
             tree_spelling,
             parent_batch,
@@ -940,6 +949,10 @@ impl ServerRemoteSession {
                 .contains(CapabilitySet::HARDLINK)
                 .then(|| self.opened.ready.resolved.clone()),
             acls_supported: self.opened.ready.capabilities.contains(CapabilitySet::ACL),
+            commit_slots: self
+                .namespace
+                .as_ref()
+                .and_then(|run| run.commit_slots.clone()),
         })
     }
 

@@ -20,6 +20,19 @@ impl RootedStagedFile {
         &mut self.file
     }
 
+    /// Scheduling hint from the actual held stage, not the root's mount or
+    /// new authority for a native operation.
+    pub(crate) fn uses_fixed_mode_ntfs_stage(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let mount = self.namespace.mount;
+            mount.class == crate::fs_util::namespace::MountClass::Ntfs3g
+                && !mount.enforces_private_permissions
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     /// Check only the original held parent before ordinary remote publication.
     /// The native commit still rewalks the sealed ancestry and refuses any
     /// arrival at the destination before it publishes.

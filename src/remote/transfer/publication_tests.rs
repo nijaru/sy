@@ -619,6 +619,102 @@ async fn transport_loss_after_capture_joins_cleanup_without_publication() {
 }
 
 #[tokio::test]
+async fn commit_slots_abort_waiting_stage_and_join_admitted_publication() {
+    use crate::remote::data::DataChunk;
+    use crate::remote::router::RouterError;
+    use crate::rooted_fs::{PublicationPause, PublicationPausePoint};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn capture_ready(
+        root: RootedFs,
+        leaf: &str,
+        pause: Option<PublicationPause>,
+    ) -> population::ReadyReconstruction {
+        let relative = RelativePath::new(leaf).unwrap();
+        let mut prepared = prepare_reconstruction(root, &relative, None).unwrap();
+        if let Some(pause) = pause {
+            prepared.staged.pause_publication(pause);
+        }
+        let (tx, rx) = mpsc::channel(2);
+        tx.try_send(ReconstructionOp::Data(DataChunk::Plain(Bytes::from_static(b"new"))).into())
+            .ok()
+            .unwrap();
+        tx.try_send(
+            ReconstructionOp::End(WireFileEnd::new(3, *blake3::hash(b"new").as_bytes())).into(),
+        )
+        .ok()
+        .unwrap();
+        let begin = WireFileBegin::whole(encode_relative_path(relative.as_path()).unwrap(), 3);
+        population::populate_reconstruction(prepared, begin, rx).unwrap()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
+    let (reached, admitted) = tokio::sync::oneshot::channel();
+    let (resume, pause) = std::sync::mpsc::channel();
+    let (active, waiting) = tokio::task::spawn_blocking(move || {
+        let active = capture_ready(
+            rooted.clone(),
+            "active",
+            Some(PublicationPause {
+                point: PublicationPausePoint::AfterAdmission,
+                reached,
+                resume: pause,
+            }),
+        );
+        let waiting = capture_ready(rooted, "waiting", None);
+        (active, waiting)
+    })
+    .await
+    .unwrap();
+
+    let (io, _peer) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(io);
+    let mut router =
+        FrameRouter::start(read, write, RouterRole::Server, RouterConfig::default()).unwrap();
+    let sender = router.sender();
+    let slots = Arc::new(Semaphore::new(1));
+    let worker = tokio::spawn({
+        let sender = sender.clone();
+        let slots = Arc::clone(&slots);
+        async move { run_ready_commit(active, &sender, Some(&slots)).await }
+    });
+    let deadline = Duration::from_secs(5);
+    tokio::time::timeout(deadline, admitted)
+        .await
+        .unwrap()
+        .unwrap();
+    let waiting = run_ready_commit(waiting, &sender, Some(&slots));
+    tokio::pin!(waiting);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    sender.fail(Arc::new(RouterError::WriterClosed));
+    let result = tokio::time::timeout(deadline, &mut waiting).await;
+    let slot_held = slots.available_permits() == 0;
+    let worker_join_pending = !worker.is_finished();
+    let still_private = std::fs::read_dir(root.path()).unwrap().count() == 1
+        && !root.path().join("active").exists()
+        && !root.path().join("waiting").exists();
+    resume.send(()).unwrap();
+    let (summary, proof) = tokio::time::timeout(deadline, worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = router.shutdown().await;
+    assert!(
+        matches!(result, Ok(Err(RemoteTransferError::Router(error))) if matches!(*error, RouterError::WriterClosed))
+    );
+    assert!(slot_held && worker_join_pending && still_private);
+    assert_eq!(summary.file_size, 3);
+    assert_eq!(proof.path, RelativePath::new("active").unwrap());
+    assert_eq!(std::fs::read(root.path().join("active")).unwrap(), b"new");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
 async fn staged_create_refusal_reaches_pipelined_publish() {
     let source = tempfile::tempdir().unwrap();
     let destination = tempfile::tempdir().unwrap();

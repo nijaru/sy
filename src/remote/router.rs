@@ -9,7 +9,7 @@ use futures::FutureExt;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
@@ -19,6 +19,7 @@ const BYTE_QUANTUM: u64 = 64 * 1024;
 const COALESCE_BYTES: usize = 256 * 1024;
 const READ_AHEAD_BYTES: usize = 8 * 1024;
 const READ_AHEAD_STARTUP: std::time::Duration = std::time::Duration::from_millis(12);
+const COMMIT_SLOT_STARTUP: std::time::Duration = std::time::Duration::from_millis(8);
 const COALESCE_FRAMES: usize = 32;
 const MIN_COMPLETION_FRAMES: usize = 64;
 const COMPLETION_QUANTUM: u64 = 4 * 1024;
@@ -411,6 +412,7 @@ struct RouterInner {
     control: Capacity,
     scratch: Arc<super::scratch::ScratchQuota>,
     idle: Arc<Idle>,
+    short_push_turn: AtomicBool,
     config: RouterConfig,
     role: RouterRole,
     next_stream_id: AtomicU32,
@@ -437,6 +439,11 @@ pub struct RouterSender {
 impl RouterSender {
     pub(super) fn has_idle_timeout(&self) -> bool {
         self.inner.config.idle_timeout.is_some()
+    }
+
+    /// Receiver observation only; this neither changes the wire nor grants custody.
+    pub(super) fn short_push_turn(&self) -> bool {
+        self.inner.short_push_turn.load(Ordering::Relaxed)
     }
 
     pub(super) fn spelling_lookup_window(&self) -> std::num::NonZeroUsize {
@@ -1060,6 +1067,7 @@ impl FrameRouter {
             ),
             scratch: Arc::default(),
             idle: Idle::new(config.idle_timeout.unwrap_or(ADMISSION_TIMEOUT)),
+            short_push_turn: AtomicBool::new(false),
             config,
             role,
             next_stream_id: AtomicU32::new(role.first_local_stream()),
@@ -1216,10 +1224,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for InboundReader<R> {
     }
 }
 
+fn short_namespace_turn(
+    elapsed: Option<std::time::Duration>,
+    first: Option<FrameKind>,
+    ceiling: std::time::Duration,
+) -> bool {
+    elapsed.is_some_and(|elapsed| elapsed < ceiling) && first == Some(FrameKind::NamespaceRequest)
+}
+
 fn read_ahead_capacity(elapsed: Option<std::time::Duration>, first: Option<FrameKind>) -> usize {
-    if elapsed.is_some_and(|elapsed| elapsed < READ_AHEAD_STARTUP)
-        && first == Some(FrameKind::NamespaceRequest)
-    {
+    if short_namespace_turn(elapsed, first, READ_AHEAD_STARTUP) {
         READ_AHEAD_BYTES
     } else {
         // Tokio bypasses the buffer for all nonempty reads at this size.
@@ -1255,10 +1269,14 @@ where
         } else {
             None
         };
-        let capacity = read_ahead_capacity(
-            push_ready_at.map(|ready| ready.elapsed()),
-            first.map(|header| header.kind),
-        );
+        let elapsed = push_ready_at.map(|ready| ready.elapsed());
+        let first_kind = first.map(|header| header.kind);
+        // Route the first request only after recording the timing observation.
+        // Missing or wrong-scope startup evidence leaves commit concurrency alone.
+        if short_namespace_turn(elapsed, first_kind, COMMIT_SLOT_STARTUP) {
+            inner.short_push_turn.store(true, Ordering::Relaxed);
+        }
+        let capacity = read_ahead_capacity(elapsed, first_kind);
         let mut reader = Transport {
             io: InboundReader {
                 io: tokio::io::BufReader::with_capacity(capacity, io),

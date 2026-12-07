@@ -51,6 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Overlap source discovery with destination setup and scanning on tree pushes
   when the client has resource headroom. Both scans still finish before entry
   comparison, and the native namespace seal still precedes writes. No wire change.
+- Limit concurrent native commits for small new files on short-turn Linux
+  PUSHes to fixed-mode NTFS-3G. File transfer credit and publication checks
+  are unchanged.
 
 ### Fixed
 

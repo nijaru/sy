@@ -28,6 +28,31 @@ fn read_ahead_needs_a_short_namespace_turn() {
     );
 }
 
+#[test]
+fn native_commit_limit_needs_a_shorter_namespace_turn_than_read_ahead() {
+    let first = Some(FrameKind::NamespaceRequest);
+    assert!(short_namespace_turn(
+        Some(Duration::from_millis(5)),
+        first,
+        COMMIT_SLOT_STARTUP
+    ));
+    assert!(!short_namespace_turn(
+        Some(COMMIT_SLOT_STARTUP),
+        first,
+        COMMIT_SLOT_STARTUP
+    ));
+    assert_eq!(
+        read_ahead_capacity(Some(COMMIT_SLOT_STARTUP), first),
+        READ_AHEAD_BYTES
+    );
+    assert!(!short_namespace_turn(None, first, COMMIT_SLOT_STARTUP));
+    assert!(!short_namespace_turn(
+        Some(Duration::ZERO),
+        Some(FrameKind::ScanRequest),
+        COMMIT_SLOT_STARTUP
+    ));
+}
+
 #[tokio::test]
 async fn push_startup_probe_replays_the_first_header_and_preserves_eof() {
     for lag in [Duration::ZERO, Duration::from_millis(30)] {

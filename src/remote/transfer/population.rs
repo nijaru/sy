@@ -113,6 +113,14 @@ impl PreparedReconstruction {
 }
 
 impl ReadyReconstruction {
+    pub(super) fn uses_small_commit_slots(&self) -> bool {
+        self.prepared.destination.is_none()
+            && self.prepared.copy_basis.is_none()
+            && self.final_flags.is_none()
+            && self.summary.file_size <= crate::protocol::MAX_TRANSFER_DATA_SIZE as u64
+            && self.prepared.staged.uses_fixed_mode_ntfs_stage()
+    }
+
     pub(in crate::remote) fn captured_summary(&self) -> TransferSummary {
         self.summary
     }

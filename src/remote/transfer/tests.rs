@@ -520,6 +520,7 @@ async fn selected_followed_source_capture_is_independent_of_later_publication() 
                 &sender,
                 opened.client.platform.os,
                 None,
+                None,
             )
             .await
             .unwrap();
