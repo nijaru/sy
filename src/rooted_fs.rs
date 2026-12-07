@@ -878,9 +878,7 @@ impl RootedFs {
         &'a self,
         transaction: Option<&'a PublicationAdmission>,
     ) -> Result<[Option<PublicationPermit<'a>>; 3]> {
-        self.require_writable()?;
-
-        self.admit_validated_observation_blocking(transaction)
+        self.admit_writable_root_blocking(transaction)
     }
 
     // Observation admission retains cancellation/session ordering but grants no
@@ -890,10 +888,15 @@ impl RootedFs {
         &'a self,
         transaction: Option<&'a PublicationAdmission>,
     ) -> Result<[Option<PublicationPermit<'a>>; 3]> {
-        if matches!(self.mutation_admission, RootedMutationAdmission::ReadOnly) {
-            return Err(RootedFsError::ReadOnlyRoot);
-        }
-        self.require_namespace_sealed()?;
+        self.admit_writable_root_blocking(transaction)
+    }
+
+    #[cfg(unix)]
+    fn admit_writable_root_blocking<'a>(
+        &'a self,
+        transaction: Option<&'a PublicationAdmission>,
+    ) -> Result<[Option<PublicationPermit<'a>>; 3]> {
+        self.require_writable()?;
         let session = match &self.mutation_admission {
             RootedMutationAdmission::Session(admission) => Some(admission.as_ref()),
             _ => None,
