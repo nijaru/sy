@@ -41,6 +41,7 @@ pub(super) struct DirectoryWindow<T> {
     slots: VecDeque<Slot<T>>,
     tasks: JoinSet<(usize, Result<T>)>,
     head: usize,
+    next_candidate: usize,
     completed: u64,
     bytes: usize,
     width: usize,
@@ -53,10 +54,14 @@ impl<T: Send + 'static> DirectoryWindow<T> {
             slots: VecDeque::new(),
             tasks: JoinSet::new(),
             head: 0,
+            next_candidate: 0,
             completed: 0,
             bytes: 0,
             width,
-            lookahead: width.saturating_mul(2).min(256),
+            // Depth-first journals often put a chain of dependencies ahead
+            // of an independent branch. Look further without admitting more
+            // operations or raising the path byte budget.
+            lookahead: width.saturating_mul(8).min(1024),
         }
     }
 
@@ -73,6 +78,7 @@ impl<T: Send + 'static> DirectoryWindow<T> {
     }
 
     pub(super) fn push(&mut self, key: DirectorySlotKey, job: DirectoryJob<T>) {
+        debug_assert!(self.has_room());
         self.bytes += key.bytes;
         self.slots.push_back(Slot { key, job });
     }
@@ -86,6 +92,7 @@ impl<T: Send + 'static> DirectoryWindow<T> {
             unreachable!("checked that the first slot completed");
         };
         self.head += 1;
+        self.next_candidate = self.next_candidate.saturating_sub(1);
         self.bytes -= slot.key.bytes;
         Some(done)
     }
@@ -121,10 +128,9 @@ impl<T: Send + 'static> DirectoryWindow<T> {
         phase: &DirectoryPhase,
         check_active: impl Fn() -> Result<()>,
     ) -> Result<()> {
-        for i in 0..self.slots.len() {
-            if self.tasks.len() == self.width {
-                break;
-            }
+        while self.next_candidate < self.slots.len() && self.tasks.len() < self.width {
+            let i = self.next_candidate;
+            self.next_candidate += 1;
             if !matches!(self.slots[i].job, DirectoryJob::Waiting(_)) {
                 continue;
             }
@@ -160,6 +166,9 @@ impl<T: Send + 'static> DirectoryWindow<T> {
         let slot = &mut self.slots[index - self.head];
         debug_assert!(matches!(slot.job, DirectoryJob::Running));
         slot.job = DirectoryJob::Done(result?);
+        // Appending jobs cannot unblock earlier entries. Only a completion
+        // can change their readiness, so avoid rescanning on each append.
+        self.next_candidate = 0;
         self.completed = checked_add(self.completed, 1, "directory completion")?;
         Ok(())
     }
@@ -189,6 +198,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn removing_one_receipt_does_not_always_free_path_budget() {
+        let mut window = DirectoryWindow::new(2);
+        window.push(key("a"), DirectoryJob::Done(()));
+        let mut big = key("b");
+        big.bytes = LOOKAHEAD_BYTES;
+        window.push(big, DirectoryJob::Done(()));
+        assert!(!window.has_room());
+        assert!(window.pop_done().is_some());
+        assert!(!window.has_room());
+        assert!(window.pop_done().is_some());
+        assert!(window.has_room());
+    }
+
     #[tokio::test]
     async fn independent_branch_bypasses_dependency_but_receipts_stay_ordered() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -205,6 +228,7 @@ mod tests {
                         Ok(0)
                     })),
                 );
+                window.pump(&phase, || Ok(()), false).await.unwrap();
                 window.push(
                     key(second),
                     DirectoryJob::Waiting(Box::pin(async {
@@ -212,6 +236,7 @@ mod tests {
                         Ok(1)
                     })),
                 );
+                window.pump(&phase, || Ok(()), false).await.unwrap();
                 window.push(
                     key("b"),
                     DirectoryJob::Waiting(Box::pin(async {

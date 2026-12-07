@@ -1871,7 +1871,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                 let wait = end || !window.has_room();
                 window.pump(&phase, || self.check_active(), wait).await?;
                 while window.pop_done().is_some() {}
-                if end {
+                if end || !window.has_room() {
                     continue;
                 }
                 self.check_active()?;
@@ -1944,7 +1944,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                 while let Some(record) = window.pop_done() {
                     runtime_finalize.append(&record).await?;
                 }
-                if end {
+                if end || !window.has_room() {
                     continue;
                 }
                 self.check_active()?;
