@@ -5,11 +5,11 @@ filesystem transaction system.
 
 ## Owners and boundaries
 
-- `docs/architecture-0.5.md` owns the 0.5 target, practical safety contract,
-  implementation cut and release gates. Read affected sections before changing
-  synchronization behavior. Earlier architecture drafts are not requirements.
-- `README.md` owns delivered usage and release status. Source or green tests do
-  not establish that the target design is complete.
+- `docs/architecture-0.5.md` owns the 0.5 target, safety contract, implementation
+  cut and release gates; read affected sections before changing synchronization
+  behavior. Earlier architecture drafts are not requirements.
+- `README.md` owns delivered usage and release status; green tests do not prove
+  the target design is complete.
 - Keep synchronization policy in one engine. Local/remote adapters implement
   source and destination operations; byte strategies do not publish.
 - Use `rust-reference` for Rust work and `rust-cli` for CLI changes. Keep the
@@ -20,12 +20,8 @@ filesystem transaction system.
 
 ## Navigation and checks
 
-- `src/cli/`: command definitions; `examples/man-gen.rs`: manpage generation.
-- `src/engine/`: reconciliation, policy and bounded work.
-- `src/endpoint/`, `src/rooted_fs/`: filesystem operations and staging.
-- `src/transfer/`: byte algorithms; `src/protocol/`: bounded wire messages.
-- `src/remote/`, `src/ssh/`: remote sessions and external OpenSSH.
-  The private agent is the same binary's `__serve` entry point.
+Non-obvious pointers: `examples/man-gen.rs` generates the manpage, and the
+private agent is the same binary's `__serve` entry point.
 
 `CONTRIBUTING.md#verification` lists local gates; `.github/workflows/ci.yml`
 owns required platforms, features, security, generated artifacts and static-musl
