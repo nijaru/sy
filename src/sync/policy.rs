@@ -17,7 +17,8 @@ use futures::future;
 #[cfg(feature = "ssh")]
 use sy::engine::compression::CompressionPolicy;
 use sy::engine::controller::{
-    preview_sync, ControllerError, PreviewOp, SyncPlan, SyncPreview, SyncSummary,
+    preview_sync, ControllerError, PlanOptions, PreflightStop, PreviewOp, SyncPlan, SyncPreview,
+    SyncSummary,
 };
 use sy::engine::delete_plan::{DeletePlanError, DeletePolicy};
 use sy::engine::domain::{Entry, EntryKind, RelativePath, SyncOp};
@@ -295,8 +296,38 @@ pub(crate) fn entry_in_vcs_scope(entry: &Entry, include_git_dir: bool) -> bool {
             .any(|component| component.as_os_str() == std::ffi::OsStr::new(".git"))
 }
 
-/// Destination-only entries the source tree's ignore rules would exclude are
-/// out of deletion scope.
+pub(super) fn transfer_selection(config: &SyncConfig) -> impl Fn(&Entry) -> bool + Copy {
+    let min = config.min_size;
+    let max = config.max_size;
+    let skip_links = config.preserve.symlink_mode == SymlinkMode::Skip;
+    move |entry| {
+        entry_in_size_scope(entry, min, max) && entry_selected_by_symlink_mode(entry, skip_links)
+    }
+}
+
+pub(super) fn native_source_selection(config: &SyncConfig) -> impl FnMut(&Entry) -> bool {
+    let mut filter = SourceFilterSelection::new(config.filter_engine.clone());
+    let selected = transfer_selection(config);
+    move |entry| filter.includes(entry) && selected(entry)
+}
+
+/// Apply client-side protections before asking the held SOURCE about ignore rules.
+/// Size and link selection must never narrow the deletion scope.
+pub(super) fn deletion_selection(
+    config: &SyncConfig,
+    scan: ScanOptions,
+) -> impl Fn(&Entry) -> bool {
+    let filter = config.filter_engine.clone();
+    let retain_numbered = config.backup == Some(sy::engine::backup::BackupMode::Numbered);
+    let depth = selection_max_depth(config, scan);
+    move |entry| {
+        filter.should_include(entry.path.as_path(), entry.is_directory())
+            && !(retain_numbered && entry_is_numbered_backup(entry))
+            && entry_in_depth_scope(entry, depth)
+            && entry_in_vcs_scope(entry, scan.include_git_dir)
+    }
+}
+
 /// --links=skip: symlinks are excluded from transfer selection but remain
 /// in the reconciliation stream, so their destination counterparts keep
 /// delete protection (selection must never narrow deletion scope).
@@ -304,16 +335,18 @@ pub(crate) fn entry_selected_by_symlink_mode(entry: &Entry, skip_symlinks: bool)
     !(skip_symlinks && entry.kind == sy::engine::domain::EntryKind::Symlink)
 }
 
-pub(crate) fn entry_not_source_ignored(
-    scope: &std::sync::Arc<std::sync::Mutex<sy::engine::ignore_scope::SourceIgnoreScope>>,
-    entry: &Entry,
-) -> bool {
-    let Ok(mut scope) = scope.lock() else {
-        // A poisoned cache lock means we cannot prove the entry is safe to
-        // delete; protecting it is the only conservative choice.
-        return false;
-    };
-    !scope.protects(entry)
+pub(super) fn native_deletion_selection(
+    config: &SyncConfig,
+    scan: ScanOptions,
+    rooted: sy::rooted_fs::RootedFs,
+) -> impl FnMut(&Entry) -> future::Ready<std::result::Result<bool, ControllerError>> {
+    let eligible = deletion_selection(config, scan);
+    // Preflight owns this FnMut and evaluates entries in reconciliation order.
+    let mut ignores = sy::engine::ignore_scope::SourceIgnoreScope::with_rooted_authority(
+        rooted,
+        scan.respect_gitignore,
+    );
+    move |entry| future::ready(Ok(eligible(entry) && !ignores.protects(entry)))
 }
 
 pub(crate) fn entry_is_numbered_backup(entry: &Entry) -> bool {
@@ -389,15 +422,31 @@ pub(crate) fn comparison_policy(config: &SyncConfig) -> ComparisonPolicy {
     }
 }
 
-/// These consumers still need SOURCE-backed entries after a basic comparison
-/// found no work. Ordinary apply can count them without journaling them.
-pub(crate) fn needs_unchanged_plan_entries(config: &SyncConfig) -> bool {
-    config.dry_run
-        || config.remove_source_files
-        || config.preserve.hardlinks
-        || config.preserve.xattrs
-        || config.preserve.acls
-        || config.preserve.flags
+pub(super) fn allows_tree_spelling(config: &SyncConfig) -> bool {
+    !config.remove_source_files
+        && !config.preserve.hardlinks
+        && !config.preserve.xattrs
+        && !config.preserve.acls
+        && !config.preserve.flags
+}
+
+pub(super) fn plan_options(
+    config: &SyncConfig,
+    stop: PreflightStop,
+    can_elide_unchanged: bool,
+) -> PlanOptions {
+    PlanOptions {
+        comparison: comparison_policy(config),
+        delete: delete_policy(&config.delete),
+        retain_unchanged_leaves: !can_elide_unchanged
+            || config.dry_run
+            || config.remove_source_files
+            || config.preserve.hardlinks
+            || config.preserve.xattrs
+            || config.preserve.acls
+            || config.preserve.flags,
+        stop,
+    }
 }
 
 pub(crate) fn delete_policy(mode: &DeleteMode) -> Option<DeletePolicy> {

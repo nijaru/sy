@@ -315,23 +315,13 @@ impl SyncSession {
             super::policy::filtered_source_stream(source_stream, self.config.filter_engine.clone());
         let dest_stream =
             super::policy::filtered_source_stream(dest_stream, self.config.filter_engine.clone());
-        let min_size = self.config.min_size;
-        let max_size = self.config.max_size;
-        let skip_symlinks = self.config.preserve.symlink_mode == crate::cli::SymlinkMode::Skip;
-        let source_stream = source_stream.filter_map(move |entry| {
-            let selected = entry.as_ref().map_or(true, |entry| {
-                super::policy::entry_in_size_scope(entry, min_size, max_size)
-                    && super::policy::entry_selected_by_symlink_mode(entry, skip_symlinks)
-            });
-            futures::future::ready(selected.then_some(entry))
-        });
-        let dest_stream = dest_stream.filter_map(move |entry| {
-            let selected = entry.as_ref().map_or(true, |entry| {
-                super::policy::entry_in_size_scope(entry, min_size, max_size)
-                    && super::policy::entry_selected_by_symlink_mode(entry, skip_symlinks)
-            });
-            futures::future::ready(selected.then_some(entry))
-        });
+        let selected = super::policy::transfer_selection(&self.config);
+        let filter = move |entry: std::result::Result<_, sy::engine::reconcile::BoxError>| {
+            let keep = entry.as_ref().map_or(true, selected);
+            futures::future::ready(keep.then_some(entry))
+        };
+        let source_stream = source_stream.filter_map(filter);
+        let dest_stream = dest_stream.filter_map(filter);
         let mut reconciler =
             OrderedReconciler::with_scope(source_stream, dest_stream, self.scope.clone());
 

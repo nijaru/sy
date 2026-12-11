@@ -16,8 +16,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
 use sy::engine::controller::{
-    preflight_with_options, ControllerError, PlanOptions, PreflightStop, SyncController,
-    SyncSummary,
+    preflight_with_options, ControllerError, PreflightStop, SyncController, SyncSummary,
 };
 use sy::engine::executor::SyncExecutor;
 use sy::engine::reconcile::OrderedReconciler;
@@ -286,12 +285,7 @@ async fn execute_bound(
                 .await
                 .map_err(map_io)?;
             let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref())
-                .with_tree_spelling(
-                    !config.preserve.hardlinks
-                        && !config.preserve.xattrs
-                        && !config.preserve.acls
-                        && !config.preserve.flags,
-                )
+                .with_tree_spelling(allows_tree_spelling(config))
                 .with_legacy_spelling_peer(!remote.supports_pruned_source_entries());
             if let Some((policy, root)) = &backup_namespace {
                 preflight = preflight.with_backup(sy::engine::namespace::BackupNamespace {
@@ -335,9 +329,6 @@ async fn execute_bound(
                     return Err(map_controller_error(error));
                 }
             };
-            let min_size = config.min_size;
-            let max_size = config.max_size;
-            let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
 
             let mut source_filter = SourceFilterSelection::new(config.filter_engine.clone());
             let source = source.filter_map(move |entry| {
@@ -373,11 +364,7 @@ async fn execute_bound(
                 };
                 std::future::ready(Some(selected))
             });
-            let delete_filter = config.filter_engine.clone();
-            let retain_numbered_backups =
-                config.backup == Some(sy::engine::backup::BackupMode::Numbered);
-            let max_depth = selection_max_depth(config, scan_options);
-            let include_git_dir = scan_options.include_git_dir;
+            let delete_selected = deletion_selection(config, scan_options);
             let tree_scope = scope == sy::engine::domain::SyncScope::Tree;
             let scope_remote = remote.clone();
             // Source ignore rules are evaluated by the same held remote root as its
@@ -386,23 +373,11 @@ async fn execute_bound(
             let mut plan = preflight_with_options(
                 OrderedReconciler::with_scope(stop.watch(source), stop.watch(destination), scope)
                     .with_progress(reporter.planning_observer()),
-                PlanOptions {
-                    comparison: comparison_policy(config),
-                    delete: delete_policy(&config.delete),
-                    retain_unchanged_leaves: true,
-                    stop,
-                },
+                plan_options(config, stop, false),
                 preflight,
+                transfer_selection(config),
                 move |entry| {
-                    entry_in_size_scope(entry, min_size, max_size)
-                        && entry_selected_by_symlink_mode(entry, skip_symlinks)
-                },
-                move |entry| {
-                    let eligible = tree_scope
-                        && delete_filter.should_include(entry.path.as_path(), entry.is_directory())
-                        && !(retain_numbered_backups && entry_is_numbered_backup(entry))
-                        && entry_in_depth_scope(entry, max_depth)
-                        && entry_in_vcs_scope(entry, include_git_dir);
+                    let eligible = tree_scope && delete_selected(entry);
                     let path = entry.path.clone();
                     let is_directory = entry.is_directory();
                     let remote = scope_remote.clone();

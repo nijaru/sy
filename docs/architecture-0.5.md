@@ -520,53 +520,36 @@ or another SSH stack in this release.
 
 ## Implementation cut
 
-Replace orchestration and the SOURCE authority model coherently. Preserve useful
-filesystem/copy/delta/filter/CLI primitives and observable-contract tests, not
-old method signatures. Remove the three executor/lowering hierarchies,
-authenticated historical catalogues, source-protection censuses/indexes,
-physical-storage independence proofs, distributed grants, and compatibility-only
-journals. Retain useful ordinary spill algorithms, strict protocol decoding,
-destination confinement, per-file race checks and joined worker lifecycles.
+LOCAL, PUSH and PULL share the controller, plan journals and executor.
+`src/sync/policy.rs` translates comparison and preservation settings, selects
+transfer candidates and decides which destination names need a SOURCE ignore
+check. LOCAL and PUSH evaluate that check against the held native source.
+PULL asks the agent that owns the source scan. Excluded directory boundaries
+must still protect the corresponding destination names, even when the two
+entries have different types.
 
-Build one regular-file/directory slice through LOCAL, PUSH and PULL first:
-comparison, staging, mode/time, dry run, deletion gating and failure reporting.
-Then migrate selected operands, filters, symlinks, preservation, backups,
-hardlinks and source removal through those same interfaces. Add optimized byte
-strategies without alternative publication paths. Delete superseded code,
-tests, notes and dependencies as their replacements become usable.
+The controller prepares directories before admitting leaf work. Independent
+directory branches can run concurrently; a child waits for its parent.
+Ordinary local sibling files can use a bounded OS worker pool. On PUSH,
+`push_schedule` chooses the file and byte budgets and whether to chain
+directory creates. It combines negotiated capabilities and local headroom
+with the sealed plan and observed request delay. A directory chain does not
+require a large file count. Neither optimization overrides explicit parallel
+limits or idle deadlines.
 
-## Remaining work, in order
+## Performance and qualification
 
-1. **Qualify the shared path.** The common controller, spill-backed discovery,
-   prepared regular files, and v5 adapter are in the tree. Run the CLI and real
-   agent contract suite in both feature modes on Linux and macOS. Fix failures
-   without weakening the assertions for binding, capture, or cleanup.
-2. **Local fast paths and simplified rooted filesystem.** All local modes now
-   refuse obvious overlapping operands at setup, including selected leaves,
-   backups, mirror deletion, link following, hardlink groups and source removal.
-   The legacy `local_source_effects` replay, mount-frontier checks, capture
-   exclusion locks, historical `source_observations` catalogue, operator
-   transcripts and `storage_identity` proofs are removed. All local modes use
-   direct held-root operations and per-file stat windows, while ordinary
-   sibling-file copies run on a bounded directory-batched OS worker pool with
-   guarded APFS `clonefileat` (≥64 KiB) and Linux `FICLONE` (≥4 KiB) fresh
-   clones. Multi-entry directory scans use bounded parallel stat prefetch, and
-   `NamespaceCollisionDetector` uses a low-allocation ASCII fast path.
-   Hardlink publication keeps creator custody, exact link-count checks and
-   bounded replay at finalization and source removal.
-3. **Transport pipelining and run gaps.** Remote sessions coalesce queued
-   outbound frames in the router without adding timers, pipeline 1-RTT small
-   file pushes with single-hop capture, fuse small-file server staging/fetch,
-   and finalize independent non-ancestor directories concurrently. CLI and
-   process-pipe tests cover parallel bulk data, interrupted partial writes,
-   1-slot client queues, four concurrent delta pulls, injected peer loss, late
-   exit failures, and delayed 20 ms RTT process-pipe pipelining.
-4. **Finish release qualification.** Check the exact candidate against the
-   gates below. Native Fedora x86-64/Btrfs tests and benchmarks on earlier
-   builds do not qualify a replacement candidate. Keep real OpenSSH results
-   separate from process-pipe tests, and virtualized Linux results separate
-   from native Btrfs results. [README benchmarks](../README.md#benchmarks)
-   describe the measured builds and workloads.
+Measure remote preflight separately from transfer. In particular, a PULL
+mirror can wait for a SOURCE ignore reply per eligible destination-only name,
+and checksum comparison can wait for a remote hash per matching file.
+Increasing the transfer window cannot hide those waits. Any batching must
+bound outstanding work, preserve reconciliation order and drain admitted
+requests on failure before execution can begin.
+
+Qualify the exact candidate against the gates below. Keep real OpenSSH
+results separate from process-pipe tests, and virtualized Linux results
+separate from native Btrfs results. [README benchmarks](../README.md#benchmarks)
+describe the measured builds and workloads.
 
 ## Release gates
 

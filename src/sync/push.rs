@@ -1,5 +1,6 @@
 use super::interrupt::SshRun;
 use super::policy::*;
+#[cfg(test)]
 use crate::cli::SymlinkMode;
 use crate::error::{Result, SyncError};
 use crate::sync::scanner::ScanOptions;
@@ -9,8 +10,8 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
 use sy::engine::controller::{
-    capture_push_source, preflight_with_options, CapturedSource, ControllerError, PlanOptions,
-    PreflightStop, SyncController,
+    capture_push_source, preflight_with_options, CapturedSource, ControllerError, PreflightStop,
+    SyncController,
 };
 use sy::engine::executor::SyncExecutor;
 use sy::engine::reconcile::{OrderedReconciler, PlanningPhase};
@@ -179,32 +180,46 @@ pub(super) async fn execute_with_handle(
     .map(|(stats, _)| stats)
 }
 
-fn push_budget(
+struct PushCapabilities {
+    wide_push: bool,
+    wide_file_window: bool,
+    directory_chains: bool,
+}
+
+struct PushSchedule {
+    budget: ResourceBudget,
+    directory_chains: bool,
+}
+
+fn push_schedule(
     config: &SyncConfig,
     baseline: usize,
     file_creates: u64,
+    deep_creates: bool,
     empty_destination_delay: Option<std::time::Duration>,
-    wide_file_window: bool,
-) -> Result<ResourceBudget> {
+    capabilities: PushCapabilities,
+) -> Result<PushSchedule> {
     let active_files = u32::try_from(baseline).map_err(|_| {
         SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
     })?;
-    // A larger window amortizes the waits between receipts on a delayed
-    // connection, but increases native contention on a fast one. Leave
-    // explicit limits and either peer's constrained profile alone.
-    if active_files >= 64
-        && config.automatic_parallel
-        && file_creates >= 512
+    let delayed_auto = config.automatic_parallel
         && empty_destination_delay
             .is_some_and(|delay| delay >= std::time::Duration::from_millis(20))
         && config.timeout.is_none()
-        && config.bwlimit.is_none()
-        && !config.remove_source_files
         && config.backup.is_none()
+        && !config.remove_source_files
         && !config.preserve.hardlinks
         && !config.preserve.xattrs
         && !config.preserve.acls
-        && !config.preserve.flags
+        && !config.preserve.flags;
+    let simple_tree = delayed_auto && !config.delete.is_enabled() && !config.preserve.permissions;
+    // Chains are independent of file count, compression and bandwidth limits.
+    let directory_chains = simple_tree && deep_creates && capabilities.directory_chains;
+    let budget = if delayed_auto
+        && capabilities.wide_push
+        && active_files >= 64
+        && file_creates >= 512
+        && config.bwlimit.is_none()
         && compression_policy(config).is_none()
     {
         // At 256 KiB per admitted small whole-file copy, 16 MiB caps the
@@ -215,18 +230,22 @@ fn push_budget(
         // loosening one loop alone gains nothing. 256 files reserve at most
         // 64 MiB at 256 KiB each; negotiated routers raise the active-stream
         // cap to 512, leaving headroom for control work and closing streams.
-        if wide_file_window {
-            return Ok(ResourceBudget {
-                buffered_bytes: 64 * 1024 * 1024,
-                ..ResourceBudget::remote(256)
-            });
+        let files = if simple_tree && capabilities.wide_file_window {
+            256
+        } else {
+            128
+        };
+        ResourceBudget {
+            buffered_bytes: u64::from(files) * 256 * 1024,
+            ..ResourceBudget::remote(files)
         }
-        return Ok(ResourceBudget {
-            buffered_bytes: 32 * 1024 * 1024,
-            ..ResourceBudget::remote(128)
-        });
-    }
-    Ok(ResourceBudget::remote(active_files))
+    } else {
+        ResourceBudget::remote(active_files)
+    };
+    Ok(PushSchedule {
+        budget,
+        directory_chains,
+    })
 }
 
 async fn discover_push_inputs<T>(
@@ -391,13 +410,7 @@ async fn execute_bound(
                 empty_destination_delay,
             ) = old;
             let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref())
-                .with_tree_spelling(
-                    !config.remove_source_files
-                        && !config.preserve.hardlinks
-                        && !config.preserve.xattrs
-                        && !config.preserve.acls
-                        && !config.preserve.flags,
-                )
+                .with_tree_spelling(allows_tree_spelling(config))
                 .with_legacy_spelling_peer(!remote.supports_tree_spelling());
             if let Some(policy) = &backup_policy {
                 preflight = preflight.with_backup(sy::engine::namespace::BackupNamespace {
@@ -407,24 +420,7 @@ async fn execute_bound(
                     potential_hardlinks: config.preserve.hardlinks,
                 });
             }
-            let min_size = config.min_size;
-            let max_size = config.max_size;
-            let skip_symlinks = config.preserve.symlink_mode == SymlinkMode::Skip;
-            let mut source_filter = SourceFilterSelection::new(config.filter_engine.clone());
-            let delete_filter = config.filter_engine.clone();
-            let retain_numbered_backups =
-                config.backup == Some(sy::engine::backup::BackupMode::Numbered);
-            let max_depth = selection_max_depth(config, scan_options);
-            let include_git_dir = scan_options.include_git_dir;
-            // Source-derived ignore scope: destination-only paths the source rules
-            // would ignore are protected from deletion instead of being filtered
-            // out of the destination scan (see `engine::ignore_scope`).
-            let ignore_scope = std::sync::Arc::new(std::sync::Mutex::new(
-                sy::engine::ignore_scope::SourceIgnoreScope::with_rooted_authority(
-                    source_authority.rooted(),
-                    scan_options.respect_gitignore,
-                ),
-            ));
+
             let hash_remote = remote.clone();
             let destination = stop.watch(destination);
             let reconciler = match source {
@@ -435,28 +431,12 @@ async fn execute_bound(
             };
             let mut plan = preflight_with_options(
                 reconciler.with_progress(reporter.planning_observer()),
-                PlanOptions {
-                    comparison: comparison_policy(config),
-                    delete: delete_policy(&config.delete),
-                    retain_unchanged_leaves: needs_unchanged_plan_entries(config),
-                    stop,
-                },
+                plan_options(config, stop, true),
                 preflight
                     .with_scanned_parents(parents)
                     .with_new_parent_batch(old_is_empty && config.filter_engine.is_empty()),
-                move |entry| {
-                    source_filter.includes(entry)
-                        && entry_in_size_scope(entry, min_size, max_size)
-                        && entry_selected_by_symlink_mode(entry, skip_symlinks)
-                },
-                move |entry| {
-                    futures::future::ready(Ok(delete_filter
-                        .should_include(entry.path.as_path(), entry.is_directory())
-                        && !(retain_numbered_backups && entry_is_numbered_backup(entry))
-                        && entry_in_depth_scope(entry, max_depth)
-                        && entry_in_vcs_scope(entry, include_git_dir)
-                        && entry_not_source_ignored(&ignore_scope, entry)))
-                },
+                native_source_selection(config),
+                native_deletion_selection(config, scan_options, source_authority.rooted()),
                 move |source, destination| {
                     let source_rooted = source_rooted.clone();
                     let hash_remote = hash_remote.clone();
@@ -509,47 +489,25 @@ async fn execute_bound(
         return Ok((stats, timings));
     }
 
-    let wide_file_window = remote.supports_wide_file_window()
-        && sy::resource::ProcessProfile::supports_wide_push()
-        && empty_destination_delay
-            .is_some_and(|delay| delay >= std::time::Duration::from_millis(20))
-        && config.automatic_parallel
-        && config.timeout.is_none()
-        && config.backup.is_none()
-        && !config.delete.is_enabled()
-        && !config.remove_source_files
-        && !config.preserve.permissions
-        && !config.preserve.hardlinks
-        && !config.preserve.xattrs
-        && !config.preserve.acls
-        && !config.preserve.flags;
-    let budget = push_budget(
+    let headroom = sy::resource::ProcessProfile::supports_wide_push();
+    let PushSchedule {
+        budget,
+        directory_chains,
+    } = push_schedule(
         config,
         remote.limit_file_window(config.file_window(true)),
         plan.planned_file_creates(),
-        empty_destination_delay.filter(|_| {
-            remote.supports_wide_push() && sy::resource::ProcessProfile::supports_wide_push()
-        }),
-        wide_file_window,
+        plan.has_deep_directory_creates(),
+        empty_destination_delay,
+        PushCapabilities {
+            wide_push: headroom && remote.supports_wide_push(),
+            wide_file_window: headroom && remote.supports_wide_file_window(),
+            directory_chains: headroom && remote.supports_directory_chains(),
+        },
     )?;
     let max_in_flight = NonZeroUsize::new(budget.active_files as usize).ok_or_else(|| {
         SyncError::Config("parallel transfer count must be greater than zero".to_string())
     })?;
-    let directory_chains = plan.has_deep_directory_creates()
-        && remote.supports_directory_chains()
-        && sy::resource::ProcessProfile::supports_wide_push()
-        && empty_destination_delay
-            .is_some_and(|delay| delay >= std::time::Duration::from_millis(20))
-        && config.automatic_parallel
-        && config.timeout.is_none()
-        && config.backup.is_none()
-        && !config.delete.is_enabled()
-        && !config.remove_source_files
-        && !config.preserve.permissions
-        && !config.preserve.hardlinks
-        && !config.preserve.xattrs
-        && !config.preserve.acls
-        && !config.preserve.flags;
     let scheduler = Scheduler::new(budget).map_err(map_io)?;
     let executor = SyncExecutor::new(
         sy::endpoint::execution::EndpointPair::Push {
@@ -629,9 +587,26 @@ mod tests {
 
         let delay = Some(Duration::from_millis(30));
         let mut config = SyncConfig::test_default();
+        let schedule = |config: &SyncConfig, baseline, creates, delay, wide_file_window| {
+            push_schedule(
+                config,
+                baseline,
+                creates,
+                true,
+                delay,
+                PushCapabilities {
+                    wide_push: true,
+                    wide_file_window,
+                    directory_chains: true,
+                },
+            )
+            .unwrap()
+        };
         for automatic in [false, true] {
             config.automatic_parallel = automatic;
-            let budget = push_budget(&config, 64, 512, delay, false).unwrap();
+            let profile = schedule(&config, 64, 512, delay, false);
+            assert_eq!(profile.directory_chains, automatic);
+            let budget = profile.budget;
             assert_eq!(budget.active_files, if automatic { 128 } else { 64 });
             assert_eq!(
                 budget.buffered_bytes,
@@ -646,18 +621,23 @@ mod tests {
             (64, 511, delay),
         ] {
             assert_eq!(
-                push_budget(&config, baseline, creates, delay, false).unwrap(),
+                schedule(&config, baseline, creates, delay, false).budget,
                 ResourceBudget::remote(baseline as u32),
             );
         }
-        let wide = push_budget(&config, 64, 512, delay, true).unwrap();
+        let wide = schedule(&config, 64, 512, delay, true).budget;
         assert_eq!(wide.active_files, 256);
         assert_eq!(wide.buffered_bytes, 64 << 20);
+        assert!(schedule(&config, 64, 511, delay, true).directory_chains);
+        config.preserve.permissions = true;
+        let ordinary = schedule(&config, 64, 512, delay, true);
+        assert!(!ordinary.directory_chains);
+        assert_eq!(ordinary.budget.active_files, 128);
+        config.preserve.permissions = false;
         config.timeout = Some(1);
-        assert_eq!(
-            push_budget(&config, 64, 512, delay, false).unwrap(),
-            ResourceBudget::remote(64)
-        );
+        let limited = schedule(&config, 64, 512, delay, true);
+        assert!(!limited.directory_chains);
+        assert_eq!(limited.budget, ResourceBudget::remote(64));
     }
 
     #[cfg(all(unix, any(not(feature = "acl"), not(target_os = "macos"))))]
