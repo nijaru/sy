@@ -201,7 +201,8 @@ impl SourceFile {
         Ok(source)
     }
 
-    pub(crate) fn validate_blocking(&self) -> Result<()> {
+    #[cfg(all(test, unix))]
+    fn validate_blocking(&self) -> Result<()> {
         // The held descriptor must match both the planned candidate and its
         // opening version. Then prove the current rooted binding still
         // describes that descriptor. A separate name-only candidate replay
