@@ -39,16 +39,16 @@ impl SourceObservation {
         identity: EntryIdentity,
         size: u64,
     ) -> Result<Self> {
-        let binding = rooted.source_input_binding_blocking(&relative)?;
-        let observation = Self {
+        let binding = rooted
+            .capture_source_observation_blocking(&relative, identity, size)
+            .map_err(|error| changed(error, &relative))?;
+        Ok(Self {
             binding,
             rooted,
             relative,
             identity,
             size,
-        };
-        observation.validate_blocking()?;
-        Ok(observation)
+        })
     }
 
     pub(crate) fn validate_blocking(&self) -> Result<()> {
@@ -147,19 +147,57 @@ impl SourceFile {
         if !cfg!(unix) {
             return Err(RootedFsError::UnsupportedPlatform.into());
         }
-        let observation = SourceObservation::capture_blocking(rooted, relative, identity, size)?;
-        let file = observation
-            .rooted
-            .open_source_input_blocking(&observation.relative)
-            .map_err(|error| changed(error, &observation.relative))?;
+        let (file, binding) = rooted
+            .capture_source_input_blocking(&relative, identity, size)
+            .map_err(|error| changed(error, &relative))?;
         let metadata = file.metadata()?;
         let version = crate::endpoint::FileVersion::capture_from_metadata(&metadata)?;
         let source = Self {
-            observation,
+            observation: SourceObservation {
+                binding,
+                rooted,
+                relative,
+                identity,
+                size,
+            },
             file,
             version,
         };
-        source.validate_blocking()?;
+        // The single rooted walk already bound the path binding, leaf
+        // identity/size, and descriptor observation. Remaining capture-time
+        // checks are descriptor-only; full path revalidation still runs on
+        // later member/finish validation through `validate_blocking`.
+        let metadata = source.file.metadata()?;
+        let observation = &source.observation;
+        if !metadata.is_file()
+            || metadata.len() != observation.size
+            || crate::endpoint::source_identity::metadata_identity(&metadata, EntryKind::File)
+                != Some(observation.identity)
+        {
+            return Err(changed(
+                observation
+                    .rooted
+                    .changed_source_read(&observation.relative),
+                &observation.relative,
+            ));
+        }
+        let version_error = |error: crate::error::SyncError| match error {
+            crate::error::SyncError::SourceChanged { .. } => changed(
+                observation
+                    .rooted
+                    .changed_source_read(&observation.relative),
+                &observation.relative,
+            ),
+            error => SourceFileError::Input(error),
+        };
+        source
+            .version
+            .verify_metadata(&metadata, &observation.relative)
+            .map_err(version_error)?;
+        source
+            .version
+            .verify(&source.file, &observation.relative)
+            .map_err(version_error)?;
         Ok(source)
     }
 

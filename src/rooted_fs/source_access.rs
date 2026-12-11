@@ -389,21 +389,85 @@ impl RootedFs {
     ) -> Result<T> {
         self.with_source_follow_binding(path, true, read)
     }
+    fn source_binding_from(parent_stat: &libc::stat, name: &OsStr) -> [u8; 32] {
+        #[allow(clippy::unnecessary_cast)] // Native widths vary.
+        let dev = parent_stat.st_dev as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let ino = parent_stat.st_ino as u64;
+        let mut named = blake3::Hasher::new();
+        named.update(b"sy-entry-binding-v1\0");
+        named.update(&dev.to_le_bytes());
+        named.update(&ino.to_le_bytes());
+        named.update(name.as_bytes());
+        let named_binding = *named.finalize().as_bytes();
+        let mut hash = blake3::Hasher::new();
+        hash.update(&named_binding);
+        hash.update(&dev.to_le_bytes());
+        hash.update(&ino.to_le_bytes());
+        hash.update(name.as_bytes());
+        *hash.finalize().as_bytes()
+    }
+
     pub(crate) fn source_input_binding_blocking(&self, path: &RelativePath) -> Result<[u8; 32]> {
-        let named_binding = self
-            .entry_binding_blocking(path)
-            .map_err(|error| source_read_race(error, path.as_path()))?;
         self.with_source_input_binding(path, |parent, name, _| {
-            let mut hash = blake3::Hasher::new();
-            hash.update(&named_binding);
-            let stat = stat_fd(parent)?;
-            #[allow(clippy::unnecessary_cast)] // Native widths vary.
-            let parent = [stat.st_dev as u64, stat.st_ino as u64];
-            for field in parent {
-                hash.update(&field.to_le_bytes());
+            let parent_stat = stat_fd(parent)?;
+            Ok(Self::source_binding_from(&parent_stat, name))
+        })
+        .map_err(|error| source_read_race(error, path.as_path()))
+    }
+
+    /// One rooted walk binding and identifying a regular SOURCE input
+    /// without opening it. Observation-only candidates (including
+    /// unreadable files) use this; data capture additionally opens.
+    pub(crate) fn capture_source_observation_blocking(
+        &self,
+        path: &RelativePath,
+        expected: crate::engine::domain::EntryIdentity,
+        size: u64,
+    ) -> Result<[u8; 32]> {
+        self.with_source_input_binding(path, |parent, name, stat| {
+            if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+                || crate::endpoint::source_identity::stat_identity(stat, EntryKind::File)
+                    != Some(expected)
+                || u64::try_from(stat.st_size).ok() != Some(size)
+            {
+                return Err(self.changed_source_read(path));
             }
-            hash.update(name.as_bytes());
-            Ok(*hash.finalize().as_bytes())
+            let parent_stat = stat_fd(parent)?;
+            Ok(Self::source_binding_from(&parent_stat, name))
+        })
+    }
+
+    /// One rooted walk binding, identifying, and opening a regular SOURCE
+    /// input. The leaf stat, identity/size check, open, descriptor compare,
+    /// and binding all observe the same held parent, replacing the separate
+    /// binding/metadata/open walks whose interleavings needed revalidation.
+    pub(crate) fn capture_source_input_blocking(
+        &self,
+        path: &RelativePath,
+        expected: crate::engine::domain::EntryIdentity,
+        size: u64,
+    ) -> Result<(std::fs::File, [u8; 32])> {
+        self.with_source_input_binding(path, |parent, name, stat| {
+            if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+                || crate::endpoint::source_identity::stat_identity(stat, EntryKind::File)
+                    != Some(expected)
+                || u64::try_from(stat.st_size).ok() != Some(size)
+            {
+                return Err(self.changed_source_read(path));
+            }
+            let file = open_file_at(parent, name)
+                .map_err(|error| source_read_race(error, path.as_path()))?;
+            if NativeObservation::from_stat(stat)?
+                != NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)?
+            {
+                return Err(self.changed_source_read(path));
+            }
+            #[cfg(test)]
+            self.pause_mutation(PublicationPausePoint::AfterSourceBinding);
+            let parent_stat = stat_fd(parent)?;
+            let binding = Self::source_binding_from(&parent_stat, name);
+            Ok((file, binding))
         })
     }
     pub(crate) fn source_input_identity_blocking(

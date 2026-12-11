@@ -61,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   automatic pushes the file window also widens from 128 to 256 concurrent
   files with negotiated peers, retiring a file only after both completion
   frames arrive. Older peers keep individual requests.
+- Capture each SOURCE file with one rooted walk instead of repeated
+  binding, metadata, and open walks, reducing component opens on deep
+  trees. The same identity, size, binding, and descriptor checks run
+  inside that walk.
 
 ### Fixed
 
