@@ -164,7 +164,7 @@ impl ClientRemoteSession {
         mut reader: R,
         mut writer: W,
         query: crate::remote::operand::SessionQuery<'_>,
-        config: RouterConfig,
+        mut config: RouterConfig,
     ) -> Result<Self>
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -177,6 +177,14 @@ impl ClientRemoteSession {
                 .map_err(|_| RemoteSessionError::HandshakeTimeout)??,
             None => handshake.await?,
         };
+        if negotiated
+            .server
+            .capabilities
+            .contains(crate::protocol::CapabilitySet::WIDE_FILE_WINDOW)
+            && config.max_active_streams >= 256
+        {
+            config.max_active_streams = 512;
+        }
         let router = FrameRouter::start_with_signature_credit(
             reader,
             writer,
@@ -668,7 +676,11 @@ struct RunNamespace {
 }
 
 impl ServerRemoteSession {
-    pub async fn accept<R, W>(mut reader: R, mut writer: W, config: RouterConfig) -> Result<Self>
+    pub async fn accept<R, W>(
+        mut reader: R,
+        mut writer: W,
+        mut config: RouterConfig,
+    ) -> Result<Self>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -710,6 +722,9 @@ impl ServerRemoteSession {
                     SessionRoot::Pending(pending)
                 }
             };
+        }
+        if opened.wide_file_window && config.max_active_streams >= 256 {
+            config.max_active_streams = 512;
         }
         let router = FrameRouter::start_with_signature_credit(
             reader,
@@ -934,6 +949,8 @@ impl ServerRemoteSession {
     pub(super) fn push_file_window(&self) -> usize {
         if self.opened.serial_file_window {
             1
+        } else if self.opened.wide_file_window {
+            256
         } else {
             128
         }

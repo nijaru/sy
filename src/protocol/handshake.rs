@@ -140,6 +140,10 @@ bitflags! {
         const NAMESPACE_UNIFORM_NEW_PARENTS = 1 << 25;
         const MKDIR_CHAINS = 1 << 26;
         const FINALIZE_CHAINS = 1 << 27;
+        /// ServerHello only: this agent admits 256 concurrent PUSH files
+        /// instead of 128 when the client selects its wide file lane. Both
+        /// routers raise their active-stream cap to 512 under negotiation.
+        const WIDE_FILE_WINDOW = 1 << 28;
     }
 }
 

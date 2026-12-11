@@ -118,6 +118,7 @@ enum SessionRoot {
 struct OpenedServerSession {
     client: ClientHello,
     serial_file_window: bool,
+    wide_file_window: bool,
     operation: Operation,
     intent: SessionIntent,
     root: PathBuf,
@@ -221,6 +222,7 @@ where
         && crate::resource::ProcessProfile::supports_wide_push()
     {
         capabilities.insert(CapabilitySet::WIDE_PUSH_WINDOW);
+        capabilities.insert(CapabilitySet::WIDE_FILE_WINDOW);
     }
     if !capabilities.contains(CapabilitySet::WIDE_PUSH_WINDOW) {
         capabilities.remove(CapabilitySet::MKDIR_CHAINS | CapabilitySet::FINALIZE_CHAINS);
@@ -386,6 +388,9 @@ async fn open_server_session(
         serial_file_window: server
             .capabilities
             .contains(CapabilitySet::SERIAL_FILE_WINDOW),
+        wide_file_window: server
+            .capabilities
+            .contains(CapabilitySet::WIDE_FILE_WINDOW),
         operation: open.operation,
         intent: open.intent,
         root,
@@ -531,7 +536,11 @@ fn process_capabilities() -> CapabilitySet {
 fn negotiated_capabilities(client: &ClientHello, server: &ServerHello) -> CapabilitySet {
     let mut capabilities = client.capabilities & server.capabilities;
     // Server resource hints are not mutually enabled operations.
-    capabilities.remove(CapabilitySet::SERIAL_FILE_WINDOW | CapabilitySet::WIDE_PUSH_WINDOW);
+    capabilities.remove(
+        CapabilitySet::SERIAL_FILE_WINDOW
+            | CapabilitySet::WIDE_PUSH_WINDOW
+            | CapabilitySet::WIDE_FILE_WINDOW,
+    );
     // A common text codec does not translate POSIX UID/GID entries into
     // macOS UUID principals (or ordered allow/deny ACEs into POSIX policy).
     if !matches!(

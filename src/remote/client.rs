@@ -42,6 +42,7 @@ pub struct ClientRemoteHandle {
     protocol_version: ProtocolVersion,
     serial_file_window: bool,
     wide_push_window: bool,
+    wide_file_window: bool,
     capabilities: EndpointCapabilities,
     sender: RouterSender,
     binding: std::sync::Arc<ClientRootBinding>,
@@ -110,6 +111,10 @@ impl ClientRemoteSession {
                 .server
                 .capabilities
                 .contains(CapabilitySet::WIDE_PUSH_WINDOW),
+            wide_file_window: self
+                .server
+                .capabilities
+                .contains(CapabilitySet::WIDE_FILE_WINDOW),
             capabilities: self.capabilities,
             sender: self.router.sender(),
             binding: std::sync::Arc::clone(&self.binding),
@@ -131,6 +136,10 @@ impl ClientRemoteHandle {
 
     pub(crate) const fn supports_wide_push(&self) -> bool {
         self.wide_push_window && !self.serial_file_window
+    }
+
+    pub(crate) const fn supports_wide_file_window(&self) -> bool {
+        self.wide_file_window && self.supports_wide_push()
     }
 
     pub(crate) fn supports_directory_chains(&self) -> bool {

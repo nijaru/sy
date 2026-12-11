@@ -184,6 +184,7 @@ fn push_budget(
     baseline: usize,
     file_creates: u64,
     empty_destination_delay: Option<std::time::Duration>,
+    wide_file_window: bool,
 ) -> Result<ResourceBudget> {
     let active_files = u32::try_from(baseline).map_err(|_| {
         SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
@@ -208,7 +209,18 @@ fn push_budget(
     {
         // At 256 KiB per admitted small whole-file copy, 16 MiB caps the
         // effective window at 64 even when the item count permits more.
-        // Keep half of the standard router's stream slots unallocated.
+        // Keep half of the standard router's stream slots unallocated. The
+        // deep lane widens both sides of retirement (FileReady and ACK
+        // credit) together: a file retires only when both have arrived, so
+        // loosening one loop alone gains nothing. 256 files reserve at most
+        // 64 MiB at 256 KiB each; negotiated routers raise the active-stream
+        // cap to 512, leaving headroom for control work and closing streams.
+        if wide_file_window {
+            return Ok(ResourceBudget {
+                buffered_bytes: 64 * 1024 * 1024,
+                ..ResourceBudget::remote(256)
+            });
+        }
         return Ok(ResourceBudget {
             buffered_bytes: 32 * 1024 * 1024,
             ..ResourceBudget::remote(128)
@@ -497,6 +509,21 @@ async fn execute_bound(
         return Ok((stats, timings));
     }
 
+    let wide_file_window = plan.has_deep_directory_creates()
+        && remote.supports_wide_file_window()
+        && sy::resource::ProcessProfile::supports_wide_push()
+        && empty_destination_delay
+            .is_some_and(|delay| delay >= std::time::Duration::from_millis(20))
+        && config.automatic_parallel
+        && config.timeout.is_none()
+        && config.backup.is_none()
+        && !config.delete.is_enabled()
+        && !config.remove_source_files
+        && !config.preserve.permissions
+        && !config.preserve.hardlinks
+        && !config.preserve.xattrs
+        && !config.preserve.acls
+        && !config.preserve.flags;
     let budget = push_budget(
         config,
         remote.limit_file_window(config.file_window(true)),
@@ -504,6 +531,7 @@ async fn execute_bound(
         empty_destination_delay.filter(|_| {
             remote.supports_wide_push() && sy::resource::ProcessProfile::supports_wide_push()
         }),
+        wide_file_window,
     )?;
     let max_in_flight = NonZeroUsize::new(budget.active_files as usize).ok_or_else(|| {
         SyncError::Config("parallel transfer count must be greater than zero".to_string())
@@ -604,7 +632,7 @@ mod tests {
         let mut config = SyncConfig::test_default();
         for automatic in [false, true] {
             config.automatic_parallel = automatic;
-            let budget = push_budget(&config, 64, 512, delay).unwrap();
+            let budget = push_budget(&config, 64, 512, delay, false).unwrap();
             assert_eq!(budget.active_files, if automatic { 128 } else { 64 });
             assert_eq!(
                 budget.buffered_bytes,
@@ -619,13 +647,16 @@ mod tests {
             (64, 511, delay),
         ] {
             assert_eq!(
-                push_budget(&config, baseline, creates, delay).unwrap(),
+                push_budget(&config, baseline, creates, delay, false).unwrap(),
                 ResourceBudget::remote(baseline as u32),
             );
         }
+        let wide = push_budget(&config, 64, 512, delay, true).unwrap();
+        assert_eq!(wide.active_files, 256);
+        assert_eq!(wide.buffered_bytes, 64 << 20);
         config.timeout = Some(1);
         assert_eq!(
-            push_budget(&config, 64, 512, delay).unwrap(),
+            push_budget(&config, 64, 512, delay, false).unwrap(),
             ResourceBudget::remote(64)
         );
     }

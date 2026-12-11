@@ -469,7 +469,10 @@ shallowest member and captures each SOURCE timestamp before sending the
 chain. Each receiver operation proves its own observed destination identity
 and obtains native admission; receipts confirm only the completed prefix.
 Shallow plans, constrained peers, older peers and stronger preservation
-keep individual requests.
+keep individual requests. On the same lane, a negotiated wider file window
+admits 256 concurrent PUSH files (both routers raise their active-stream cap
+to 512); a file retires only after both its ready and acknowledgement frames
+arrive.
 
 Copied-root controls are pathless and role-checked:
 PULL reads metadata from its held SOURCE, and PUSH prepares and finalizes its
