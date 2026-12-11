@@ -547,6 +547,46 @@ impl RootedFs {
     pub(crate) fn validate_source_input_binding_blocking(&self, path: &RelativePath) -> Result<()> {
         self.with_source_input_binding(path, |_, _, _| Ok(()))
     }
+    /// One rooted walk computing the binding and comparing the leaf
+    /// observation against an already-open file descriptor.
+    pub(crate) fn begin_source_input_binding_and_file_blocking(
+        &self,
+        path: &RelativePath,
+        file: &std::fs::File,
+    ) -> Result<[u8; 32]> {
+        self.with_source_input_binding(path, |parent, name, stat| {
+            if NativeObservation::from_stat(stat)?
+                != NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)?
+            {
+                return Err(self.changed_source_read(path));
+            }
+            let parent_stat = stat_fd(parent)?;
+            Ok(Self::source_binding_from(&parent_stat, name))
+        })
+    }
+
+    /// One rooted walk comparing both the binding and the leaf observation
+    /// against an already-open file descriptor.
+    pub(crate) fn verify_source_input_binding_and_file_blocking(
+        &self,
+        path: &RelativePath,
+        expected_binding: &[u8; 32],
+        file: &std::fs::File,
+    ) -> Result<()> {
+        self.with_source_input_binding(path, |parent, name, stat| {
+            if NativeObservation::from_stat(stat)?
+                != NativeObservation::from_stat(&stat_fd(file.as_raw_fd())?)?
+            {
+                return Err(self.changed_source_read(path));
+            }
+            let parent_stat = stat_fd(parent)?;
+            if &Self::source_binding_from(&parent_stat, name) != expected_binding {
+                return Err(self.changed_source_read(path));
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn validate_source_input_file_blocking(
         &self,
         path: &RelativePath,

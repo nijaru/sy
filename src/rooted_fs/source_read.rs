@@ -38,13 +38,12 @@ impl<'a> SourceRead<'a> {
             let opening =
                 source_access::NativeObservation::from_stat(&stat_fd(file.file().as_raw_fd())?)?;
             let read = Self {
-                binding: rooted.source_input_binding_blocking(&path)?,
+                binding: rooted.begin_source_input_binding_and_file_blocking(&path, file.file())?,
                 opening,
                 file,
                 rooted,
                 path,
             };
-            read.verify()?;
             Ok(read)
         }
         #[cfg(not(unix))]
@@ -93,11 +92,11 @@ impl<'a> SourceRead<'a> {
             {
                 return Err(self.rooted.changed_source_read(&self.path));
             }
-            if self.rooted.source_input_binding_blocking(&self.path)? != self.binding {
-                return Err(self.rooted.changed_source_read(&self.path));
-            }
-            self.rooted
-                .validate_source_input_file_blocking(&self.path, self.file())?;
+            self.rooted.verify_source_input_binding_and_file_blocking(
+                &self.path,
+                &self.binding,
+                self.file(),
+            )?;
             if self.opening
                 != source_access::NativeObservation::from_stat(&stat_fd(self.file().as_raw_fd())?)?
             {
