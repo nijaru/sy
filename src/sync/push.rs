@@ -509,8 +509,7 @@ async fn execute_bound(
         return Ok((stats, timings));
     }
 
-    let wide_file_window = plan.has_deep_directory_creates()
-        && remote.supports_wide_file_window()
+    let wide_file_window = remote.supports_wide_file_window()
         && sy::resource::ProcessProfile::supports_wide_push()
         && empty_destination_delay
             .is_some_and(|delay| delay >= std::time::Duration::from_millis(20))

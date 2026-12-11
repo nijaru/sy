@@ -57,10 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reduce mkdir round trips on delayed fresh PUSHes of deep trees with
   compatible peers. The receiver runs short parent-to-child chains with the
   same native checks for every directory. Timestamp-only finalization on
-  these pushes also groups short child-to-parent chains. On these pushes
-  the file window also widens from 128 to 256 concurrent files with
-  negotiated peers, retiring a file only after both completion frames
-  arrive. Older peers keep individual requests.
+  these pushes also groups short child-to-parent chains. On delayed
+  automatic pushes the file window also widens from 128 to 256 concurrent
+  files with negotiated peers, retiring a file only after both completion
+  frames arrive. Older peers keep individual requests.
 
 ### Fixed
 
