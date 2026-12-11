@@ -130,6 +130,55 @@ async fn preflight_finishes_both_discovery_streams_before_comparison() {
 }
 
 #[tokio::test]
+async fn checksum_window_skips_ineligible_names_and_drains_after_failure() {
+    let source = entries(vec![
+        file("a", 1, 1),
+        file("b", 1, 1),
+        file("c", 1, 1),
+        file("d", 1, 1),
+        file("e", 1, 1),
+    ]);
+    let destination = entries(vec![
+        file("a", 1, 1),
+        file("b", 1, 1),
+        file("c", 2, 1),
+        file("d", 1, 2),
+        file("e", 1, 1),
+    ]);
+    let drained = AtomicBool::new(false);
+    let result = preflight_sync_scoped_with_content(
+        OrderedReconciler::new(source, destination)
+            .with_preflight_window(NonZeroUsize::new(8).unwrap()),
+        ComparisonPolicy {
+            mode: crate::engine::planner::ComparisonMode::Checksum,
+            update_only: true,
+            ..Default::default()
+        },
+        None,
+        crate::engine::namespace::NamespacePreflight::new(&TEST_NAMESPACE),
+        |entry| entry.path != path("b"),
+        |_| std::future::ready(Ok(false)),
+        |source, _| {
+            let drained = &drained;
+            async move {
+                if source.path == path("a") {
+                    tokio::task::yield_now().await;
+                    return Err(ControllerError::Worker("hash failed".into()));
+                }
+                assert_eq!(source.path, path("e"));
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                drained.store(true, Ordering::SeqCst);
+                Ok(true)
+            }
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(ControllerError::Worker(_))));
+    assert!(drained.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn local_metadata_planning_merges_early_but_requires_terminal_discovery() {
     let compared = std::cell::Cell::new(false);
     let ended = std::sync::Arc::new(AtomicBool::new(false));

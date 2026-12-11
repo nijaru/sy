@@ -583,6 +583,7 @@ where
 
 mod backup_preflight;
 mod directory_window;
+mod preflight_reads;
 use directory_window::{DirectoryJob, DirectorySlotKey, DirectoryWindow};
 
 async fn collect_preflight_plan<F, Fut, D, DFut>(
@@ -671,10 +672,35 @@ where
     // in O(depth) memory and flush them in preorder upon the first mutation.
     let mut clean_dirs: Vec<(SyncOp, Option<FinalizeMetadata>)> = Vec::new();
 
-    while let Some(item) = reconciler
-        .next_planned(spelling, &stop, &mut plan_in_scope)
-        .await?
-    {
+    let pipeline = reconciler.preflight_window.get() > 1
+        && (delete.is_some() || policy.mode == crate::engine::planner::ComparisonMode::Checksum);
+    let mut reads = preflight_reads::ReadWindow::new(policy, delete.is_some());
+    loop {
+        let (item, observed) = if pipeline && active_replaced_dir.is_none() {
+            if reads.ready.is_empty() {
+                Box::pin(reads.fill(
+                    reconciler,
+                    spelling,
+                    &stop,
+                    &mut plan_in_scope,
+                    &mut delete_in_scope,
+                    &mut compare_content,
+                ))
+                .await?;
+            }
+            let Some(next) = reads.ready.pop_front() else {
+                break;
+            };
+            next
+        } else {
+            let Some(item) = reconciler
+                .next_planned(spelling, &stop, &mut plan_in_scope)
+                .await?
+            else {
+                break;
+            };
+            (item, preflight_reads::Observations::default())
+        };
         let entry = match &item {
             ReconcileItem::SourceOnly { source, .. } | ReconcileItem::Matched { source, .. } => {
                 source
@@ -806,9 +832,14 @@ where
                 let old_protected = destination.is_protected()
                     || (respell && !delete_in_scope(&destination).await?);
                 let protected = source.is_protected() || old_protected;
-                let selected = reconciler
-                    .source_in_scope(&source, &mut plan_in_scope)
-                    .await?;
+                let selected = match observed.selected {
+                    Some(selected) => selected,
+                    None => {
+                        reconciler
+                            .source_in_scope(&source, &mut plan_in_scope)
+                            .await?
+                    }
+                };
                 if selected
                     && destination.is_protected()
                     && !policy.existing_only
@@ -832,7 +863,10 @@ where
                     };
                     let in_scope = !protected
                         && (selected || !(source.is_directory() || destination.is_directory()))
-                        && delete_in_scope(tracked).await?;
+                        && match observed.in_scope {
+                            Some(eligible) => eligible,
+                            None => delete_in_scope(tracked).await?,
+                        };
                     delete.observe_matched(tracked, in_scope).await?;
                 }
                 if !respell || !selected || old_protected {
@@ -872,8 +906,12 @@ where
             }
             ReconcileItem::DestinationOnly(destination) => {
                 if let Some(delete) = &mut delete {
-                    let in_scope =
-                        !destination.is_protected() && delete_in_scope(&destination).await?;
+                    let in_scope = match observed.in_scope {
+                        Some(eligible) => eligible,
+                        None => {
+                            !destination.is_protected() && delete_in_scope(&destination).await?
+                        }
+                    };
                     if delete
                         .observe_destination_only(&destination, in_scope)
                         .await?
@@ -911,7 +949,10 @@ where
                 source,
                 destination,
             } => {
-                let contents_equal = compare_content(source.clone(), destination.clone()).await?;
+                let contents_equal = match observed.equal {
+                    Some(equal) => equal,
+                    None => compare_content(source.clone(), destination.clone()).await?,
+                };
                 finish_content_comparison(source, destination, contents_equal, policy)
             }
         };

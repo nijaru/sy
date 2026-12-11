@@ -162,6 +162,7 @@ pub struct OrderedReconciler {
     scope: SyncScope,
     observe: Option<Observer>,
     stream_local_metadata: bool,
+    pub(super) preflight_window: std::num::NonZeroUsize,
     spelling: Option<SpellingMatches>,
     spelling_checked: bool,
 }
@@ -190,6 +191,7 @@ impl OrderedReconciler {
             scope,
             observe: None,
             stream_local_metadata: false,
+            preflight_window: std::num::NonZeroUsize::MIN,
             spelling: None,
             spelling_checked: false,
         }
@@ -208,6 +210,13 @@ impl OrderedReconciler {
     /// remote queues and content requests require completed capture instead.
     pub fn with_local_metadata_streaming(mut self, enabled: bool) -> Self {
         self.stream_local_metadata = enabled;
+        self
+    }
+
+    /// Opt into concurrent, independent read-only queries after scan capture.
+    #[cfg(any(feature = "ssh", test))]
+    pub(crate) fn with_preflight_window(mut self, window: std::num::NonZeroUsize) -> Self {
+        self.preflight_window = window;
         self
     }
 

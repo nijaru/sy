@@ -134,6 +134,11 @@ impl ClientRemoteHandle {
         }
     }
 
+    #[cfg(feature = "ssh")]
+    pub(crate) fn preflight_window(&self, files: std::num::NonZeroUsize) -> std::num::NonZeroUsize {
+        files.min(self.sender.preflight_window())
+    }
+
     pub(crate) const fn supports_wide_push(&self) -> bool {
         self.wide_push_window && !self.serial_file_window
     }

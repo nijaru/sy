@@ -372,6 +372,7 @@ async fn execute_bound(
             // Every reply belongs to no-mutation preflight; errors prevent all effects.
             let mut plan = preflight_with_options(
                 OrderedReconciler::with_scope(stop.watch(source), stop.watch(destination), scope)
+                    .with_preflight_window(remote.preflight_window(max_in_flight))
                     .with_progress(reporter.planning_observer()),
                 plan_options(config, stop, false),
                 preflight,

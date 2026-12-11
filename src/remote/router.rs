@@ -446,7 +446,7 @@ impl RouterSender {
         self.inner.short_push_turn.load(Ordering::Relaxed)
     }
 
-    pub(super) fn spelling_lookup_window(&self) -> std::num::NonZeroUsize {
+    pub(super) fn preflight_window(&self) -> std::num::NonZeroUsize {
         std::num::NonZeroUsize::new(self.inner.config.max_active_streams.min(16) as usize)
             .expect("validated nonzero stream budget")
     }

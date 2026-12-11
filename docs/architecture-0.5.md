@@ -539,12 +539,18 @@ limits or idle deadlines.
 
 ## Performance and qualification
 
-Measure remote preflight separately from transfer. In particular, a PULL
-mirror can wait for a SOURCE ignore reply per eligible destination-only name,
-and checksum comparison can wait for a remote hash per matching file.
-Increasing the transfer window cannot hide those waits. Any batching must
-bound outstanding work, preserve reconciliation order and drain admitted
-requests on failure before execution can begin.
+Measure remote preflight separately from transfer. After capturing both scans,
+PULL can pipeline SOURCE ignore checks and checksum comparisons for consecutive
+destination-only names and exact regular-file matches. The window is at most
+16 entries, capped by the router and the effective file limit. A serial peer
+or a single worker keeps the original one-at-a-time path.
+
+Within a window, finish all required ignore checks before starting hashes.
+Only selected pairs that the planner marks for content comparison are hashed.
+Consume replies in merge order, regardless of completion order. Spelling
+changes and directory replacements stay on the sequential path. Drain admitted
+reads on failure or cancellation; a failed window cannot authorize execution
+or deletion.
 
 Qualify the exact candidate against the gates below. Keep real OpenSSH
 results separate from process-pipe tests, and virtualized Linux results
