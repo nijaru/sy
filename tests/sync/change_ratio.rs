@@ -29,6 +29,11 @@ fn sync_update(size: usize, changed_prefix: usize) {
     let mut source_data = vec![0_u8; size];
     source_data[..changed_prefix].fill(1);
     fs::write(&source_file, &source_data).unwrap();
+    // Same-size writes can share a filesystem clock tick. Make the update
+    // visible to the default size-and-mtime comparison on every filesystem.
+    for (path, seconds) in [(&dest_file, 1_700_000_000), (&source_file, 1_700_000_002)] {
+        filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(seconds, 0)).unwrap();
+    }
 
     let output = Command::new(sy_bin())
         .args([source_file.as_os_str(), dest_file.as_os_str()])
@@ -41,7 +46,10 @@ fn sync_update(size: usize, changed_prefix: usize) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(fs::read(&dest_file).unwrap(), source_data);
+    assert!(
+        fs::read(&dest_file).unwrap() == source_data,
+        "destination bytes differ"
+    );
 }
 
 #[test]
