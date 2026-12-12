@@ -478,6 +478,37 @@ unchanged took 64 → 68 ms and 70 edits took 224 → 237 ms (rsync 90 and
 72 → 65 ms and 224 → 199 ms. There are few consecutive parent–child
 records in this shallow tree, so these runs do not establish a PUSH win.
 
+## Small-file PUSH replacements
+
+With 70 edits spread over 700 directories, the old automatic window could
+admit 64 independent file streams while a shared lock serialized destination
+publication. A five-rotation concurrency sweep without added delay took
+199 ms on automatic, 211 ms at `-j 1`, 79 ms at `-j 4` and 78 ms at `-j 8`.
+
+Two changes address different costs. On fast sessions, eligible small-file
+updates start with up to eight workers and can expand after a slow sample.
+The agent also lets single-link replacements with clean hardlink history
+publish independently. In ten interleaved exploratory rotations, the old
+build took 211 ms, the lock change alone 183 ms, the smaller start alone
+86 ms and both 93 ms. With 700 edits, both changes together beat the
+smaller start alone in all four exploratory pairs (241 vs 537 ms).
+
+Final release comparison on Gentoo Btrfs over checked process pipes. One
+1 KiB file changed in every tenth directory or in every directory. Delay
+applies to peer stdout. Median wall milliseconds:
+
+| PUSH | Delay | Rotations | sy `36851fa` | sy revised | rsync 3.5.2 |
+|---|---:|---:|---:|---:|---:|
+| 70 edits | 0 ms | 9 | 212 | 132 | 75 |
+| 70 edits | 30 ms | 9 | 584 | 500 | 343 |
+| 700 edits | 0 ms | 6 | 524 | 228 | 122 |
+
+The revised build beat `36851fa` in all 24 pairs. With no added delay,
+median aggregate CPU fell from 366 to 254 ms for 70 edits and from 1,914
+to 953 ms for 700 edits. rsync used 48 and 111 ms respectively. Individual
+file streams and directory metadata requests remain, and the delayed case
+keeps the ordinary file window.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

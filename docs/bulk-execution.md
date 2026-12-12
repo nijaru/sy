@@ -102,6 +102,24 @@ of order, so a prefix says nothing about any other page. A missing or invalid
 receipt leaves the dispatched names unconfirmed. Never retry them as scalar
 work.
 
+### Small-file PUSH updates
+
+A nonempty destination still uses individual file streams. For simple
+shallow trees with files no larger than 16 KiB on either side, automatic
+PUSH can start with at most eight leaf workers when the namespace setup
+reply takes less than 2 ms. This uses the same adaptive window as PULL:
+if a sample of 128 transfers takes more than 20 ms, restore the normal
+ceiling. Explicit parallelism, slower sessions and large bases keep their
+usual windows. This changes neither the wire protocol nor publication order
+within a file.
+
+The agent can publish independent replacements without holding the shared
+hardlink retirement lock through the rename and cleanup. This requires a
+sealed destination namespace, a clean retirement history, and single-link
+regular files at both the original and staged names. After admission the
+agent rechecks the parent, original identity and link count, and the staged
+file. Shared originals, groups and type changes still use the full checks.
+
 ### PUSH directories
 
 On peers that negotiate new-parent batching, the client can issue up to

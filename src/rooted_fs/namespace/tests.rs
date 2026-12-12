@@ -175,6 +175,51 @@ async fn sealed_agent_create_cannot_replace_an_arrival_during_admission() {
 }
 
 #[tokio::test]
+async fn sealed_agent_update_releases_lineage_but_refuses_a_late_alias() {
+    let fixture = tempfile::tempdir().unwrap();
+    let target = fixture.path().join("target");
+    let alias = fixture.path().join("alias");
+    std::fs::write(&target, b"old").unwrap();
+    let mut root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
+    let admission = Arc::new(crate::endpoint::publication::PublicationAdmission::default());
+    root.bind_session_mutations(Arc::clone(&admission), false);
+    let (root, _proof) = qualify(root, &[]).await;
+    let path = rel("target");
+    let identity = root.path_identity_blocking(&path).unwrap().unwrap().1;
+    let mut staged = root
+        .begin_staged_file_with_expectation_blocking(
+            &path,
+            ExpectedDestination::Unchanged(identity),
+        )
+        .unwrap();
+    staged.file_mut().write_all(b"new").unwrap();
+    let (reached, wait) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    staged.pause_publication(PublicationPause {
+        point: PublicationPausePoint::AfterAdmission,
+        reached,
+        resume: paused,
+    });
+    let worker = tokio::task::spawn_blocking(move || staged.commit_finalized_blocking(&admission));
+    tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let independent = root.retirement.try_lock().is_ok();
+    let linked = std::fs::hard_link(&target, &alias);
+    resume.send(()).unwrap();
+    linked.unwrap();
+    assert!(matches!(
+        worker.await.unwrap(),
+        Err(RootedFsError::DestinationChanged(_))
+    ));
+    assert!(independent);
+    assert_eq!(std::fs::read(target).unwrap(), b"old");
+    assert_eq!(std::fs::read(alias).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 2);
+}
+
+#[tokio::test]
 async fn original_parent_replacement_with_same_leaf_refuses_native_publication() {
     for late in [false, true] {
         let fixture = tempfile::tempdir().unwrap();

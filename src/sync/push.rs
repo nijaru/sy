@@ -191,6 +191,32 @@ struct PushSchedule {
     directory_chains: bool,
 }
 
+#[derive(Default)]
+enum PushBasis {
+    #[default]
+    Empty,
+    Small,
+    Other,
+}
+
+impl PushBasis {
+    fn observe(&mut self, entry: &sy::engine::domain::Entry) {
+        if !matches!(self, Self::Other) {
+            *self = if entry.is_directory()
+                || (entry.is_file() && entry.size <= crate::protocol::fetch_page::FILE_BYTES)
+            {
+                Self::Small
+            } else {
+                Self::Other
+            };
+        }
+    }
+
+    fn compact_start(&self, begin_elapsed: std::time::Duration) -> bool {
+        matches!(self, Self::Small) && begin_elapsed < std::time::Duration::from_millis(2)
+    }
+}
+
 fn delayed_empty_destination(delay: Option<std::time::Duration>) -> bool {
     delay.is_some_and(|delay| delay >= std::time::Duration::from_millis(20))
 }
@@ -329,7 +355,7 @@ async fn execute_bound(
         stop_scan.send_replace(true);
         remote.cancel_requests();
     };
-    let (plan, empty_destination_delay, page_shape) = ssh_run
+    let (plan, empty_destination_delay, page_shape, compact_candidate) = ssh_run
         .interrupt
         .during_preflight(stop_work, async {
             let overlap = sy::resource::ProcessProfile::current()
@@ -360,7 +386,7 @@ async fn execute_bound(
                 };
                 let mut progress = reporter.planning_observer();
                 let mut parents = sy::engine::namespace::ScannedParents::new(namespace.as_ref());
-                let mut old_is_empty = true;
+                let mut basis = PushBasis::default();
                 let scan_request_started = Instant::now();
                 let destination = remote
                     .scan_for_planning(
@@ -368,7 +394,7 @@ async fn execute_bound(
                         selected,
                         namespace.as_ref(),
                         |entry| {
-                            old_is_empty = false;
+                            basis.observe(entry);
                             parents.observe(&entry.path);
                             progress(
                                 sy::engine::reconcile::PlanningPhase::DestinationDiscovery,
@@ -380,15 +406,15 @@ async fn execute_bound(
                     .map_err(map_io)?;
                 // Use the faster of two small completed requests on this session.
                 // This is observed request delay, not SSH startup or a link RTT.
-                let empty_destination_delay =
-                    old_is_empty.then(|| begin_elapsed.min(scan_request_started.elapsed()));
+                let empty_destination_delay = matches!(basis, PushBasis::Empty)
+                    .then(|| begin_elapsed.min(scan_request_started.elapsed()));
                 Ok((
                     destination,
                     namespace,
                     backup_namespace,
                     parents,
-                    old_is_empty,
                     empty_destination_delay,
+                    basis.compact_start(begin_elapsed),
                 ))
             };
             let mut page_shape = overlap;
@@ -421,8 +447,8 @@ async fn execute_bound(
                 namespace,
                 backup_namespace,
                 parents,
-                old_is_empty,
                 empty_destination_delay,
+                compact_candidate,
             ) = old;
             let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref())
                 .with_tree_spelling(allows_tree_spelling(config))
@@ -449,7 +475,9 @@ async fn execute_bound(
                 plan_options(config, stop, true),
                 preflight
                     .with_scanned_parents(parents)
-                    .with_new_parent_batch(old_is_empty && config.filter_engine.is_empty()),
+                    .with_new_parent_batch(
+                        empty_destination_delay.is_some() && config.filter_engine.is_empty(),
+                    ),
                 native_source_selection(config),
                 native_deletion_selection(config, scan_options, source_authority.rooted()),
                 move |source, destination| {
@@ -488,7 +516,7 @@ async fn execute_bound(
                     .map_err(map_controller_error)?;
             }
 
-            Ok((plan, empty_destination_delay, page_shape))
+            Ok((plan, empty_destination_delay, page_shape, compact_candidate))
         })
         .await?;
 
@@ -506,18 +534,12 @@ async fn execute_bound(
 
     let headroom = sy::resource::ProcessProfile::supports_wide_transfers();
     let binding = remote.binding();
-    let pages = page_shape
+    let simple_files = page_shape
         && headroom
         && config.automatic_parallel
-        && empty_destination_delay.is_some()
         && !binding.pending
         && !binding.copied_root
-        && binding.capabilities.contains(
-            crate::protocol::CapabilitySet::PUBLISH_PAGE | crate::protocol::CapabilitySet::BLAKE3,
-        )
         && remote.supports_wide_transfers()
-        && plan.planned_file_creates() >= 512
-        && plan.operations() == plan.planned_file_creates() + plan.planned_directory_creates()
         && config.timeout.is_none()
         && config.backup.is_none()
         && !config.remove_source_files
@@ -528,6 +550,13 @@ async fn execute_bound(
         && !config.delete.is_enabled()
         && config.bwlimit.is_none()
         && compression_policy(config).is_none();
+    let pages = simple_files
+        && empty_destination_delay.is_some()
+        && binding.capabilities.contains(
+            crate::protocol::CapabilitySet::PUBLISH_PAGE | crate::protocol::CapabilitySet::BLAKE3,
+        )
+        && plan.planned_file_creates() >= 512
+        && plan.operations() == plan.planned_file_creates() + plan.planned_directory_creates();
     let directory_pages = pages
         && config.preserve.times
         && !config.preserve.permissions
@@ -577,7 +606,10 @@ async fn execute_bound(
     .with_reporter(Some(reporter.clone()));
     let scan_elapsed = scan_started.elapsed();
     let transfer_started = std::time::Instant::now();
-    let controller = SyncController::new(executor, max_in_flight);
+    // Short namespace turns and small files on both sides leave little
+    // latency to hide. Reuse the adaptive PULL window, not a permanent cap.
+    let controller = SyncController::new(executor, max_in_flight)
+        .with_compact_start(simple_files && compact_candidate);
     let summary = controller
         .execute_until(plan, ssh_run.interrupt.controller_stop())
         .await
@@ -627,6 +659,20 @@ mod tests {
         };
         assert!(*stop_scan.borrow());
         assert!(error.to_string().contains("destination discovery refused"));
+    }
+
+    #[test]
+    fn compact_push_requires_a_fast_nonempty_small_basis() {
+        use std::time::Duration;
+        let mut basis = PushBasis::default();
+        assert!(!basis.compact_start(Duration::ZERO));
+        let limit = crate::protocol::fetch_page::FILE_BYTES;
+        basis.observe(&sized_file_entry("small", limit));
+        assert!(basis.compact_start(Duration::from_millis(1)));
+        assert!(!basis.compact_start(Duration::from_millis(2)));
+        basis.observe(&sized_file_entry("large", limit + 1));
+        basis.observe(&file_entry("last"));
+        assert!(!basis.compact_start(Duration::ZERO));
     }
 
     #[test]

@@ -249,6 +249,20 @@ impl RootedNamespaceTransaction {
         Err(RootedFsError::UnsupportedPlatform)
     }
 
+    // Local copies verify the configured address. A qualified agent instead
+    // verifies the original chain from its pinned root at publication.
+    #[cfg(unix)]
+    fn ordinary_update(&self) -> bool {
+        (self.rooted.verify_destination_address || self.rooted.destination_namespace.is_some())
+            && self.group_links.is_none()
+            && !self.backup_address
+            && !self.strict_cleanup
+            && matches!(
+                self.expected_destination,
+                HeldDestinationExpectation::Unchanged(_)
+            )
+    }
+
     #[cfg(unix)]
     fn commit_blocking(
         &mut self,
@@ -269,18 +283,10 @@ impl RootedNamespaceTransaction {
         // independent atomic admission state without waiting for native I/O.
         // Ordinary single-link regular-file updates on a clean lineage neither
         // consult nor record alias ancestry and can publish concurrently.
-        let ordinary_update = self.rooted.verify_destination_address
-            && self.group_links.is_none()
-            && !self.backup_address
-            && !self.strict_cleanup
-            && matches!(
-                self.expected_destination,
-                HeldDestinationExpectation::Unchanged(_)
-            );
         let mut lineage =
             if self.independent_publication {
                 None
-            } else if ordinary_update {
+            } else if self.ordinary_update() {
                 let clean = {
                     let guard = retirement
                         .lock()
@@ -300,6 +306,7 @@ impl RootedNamespaceTransaction {
                         if dest_stat.st_mode & libc::S_IFMT == libc::S_IFREG
                             && dest_stat.st_nlink == 1
                             && staged_stat.st_mode & libc::S_IFMT == libc::S_IFREG
+                            && staged_stat.st_nlink == 1
                             && identity_from_stat(&dest_stat) == Some(expected)
                         {
                             None
@@ -375,15 +382,7 @@ impl RootedNamespaceTransaction {
             && self.group_links.is_none()
             && !self.strict_cleanup
             && !self.backup_address;
-        let ordinary_single_link_update = self.rooted.verify_destination_address
-            && lineage.is_none()
-            && self.group_links.is_none()
-            && !self.backup_address
-            && !self.strict_cleanup
-            && matches!(
-                self.expected_destination,
-                HeldDestinationExpectation::Unchanged(_)
-            );
+        let ordinary_single_link_update = lineage.is_none() && self.ordinary_update();
         let (permits, is_type_transition) = if ordinary_create {
             #[cfg(test)]
             self.pause_publication(PublicationPausePoint::BeforeDestinationObservation);
