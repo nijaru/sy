@@ -365,15 +365,15 @@ impl ScannedParents {
         }
     }
 
-    pub(super) fn collecting() -> Self {
+    pub(crate) fn collecting() -> Self {
         Self {
             paths: Some(BTreeSet::new()),
             bytes: 0,
         }
     }
 
-    pub(super) fn observe_source_directory(&mut self, entry: &super::domain::Entry) {
-        if entry.is_directory() && !entry.is_protected() {
+    pub(crate) fn observe_source_directory(&mut self, entry: &super::domain::Entry) {
+        if self.paths.is_some() && entry.is_directory() && !entry.is_protected() {
             self.insert(entry.path.clone());
         }
     }

@@ -154,7 +154,7 @@ pub(super) struct SpellingScope<'a> {
 pub struct OrderedReconciler {
     source: OrderedInput,
     destination: OrderedInput,
-    pub(super) captured_source_parents: Option<super::namespace::ScannedParents>,
+    captured_source_parents: Option<super::namespace::ScannedParents>,
     source_head: Option<Entry>,
     destination_head: Option<Entry>,
     source_finished: bool,
@@ -197,6 +197,12 @@ impl OrderedReconciler {
         }
     }
 
+    /// Parent hints collected while draining an already captured remote scan.
+    pub(crate) fn with_source_parents(mut self, parents: super::namespace::ScannedParents) -> Self {
+        self.captured_source_parents = Some(parents);
+        self
+    }
+
     pub fn with_progress(
         mut self,
         observe: impl FnMut(PlanningPhase, &std::path::Path) + Send + 'static,
@@ -229,12 +235,17 @@ impl OrderedReconciler {
     pub(crate) async fn capture_inputs(
         &mut self,
         needs_content: bool,
-        mut observe_source: impl FnMut(&Entry),
-    ) -> Result<(), EngineError> {
+        collect_new_parents: bool,
+    ) -> Result<Option<super::namespace::ScannedParents>, EngineError> {
         if self.stream_local_metadata && !needs_content {
-            return Ok(());
+            return Ok(None);
         }
         self.stream_local_metadata = false;
+        let mut parents = collect_new_parents.then(|| {
+            self.captured_source_parents
+                .take()
+                .unwrap_or_else(super::namespace::ScannedParents::collecting)
+        });
         let observe = &mut self.observe;
         self.source
             .stream
@@ -242,7 +253,9 @@ impl OrderedReconciler {
                 if let Some(observe) = observe {
                     observe(PlanningPhase::SourceDiscovery, entry.path.as_path());
                 }
-                observe_source(entry);
+                if let Some(parents) = &mut parents {
+                    parents.observe_source_directory(entry);
+                }
             })
             .await
             .map_err(|source| EngineError::Endpoint {
@@ -252,6 +265,9 @@ impl OrderedReconciler {
         self.destination
             .stream
             .capture(|entry| {
+                // A native destination may see arrivals after the staging
+                // probe. For captured OLD the caller already checked emptiness.
+                parents = None;
                 if let Some(observe) = observe {
                     observe(PlanningPhase::DestinationDiscovery, entry.path.as_path());
                 }
@@ -260,7 +276,8 @@ impl OrderedReconciler {
             .map_err(|source| EngineError::Endpoint {
                 side: Side::Destination,
                 source,
-            })
+            })?;
+        Ok(parents)
     }
 
     pub(crate) fn is_selected_leaf(&self) -> bool {

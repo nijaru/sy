@@ -74,22 +74,31 @@ async fn captured_push_source_keeps_parent_hints_with_the_original_entries() {
     let mut merged =
         captured.with_destination(entries(Vec::new()), crate::engine::domain::SyncScope::Tree);
     assert_eq!(discoveries, 3);
-    assert_eq!(
-        merged
-            .captured_source_parents
-            .take()
-            .unwrap()
-            .into_paths()
-            .unwrap(),
-        [path("a")].into(),
-    );
-    merged
-        .capture_inputs(false, |_| panic!("capture must not run twice"))
-        .await
-        .unwrap();
+    let parents = merged.capture_inputs(false, true).await.unwrap().unwrap();
+    assert_eq!(parents.into_paths().unwrap(), [path("a")].into());
     assert!(
         matches!(merged.next().await.unwrap(), Some(ReconcileItem::SourceOnly { source, .. }) if source.path == path("a"))
     );
+}
+
+#[tokio::test]
+async fn native_destination_observation_disables_initial_copy_predictions() {
+    let mut parents = crate::engine::namespace::ScannedParents::collecting();
+    parents.observe_source_directory(&directory("a", 0o755));
+    let mut merged = OrderedReconciler::new(
+        entries(vec![directory("a", 0o755)]),
+        entries(vec![file("arrived", 1, 0)]),
+    )
+    .with_source_parents(parents);
+    assert!(merged.capture_inputs(false, true).await.unwrap().is_none());
+    assert!(matches!(
+        merged.next().await.unwrap(),
+        Some(ReconcileItem::SourceOnly { .. })
+    ));
+    assert!(matches!(
+        merged.next().await.unwrap(),
+        Some(ReconcileItem::DestinationOnly(_))
+    ));
 }
 
 #[tokio::test]

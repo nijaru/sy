@@ -94,7 +94,7 @@ impl RootedFs {
     pub(crate) fn entry_stream(&self, request: ScanRequest) -> EntryStream {
         let rooted = self.clone();
         EntryStream::spawn_blocking(CHANNEL_CAPACITY, move |sender| {
-            scan_worker(rooted, request, sender, false, None)
+            destination_scan_worker(rooted, request, sender, None)
         })
     }
 
@@ -105,16 +105,63 @@ impl RootedFs {
     ) -> EntryStream {
         let rooted = self.clone();
         EntryStream::spawn_blocking(CHANNEL_CAPACITY, move |sender| {
-            scan_worker(rooted, request, sender, false, Some(&filter))
+            destination_scan_worker(rooted, request, sender, Some(&filter))
         })
     }
 
     pub(crate) fn source_entry_stream(&self, request: ScanRequest) -> EntryStream {
+        use futures::StreamExt;
+        // Leave room for one group on each side of the channel. Ship the
+        // first entry immediately and keep reporting progress on slow walks.
+        const GROUP: usize = 64;
+        const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
         self.mark_source_session();
         let rooted = self.clone();
-        EntryStream::spawn_blocking(CHANNEL_CAPACITY, move |sender| {
-            scan_worker(rooted, request, sender, true, None)
-        })
+        let (sender, receiver) = tokio::sync::mpsc::channel(CHANNEL_CAPACITY / GROUP - 2);
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut scope = crate::engine::ignore_scope::SourceIgnoreScope::with_remote_authority(
+                rooted.clone(),
+                request.respect_gitignore,
+            );
+            scope.prepare_source()?;
+            if request.max_depth == Some(0) {
+                return Ok(());
+            }
+            let mut pending = Vec::new();
+            let mut last_sent: Option<std::time::Instant> = None;
+            let result = walk_tree_with(
+                &rooted,
+                request,
+                SortBudget::default(),
+                Some(&mut scope),
+                None,
+                || sender.is_closed(),
+                |entry| {
+                    pending.push(entry);
+                    if pending.len() == GROUP || last_sent.is_none_or(|t| t.elapsed() >= MAX_WAIT) {
+                        let sent = sender.blocking_send(std::mem::take(&mut pending)).is_ok();
+                        last_sent = Some(std::time::Instant::now());
+                        return Ok(sent);
+                    }
+                    Ok(true)
+                },
+            );
+            if !pending.is_empty() {
+                let _ = sender.blocking_send(pending);
+            }
+            match result {
+                Err(RootedScanError::Scratch(error))
+                    if sender.is_closed() && error.kind() == io::ErrorKind::Interrupted =>
+                {
+                    Ok(())
+                }
+                other => other.map_err(|error| Box::new(error) as BoxError),
+            }
+        });
+        let groups = futures::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|entries| (entries, receiver))
+        });
+        EntryStream::from_worker(groups.flat_map(futures::stream::iter), worker)
     }
 
     pub(crate) fn selected_source_entry_stream(
@@ -215,24 +262,14 @@ impl RootedFs {
     }
 }
 
-fn scan_worker(
+fn destination_scan_worker(
     rooted: RootedFs,
     request: ScanRequest,
     sender: tokio::sync::mpsc::Sender<Result<Entry, BoxError>>,
-    source: bool,
     protected: Option<&crate::filter::FilterEngine>,
 ) -> Result<(), BoxError> {
-    if request.respect_gitignore && !source {
+    if request.respect_gitignore {
         return Err(Box::new(RootedScanError::GitignoreUnsupported));
-    }
-    let mut scope = source.then(|| {
-        crate::engine::ignore_scope::SourceIgnoreScope::with_remote_authority(
-            rooted.clone(),
-            request.respect_gitignore,
-        )
-    });
-    if let Some(scope) = &mut scope {
-        scope.prepare_source()?;
     }
     if request.max_depth == Some(0) {
         return Ok(());
@@ -242,7 +279,7 @@ fn scan_worker(
         request,
         &sender,
         SortBudget::default(),
-        scope.as_mut(),
+        None,
         protected,
     ) {
         Ok(()) => Ok(()),
@@ -418,6 +455,7 @@ pub(super) fn walk_tree_with(
     // After a descent, resume the parent sequentially. Discarding prefetch
     // can therefore repeat at most one batch per directory, never one per child.
     let mut prefetch_current = true;
+    let mut has_rules = None;
     let mut names = spool.open(frame.run).map_err(RootedScanError::Scratch)?;
 
     while !cancelled() {
@@ -441,6 +479,7 @@ pub(super) fn walk_tree_with(
             }
             depth -= 1;
             path.pop();
+            has_rules = None;
             stack
                 .truncate(depth + 1)
                 .map_err(RootedScanError::Scratch)?;
@@ -511,10 +550,18 @@ pub(super) fn walk_tree_with(
                 .map_err(|error| RootedScanError::SourceIgnore(io::Error::other(error)))?;
         }
         if let Some(scope) = &mut scope {
+            if !excluded_vcs && has_rules.is_none() {
+                has_rules = Some(
+                    scope
+                        .directory_has_rules(&path)
+                        .map_err(RootedScanError::SourceIgnore)?,
+                );
+            }
             if excluded_vcs
-                || scope
-                    .source_match(relative.as_path(), kind == EntryKind::Directory)
-                    .map_err(RootedScanError::SourceIgnore)?
+                || (has_rules == Some(true)
+                    && scope
+                        .source_match(relative.as_path(), kind == EntryKind::Directory)
+                        .map_err(RootedScanError::SourceIgnore)?)
             {
                 if !consume(Ok(Entry::protected(relative, kind)))
                     .map_err(RootedScanError::Consumer)?
@@ -586,6 +633,7 @@ pub(super) fn walk_tree_with(
                 drop(names);
                 directory = child;
                 path = relative.into_path_buf();
+                has_rules = None;
                 depth += 1;
                 frame = prepare_directory(
                     &directory,
@@ -1013,7 +1061,7 @@ mod tests {
         let weak = std::sync::Arc::downgrade(&rooted.root_fd);
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let worker = tokio::task::spawn_blocking(move || {
-            scan_worker(rooted, ScanRequest::default(), sender, false, None)
+            destination_scan_worker(rooted, ScanRequest::default(), sender, None)
         });
         // Reach a child directory, where the pool has actually admitted work.
         for _ in 0..8 {
@@ -1141,19 +1189,56 @@ mod tests {
         for index in 0..1024 {
             std::fs::write(root.path().join(format!("n{index:04}")), b"leaf").unwrap();
         }
-        let rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
-        let held_root = std::sync::Arc::downgrade(&rooted.root_fd);
-        let mut entries = rooted.entry_stream(ScanRequest::default());
-        drop(rooted);
-        assert!(entries.next().await.unwrap().is_ok());
-        entries.close().await.unwrap();
-        assert!(
-            held_root.upgrade().is_none(),
-            "scan worker still owns the root FD"
-        );
-        assert!(entries.next().await.is_none());
-        // Repeated close is harmless after exhaustion or an earlier close.
-        entries.close().await.unwrap();
+        for source in [false, true] {
+            let rooted = RootedFs::open(root.path().to_path_buf()).await.unwrap();
+            let held_root = std::sync::Arc::downgrade(&rooted.root_fd);
+            let mut entries = if source {
+                rooted.source_entry_stream(ScanRequest::default())
+            } else {
+                rooted.entry_stream(ScanRequest::default())
+            };
+            drop(rooted);
+            // Stop with both queued groups and a partially consumed group.
+            for _ in 0..8 {
+                assert!(entries.next().await.unwrap().is_ok());
+            }
+            entries.close().await.unwrap();
+            assert!(
+                held_root.upgrade().is_none(),
+                "scan worker still owns the root FD"
+            );
+            assert!(entries.next().await.is_none());
+            entries.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn source_groups_preserve_rule_boundaries_order_and_short_tail() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["a", "b"] {
+            let path = root.path().join(dir);
+            std::fs::create_dir(&path).unwrap();
+            for i in 0..70 {
+                std::fs::write(path.join(format!("n{i:02}")), b"x").unwrap();
+            }
+        }
+        std::fs::write(root.path().join("b/.ignore"), b"n*\n").unwrap();
+        std::fs::write(root.path().join("n99"), b"tail").unwrap();
+        let rooted = RootedFs::open(root.path().to_owned()).await.unwrap();
+        let mut entries = rooted.source_entry_stream(Default::default());
+        let mut paths = Vec::new();
+        while let Some(entry) = entries.next().await {
+            let entry = entry.unwrap();
+            let path = entry.path.as_path();
+            assert_eq!(
+                entry.is_protected(),
+                path.starts_with("b") && path.file_name().unwrap().as_bytes().starts_with(b"n")
+            );
+            paths.push(entry.path);
+        }
+        assert_eq!(paths.len(), 144);
+        assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(paths.last().unwrap().as_path(), Path::new("n99"));
     }
 
     type TestScan = (

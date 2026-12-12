@@ -386,6 +386,13 @@ async fn execute_bound(
                 sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => Some(source.clone()),
             };
             let mut progress = reporter.planning_observer();
+            let batch_parents =
+                shared_staging && config.filter_engine.is_empty() && namespace.wants_new_parents();
+            let mut parents = if batch_parents {
+                sy::engine::namespace::ScannedParents::collecting()
+            } else {
+                Default::default()
+            };
             let request_started = Instant::now();
             let source_scan = remote
                 .scan_observed(
@@ -404,6 +411,7 @@ async fn execute_bound(
                                 .components()
                                 .nth(if entry.is_directory() { 1 } else { 2 })
                                 .is_some();
+                        parents.observe_source_directory(entry);
                         if entry.is_file() {
                             scan.files += 1;
                             scan.largest = scan.largest.max(entry.size);
@@ -475,10 +483,11 @@ async fn execute_bound(
             // Every reply belongs to no-mutation preflight; errors prevent all effects.
             let mut plan = preflight_with_options(
                 OrderedReconciler::with_scope(stop.watch(source), stop.watch(destination), scope)
+                    .with_source_parents(parents)
                     .with_preflight_window(remote.preflight_window(max_in_flight))
                     .with_progress(reporter.planning_observer()),
                 plan_options(config, stop, false),
-                preflight,
+                preflight.with_new_parent_batch(batch_parents && !scan.outside_page_shape),
                 transfer_selection(config),
                 move |entry| {
                     let eligible = tree_scope && delete_selected(entry);

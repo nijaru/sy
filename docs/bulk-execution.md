@@ -14,6 +14,18 @@ which also require `DIRECTORY_PAGE`. Extended preservation, hardlinks,
 backups, deletion, compression, timeouts and rate limits keep their ordinary
 execution paths. An older peer needs no upgrade to keep using scalar fetches.
 
+Discovery still uses individual wire entries. The native source walker
+hands them to the agent in groups of at most 64, sending the first entry
+immediately. The 256-entry budget includes the groups being filled and
+drained. This is independent of the file transfer window.
+
+For a fresh, unfiltered, shallow PULL, the client can collect up to 4,096
+directory names (1 MiB of paths) during capture. A nonempty destination
+scan or an over-budget set disables this optimization. One native worker
+checks the predicted absences against the held root. Planning can reuse
+the root write-access check for their children, but sealing still rechecks
+every binding and discards the cache before execution.
+
 Each of 64 controller slots owns one stream of up to 32 requests, including
 empty files. A request record is at most 2,048 bytes plus a two-byte length.
 The agent checks each source against its planned identity and size and closes
@@ -37,9 +49,11 @@ directory's identity and returns basic metadata in request order. Preparation
 uses the result only to validate the source, then records each created
 destination identity in journal order. After file publication and staging
 cleanup, finalization **requests fresh observations** and applies the planned
-metadata against those destination identities. The two phases reuse the
-native directory workers. Neither the early response nor the scan supplies
-the final timestamps. Deep trees keep the dependency-aware scalar path.
+metadata against those destination identities. Sibling creates already
+serialize on the parent lock, so preparation uses one native writer while
+keeping the source requests in flight. Finalization retains parallel workers.
+Neither the early response nor the scan supplies the final timestamps.
+Deep trees keep the dependency-aware scalar path.
 
 ## Decision
 

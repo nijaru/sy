@@ -498,9 +498,8 @@ impl CapturedSource {
         destination: EntryStream,
         scope: crate::engine::domain::SyncScope,
     ) -> OrderedReconciler {
-        let mut reconciler = OrderedReconciler::with_scope(self.entries, destination, scope);
-        reconciler.captured_source_parents = Some(self.parents);
-        reconciler
+        OrderedReconciler::with_scope(self.entries, destination, scope)
+            .with_source_parents(self.parents)
     }
 }
 
@@ -614,22 +613,14 @@ where
         stop,
     } = options;
     let qualification = namespace.destination;
-    let captured_source_parents = reconciler.captured_source_parents.take();
-    let mut new_parents = (namespace.prime_new_parents
+    let collect_new_parents = namespace.prime_new_parents
         && !policy.existing_only
         && !reconciler.is_selected_leaf()
-        && qualification.wants_new_parents())
-    .then(|| {
-        captured_source_parents.unwrap_or_else(crate::engine::namespace::ScannedParents::collecting)
-    });
-    reconciler
+        && qualification.wants_new_parents();
+    let new_parents = reconciler
         .capture_inputs(
             policy.mode == crate::engine::planner::ComparisonMode::Checksum,
-            |entry| {
-                if let Some(parents) = &mut new_parents {
-                    parents.observe_source_directory(entry);
-                }
-            },
+            collect_new_parents,
         )
         .await?;
     if let Some(parents) = new_parents.and_then(|parents| parents.into_paths()) {
@@ -2201,7 +2192,6 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         policy: ExecutionPolicy,
         summary: &mut SyncSummary,
     ) -> Result<FinalizeJournalReader> {
-        let phase = crate::engine::directory::DirectoryPhase::new(self.max_in_flight.get());
         let mut runtime_finalize = FinalizeJournal::new().await?;
         let mut next_directory = finalize.next_forward().await?;
         let mut next_operation = None;
@@ -2209,6 +2199,14 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             self.executor.uses_directory_chains(),
             self.executor.directory_page_size(),
         );
+        // Sibling pages create under one native parent. Its creation lock
+        // serializes receipts; keep network flight independent of the writer.
+        let workers = if matches!(group, DirectoryGrouping::Siblings(_)) {
+            1
+        } else {
+            self.max_in_flight.get()
+        };
+        let phase = crate::engine::directory::DirectoryPhase::new(workers);
         let mut destination_prepared = false;
         let mut window = DirectoryWindow::for_execution(self.max_in_flight.get(), group);
         let result: Result<()> = async {

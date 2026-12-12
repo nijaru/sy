@@ -143,6 +143,38 @@ cut the wide median from 364 to 269 ms without delay and from 1,149 to
 562 ms with delay. They won all ten pairs. The timing spread between
 series is why these results should be compared within each run.
 
+## Native discovery and directory preparation
+
+A fresh wide PULL now checks predicted siblings in one native job and
+uses one writer for their creation. Multiple source requests can still be
+in flight. The agent groups native scan results before handing them to
+the router, without changing the wire format.
+
+Median elapsed milliseconds, nine rotated runs per cell. Each fixture
+contains 2,800 files of 1 KiB. The wide tree has 700 directories. Both sy
+builds include directory pages. As above, this is a Gentoo Btrfs process
+pipe with delay on peer stdout, not live SSH.
+
+| Fresh PULL | Added delay | sy `a56be62` | sy with grouped discovery | rsync |
+|---|---:|---:|---:|---:|
+| 700 directories | 0 ms | 249 | 162 | 97 |
+| 700 directories | 30 ms | 549 | 395 | 351 |
+| Flat | 0 ms | 114 | 115 | 96 |
+| Flat | 30 ms | 274 | 257 | 303 |
+
+On the wide tree sy beat its previous build in all 18 pairs, but rsync
+remained faster. Median aggregate child CPU fell from 1,135 to 742 ms
+without delay and from 1,076 to 914 ms with delay. On the delayed flat
+tree sy beat rsync in all nine pairs. Without delay the flat median barely
+changed, and CPU rose from 642 to 719 ms.
+
+The relay queues 64 reads, not a fixed number of bytes. To check whether
+small writes were filling it, a separate six-run series at +30 ms raised
+only that limit to 4,096. The wide median still fell from 496 to 373 ms
+(rsync 348.5 ms). The flat gain narrowed to 232.5 versus 223.5 ms
+(rsync 303.5 ms). The queue affects the size of the gain, especially on
+flat trees.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

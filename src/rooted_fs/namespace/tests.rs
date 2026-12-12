@@ -870,6 +870,36 @@ async fn observed_parent_qualification_refuses_unobserved_predicted_and_sealed_p
 }
 
 #[tokio::test]
+async fn predicted_siblings_reuse_root_access_but_never_authorize_a_late_arrival() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = RootedFs::open(fixture.path().to_owned()).await.unwrap();
+    let (root, proof) = root.with_namespace_qualification().await.unwrap();
+    let parents = [rel("a"), rel("b")].into();
+    proof
+        .prime_new_parents(parents, &Default::default())
+        .await
+        .unwrap();
+    for name in ["a", "a/file", "b", "b/file"] {
+        proof.qualify_namespace_write(&rel(name)).await.unwrap();
+    }
+    {
+        let cache = proof.planning_profiles.lock().unwrap();
+        let cache = cache.as_ref().unwrap();
+        assert_eq!(cache.predicted.len(), 2);
+        assert_eq!(cache.writable_parent.as_deref(), Some(Path::new("")));
+    }
+    std::fs::create_dir(fixture.path().join("b")).unwrap();
+    assert!(proof.seal().await.is_err());
+    assert!(proof.planning_profiles.lock().unwrap().is_none());
+    assert!(proof
+        .qualify(NamespaceParent::Directory(rel("b")))
+        .await
+        .is_err());
+    assert!(root.create_directory_blocking(&rel("a")).is_err());
+    assert!(!fixture.path().join("a").exists());
+}
+
+#[tokio::test]
 async fn new_parent_qualification_records_absence_without_adopting_a_late_prefix() {
     for arrived_before_prediction in [true, false] {
         let fixture = tempfile::tempdir().unwrap();
@@ -939,12 +969,11 @@ async fn simulated_root_mount(
     profile.mount = crate::fs_util::namespace::MountCapabilities::new(class, false, None);
     proof
         .planning_profiles
-        .as_ref()
-        .unwrap()
         .lock()
         .unwrap()
         .as_mut()
-        .unwrap()[0]
+        .unwrap()
+        .recent[0]
         .1 = profile;
     proof
 }

@@ -74,6 +74,13 @@ impl EntryStream {
         let stream = futures::stream::unfold(receiver, |mut receiver| async move {
             receiver.recv().await.map(|entry| (entry, receiver))
         });
+        Self::from_worker(stream, worker)
+    }
+
+    pub(crate) fn from_worker(
+        stream: impl Stream<Item = Result<Entry, BoxError>> + Send + 'static,
+        worker: JoinHandle<Result<(), BoxError>>,
+    ) -> Self {
         Self {
             entries: Some(Box::pin(stream)),
             worker: Some(worker),
