@@ -786,7 +786,18 @@ impl DestinationNamespace {
         let profiles = self.planning_profiles.clone();
         tokio::task::spawn_blocking(move || {
             let mut c = owner.lock().map_err(|_| invalid())?;
-            let profile = c.operation(|c| Ok(c.walk(&path, true)?.0.profile))?;
+            let profile = c.operation(|c| {
+                // Discovery already registered observed directories. Planning
+                // needs their original profile, not a second walk from the root.
+                // Seal still revalidates every binding before execution.
+                if !c.sealed {
+                    bounded(&path)?;
+                    if let Some(record) = c.get(key(&path))?.filter(|r| r.observed.is_some()) {
+                        return Ok(record.profile);
+                    }
+                }
+                Ok(c.walk(&path, true)?.0.profile)
+            })?;
             if let Some(cache) = profiles.lock().map_err(|_| invalid())?.as_mut() {
                 if !cache.recent.iter().any(|(parent, _)| parent == &path) {
                     if cache.recent.len() == PLANNING_PROFILES {

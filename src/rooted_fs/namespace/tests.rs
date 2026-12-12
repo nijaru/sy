@@ -813,6 +813,12 @@ async fn discovery_captures_directory_profiles_before_uniform_hint_and_seal() {
     );
     std::fs::rename(fixture.path().join("dir"), fixture.path().join("old")).unwrap();
     std::fs::create_dir_all(fixture.path().join("dir/child")).unwrap();
+    // The child was scanned but never queried. Planning can use that original
+    // observation without adopting the replacement or authorizing a write.
+    proof
+        .qualify(NamespaceParent::Directory(rel("dir/child")))
+        .await
+        .unwrap();
     assert!(proof.seal().await.is_err());
     assert!(root.create_directory_blocking(&rel("dir/new")).is_err());
 }

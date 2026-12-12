@@ -412,6 +412,42 @@ There was no corresponding win without delay. Across six rotations and a
 The wider window won only seven of 18 pairs in each case. It trades more
 simultaneous requests for fewer waits, not less native work.
 
+## Reuse destination profiles during planning
+
+The destination scan already records each observed directory's filesystem
+and name-comparison rules. On a cache miss, planning used to walk from the
+root to the directory again. It now reads the original record. Missing
+records and predicted directories still take the native path. Sealing the
+plan still rechecks every original binding before execution.
+
+A separate counter run on a chain of 120 directories under `0/`, each with
+one 1 KiB file, found 234 redundant planning walks covering 13,821 path
+components. Reusing the observations removed all 234 walks. Both builds
+still visited 7,381 components to verify the 122 directory records at seal.
+These counts cover destination qualification, not the scanners or syscalls.
+
+Gentoo Btrfs release builds, median wall milliseconds for unchanged local
+copies with `-a --no-perms`. Each run checked zero file payload and verified
+both trees and the destination files' original identities.
+
+| Local tree | Rotations | sy `0b96a6f` | sy reusing profiles | rsync 3.5.2 |
+|---|---:|---:|---:|---:|
+| 120 levels | 9 | 67 | 49 | 61 |
+| 180 levels | 6 | 148 | 93 | 92 |
+| 270 levels | 6 | 324 | 198 | 121 |
+| 150 branches, 8 levels each | 9 | 73 | 60 | 87 |
+| 700 directories, 4 files each | 9 | 33 | 30 | 66 |
+
+Depth still matters: at 270 levels sy used 424 ms of CPU against rsync's
+83 ms. The remaining root-to-directory checks at seal grow quadratically
+on a single chain.
+
+Over local pipes, six interleaved wide PUSH rotations without delay took
+82 → 63 ms unchanged and 209 → 189 ms for 70 edits (rsync 77 and 79 ms).
+With 30 ms peer-output delay, the differences were small: 347 → 345 ms
+and 576 → 571 ms (rsync 305 and 346 ms). Reusing profiles did not remove
+any protocol rounds.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release
