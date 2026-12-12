@@ -104,10 +104,12 @@ work.
 
 ### PUSH directories
 
-When predicting missing parents, the client can send up to 16 independent
-qualification requests at once, subject to the router limit. Each request
-still covers at most 64 paths. The client must finish qualification and seal
-the plan before creating directories.
+On peers that negotiate new-parent batching, the client can issue up to
+16 independent requests at once, subject to the router limit. This applies
+both to missing-parent predictions and to deferred uniform-profile and
+write-access checks. Each request covers at most 64 paths. Older peers and
+sessions with explicit idle timeouts keep serial checks. The client must
+finish qualification and seal the plan before creating directories.
 
 On a fresh PUSH eligible for file pages, peers with `PUSH_DIRECTORY_PAGE`
 can also group up to 16 distinct top-level directories per mutation. This

@@ -208,6 +208,47 @@ async fn observed_parents_split_by_count_and_bytes_and_reuse_positional_profiles
     .unwrap();
 }
 
+#[tokio::test]
+async fn deferred_write_checks_share_the_preflight_window_before_seal() {
+    tokio::time::timeout(DEADLINE, async {
+        let (mut client, mut peer) = raw_peer(RouterConfig {
+            max_active_streams: 5,
+            ..RouterConfig::default()
+        });
+        let (namespace, ()) = tokio::join!(
+            begin(client.sender(), platform(), false, false,
+                CapabilitySet::NAMESPACE_PARENT_BATCH | CapabilitySet::NAMESPACE_NEW_PARENT_BATCH),
+            async {
+                let (id, request) = opener(&mut peer).await;
+                assert_eq!(request, WireNamespaceRequest::Begin);
+                reply(&mut peer, id, WireNamespaceResult::BegunNonUniform).await;
+            }
+        );
+        let namespace = namespace.unwrap();
+        for n in 0..5 * MAX_NAMESPACE_PARENTS {
+            namespace.qualify_namespace_write(&rel(format!("d{n}/file"))).await.unwrap();
+        }
+        let (sealed, ()) = tokio::join!(namespace.seal(), async {
+            // Withhold replies until the spooled batches and the tail are all in flight.
+            let mut ids = Vec::new();
+            for _ in 0..5 {
+                let (id, request) = opener(&mut peer).await;
+                assert!(matches!(request, WireNamespaceRequest::CheckParentsWrite(paths) if paths.len() == MAX_NAMESPACE_PARENTS));
+                ids.push(id);
+            }
+            for id in ids.into_iter().rev() {
+                reply(&mut peer, id, WireNamespaceResult::ParentsWritable).await;
+            }
+            let (id, request) = opener(&mut peer).await;
+            assert_eq!(request, WireNamespaceRequest::Seal);
+            reply(&mut peer, id, WireNamespaceResult::Sealed).await;
+        });
+        sealed.unwrap();
+        peer.shutdown().await.unwrap();
+        client.finish().await.unwrap();
+    }).await.unwrap();
+}
+
 fn demand_parents() -> [NamespaceParent; 4] {
     [
         NamespaceParent::Root,

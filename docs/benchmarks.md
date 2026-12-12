@@ -386,6 +386,32 @@ of four, before sending the first file at 461 ms. Each edit used its own
 file stream; 70 directory metadata requests followed. The unchanged trace
 sent no files but still issued 14 namespace requests.
 
+## Existing PUSH directories: fewer waits
+
+On the 700-directory fixture, the 11 batches that register existing parents
+used to take three rounds. Allowing up to 16 requests in flight instead of
+four lets all 11 travel together. With 70 edits, two more batches check write
+access. The agent still checks each parent and the client waits for every
+reply before sealing the plan.
+
+Six interleaved rotations per row on Gentoo Btrfs, same checked pipe fixture
+and 30 ms peer-output delay. Median wall milliseconds:
+
+| PUSH | sy `43dd5d0` | sy wider window | rsync 3.5.2 |
+|---|---:|---:|---:|
+| Unchanged | 417 | 348 | 308 |
+| 70 edits | 657 | 592 | 343 |
+
+The wider window won all 12 delayed pairs against `43dd5d0`. In separate
+traces the namespace request counts stayed at 14 and 16 respectively. For
+70 edits the first file started at 347 ms instead of 468 ms. That still
+leaves per-file publication and directory metadata work after preflight.
+
+There was no corresponding win without delay. Across six rotations and a
+12-pair repeat, unchanged medians were 70 → 69 ms and edits 208 → 219 ms.
+The wider window won only seven of 18 pairs in each case. It trades more
+simultaneous requests for fewer waits, not less native work.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

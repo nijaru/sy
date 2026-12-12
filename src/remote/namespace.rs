@@ -592,7 +592,7 @@ impl RemoteNamespaceQualification {
         // multiplexed preflight. Keep the legacy path and explicit timeout
         // behavior single-stream.
         if self.new_parent_batch {
-            self.sender.preflight_window().get().min(4)
+            self.sender.preflight_window().get()
         } else {
             1
         }
