@@ -151,6 +151,33 @@ async fn retained_directory_mode_must_be_safe_before_writing_children() {
 }
 
 #[tokio::test]
+async fn pull_into_writable_child_does_not_need_a_writable_root() {
+    let fixture = tempfile::tempdir().unwrap();
+    let search_path = ssh_path(fixture.path());
+    let src = fixture.path().join("source");
+    let dst = fixture.path().join("destination");
+    for root in [&src, &dst] {
+        std::fs::create_dir_all(root.join("child")).unwrap();
+    }
+    std::fs::write(src.join("child/new"), b"bytes").unwrap();
+    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let output = run_copy(
+        &operand("pull", "pull", &src, true),
+        &operand("pull", "push", &dst, false),
+        &[],
+        &search_path,
+    )
+    .await;
+    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(dst.join("child/new")).unwrap(), b"bytes");
+}
+
+#[tokio::test]
 async fn push_checks_late_unwritable_parent_before_effects() {
     let fixture = tempfile::tempdir().unwrap();
     let search_path = ssh_path(fixture.path());

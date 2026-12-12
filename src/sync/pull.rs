@@ -238,7 +238,18 @@ async fn execute_bound(
             .map_err(map_io)?;
     }
     #[cfg(unix)]
-    let destination = destination.with_mount_policy(destination_mount_policy(config));
+    let mut destination = destination.with_mount_policy(destination_mount_policy(config));
+    #[cfg(unix)]
+    if scope == sy::engine::domain::SyncScope::Tree
+        && !config.preserve.hardlinks
+        && config.backup.is_none()
+    {
+        destination.root = destination
+            .root
+            .with_fresh_pull_staging()
+            .await
+            .map_err(map_io)?;
+    }
     let mut executor = SyncExecutor::new(
         sy::endpoint::execution::EndpointPair::Pull {
             source: remote.clone(),
@@ -674,6 +685,10 @@ mod tests {
         assert_eq!(stats.files_created, 2);
         assert_eq!(stats.bytes_transferred, 3 + 4);
         assert_eq!(
+            std::fs::read_dir(destination_root.path()).unwrap().count(),
+            2
+        );
+        assert_eq!(
             std::fs::read(destination_root.path().join("new")).unwrap(),
             b"new"
         );
@@ -685,11 +700,22 @@ mod tests {
 
     #[tokio::test]
     async fn pull_preserves_a_concurrent_destination_edit() {
+        race_pull_destination(true).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_pull_drains_staging_after_a_late_arrival() {
+        race_pull_destination(false).await;
+    }
+
+    async fn race_pull_destination(existing: bool) {
         let source_root = TempDir::new().unwrap();
         let destination_root = TempDir::new().unwrap();
         std::fs::write(source_root.path().join("file"), b"source content").unwrap();
-        std::fs::write(destination_root.path().join("file"), b"old").unwrap();
         let raced_destination = destination_root.path().join("file");
+        if existing {
+            std::fs::write(&raced_destination, b"old").unwrap();
+        }
         let server_raced_destination = raced_destination.clone();
 
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);

@@ -310,11 +310,11 @@ impl RootedFs {
                                     });
                                 }
                                 Err((name, directory)) => {
-                                    let _ = remove_owned_staging_dir_at(
+                                    remove_owned_staging_dir_at(
                                         self.root_fd.as_raw_fd(),
                                         created_dir.as_raw_fd(),
                                         &created_name,
-                                    );
+                                    )?;
                                     let held = stat_fd(directory.as_raw_fd())?;
                                     let named = stat_at_optional(self.root_fd.as_raw_fd(), &name)?;
                                     if named.is_some_and(|named| same_inode(&held, &named)) {

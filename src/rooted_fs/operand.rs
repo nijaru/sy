@@ -176,6 +176,46 @@ impl DestinationRoot {
         }
     }
 
+    #[cfg(unix)]
+    fn enable_local_staging(&mut self) {
+        let anchor = match self {
+            Self::Present(rooted) => rooted,
+            Self::Pending(pending) => &mut pending.ancestor,
+        };
+        anchor.verify_destination_address = true;
+        anchor.staging_pool = Some(Arc::default());
+    }
+
+    /// Only share a root stage where a fresh tree already needs root writes.
+    /// This hint never replaces discovery, namespace qualification or admission.
+    #[cfg(unix)]
+    pub async fn with_fresh_pull_staging(mut self) -> Result<Self> {
+        use crate::fs_util::namespace::MountClass;
+        use crate::resource::ProcessProfile;
+        if self.is_copied_root() || ProcessProfile::current() != ProcessProfile::Normal {
+            return Ok(self);
+        }
+        tokio::task::spawn_blocking(move || {
+            let anchor = match &self {
+                Self::Present(rooted) => rooted,
+                Self::Pending(pending) => &pending.ancestor,
+            };
+            if RootedFs::destination_mount(anchor.root_fd.as_ref())
+                .is_ok_and(|mount| mount.class == MountClass::Native)
+                && (matches!(self, Self::Pending(_))
+                    || matches!(
+                        scan::directory_is_empty(anchor.root_fd.as_raw_fd()),
+                        Ok(true)
+                    ))
+            {
+                self.enable_local_staging();
+            }
+            self
+        })
+        .await
+        .map_err(|error| RootedFsError::Worker(error.to_string()))
+    }
+
     /// Refuse obvious local overlap once, before discovery or parent creation.
     /// This compares held identities and ordinary ancestor paths, not mount views.
     #[cfg(unix)]
@@ -196,12 +236,7 @@ impl DestinationRoot {
                 &scope,
                 LocalWrite::Copy { follow },
             )?;
-            let anchor = match &mut destination {
-                Self::Present(rooted) => rooted,
-                Self::Pending(pending) => &mut pending.ancestor,
-            };
-            anchor.verify_destination_address = true;
-            anchor.staging_pool = Some(Arc::default());
+            destination.enable_local_staging();
             let source = if scope == crate::engine::domain::SyncScope::Tree && !follow {
                 source.with_direct_address()
             } else {
@@ -987,6 +1022,33 @@ mod tests {
             direct_source.validate().await,
             Err(RootedFsError::RootChanged(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn fresh_pull_pool_follows_root_acquisition_but_not_existing_trees() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("destination");
+        for (present, empty) in [(false, true), (true, true), (true, false)] {
+            assert_eq!(path.exists(), present);
+            if !empty {
+                std::fs::create_dir(path.join("child")).unwrap();
+            }
+            let root = destination_root_blocking(path.clone())
+                .unwrap()
+                .with_fresh_pull_staging()
+                .await
+                .unwrap()
+                .acquire_local()
+                .await
+                .unwrap();
+            let native = RootedFs::destination_mount(root.root_fd.as_ref())
+                .unwrap()
+                .class
+                == crate::fs_util::namespace::MountClass::Native;
+            let normal = crate::resource::ProcessProfile::current()
+                == crate::resource::ProcessProfile::Normal;
+            assert_eq!(root.staging_pool.is_some(), empty && native && normal);
+        }
     }
 
     #[tokio::test]
