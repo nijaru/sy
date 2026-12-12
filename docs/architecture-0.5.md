@@ -512,6 +512,13 @@ preservation keep the ordinary budget. The SOURCE keeps its 64 MiB byte
 ceiling and holds each fetch permit through capture acknowledgement. Older
 wide routers may queue requests behind a 64-fetch scheduler.
 
+When the first entry arrives in under 2 ms, the same automatic small-file
+profile starts with eight concurrent leaves only if every planned operation
+is a regular-file create. This reduces worker contention on short links.
+If a sample of 128 completed transfers takes longer than 20 ms, restore the
+ordinary window for the rest of the run. This changes only new admissions;
+it never cancels a transfer or changes the byte budget.
+
 Reserve/advertise receive capacity before producers send; metadata/control
 operations must not wait for buffers held by the work they resolve. Discovery capture releases network
 permits continuously. A PULL source reports special files in scan order so the

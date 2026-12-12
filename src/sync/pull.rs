@@ -191,23 +191,27 @@ struct PullScan {
     largest: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PullSchedule {
+    Ordinary,
+    CompactStart,
+    Wide(ResourceBudget),
+}
+
 impl PullScan {
-    fn wide_budget(
+    fn schedule(
         &self,
         config: &SyncConfig,
         baseline: usize,
         creates: u64,
         headroom: bool,
-    ) -> Option<ResourceBudget> {
+    ) -> PullSchedule {
         use sy::engine::action::whole_file_working_set;
         // Count all scanned files, not just selected ones. Equality with the
         // sealed create count excludes updates with potentially large bases.
         if !headroom
             || !config.automatic_parallel
             || baseline < 64
-            || !self
-                .first_entry_delay
-                .is_some_and(|d| d >= std::time::Duration::from_millis(20))
             || creates < 512
             || creates != self.files
             || whole_file_working_set(self.largest) != whole_file_working_set(0)
@@ -221,11 +225,18 @@ impl PullScan {
             || config.preserve.acls
             || config.preserve.flags
         {
-            return None;
+            return PullSchedule::Ordinary;
+        }
+        match self.first_entry_delay {
+            Some(delay) if delay < std::time::Duration::from_millis(2) => {
+                return PullSchedule::CompactStart
+            }
+            Some(delay) if delay >= std::time::Duration::from_millis(20) => {}
+            _ => return PullSchedule::Ordinary,
         }
         // Both the controller and the byte budget must cover the same
         // flight. Each fetch still owns its permit through capture ACK.
-        Some(ResourceBudget {
+        PullSchedule::Wide(ResourceBudget {
             buffered_bytes: u64::from(sy::remote::WIDE_PULL_FILES) * whole_file_working_set(0),
             ..ResourceBudget::remote(sy::remote::WIDE_PULL_FILES)
         })
@@ -508,18 +519,22 @@ async fn execute_bound(
 
     let scan_elapsed = scan_started.elapsed();
     let transfer_started = Instant::now();
-    let max_in_flight = if let Some(budget) = scan.wide_budget(
+    let schedule = scan.schedule(
         config,
         max_in_flight.get(),
         plan.planned_file_creates(),
         remote.supports_wide_pull() && sy::resource::ProcessProfile::supports_wide_transfers(),
-    ) {
+    );
+    let max_in_flight = if let PullSchedule::Wide(budget) = schedule {
         executor = executor.with_scheduler(Scheduler::new(budget).map_err(map_io)?);
         NonZeroUsize::new(budget.active_files as usize).expect("validated scheduler budget")
     } else {
         max_in_flight
     };
-    let controller = SyncController::new(executor, max_in_flight);
+    // Only pure file-create plans showed a consistent short-link gain.
+    let compact =
+        schedule == PullSchedule::CompactStart && plan.operations() == plan.planned_file_creates();
+    let controller = SyncController::new(executor, max_in_flight).with_compact_start(compact);
     let summary: SyncSummary = controller
         .execute_until(plan, ssh_run.interrupt.controller_stop())
         .await
@@ -673,8 +688,9 @@ mod tests {
     }
 
     #[test]
-    fn wider_pull_requires_delayed_automatic_small_creates_and_headroom() {
+    fn pull_tuning_requires_automatic_small_creates_and_headroom() {
         use std::time::Duration;
+        use PullSchedule::{CompactStart, Ordinary, Wide};
         let mut config = supported_config();
         config.automatic_parallel = true;
         let mut scan = PullScan {
@@ -682,26 +698,31 @@ mod tests {
             files: 512,
             largest: 16 * 1024,
         };
-        let budget = scan.wide_budget(&config, 64, 512, true).unwrap();
+        let Wide(budget) = scan.schedule(&config, 64, 512, true) else {
+            panic!("expected wide admission");
+        };
         assert_eq!(budget.active_files, 128);
         assert_eq!(budget.buffered_bytes, 32 << 20);
-        assert!(scan.wide_budget(&config, 64, 512, false).is_none());
-        assert!(scan.wide_budget(&config, 1, 512, true).is_none());
-        assert!(scan.wide_budget(&config, 64, 511, true).is_none());
+        assert_eq!(scan.schedule(&config, 64, 512, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 1, 512, true), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 511, true), Ordinary);
         scan.files += 1;
-        assert!(scan.wide_budget(&config, 64, 512, true).is_none());
+        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
         scan.files -= 1;
         scan.largest += 1;
-        assert!(scan.wide_budget(&config, 64, 512, true).is_none());
+        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
         scan.largest -= 1;
         scan.first_entry_delay = Some(Duration::from_millis(19));
-        assert!(scan.wide_budget(&config, 64, 512, true).is_none());
-        scan.first_entry_delay = Some(Duration::from_millis(30));
+        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
+        scan.first_entry_delay = Some(Duration::from_millis(2));
+        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
+        scan.first_entry_delay = Some(Duration::from_millis(1));
+        assert_eq!(scan.schedule(&config, 64, 512, true), CompactStart);
         config.automatic_parallel = false;
-        assert!(scan.wide_budget(&config, 64, 512, true).is_none());
+        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
         config.automatic_parallel = true;
         config.preserve.hardlinks = true;
-        assert!(scan.wide_budget(&config, 64, 512, true).is_none());
+        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
     }
 
     /// The full pull pipeline over an in-memory duplex: remote scan + whole-

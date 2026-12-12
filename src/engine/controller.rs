@@ -1468,6 +1468,7 @@ pub struct SyncController<E: SyncPlanExecutor> {
     max_in_flight: NonZeroUsize,
     cancelled: Arc<AtomicBool>,
     run: tokio::sync::Mutex<ControllerRun>,
+    compact_start: bool,
 }
 
 #[derive(Default)]
@@ -1507,7 +1508,14 @@ impl<E: SyncPlanExecutor> SyncController<E> {
             max_in_flight,
             cancelled: Arc::new(AtomicBool::new(false)),
             run: tokio::sync::Mutex::new(ControllerRun::default()),
+            compact_start: false,
         }
+    }
+
+    #[cfg(feature = "ssh")]
+    pub(crate) fn with_compact_start(mut self, enabled: bool) -> Self {
+        self.compact_start = enabled;
+        self
     }
 
     pub async fn execute(&self, plan: SyncPlan) -> Result<SyncSummary> {
@@ -1528,8 +1536,9 @@ impl<E: SyncPlanExecutor> SyncController<E> {
         // The whole async phase is retained, not just leaf workers. Cancelling
         // its waiter cannot drop a directory/group/finalize/removal future while
         // that future owns a queued blocking operation or required cleanup.
+        let compact_start = self.compact_start;
         run.worker = Some(tokio::spawn(async move {
-            let operation = execution.execute_inner(plan).await;
+            let operation = execution.execute_inner(plan, compact_start).await;
             if operation.is_err() {
                 // Inline-phase failures need the same session cutoff as worker
                 // failures, before draining retained native/journal work.
@@ -1668,7 +1677,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         }
     }
 
-    async fn execute_inner(&self, plan: SyncPlan) -> Result<SyncSummary> {
+    async fn execute_inner(&self, plan: SyncPlan, compact_start: bool) -> Result<SyncSummary> {
         self.check_active()?;
         let SyncPlan {
             mut reader,
@@ -1720,6 +1729,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         let mut pool: Option<DirectoryPool<E>> = None;
         let mut batch = Vec::<WorkItem<E::Action>>::new();
 
+        let mut leaf_window = workers::LeafWindow::new(self.max_in_flight, compact_start);
         let main_result: Result<()> = async {
             while let Some(record) = reader.next_record().await? {
                 self.check_active()?;
@@ -1908,7 +1918,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                     record_work_result(&mut summary, result)?;
                     continue;
                 }
-                while workers.len() >= self.max_in_flight.get() {
+                while workers.len() >= leaf_window.limit(summary.files_transferred) {
                     collect_one::<E>(&mut workers, &mut summary).await?;
                 }
                 let executor = Arc::clone(&self.executor);

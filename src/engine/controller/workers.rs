@@ -2,6 +2,62 @@
 use super::*;
 use std::collections::VecDeque;
 use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Start eligible small-file runs below the normal admission ceiling.
+/// Measure completed transfers, not queue occupancy or directory setup.
+/// A slow sample restores the ordinary window for the rest of this run.
+pub(super) struct LeafWindow {
+    ceiling: usize,
+    sample: Option<(u64, Instant)>,
+}
+
+impl LeafWindow {
+    pub(super) fn new(ceiling: NonZeroUsize, compact: bool) -> Self {
+        Self {
+            ceiling: ceiling.get(),
+            sample: compact.then(|| (0, Instant::now())),
+        }
+    }
+
+    pub(super) fn limit(&mut self, completed: u64) -> usize {
+        self.limit_at(completed, Instant::now)
+    }
+
+    fn limit_at(&mut self, completed: u64, now: impl FnOnce() -> Instant) -> usize {
+        let Some((previous, start)) = self.sample else {
+            return self.ceiling;
+        };
+        if completed - previous >= 128 {
+            let now = now();
+            if now.duration_since(start) > Duration::from_millis(20) {
+                self.sample = None;
+                return self.ceiling;
+            }
+            self.sample = Some((completed, now));
+        }
+        self.ceiling.min(8)
+    }
+}
+
+#[test]
+fn compact_leaf_window_expands_once_after_a_slow_sample() {
+    let ceiling = NonZeroUsize::new(64).unwrap();
+    let mut window = LeafWindow::new(ceiling, true);
+    let start = window.sample.unwrap().1;
+    assert_eq!(window.limit(127), 8);
+    assert_eq!(
+        window.limit_at(128, || start + Duration::from_millis(20)),
+        8
+    );
+    assert_eq!(
+        window.limit_at(256, || start + Duration::from_millis(41)),
+        64
+    );
+    assert_eq!(window.limit(384), 64);
+    assert_eq!(LeafWindow::new(ceiling, false).limit(0), 64);
+    assert_eq!(LeafWindow::new(NonZeroUsize::MIN, true).limit(0), 1);
+}
 
 pub(super) struct WorkerSet<T> {
     tasks: tokio::task::JoinSet<Result<Vec<T>>>,
