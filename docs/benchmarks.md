@@ -175,6 +175,35 @@ only that limit to 4,096. The wide median still fell from 496 to 373 ms
 (rsync 303.5 ms). The queue affects the size of the gain, especially on
 flat trees.
 
+## Unnamed Linux stages
+
+In a separate instrumented run, the no-replace rename alone took a median
+67 µs per flat file and 59 µs per wide-tree file. These times include waits
+and overlap across writers. The [unnamed stage](bulk-execution.md) avoids
+that rename by linking the verified inode directly to its destination.
+
+Median elapsed milliseconds on the same Gentoo Btrfs pipe fixtures. The
+2,800-file runs used nine rotations per cell, the 6,901-file runs five.
+The larger fixture mixes empty files and 16 KiB files with the flat tree.
+
+| Fresh PULL | Added delay | sy `23eefcc` | sy with unnamed stages | rsync |
+|---|---:|---:|---:|---:|
+| Flat | 0 ms | 115 | 114 | 89 |
+| Flat | 30 ms | 257 | 240 | 303 |
+| 700 directories | 0 ms | 176 | 156 | 94 |
+| 700 directories | 30 ms | 402 | 389 | 347 |
+| 6,901 files | 0 ms | 225 | 209 | 175 |
+| 6,901 files | 30 ms | 682 | 701 | 737 |
+
+A separate 18-rotation repeat without delay showed the clearest gain on
+flat files: 116 → 96.5 ms, faster in 15 pairs, with median aggregate child
+CPU down from 735.5 to 588.5 ms. Rsync still won 11 pairs at a median of
+91 ms. The wide result was mixed: 168 → 171.5 ms, CPU 811 → 867.5 ms.
+With delay, sy beat rsync in all 14 flat comparisons, including the larger
+fixture where sy lost to its own previous build in four of five pairs.
+These results do not establish a general lead over rsync or predict SSH
+performance.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

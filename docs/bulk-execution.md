@@ -44,6 +44,15 @@ retains each slot through native completion and collects per-file outcomes.
 The ACK releases the agent, not the controller slot, and says nothing about
 which files committed. Different pages can finish out of order.
 
+On native Linux filesystems, the first writer tests `O_TMPFILE` and
+`linkat(AT_EMPTY_PATH)` by giving its file a name inside the shared private
+staging directory. That file follows the ordinary named path. Once the test
+succeeds, writers can keep new files unnamed until publication. They verify
+that the held inode still has zero links, then link it directly into the
+checked destination parent and verify the resulting single link. An abort
+closes the descriptors without unlinking a name. Unsupported mounts and
+kernels use named stages. A failed destination link is never retried.
+
 Directory pages carry up to 32 independent siblings. The agent checks each
 directory's identity and returns basic metadata in request order. Preparation
 uses the result only to validate the source, then records each created

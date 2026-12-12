@@ -170,6 +170,48 @@ pub(super) fn open_file_at(parent: RawFd, component: &OsStr) -> Result<File> {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn open_unnamed_stage(directory: &OwnedFd) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: directory is held and "." is a terminated path. O_TMPFILE
+    // creates a new inode; O_EXCL here would prohibit linking it later.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDWR | libc::O_TMPFILE | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a fresh owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn link_unnamed_stage(file: &File, parent: &OwnedFd, leaf: &OsStr) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    with_component(leaf, |name| {
+        // SAFETY: both descriptors and C strings live through linkat.
+        // AT_EMPTY_PATH selects the held inode, never a procfs pathname.
+        let rc = unsafe {
+            libc::linkat(
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(())
+    })
+}
+
 #[cfg(unix)]
 pub(super) fn create_staging_file_at(parent: RawFd, component: &OsStr) -> Result<File> {
     with_component(component, |component| {

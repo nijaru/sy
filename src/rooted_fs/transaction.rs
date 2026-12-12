@@ -594,6 +594,10 @@ impl RootedNamespaceTransaction {
             )
             .map_err(|error| self.namespace_mutation_error("exchange destination", error))?;
             self.disposition = NamespaceDisposition::Published;
+        } else if self.publish_unnamed_stage()? {
+            // First link, not a second name to retire during cleanup.
+            published_via_link = true;
+            self.disposition = NamespaceDisposition::Published;
         } else if matches!(
             self.expected_destination,
             HeldDestinationExpectation::Absent
@@ -736,6 +740,29 @@ impl RootedNamespaceTransaction {
             self.retired_destination = None;
         }
         Ok(permits)
+    }
+
+    #[cfg(unix)]
+    fn publish_unnamed_stage(&mut self) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Some(owned) = self.staged.as_ref().filter(|owned| owned.is_unnamed()) {
+            if !matches!(
+                self.expected_destination,
+                HeldDestinationExpectation::Absent
+            ) || self.group_links.is_some()
+                || self.strict_cleanup
+            {
+                return Err(self.staging_changed());
+            }
+            return match link_unnamed_stage(&owned.file, &self.parent_fd, &self.destination_name) {
+                Ok(()) => Ok(true),
+                Err(RootedFsError::Io(io)) if io.raw_os_error() == Some(libc::EEXIST) => Err(
+                    RootedFsError::DestinationChanged(self.destination_path.clone()),
+                ),
+                Err(error) => Err(self.namespace_mutation_error("link unnamed stage", error)),
+            };
+        }
+        Ok(false)
     }
 
     #[cfg(unix)]

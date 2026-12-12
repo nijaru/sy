@@ -20,6 +20,22 @@ pub(super) struct OwnedStagingEntry {
 pub(super) enum StagingObjectOrigin {
     Allocated,
     Borrowed,
+    #[cfg(target_os = "linux")]
+    Unnamed,
+}
+
+#[cfg(unix)]
+impl OwnedStagingEntry {
+    pub(super) fn is_unnamed(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self.origin, StagingObjectOrigin::Unnamed)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -69,9 +85,10 @@ impl RootedStagedFile {
             .staged
             .as_ref()
             .ok_or_else(|| self.namespace.staging_changed())?;
+        let links = if owned.is_unnamed() { 0 } else { 1 };
         if self.namespace.group_links.is_none()
-            && (owned.created.st_nlink != 1
-                || observed.stat.st_nlink != 1
+            && (owned.created.st_nlink != links
+                || observed.stat.st_nlink != links
                 || observed.stat.st_mode & libc::S_IFMT != libc::S_IFREG)
         {
             return Err(self.namespace.staging_changed());
@@ -94,6 +111,8 @@ pub(super) struct Pool(std::sync::Mutex<PoolState>);
 struct PoolState {
     idle: Vec<IdleDirectory>,
     shared_root: Option<SharedRootStaging>,
+    #[cfg(target_os = "linux")]
+    unnamed_supported: Option<bool>,
     #[cfg(test)]
     disable_shared_root: bool,
 }
@@ -180,6 +199,24 @@ impl Pool {
     }
 }
 
+// Older kernels may reject O_TMPFILE or reserve AT_EMPTY_PATH for
+// privileged callers. Only fall back before any destination link attempt.
+#[cfg(target_os = "linux")]
+fn unnamed_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EOPNOTSUPP
+                | libc::EINVAL
+                | libc::EISDIR
+                | libc::ENOENT
+                | libc::EPERM
+                | libc::EACCES
+                | libc::ENOSYS
+        )
+    )
+}
+
 #[cfg(unix)]
 fn next_shared_file_name() -> OsString {
     let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
@@ -188,6 +225,25 @@ fn next_shared_file_name() -> OsString {
 
 #[cfg(unix)]
 impl RootedFs {
+    /// A fresh file with no later group links, replacement or metadata setters.
+    pub(crate) fn begin_verified_create_blocking(
+        &self,
+        relative: &RelativePath,
+    ) -> Result<RootedStagedFile> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut namespace =
+                self.begin_local_namespace_blocking(relative, ExpectedDestination::Absent)?;
+            match namespace.try_unnamed_create() {
+                Ok(Some(file)) => Ok(RootedStagedFile { file, namespace }),
+                Ok(None) => Self::create_regular_stage(namespace),
+                Err(error) => Err(namespace.abort_after(error)),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.begin_local_staged_file_blocking(relative, ExpectedDestination::Absent)
+    }
+
     pub(super) fn checkout_staging_directory(
         &self,
         relative: &Path,
@@ -495,6 +551,77 @@ async fn a_full_pool_rotates_parents_and_does_not_remove_foreign_staging_names()
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn verified_create_qualifies_first_link_and_preserves_seal_and_absence() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let mut root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
+    root.verify_destination_address = true;
+    let pool = Arc::new(Pool::default());
+    root.staging_pool = Some(Arc::clone(&pool));
+    let begin = |name: &str| {
+        let path = RelativePath::new(name).unwrap();
+        root.begin_verified_create_blocking(&path).unwrap()
+    };
+    let first = begin("first");
+    assert_eq!(first.file.metadata().unwrap().nlink(), 1);
+    first.abort().unwrap();
+    let supported = pool.lock().unnamed_supported == Some(true);
+    let admission = PublicationAdmission::default();
+    for name in ["new", "arrival", "tamper", "cancel", "abort", "fallback"] {
+        if name == "fallback" {
+            pool.lock().unnamed_supported = Some(false);
+        }
+        let mut stage = begin(name);
+        let output = fixture.path().join(name);
+        let unnamed = supported && name != "fallback";
+        assert_eq!(stage.file.metadata().unwrap().nlink(), u64::from(!unnamed));
+        stage.file_mut().write_all(b"verified").unwrap();
+        assert_eq!(
+            stage.staged_hash_blocking().unwrap(),
+            blake3::hash(b"verified")
+        );
+        assert!(!output.exists());
+        match name {
+            "arrival" => {
+                std::fs::write(&output, b"foreign").unwrap();
+                assert!(matches!(
+                    stage.commit_finalized_blocking(&admission),
+                    Err(RootedFsError::DestinationChanged(_))
+                ));
+                assert_eq!(std::fs::read(&output).unwrap(), b"foreign");
+            }
+            "tamper" => {
+                stage.file_mut().write_all(b"extra").unwrap();
+                assert!(matches!(
+                    stage.commit_finalized_blocking(&admission),
+                    Err(RootedFsError::StagingEntryChanged(_))
+                ));
+                assert!(!output.exists());
+            }
+            "cancel" => {
+                let closed = PublicationAdmission::default();
+                closed.close();
+                assert!(matches!(
+                    stage.commit_finalized_blocking(&closed),
+                    Err(RootedFsError::CommitCancelled)
+                ));
+                assert!(!output.exists());
+            }
+            "abort" => stage.abort().unwrap(),
+            _ => {
+                stage.commit_finalized_blocking(&admission).unwrap();
+                assert_eq!(std::fs::read(&output).unwrap(), b"verified");
+                assert_eq!(std::fs::metadata(output).unwrap().nlink(), 1);
+            }
+        }
+    }
+    root.drain_staging().await.unwrap();
+    assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 3);
+}
+
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn shared_root_staging_shares_one_dir_across_parents_and_refuses_tampering() {
@@ -702,10 +829,65 @@ impl RootedNamespaceTransaction {
         self.cleanup_owned = Some(created);
     }
 
-    /// Retain the genuine O_EXCL creator FD before fallible writer-FD duplication.
+    /// Qualify both operations with a real private file on this pool's mount.
+    /// Concurrent first writers may each install their own private name.
+    /// A failed destination link never falls back to a second publication.
+    #[cfg(target_os = "linux")]
+    fn try_unnamed_create(&mut self) -> Result<Option<File>> {
+        if !self.shared_staging_directory
+            || self.mount.class != crate::fs_util::namespace::MountClass::Native
+        {
+            return Ok(None);
+        }
+        let Some(pool) = &self.rooted.staging_pool else {
+            return Ok(None);
+        };
+        let supported = pool.lock().unnamed_supported;
+        if supported == Some(false) {
+            return Ok(None);
+        }
+        let file = match open_unnamed_stage(&self.staging_dir_fd) {
+            Ok(file) => file,
+            Err(error) if unnamed_unavailable(&error) => {
+                pool.lock().unnamed_supported = Some(false);
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if supported.is_none() {
+            match link_unnamed_stage(&file, &self.staging_dir_fd, &self.temp_name) {
+                Ok(()) => {
+                    pool.lock().unnamed_supported = Some(true);
+                    return self.pin_named_stage(file).map(Some);
+                }
+                Err(RootedFsError::Io(error)) if unnamed_unavailable(&error) => {
+                    pool.lock().unnamed_supported = Some(false);
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let created = stat_fd(file.as_raw_fd())?;
+        if created.st_nlink != 0 || created.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(self.staging_changed());
+        }
+        self.staged = Some(OwnedStagingEntry {
+            file: Arc::new(file.try_clone()?),
+            created,
+            origin: StagingObjectOrigin::Unnamed,
+        });
+        Ok(Some(file))
+    }
+
+    /// Retain the exclusive creator FD before fallible writer-FD duplication.
     #[cfg(unix)]
     pub(super) fn create_regular_staging_file_blocking(&mut self) -> Result<File> {
         let file = create_staging_file_at(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?;
+        self.pin_named_stage(file)
+    }
+
+    #[cfg(unix)]
+    fn pin_named_stage(&mut self, file: File) -> Result<File> {
         #[cfg(test)]
         self.rooted
             .pause_mutation(PublicationPausePoint::AfterPrivateFileCreation);
@@ -752,18 +934,24 @@ impl RootedNamespaceTransaction {
     pub(super) fn observe_staging(&self) -> Result<VerifiedObservation> {
         let owned = self.staged.as_ref().ok_or_else(|| self.staging_changed())?;
         let held = stat_fd(owned.file.as_raw_fd())?;
-        let named = stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?
-            .ok_or_else(|| self.staging_changed())?;
-        if self.allows_provisional_stage(owned) {
-            self.verify_private_cleanup_directory_blocking()?;
-            if held.st_dev != owned.created.st_dev
-                || !Self::provisional_binding(&held, &held)
-                || !Self::provisional_binding(&held, &named)
-            {
+        if owned.is_unnamed() {
+            if !same_inode(&owned.created, &held) || held.st_nlink != 0 {
                 return Err(self.staging_changed());
             }
-        } else if !same_inode(&owned.created, &held) || !same_observation(&held, &named) {
-            return Err(self.staging_changed());
+        } else {
+            let named = stat_at_optional(self.staging_dir_fd.as_raw_fd(), &self.temp_name)?
+                .ok_or_else(|| self.staging_changed())?;
+            if self.allows_provisional_stage(owned) {
+                self.verify_private_cleanup_directory_blocking()?;
+                if held.st_dev != owned.created.st_dev
+                    || !Self::provisional_binding(&held, &held)
+                    || !Self::provisional_binding(&held, &named)
+                {
+                    return Err(self.staging_changed());
+                }
+            } else if !same_inode(&owned.created, &held) || !same_observation(&held, &named) {
+                return Err(self.staging_changed());
+            }
         }
         if let Some(sealed) = self.sealed {
             if !same_observation(&sealed.stat, &held) {
@@ -986,6 +1174,14 @@ impl RootedNamespaceTransaction {
 
     #[cfg(unix)]
     pub(super) fn remove_owned_contents(&mut self) -> Result<bool> {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(OwnedStagingEntry::is_unnamed)
+        {
+            // No private name was ever acquired. Closing the FDs suffices.
+            return Ok(false);
+        }
         if self.disposition == NamespaceDisposition::Published && self.cleanup_owned.is_none() {
             // A replacement rename consumed our private file. Do not walk
             // the parent to acquire unlink authority we cannot use; release
@@ -1049,6 +1245,8 @@ impl RootedNamespaceTransaction {
                     && held.st_nlink
                         != match owned.origin {
                             StagingObjectOrigin::Allocated => 1,
+                            #[cfg(target_os = "linux")]
+                            StagingObjectOrigin::Unnamed => return Err(self.staging_changed()),
                             StagingObjectOrigin::Borrowed => owned.created.st_nlink,
                         })
             {

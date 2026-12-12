@@ -84,10 +84,7 @@ impl SyncExecutor {
             .admit()
             .map_err(|_| RootedFsError::CommitCancelled)?;
         let resolved = metadata.resolve(&capture.metadata)?;
-        let mut stage = root.begin_local_staged_file_blocking(
-            &destination_path,
-            crate::endpoint::ExpectedDestination::Absent,
-        )?;
+        let mut stage = root.begin_verified_create_blocking(&destination_path)?;
         let prepare = (|| -> Result<()> {
             stage
                 .file_mut()
@@ -100,7 +97,7 @@ impl SyncExecutor {
                 )
                 .into());
             }
-            stage.prepare_publication_blocking()?;
+            // staged_hash_blocking already sealed both descriptors.
             Ok(())
         })();
         if let Err(operation) = prepare {
