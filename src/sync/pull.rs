@@ -195,7 +195,20 @@ struct PullScan {
 enum PullSchedule {
     Ordinary,
     CompactStart,
-    Wide(ResourceBudget),
+    Wide,
+}
+
+fn wide_pull_budget(shared_staging: bool) -> ResourceBudget {
+    // Per-file stage directories can exhaust a 1024-FD client at 256 files.
+    let files = if shared_staging {
+        sy::remote::WIDE_PULL_FILES
+    } else {
+        128
+    };
+    ResourceBudget {
+        buffered_bytes: u64::from(files) * sy::engine::action::whole_file_working_set(0),
+        ..ResourceBudget::remote(files)
+    }
 }
 
 impl PullScan {
@@ -234,12 +247,7 @@ impl PullScan {
             Some(delay) if delay >= std::time::Duration::from_millis(20) => {}
             _ => return PullSchedule::Ordinary,
         }
-        // Both the controller and the byte budget must cover the same
-        // flight. Each fetch still owns its permit through capture ACK.
-        PullSchedule::Wide(ResourceBudget {
-            buffered_bytes: u64::from(sy::remote::WIDE_PULL_FILES) * whole_file_working_set(0),
-            ..ResourceBudget::remote(sy::remote::WIDE_PULL_FILES)
-        })
+        PullSchedule::Wide
     }
 }
 
@@ -309,6 +317,7 @@ async fn execute_bound(
             .await
             .map_err(map_io)?;
     }
+    let shared_staging = destination.root.shares_staging_directory();
     let mut executor = SyncExecutor::new(
         sy::endpoint::execution::EndpointPair::Pull {
             source: remote.clone(),
@@ -525,7 +534,8 @@ async fn execute_bound(
         plan.planned_file_creates(),
         remote.supports_wide_pull() && sy::resource::ProcessProfile::supports_wide_transfers(),
     );
-    let max_in_flight = if let PullSchedule::Wide(budget) = schedule {
+    let max_in_flight = if schedule == PullSchedule::Wide {
+        let budget = wide_pull_budget(shared_staging);
         executor = executor.with_scheduler(Scheduler::new(budget).map_err(map_io)?);
         NonZeroUsize::new(budget.active_files as usize).expect("validated scheduler budget")
     } else {
@@ -698,11 +708,12 @@ mod tests {
             files: 512,
             largest: 16 * 1024,
         };
-        let Wide(budget) = scan.schedule(&config, 64, 512, true) else {
-            panic!("expected wide admission");
-        };
-        assert_eq!(budget.active_files, 128);
-        assert_eq!(budget.buffered_bytes, 32 << 20);
+        assert_eq!(scan.schedule(&config, 64, 512, true), Wide);
+        for (shared, files, mib) in [(true, 256, 64), (false, 128, 32)] {
+            let budget = wide_pull_budget(shared);
+            assert_eq!(budget.active_files, files);
+            assert_eq!(budget.buffered_bytes, mib << 20);
+        }
         assert_eq!(scan.schedule(&config, 64, 512, false), Ordinary);
         assert_eq!(scan.schedule(&config, 1, 512, true), Ordinary);
         assert_eq!(scan.schedule(&config, 64, 511, true), Ordinary);

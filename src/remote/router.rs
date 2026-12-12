@@ -448,7 +448,8 @@ impl RouterSender {
 
     #[cfg(feature = "ssh")]
     pub(super) fn has_wide_stream_budget(&self) -> bool {
-        self.inner.config.max_active_streams >= 256
+        // Leave room for streams whose final acknowledgements are still in flight.
+        self.inner.config.max_active_streams >= 2 * super::WIDE_PULL_FILES
     }
 
     pub(super) fn preflight_window(&self) -> std::num::NonZeroUsize {

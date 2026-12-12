@@ -186,6 +186,19 @@ impl DestinationRoot {
         anchor.staging_pool = Some(Arc::default());
     }
 
+    /// Shared staging avoids retaining a separate directory handle per file.
+    pub fn shares_staging_directory(&self) -> bool {
+        #[cfg(unix)]
+        {
+            match self {
+                Self::Present(root) => root.staging_pool.is_some(),
+                Self::Pending(pending) => pending.ancestor.staging_pool.is_some(),
+            }
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
     /// Only share a root stage where a fresh tree already needs root writes.
     /// This hint never replaces discovery, namespace qualification or admission.
     #[cfg(unix)]
@@ -1037,10 +1050,10 @@ mod tests {
                 .unwrap()
                 .with_fresh_pull_staging()
                 .await
-                .unwrap()
-                .acquire_local()
-                .await
                 .unwrap();
+            let shared = root.shares_staging_directory();
+            let root = root.acquire_local().await.unwrap();
+            assert_eq!(shared, root.staging_pool.is_some());
             let native = RootedFs::destination_mount(root.root_fd.as_ref())
                 .unwrap()
                 .class

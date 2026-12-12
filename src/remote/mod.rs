@@ -128,7 +128,7 @@ struct OpenedServerSession {
 
 /// Maximum concurrent PULL captures on a wide router. Both endpoints
 /// retain their own independent byte and task limits.
-pub(crate) const WIDE_PULL_FILES: u32 = 128;
+pub(crate) const WIDE_PULL_FILES: u32 = 256;
 
 /// Perform the client control-plane handshake over an already-connected
 /// transport. No file data is exchanged here.
