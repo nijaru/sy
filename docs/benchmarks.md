@@ -78,6 +78,40 @@ to the pipe command below. The runner sets fixture directory mtimes two
 seconds earlier so rsync's whole-second comparison won't skip restoring a
 new directory's timestamp. It still checks exact nanoseconds for both tools.
 
+## Flat PULL pages
+
+On a fresh flat destination, pages beat rsync in all six delayed 2,800-file
+runs, but rsync won all six without added delay. The comparison used the
+real planner, agent and publication path, not the [feasibility
+probe](bulk-execution.md#evidence-and-limits).
+
+| Files | Added delay | Scalar sy | 8 pages | 64 pages (default) | rsync |
+|---|---:|---:|---:|---:|---:|
+| 2,800 | 0 ms | 153.5 | 105 | 103.5 | 88 |
+| 2,800 | 30 ms | 710.5 | 545.5 | 238.5 | 270 |
+| 6,901 | 0 ms | 346.5 | 203 | 206.5 | 174 |
+| 6,901 | 30 ms | 1,358 | 1,193 | 698.5 | 729 |
+
+Median elapsed milliseconds, rotated order, six runs per cell for the flat
+fixture and four for the larger one. The larger tree adds 4,101 files:
+every third file empty, the others 16 KiB. At +30 ms pages won three of
+four against rsync there. The two page builds differed only in outstanding
+pages (256 vs 2,048 records); both used eight writers. More read-ahead
+helped with delay but not consistently at zero delay. On the smaller delayed
+fixture, median aggregate child CPU was 560 ms for the default, down from
+1,543.5 ms for scalar sy but still well above rsync's 80.5 ms.
+
+A separate four-run repeat on 2,800 files measured 294.5 vs 305 ms with
+delay (three wins for sy) and 106.5 vs 95.5 ms without it. On 1,536 files,
+which fit in one window, the corresponding medians were 243.5 vs 274 ms
+and 89.5 vs 72 ms. The delayed lead varied; the improvement over scalar sy
+was much larger.
+
+Gentoo Linux 6.18, i9-13900KF, Btrfs, Rust 1.99.1, rsync 3.5.2, scalar sy
+at `6305ce7`. The same pipe relay, flags and source/destination snapshot
+checks as below were used. Delay applies to peer stdout only. This does not
+establish parity for nested trees, updates, PUSH or SSH.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

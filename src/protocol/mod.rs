@@ -6,6 +6,7 @@ mod directory;
 pub use directory::{WireDirectoryMetadata, WireDirectoryPreservation, DIRECTORY_FINALIZE};
 mod entry;
 mod fetch;
+pub(crate) mod fetch_page;
 mod file_metadata;
 mod frame;
 mod group;

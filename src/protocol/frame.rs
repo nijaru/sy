@@ -98,6 +98,8 @@ pub enum FrameKind {
     PrunedEntry = 53,
     /// Original directory profiles at the end of a negotiated OLD scan.
     ScanProfiles = 54,
+    FetchPage = 55,
+    FetchPageResult = 56,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -158,6 +160,8 @@ impl TryFrom<u8> for FrameKind {
             52 => Ok(Self::SpecialEntry),
             53 => Ok(Self::PrunedEntry),
             54 => Ok(Self::ScanProfiles),
+            55 => Ok(Self::FetchPage),
+            56 => Ok(Self::FetchPageResult),
             other => Err(ProtocolError::UnknownFrameKind(other)),
         }
     }
@@ -388,6 +392,8 @@ impl FrameHeader {
             HashRequest => super::hash::MAX_HASH_REQUEST_BYTES,
             HashResult => super::hash::MAX_HASH_RESULT_BYTES,
             FileFetchRequest => super::fetch::MAX_FILE_FETCH_BYTES,
+            FetchPage => super::fetch_page::MAX_REQUEST,
+            FetchPageResult => super::fetch_page::MAX_RESPONSE,
             DeltaFetchRequest => super::fetch::MAX_DELTA_FETCH_BYTES,
             XattrRequest | AclRequest | BsdFlagsRequest => {
                 super::source_metadata::MAX_SOURCE_METADATA_BYTES

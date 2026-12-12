@@ -426,6 +426,31 @@ fn spawn_request(
                     .map_err(|error| error.to_string())
             });
         }
+        IncomingRequest::FetchPage(incoming) => {
+            let handler = handlers.native()?.fetch.clone();
+            tasks.spawn(async move {
+                let stream = incoming.stream_id();
+                let request = incoming.first.frame().payload().clone();
+                drop(incoming.first);
+                let resources = crate::engine::scheduler::ResourceRequest {
+                    active_files: 1,
+                    buffered_bytes: 1 << 20,
+                    metadata_ops: 1,
+                    cpu_tasks: 1,
+                    network_writes: 1,
+                };
+                let _permit = tokio::select! {
+                    biased;
+                    error = handler.sender.closed() => return Err(error.to_string()),
+                    permit = handler.scheduler.acquire(resources) => permit.map_err(|e| e.to_string())?,
+                };
+                let result = super::fetch_page::serve(handler.rooted, handler.peer, request, incoming.inbox, &handler.sender).await;
+                if let Err(error) = &result {
+                    handler.sender.flush_stream_error(stream, &error.to_string()).await;
+                }
+                result.map_err(|error| error.to_string())
+            });
+        }
         IncomingRequest::FileFetch(incoming) => {
             let handler = handlers.native()?.fetch.clone();
             tasks.spawn(async move {

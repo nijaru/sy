@@ -468,6 +468,7 @@ pub enum IncomingRequest {
     Signatures(IncomingStream),
     File(IncomingStream),
     FileFetch(IncomingStream),
+    FetchPage(IncomingStream),
     Group(IncomingStream),
     Metadata(IncomingStream),
     Mutation(IncomingStream),
@@ -1318,6 +1319,9 @@ impl ServerRemoteSession {
             }),
             FrameKind::HashRequest => Ok(Some(IncomingRequest::Hash(incoming))),
             FrameKind::SignatureRequest => Ok(Some(IncomingRequest::Signatures(incoming))),
+            FrameKind::FetchPage if self.operation() == Operation::Pull => {
+                Ok(Some(IncomingRequest::FetchPage(incoming)))
+            }
             FrameKind::FileFetchRequest | FrameKind::DeltaFetchRequest
                 if self.opened.operation == Operation::Pull =>
             {
@@ -1466,7 +1470,7 @@ impl ServerRemoteSession {
                     kind: incoming.first.frame().kind(),
                 })
             }
-            FrameKind::FileFetchRequest | FrameKind::DeltaFetchRequest => {
+            FrameKind::FetchPage | FrameKind::FileFetchRequest | FrameKind::DeltaFetchRequest => {
                 Err(RemoteSessionError::OperationMismatch {
                     operation: self.opened.operation,
                     kind: incoming.first.frame().kind(),
@@ -1484,6 +1488,7 @@ impl ServerRemoteSession {
                 | IncomingRequest::Signatures(incoming)
                 | IncomingRequest::File(incoming)
                 | IncomingRequest::FileFetch(incoming)
+                | IncomingRequest::FetchPage(incoming)
                 | IncomingRequest::Group(incoming)
                 | IncomingRequest::Metadata(incoming)
                 | IncomingRequest::Mutation(incoming)
@@ -1520,6 +1525,15 @@ impl ServerRemoteSession {
                     });
                 }
                 return Err(error);
+            }
+            if kind == FrameKind::FetchPage
+                && !self
+                    .opened
+                    .ready
+                    .capabilities
+                    .contains(CapabilitySet::FETCH_PAGE | CapabilitySet::BLAKE3)
+            {
+                return Err(RemoteSessionError::UnsupportedRequest(kind));
             }
         }
         Ok(request)
@@ -1827,6 +1841,7 @@ mod tests {
                     | IncomingRequest::Hash(_)
                     | IncomingRequest::File(_)
                     | IncomingRequest::FileFetch(_)
+                    | IncomingRequest::FetchPage(_)
                     | IncomingRequest::Group(_)
                     | IncomingRequest::Metadata(_)
                     | IncomingRequest::Mutation(_)

@@ -291,6 +291,19 @@ async fn entry_sessions_refuse_tree_sibling_and_descendant_read_openers() {
     reject(
         &selected,
         Operation::Pull,
+        FrameKind::FetchPage,
+        crate::protocol::fetch_page::encode(&[WireFileFetchRequest::new(
+            sibling_path.clone(),
+            6,
+            sibling_identity,
+            WireFetchCompression::None,
+        )])
+        .unwrap(),
+    )
+    .await;
+    reject(
+        &selected,
+        Operation::Pull,
         FrameKind::FileFetchRequest,
         WireFileFetchRequest::new(
             sibling_path,

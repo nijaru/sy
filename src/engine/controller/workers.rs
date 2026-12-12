@@ -79,6 +79,9 @@ impl<T: Send + 'static> WorkerSet<T> {
     pub(super) fn spawn(&mut self, task: impl Future<Output = T> + Send + 'static) {
         self.tasks.spawn(async move { Ok(vec![task.await]) });
     }
+    pub(super) fn spawn_page(&mut self, task: impl Future<Output = Vec<T>> + Send + 'static) {
+        self.tasks.spawn(async move { Ok(task.await) });
+    }
     pub(super) async fn join_next(&mut self) -> Option<Result<T>> {
         loop {
             if let Some(result) = self.ready.pop_front() {

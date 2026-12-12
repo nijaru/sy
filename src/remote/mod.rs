@@ -6,6 +6,7 @@ mod capabilities_tests;
 mod data;
 pub(crate) mod delta_pull;
 pub mod fetch;
+pub(crate) mod fetch_page;
 pub(crate) mod group;
 pub mod hash;
 mod namespace;
@@ -229,7 +230,11 @@ where
         capabilities.insert(CapabilitySet::WIDE_FILE_WINDOW);
     }
     if !capabilities.contains(CapabilitySet::WIDE_PUSH_WINDOW) {
-        capabilities.remove(CapabilitySet::MKDIR_CHAINS | CapabilitySet::FINALIZE_CHAINS);
+        capabilities.remove(
+            CapabilitySet::MKDIR_CHAINS
+                | CapabilitySet::FINALIZE_CHAINS
+                | CapabilitySet::FETCH_PAGE,
+        );
     }
     let server = ServerHello::new(
         SUPPORTED_VERSIONS.max,
@@ -519,7 +524,11 @@ fn process_capabilities() -> CapabilitySet {
         capabilities.insert(CapabilitySet::BSD_FLAGS);
     }
     if cfg!(unix) {
-        capabilities.insert(CapabilitySet::MKDIR_CHAINS | CapabilitySet::FINALIZE_CHAINS);
+        capabilities.insert(
+            CapabilitySet::MKDIR_CHAINS
+                | CapabilitySet::FINALIZE_CHAINS
+                | CapabilitySet::FETCH_PAGE,
+        );
     }
     // Compressed Data frames are decodable wherever zstd is linked, which is
     // everywhere this crate builds.

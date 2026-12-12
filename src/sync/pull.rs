@@ -189,6 +189,7 @@ struct PullScan {
     first_entry_delay: Option<std::time::Duration>,
     files: u64,
     largest: u64,
+    nested: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -196,6 +197,7 @@ enum PullSchedule {
     Ordinary,
     CompactStart,
     Wide,
+    Pages,
 }
 
 fn wide_pull_budget(shared_staging: bool) -> ResourceBudget {
@@ -218,6 +220,7 @@ impl PullScan {
         baseline: usize,
         creates: u64,
         headroom: bool,
+        pages: bool,
     ) -> PullSchedule {
         use sy::engine::action::whole_file_working_set;
         // Count all scanned files, not just selected ones. Equality with the
@@ -239,6 +242,9 @@ impl PullScan {
             || config.preserve.flags
         {
             return PullSchedule::Ordinary;
+        }
+        if pages && !self.nested {
+            return PullSchedule::Pages;
         }
         match self.first_entry_delay {
             Some(delay) if delay < std::time::Duration::from_millis(2) => {
@@ -391,6 +397,8 @@ async fn execute_bound(
                         scan.first_entry_delay
                             .get_or_insert_with(|| request_started.elapsed());
                         if entry.is_file() {
+                            scan.nested |= entry.path.as_path().components().count() != 1
+                                || entry.path.as_path().as_os_str().len() > 1024;
                             scan.files += 1;
                             scan.largest = scan.largest.max(entry.size);
                         }
@@ -533,8 +541,18 @@ async fn execute_bound(
         max_in_flight.get(),
         plan.planned_file_creates(),
         remote.supports_wide_pull() && sy::resource::ProcessProfile::supports_wide_transfers(),
+        cfg!(unix)
+            && shared_staging
+            && plan.operations() == plan.planned_file_creates()
+            && remote.binding().capabilities.contains(
+                sy::protocol::CapabilitySet::FETCH_PAGE | sy::protocol::CapabilitySet::BLAKE3,
+            ),
     );
-    let max_in_flight = if schedule == PullSchedule::Wide {
+    let max_in_flight = if schedule == PullSchedule::Pages {
+        // 64 pages of at most 32 × 16 KiB, independent of native writers.
+        executor = executor.with_fetch_pages();
+        NonZeroUsize::new(64).unwrap()
+    } else if schedule == PullSchedule::Wide {
         let budget = wide_pull_budget(shared_staging);
         executor = executor.with_scheduler(Scheduler::new(budget).map_err(map_io)?);
         NonZeroUsize::new(budget.active_files as usize).expect("validated scheduler budget")
@@ -707,33 +725,41 @@ mod tests {
             first_entry_delay: Some(Duration::from_millis(20)),
             files: 512,
             largest: 16 * 1024,
+            nested: false,
         };
-        assert_eq!(scan.schedule(&config, 64, 512, true), Wide);
+        assert_eq!(scan.schedule(&config, 64, 512, true, false), Wide);
         for (shared, files, mib) in [(true, 256, 64), (false, 128, 32)] {
             let budget = wide_pull_budget(shared);
             assert_eq!(budget.active_files, files);
             assert_eq!(budget.buffered_bytes, mib << 20);
         }
-        assert_eq!(scan.schedule(&config, 64, 512, false), Ordinary);
-        assert_eq!(scan.schedule(&config, 1, 512, true), Ordinary);
-        assert_eq!(scan.schedule(&config, 64, 511, true), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, false, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 1, 512, true, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 511, true, false), Ordinary);
         scan.files += 1;
-        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
         scan.files -= 1;
         scan.largest += 1;
-        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
         scan.largest -= 1;
         scan.first_entry_delay = Some(Duration::from_millis(19));
-        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
         scan.first_entry_delay = Some(Duration::from_millis(2));
-        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
         scan.first_entry_delay = Some(Duration::from_millis(1));
-        assert_eq!(scan.schedule(&config, 64, 512, true), CompactStart);
+        assert_eq!(scan.schedule(&config, 64, 512, true, false), CompactStart);
+        assert_eq!(
+            scan.schedule(&config, 64, 512, true, true),
+            PullSchedule::Pages
+        );
+        scan.nested = true;
+        assert_eq!(scan.schedule(&config, 64, 512, true, true), CompactStart);
+        scan.nested = false;
         config.automatic_parallel = false;
-        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
         config.automatic_parallel = true;
         config.preserve.hardlinks = true;
-        assert_eq!(scan.schedule(&config, 64, 512, true), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
     }
 
     /// The full pull pipeline over an in-memory duplex: remote scan + whole-

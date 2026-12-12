@@ -1341,6 +1341,19 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
         async { unreachable!("executor did not enable directory chains") }
     }
 
+    /// Enabled only for a sealed plan consisting entirely of independent creates.
+    #[doc(hidden)]
+    fn file_page_size(&self) -> Option<NonZeroUsize> {
+        None
+    }
+    #[doc(hidden)]
+    fn execute_file_page(
+        self: Arc<Self>,
+        _items: Vec<WorkItem<Self::Action>>,
+    ) -> impl Future<Output = Vec<std::result::Result<WorkResult, Self::Error>>> + Send {
+        async { unreachable!("executor did not enable file pages") }
+    }
+
     /// Both source and destination parents form the batch key (selected leaf
     /// operands can have different names). None uses the ordinary executor.
     fn directory_batch_key<'a>(
@@ -1731,6 +1744,37 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
 
         let mut leaf_window = workers::LeafWindow::new(self.max_in_flight, compact_start);
         let main_result: Result<()> = async {
+            if let Some(size) = self.executor.file_page_size() {
+                loop {
+                    while workers.len() >= self.max_in_flight.get() {
+                        collect_one::<E>(&mut workers, &mut summary).await?;
+                    }
+                    self.check_active()?;
+                    let mut page = Vec::with_capacity(size.get());
+                    while page.len() < size.get() {
+                        let Some(op) = reader.next().await? else {
+                            break;
+                        };
+                        let item = self
+                            .executor
+                            .lower(op, execution_policy)
+                            .map_err(|error| ControllerError::backend("page preparation", error))?
+                            .ok_or_else(|| ControllerError::Worker("missing page action".into()))?;
+                        page.push(item);
+                    }
+                    if page.is_empty() {
+                        break;
+                    }
+                    summary.main_operations =
+                        checked_add(summary.main_operations, page.len() as u64, "main operation")?;
+                    let executor = Arc::clone(&self.executor);
+                    workers.spawn_page(async move { executor.execute_file_page(page).await });
+                }
+                while !workers.is_empty() {
+                    collect_one::<E>(&mut workers, &mut summary).await?;
+                }
+                return Ok(());
+            }
             while let Some(record) = reader.next_record().await? {
                 self.check_active()?;
                 let operation = record.operation;

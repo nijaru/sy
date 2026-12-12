@@ -21,6 +21,8 @@ mod delta_policy_tests;
 mod group;
 #[cfg(test)]
 mod native_tests;
+#[cfg(unix)]
+mod page;
 #[cfg(all(test, unix))]
 mod publication_tests;
 #[cfg(all(test, unix))]
@@ -113,6 +115,7 @@ pub struct SyncExecutor {
     remove_source_files: bool,
     hardlinks: bool,
     directory_chains: bool,
+    page_writers: Option<tokio::sync::Semaphore>,
     source_removals: crate::engine::source_removals::SourceRemovalJournal,
     xattrs: bool,
     acls: bool,
@@ -137,6 +140,7 @@ impl SyncExecutor {
             remove_source_files: false,
             hardlinks: false,
             directory_chains: false,
+            page_writers: None,
             source_removals: Default::default(),
             xattrs: false,
             acls: false,
@@ -152,6 +156,12 @@ impl SyncExecutor {
     #[cfg(feature = "ssh")]
     pub(crate) fn with_scheduler(mut self, scheduler: Scheduler) -> Self {
         self.scheduler = scheduler;
+        self
+    }
+
+    #[cfg(feature = "ssh")]
+    pub(crate) fn with_fetch_pages(mut self) -> Self {
+        self.page_writers = Some(tokio::sync::Semaphore::new(8));
         self
     }
 
@@ -769,6 +779,26 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
         };
         Ok(location.lower(op, policy, self.xattrs || self.acls || self.bsd_flags)?)
     }
+    fn file_page_size(&self) -> Option<std::num::NonZeroUsize> {
+        self.page_writers
+            .as_ref()
+            .and_then(|_| std::num::NonZeroUsize::new(crate::protocol::fetch_page::RECORDS))
+    }
+
+    #[cfg(unix)]
+    async fn execute_file_page(
+        self: Arc<Self>,
+        items: Vec<WorkItem<Action>>,
+    ) -> Vec<Result<WorkResult>> {
+        match self.run_page(items).await {
+            Ok(results) => results,
+            Err(error) => {
+                self.cancel_mutations();
+                vec![Err(error)]
+            }
+        }
+    }
+
     fn supports_whole_hardlink_groups(&self) -> bool {
         self.hardlinks
     }
@@ -1088,6 +1118,9 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
     }
     fn cancel_mutations(&self) {
         self.run_admission.close();
+        if let Some(writers) = &self.page_writers {
+            writers.close();
+        }
         self.endpoints.destination_admission().close();
         if let Some(limiter) = &self.rate_limiter {
             limiter.close();

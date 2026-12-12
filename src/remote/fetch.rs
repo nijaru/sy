@@ -194,7 +194,15 @@ pub(crate) async fn receive_metadata(
             flags: frame.flags().bits(),
         });
     }
-    let metadata = crate::protocol::WireFileMetadata::decode(frame.payload())?;
+    decode_metadata(frame.payload(), expected_size, flags_requested)
+}
+
+pub(super) fn decode_metadata(
+    payload: &[u8],
+    expected_size: u64,
+    flags_requested: bool,
+) -> Result<(crate::endpoint::FileMetadata, Option<u32>), RemoteTransferError> {
+    let metadata = crate::protocol::WireFileMetadata::decode(payload)?;
     if metadata.size() != expected_size {
         return Err(RemoteTransferError::SourceChanged {
             expected_size,
@@ -732,7 +740,7 @@ fn fetch_compression(compression: WireFetchCompression) -> Option<CompressionPol
     }
 }
 
-async fn receive_fetch_ack(
+pub(super) async fn receive_fetch_ack(
     inbox: &mut StreamInbox,
     stream_id: StreamId,
 ) -> std::result::Result<(), RemoteTransferError> {

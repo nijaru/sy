@@ -1,8 +1,34 @@
 # Bulk execution for one-way sync
 
-**Proposal, not shipped behavior.** Replace the one-stream-per-small-file
-execution path, not the planner, CLI or filesystem contract. Start with fresh
-PULL. Keep [the architecture contract](architecture.md) as the acceptance test.
+**Implemented for eligible fresh, flat PULLs.** The broader model below is
+a proposal, not a description of every transfer. The [architecture
+contract](architecture.md) applies to both paths.
+
+## Current implementation
+
+With automatic parallelism and adequate headroom on both peers, a sealed
+plan of at least 512 ordinary file creates can use `FETCH_PAGE`. The files
+must be at the root, no larger than 16 KiB, and eligible for shared private
+staging. All scanned files must be creates. Extended preservation, hardlinks,
+backups, deletion, compression, timeouts and rate limits keep their ordinary
+execution paths. An older peer needs no upgrade to keep using scalar fetches.
+
+Each of 64 controller slots owns one stream of up to 32 requests, including
+empty files. A request record is at most 2,048 bytes plus a two-byte length.
+The agent checks each source against its planned identity and size and closes
+the input before returning the page. The reply binds the request digest to
+ordered records with metadata, literal bytes and individual BLAKE3 digests.
+The client verifies the entire reply before acknowledging the read. A bad or
+missing record fails the run; the client does not retry the page as scalar work.
+
+At most 2,048 records and 32 MiB of literal data can be in flight, plus bounded
+descriptions, metadata and transport buffers. The agent charges one MiB per
+active page against its existing scheduler. Eight native writers each stage
+one file at a time. They apply the planned metadata, check the staged digest
+and publish only to an absent name under normal admission. The controller
+retains each slot through native completion and collects per-file outcomes.
+The ACK releases the agent, not the controller slot, and says nothing about
+which files committed. Different pages can finish out of order.
 
 ## Decision
 
@@ -79,7 +105,7 @@ individual outcomes. Bound prepared stages independently of queued bytes.
 A full prepared queue must still accept publish and abort decisions. Do not
 reuse a PULL receipt as a PUSH commit, or promise the same latency for both.
 
-## Transport and resource ownership
+## Proposed transport and resource ownership
 
 Use one negotiated bulk operation on the existing framed transport. Keep
 control and error traffic independently drainable. Start with a single ordered
@@ -186,12 +212,9 @@ fully checked receiver.
 
 ## Migration and rejection criteria
 
-1. **Flat PULL vertical slice.** Use the existing sealed plan and real agent
-   for ordinary fresh small-file creates with basic metadata. Fall back to the
-   existing path for extended preservation, backups, hardlinks, deletion, rate
-   limits and timeouts until the lane supports them. Compare
-   the same receiver with limited and extended byte flight and against the
-   current scalar path. Instrument stage opens, CPU, wait time and wire bytes.
+1. **Flat PULL.** Keep the [production comparison](benchmarks.md#flat-pull-pages)
+   separate from the feasibility probe. Recheck elapsed time, CPU, stage
+   counts, wait time and wire bytes when changing either window.
 2. **Wide PULL.** Batch the two directory observation phases independently.
    Test mixed sizes and slow consumers, zero-length files, nonempty destinations,
    deep chains and a narrow peer. Prove bounded memory and descriptor use on

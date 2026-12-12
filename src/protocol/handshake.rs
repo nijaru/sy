@@ -144,6 +144,8 @@ bitflags! {
         /// instead of 128 when the client selects its wide file lane. Both
         /// routers raise their active-stream cap to 512 under negotiation.
         const WIDE_FILE_WINDOW = 1 << 28;
+        /// Bounded, ordered pages of basic whole-file SOURCE captures.
+        const FETCH_PAGE = 1 << 29;
     }
 }
 
