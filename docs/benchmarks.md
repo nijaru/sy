@@ -112,6 +112,37 @@ at `6305ce7`. The same pipe relay, flags and source/destination snapshot
 checks as below were used. Delay applies to peer stdout only. This does not
 establish parity for nested trees, updates, PUSH or SSH.
 
+## Shallow PULL pages
+
+On the 700-directory fixture, a trace showed 22 requests for directory
+preparation, 88 for the 2,800 files, then 22 for fresh directory metadata.
+The client still waited for all directories before copying files and for all
+file work and staging cleanup before finalization.
+
+Median elapsed milliseconds in six rotated runs per cell, same Gentoo host
+and pipe methodology as the flat tests above. Both sy builds already used
+pages for flat trees. The newer one also limits simultaneous native page
+reads to four, independently of the number of outstanding replies.
+
+| Fresh PULL | Added delay | sy `fa5244d` | sy with directory pages | rsync |
+|---|---:|---:|---:|---:|
+| 700 directories | 0 ms | 625 | 205.5 | 101 |
+| 700 directories | 30 ms | 1,087.5 | 386 | 306.5 |
+| Flat | 0 ms | 109 | 120 | 84.5 |
+| Flat | 30 ms | 298.5 | 278 | 298 |
+
+On the wide tree the new build beat the previous one in all 12 runs,
+but rsync won every pair. At +30 ms median aggregate child CPU fell from
+1,830 to 622 ms, versus 95.5 ms for rsync. The flat control improved with
+delay but regressed without it. These are local processes with added delay
+on peer stdout, not live SSH.
+
+A separate comparison kept file pages and the reader limit identical and
+disabled only directory pages. Over five alternating pairs, directory pages
+cut the wide median from 364 to 269 ms without delay and from 1,149 to
+562 ms with delay. They won all ten pairs. The timing spread between
+series is why these results should be compared within each run.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

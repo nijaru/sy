@@ -233,7 +233,8 @@ where
         capabilities.remove(
             CapabilitySet::MKDIR_CHAINS
                 | CapabilitySet::FINALIZE_CHAINS
-                | CapabilitySet::FETCH_PAGE,
+                | CapabilitySet::FETCH_PAGE
+                | CapabilitySet::DIRECTORY_PAGE,
         );
     }
     let server = ServerHello::new(
@@ -527,7 +528,8 @@ fn process_capabilities() -> CapabilitySet {
         capabilities.insert(
             CapabilitySet::MKDIR_CHAINS
                 | CapabilitySet::FINALIZE_CHAINS
-                | CapabilitySet::FETCH_PAGE,
+                | CapabilitySet::FETCH_PAGE
+                | CapabilitySet::DIRECTORY_PAGE,
         );
     }
     // Compressed Data frames are decodable wherever zstd is linked, which is

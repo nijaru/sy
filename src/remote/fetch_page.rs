@@ -1,4 +1,4 @@
-//! Independent small-file pages. A stream owns one request, one bounded
+//! Independent file and directory pages. A stream owns one request, one bounded
 //! response and one terminal ACK. No destination handle is held during fetch.
 use super::path::{decode_relative_path, encode_relative_path, ensure_compatible_path_encoding};
 use super::router::{RouterSender, StreamInbox};
@@ -79,17 +79,37 @@ fn capture(root: RootedFs, peer: PlatformOs, request: Bytes) -> Result<Bytes> {
     Ok(out.freeze())
 }
 
+mod directories;
+#[cfg(unix)]
+pub(crate) use directories::observe;
+
 pub(super) async fn serve(
     root: RootedFs,
     peer: PlatformOs,
+    kind: FrameKind,
     request: Bytes,
     mut inbox: StreamInbox,
     sender: &RouterSender,
+    readers: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Result<()> {
     let id = inbox.stream_id();
-    let response = tokio::task::spawn_blocking(move || capture(root, peer, request))
-        .await
-        .map_err(|e| Error::ProducerJoin(e.to_string()))??;
+    // Network flight does not determine concurrent filesystem work. Release
+    // the reader before sending; the scheduler retains reply credit until ACK.
+    let reader = tokio::select! {
+        biased;
+        error = sender.closed() => return Err(Error::Router(error)),
+        permit = readers.acquire_owned() => permit.expect("page reader pool stays open"),
+    };
+    let response = tokio::task::spawn_blocking(move || {
+        let _reader = reader;
+        match kind {
+            FrameKind::FetchPage => capture(root, peer, request),
+            FrameKind::FetchDirectoryPage => directories::capture(root, peer, request),
+            _ => unreachable!("only admitted page openers reach this handler"),
+        }
+    })
+    .await
+    .map_err(|e| Error::ProducerJoin(e.to_string()))??;
     let frame = Frame::new(
         FrameKind::FetchPageResult,
         FrameFlags::empty(),
@@ -155,18 +175,28 @@ pub(crate) async fn fetch(
     peer: PlatformOs,
     requests: &[WireFileFetchRequest],
 ) -> Result<Vec<Capture>> {
+    exchange(
+        sender,
+        peer,
+        FrameKind::FetchPage,
+        wire::encode(requests)?,
+        |payload, request| verify(payload, blake3::hash(request), requests),
+    )
+    .await
+}
+
+async fn exchange<T>(
+    sender: &RouterSender,
+    peer: PlatformOs,
+    kind: FrameKind,
+    request: Bytes,
+    verify_response: impl FnOnce(&Bytes, &[u8]) -> Result<T>,
+) -> Result<T> {
     ensure_compatible_path_encoding(peer)?;
-    let request = wire::encode(requests)?;
-    let digest = blake3::hash(&request);
     let mut inbox = sender.open_stream()?;
     let id = inbox.stream_id();
     sender
-        .send(Frame::new(
-            FrameKind::FetchPage,
-            FrameFlags::empty(),
-            id,
-            request,
-        )?)
+        .send(Frame::new(kind, FrameFlags::empty(), id, request.clone())?)
         .await?;
     let response = inbox.recv().await?.ok_or(Error::UnexpectedStreamEnd {
         stream_id: id.get(),
@@ -183,7 +213,7 @@ pub(crate) async fn fetch(
     }
     // Drop router capacity before waiting for a writer. The page slot now
     // accounts for the shared allocation until its final slice is consumed.
-    let captures = verify(frame.payload(), digest, requests)?;
+    let captures = verify_response(frame.payload(), &request)?;
     drop(response);
     // This receipt confirms verified read completion, not local publication.
     super::fetch::acknowledge_fetch(sender, id).await?;

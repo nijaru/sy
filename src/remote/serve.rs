@@ -77,6 +77,7 @@ pub struct ServerFetchHandler {
     // Shared across all fetch handlers, independently of the peer's stream
     // count. Each resident signature index and native matcher consumes budget.
     scheduler: crate::engine::scheduler::Scheduler,
+    page_readers: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 /// Serve one negotiated transport with bounded request-task ownership.
@@ -274,6 +275,7 @@ pub async fn run_stdio() -> Result<()> {
 fn fetch_handler(session: &ServerRemoteSession) -> Result<ServerFetchHandler> {
     Ok(ServerFetchHandler {
         rooted: session.scan_handler_rooted()?,
+        page_readers: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
         sender: session.sender(),
         peer: session.client().platform.os,
         scheduler: crate::engine::scheduler::Scheduler::new(
@@ -430,6 +432,7 @@ fn spawn_request(
             let handler = handlers.native()?.fetch.clone();
             tasks.spawn(async move {
                 let stream = incoming.stream_id();
+                let kind = incoming.first.frame().kind();
                 let request = incoming.first.frame().payload().clone();
                 drop(incoming.first);
                 let resources = crate::engine::scheduler::ResourceRequest {
@@ -444,7 +447,7 @@ fn spawn_request(
                     error = handler.sender.closed() => return Err(error.to_string()),
                     permit = handler.scheduler.acquire(resources) => permit.map_err(|e| e.to_string())?,
                 };
-                let result = super::fetch_page::serve(handler.rooted, handler.peer, request, incoming.inbox, &handler.sender).await;
+                let result = super::fetch_page::serve(handler.rooted, handler.peer, kind, request, incoming.inbox, &handler.sender, handler.page_readers).await;
                 if let Err(error) = &result {
                     handler.sender.flush_stream_error(stream, &error.to_string()).await;
                 }

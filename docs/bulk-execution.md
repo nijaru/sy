@@ -1,15 +1,16 @@
 # Bulk execution for one-way sync
 
-**Implemented for eligible fresh, flat PULLs.** The broader model below is
-a proposal, not a description of every transfer. The [architecture
-contract](architecture.md) applies to both paths.
+**Implemented for eligible fresh PULLs up to one directory level deep.**
+The broader model below is a proposal, not a description of every transfer.
+The [architecture contract](architecture.md) applies to both paths.
 
 ## Current implementation
 
 With automatic parallelism and adequate headroom on both peers, a sealed
-plan of at least 512 ordinary file creates can use `FETCH_PAGE`. The files
-must be at the root, no larger than 16 KiB, and eligible for shared private
-staging. All scanned files must be creates. Extended preservation, hardlinks,
+plan of at least 512 ordinary file creates can use `FETCH_PAGE`. All scanned
+files must be creates no larger than 16 KiB, with shared private staging.
+The only other operations allowed are creates of top-level directories,
+which also require `DIRECTORY_PAGE`. Extended preservation, hardlinks,
 backups, deletion, compression, timeouts and rate limits keep their ordinary
 execution paths. An older peer needs no upgrade to keep using scalar fetches.
 
@@ -23,12 +24,22 @@ missing record fails the run; the client does not retry the page as scalar work.
 
 At most 2,048 records and 32 MiB of literal data can be in flight, plus bounded
 descriptions, metadata and transport buffers. The agent charges one MiB per
-active page against its existing scheduler. Eight native writers each stage
+active page against its existing scheduler. Up to four native readers capture
+pages and release their slots before sending. Eight native file writers each stage
 one file at a time. They apply the planned metadata, check the staged digest
 and publish only to an absent name under normal admission. The controller
 retains each slot through native completion and collects per-file outcomes.
 The ACK releases the agent, not the controller slot, and says nothing about
 which files committed. Different pages can finish out of order.
+
+Directory pages carry up to 32 independent siblings. The agent checks each
+directory's identity and returns basic metadata in request order. Preparation
+uses the result only to validate the source, then records each created
+destination identity in journal order. After file publication and staging
+cleanup, finalization **requests fresh observations** and applies the planned
+metadata against those destination identities. The two phases reuse the
+native directory workers. Neither the early response nor the scan supplies
+the final timestamps. Deep trees keep the dependency-aware scalar path.
 
 ## Decision
 
@@ -172,7 +183,7 @@ staging cleanup and deletion. Return per-name errors; don't replace late
 validation with scan metadata. A deep single chain and many siblings have
 different dependency shapes. Never require collecting the entire tree in RAM.
 
-Retain today's phase barriers in the first implementation. Measure handshake,
+Keep the existing phase barriers. Measure handshake,
 scan, namespace qualification, plan sealing and shutdown separately. Combine
 independent reads or messages before relaxing any barrier. Only then consider
 admitting leaves under prepared parents while other branches prepare. Let idle
@@ -215,9 +226,10 @@ fully checked receiver.
 1. **Flat PULL.** Keep the [production comparison](benchmarks.md#flat-pull-pages)
    separate from the feasibility probe. Recheck elapsed time, CPU, stage
    counts, wait time and wire bytes when changing either window.
-2. **Wide PULL.** Batch the two directory observation phases independently.
-   Test mixed sizes and slow consumers, zero-length files, nonempty destinations,
-   deep chains and a narrow peer. Prove bounded memory and descriptor use on
+2. **Wide PULL.** Measure [both observation phases](benchmarks.md#shallow-pull-pages)
+   separately from discovery and sealing. Test mixed sizes, slow consumers,
+   empty files, nonempty destinations, deep chains and a narrow peer.
+   Prove bounded memory and descriptor use on
    trees much larger than flight. Exercise corrupt and missing records, partial
    publication, late arrivals, cancellation and pipe saturation.
 3. **PUSH and consolidation.** Reuse record encoding and flow control, not

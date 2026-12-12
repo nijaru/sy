@@ -40,8 +40,8 @@ request or network round trip. Group independent work and overlap stages when
 the dependencies below permit it. Change internal interfaces, scheduling,
 storage, byte algorithms and the private protocol as measurements warrant.
 Retire superseded paths rather than maintaining competing engines.
-[Bulk execution](bulk-execution.md) distinguishes the implemented flat PULL
-path from proposed extensions to other workloads.
+[Bulk execution](bulk-execution.md) distinguishes the implemented shallow-tree
+PULL path from proposed extensions to other workloads.
 
 ## Scope and failure model
 

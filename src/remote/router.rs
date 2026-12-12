@@ -1969,6 +1969,7 @@ fn is_stream_opening_kind(kind: FrameKind) -> bool {
             | FrameKind::HashRequest
             | FrameKind::FileFetchRequest
             | FrameKind::FetchPage
+            | FrameKind::FetchDirectoryPage
             | FrameKind::DeltaFetchRequest
             | FrameKind::SignatureRequest
             | FrameKind::FileBegin

@@ -12,6 +12,57 @@ use tokio::task::{JoinError, JoinSet};
 // bounded by the journal. Reserve for both the work and its receipt paths.
 const LOOKAHEAD_BYTES: usize = 1024 * 1024;
 
+#[derive(Clone, Copy)]
+pub(super) enum DirectoryGrouping {
+    Scalar,
+    Chain,
+    Siblings(usize),
+}
+
+impl DirectoryGrouping {
+    pub(super) fn new(chains: bool, pages: Option<std::num::NonZeroUsize>) -> Self {
+        match pages {
+            Some(size) => Self::Siblings(size.get()),
+            None if chains => Self::Chain,
+            None => Self::Scalar,
+        }
+    }
+
+    pub(super) fn limit(self) -> usize {
+        match self {
+            Self::Scalar => 1,
+            Self::Chain => crate::protocol::directory_chain::MAX_DIRECTORY_CHAIN,
+            Self::Siblings(size) => size,
+        }
+    }
+
+    pub(super) fn accepts(self, path: &RelativePath) -> bool {
+        match self {
+            Self::Scalar => false,
+            Self::Chain => {
+                super::chain_path_fits(path, crate::protocol::directory_chain::MAX_CHAIN_PATH_BYTES)
+            }
+            Self::Siblings(_) => path.parent().is_none(),
+        }
+    }
+
+    pub(super) fn can_finalize(self, item: &FinalizeMetadata) -> bool {
+        self.accepts(&item.path)
+            && matches!(item.target, super::DirectoryTarget::Observed(_))
+            && match self {
+                Self::Siblings(_) => item.preserve_source,
+                Self::Chain => item.unix_mode.is_none() && item.modified.is_some(),
+                Self::Scalar => false,
+            }
+    }
+
+    // The caller already checked both paths. Only a chain has an internal
+    // ordering dependency; sibling pages require a shallow sealed plan.
+    pub(super) fn related(self, parent: &RelativePath, child: &RelativePath) -> bool {
+        matches!(self, Self::Siblings(_)) || child.as_path().parent() == Some(parent.as_path())
+    }
+}
+
 pub(super) enum DirectoryJob<T> {
     Waiting(BoxFuture<'static, Result<T>>),
     Running,
@@ -69,11 +120,21 @@ impl<T: Send + 'static> DirectoryWindow<T> {
         }
     }
 
+    pub(super) fn for_execution(width: usize, group: DirectoryGrouping) -> Self {
+        let mut window = Self::new(width);
+        if let DirectoryGrouping::Siblings(records) = group {
+            // A slot owns a page of independent siblings, not one chain.
+            // Keep the path byte ceiling, but allow one full flight of records.
+            window.lookahead = width.saturating_mul(records).min(2048);
+        }
+        window
+    }
+
     pub(super) fn has_room(&self) -> bool {
         self.entries < self.lookahead && self.bytes < LOOKAHEAD_BYTES
     }
 
-    pub(super) fn extend_chain_key(
+    pub(super) fn extend_key(
         &self,
         key: &mut DirectorySlotKey,
         metadata: &FinalizeMetadata,

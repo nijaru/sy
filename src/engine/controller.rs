@@ -292,6 +292,10 @@ impl SyncPlan {
         self.semantic_summary.files_created
     }
 
+    pub(crate) const fn planned_directory_creates(&self) -> u64 {
+        self.semantic_summary.dirs_created
+    }
+
     pub(crate) const fn has_deep_directory_creates(&self) -> bool {
         self.has_deep_directory_creates
     }
@@ -584,7 +588,7 @@ where
 mod backup_preflight;
 mod directory_window;
 mod preflight_reads;
-use directory_window::{DirectoryJob, DirectorySlotKey, DirectoryWindow};
+use directory_window::{DirectoryGrouping, DirectoryJob, DirectorySlotKey, DirectoryWindow};
 
 async fn collect_preflight_plan<F, Fut, D, DFut>(
     reconciler: &mut OrderedReconciler,
@@ -1341,7 +1345,27 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
         async { unreachable!("executor did not enable directory chains") }
     }
 
-    /// Enabled only for a sealed plan consisting entirely of independent creates.
+    /// Pages contain independent root children, never ancestor chains.
+    #[doc(hidden)]
+    fn directory_page_size(&self) -> Option<NonZeroUsize> {
+        None
+    }
+    #[doc(hidden)]
+    fn execute_directory_page(
+        &self,
+        _items: Vec<WorkItem<Self::Action>>,
+    ) -> impl Future<Output = std::result::Result<Vec<EntryIdentity>, Self::Error>> + Send {
+        async { unreachable!("executor did not enable directory pages") }
+    }
+    #[doc(hidden)]
+    fn execute_finalize_page(
+        &self,
+        _items: Vec<FinalizeMetadata>,
+    ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send {
+        async { unreachable!("executor did not enable directory pages") }
+    }
+
+    /// Only for sealed pure creates after directory preparation.
     #[doc(hidden)]
     fn file_page_size(&self) -> Option<NonZeroUsize> {
         None
@@ -1755,6 +1779,10 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                         let Some(op) = reader.next().await? else {
                             break;
                         };
+                        if op.source().is_directory() {
+                            // Already prepared and recorded for postorder finalization.
+                            continue;
+                        }
                         let item = self
                             .executor
                             .lower(op, execution_policy)
@@ -2061,16 +2089,12 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         finalize: &mut FinalizeJournalReader,
         summary: &mut SyncSummary,
     ) -> Result<()> {
-        use crate::protocol::directory_chain::{MAX_CHAIN_PATH_BYTES, MAX_DIRECTORY_CHAIN};
         let phase = crate::engine::directory::DirectoryPhase::new(self.max_in_flight.get());
-        let mut window = DirectoryWindow::new(self.max_in_flight.get());
-        let chains = self.executor.uses_finalize_chains();
-        let eligible = |metadata: &FinalizeMetadata| {
-            matches!(metadata.target, DirectoryTarget::Observed(_))
-                && metadata.unix_mode.is_none()
-                && metadata.modified.is_some()
-                && chain_path_fits(&metadata.path, MAX_CHAIN_PATH_BYTES)
-        };
+        let group = DirectoryGrouping::new(
+            self.executor.uses_finalize_chains(),
+            self.executor.directory_page_size(),
+        );
+        let mut window = DirectoryWindow::for_execution(self.max_in_flight.get(), group);
         let mut deferred = None;
         let result = async {
             let mut end = false;
@@ -2094,14 +2118,14 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                 let mut key = DirectorySlotKey::new(&metadata);
                 let path = metadata.path.clone();
                 let mut tail: Vec<FinalizeMetadata> = Vec::new();
-                if chains && eligible(&metadata) {
-                    while tail.len() < MAX_DIRECTORY_CHAIN - 1 {
+                if group.can_finalize(&metadata) {
+                    while tail.len() < group.limit() - 1 {
                         let Some(next) = finalize.next().await? else {
                             break;
                         };
-                        if key.path.as_path().parent() != Some(next.path.as_path())
-                            || !eligible(&next)
-                            || !window.extend_chain_key(&mut key, &next)
+                        if !group.can_finalize(&next)
+                            || !group.related(&next.path, &key.path)
+                            || !window.extend_key(&mut key, &next)
                         {
                             deferred = Some(next);
                             break;
@@ -2123,7 +2147,19 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                 } else {
                     DirectoryJob::Waiting(Box::pin(async move {
                         let items = std::iter::once(metadata).chain(tail).collect();
-                        executor.execute_finalize_chain(items).await.map_err(error)
+                        if matches!(group, DirectoryGrouping::Siblings(_)) {
+                            executor
+                                .execute_finalize_page(items)
+                                .await
+                                .map_err(|cause| {
+                                    ControllerError::backend(
+                                        "committed directory page finalization",
+                                        cause,
+                                    )
+                                })
+                        } else {
+                            executor.execute_finalize_chain(items).await.map_err(error)
+                        }
                     }))
                 };
                 window.push(key, job);
@@ -2167,12 +2203,14 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
     ) -> Result<FinalizeJournalReader> {
         let phase = crate::engine::directory::DirectoryPhase::new(self.max_in_flight.get());
         let mut runtime_finalize = FinalizeJournal::new().await?;
-        use crate::protocol::directory_chain::{MAX_CHAIN_PATH_BYTES, MAX_DIRECTORY_CHAIN};
         let mut next_directory = finalize.next_forward().await?;
         let mut next_operation = None;
-        let chains = self.executor.uses_directory_chains();
+        let group = DirectoryGrouping::new(
+            self.executor.uses_directory_chains(),
+            self.executor.directory_page_size(),
+        );
         let mut destination_prepared = false;
-        let mut window = DirectoryWindow::new(self.max_in_flight.get());
+        let mut window = DirectoryWindow::for_execution(self.max_in_flight.get(), group);
         let result: Result<()> = async {
             let mut end = false;
             while !end || !window.is_empty() {
@@ -2183,7 +2221,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                         PreparedDirectories::One(record) => {
                             runtime_finalize.append(&record).await?
                         }
-                        PreparedDirectories::Chain(records) => {
+                        PreparedDirectories::Group(records) => {
                             for record in records {
                                 runtime_finalize.append(&record).await?;
                             }
@@ -2248,11 +2286,11 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                         if self.executor.is_directory_action(main.action()) =>
                     {
                         let mut children = Vec::new();
-                        if chains && chain_path_fits(&path, MAX_CHAIN_PATH_BYTES) {
-                            // Only a contiguous direct descent may leave the
-                            // client's dependency window as a single job.
+                        if group.accepts(&path) {
+                            // PUSH chains are a direct descent. PULL pages are
+                            // independent root children in a sealed shallow plan.
                             let mut previous = &path;
-                            while children.len() < MAX_DIRECTORY_CHAIN - 1 {
+                            while children.len() < group.limit() - 1 {
                                 let Some(child) = reader.next_directory_prep().await? else {
                                     break;
                                 };
@@ -2263,11 +2301,10 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                                 });
                                 if !matches!(child, SyncOp::Create { .. })
                                     || !child.source().is_directory()
-                                    || child_path.as_path().parent() != Some(previous.as_path())
-                                    || !chain_path_fits(child_path, MAX_CHAIN_PATH_BYTES)
-                                    || !record.is_some_and(|record| {
-                                        window.extend_chain_key(&mut key, record)
-                                    })
+                                    || !group.accepts(child_path)
+                                    || !group.related(previous, child_path)
+                                    || !record
+                                        .is_some_and(|record| window.extend_key(&mut key, record))
                                 {
                                     next_operation = Some(child);
                                     break;
@@ -2313,19 +2350,19 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                             DirectoryJob::Waiting(Box::pin(async move {
                                 let (items, records): (Vec<_>, Vec<_>) =
                                     std::iter::once((main, record)).chain(children).unzip();
-                                let identities = executor
-                                    .execute_directory_chain(items)
-                                    .await
-                                    .map_err(|error| {
-                                        ControllerError::backend(
-                                            "directory chain preparation",
-                                            error,
-                                        )
-                                    })?;
+                                let identities = if matches!(group, DirectoryGrouping::Siblings(_))
+                                {
+                                    executor.execute_directory_page(items).await
+                                } else {
+                                    executor.execute_directory_chain(items).await
+                                }
+                                .map_err(|error| {
+                                    ControllerError::backend("directory group preparation", error)
+                                })?;
                                 if identities.len() != records.len() {
                                     return Err(ControllerError::InvalidDirectoryReceipt(path));
                                 }
-                                Ok(PreparedDirectories::Chain(
+                                Ok(PreparedDirectories::Group(
                                     records
                                         .into_iter()
                                         .zip(identities)
@@ -2380,7 +2417,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
 
 enum PreparedDirectories {
     One(FinalizeMetadata),
-    Chain(Vec<FinalizeMetadata>),
+    Group(Vec<FinalizeMetadata>),
 }
 
 fn chain_path_fits(path: &RelativePath, wire_max: usize) -> bool {

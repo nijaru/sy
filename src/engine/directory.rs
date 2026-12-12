@@ -27,6 +27,13 @@ pub enum DirectoryError {
     InvalidShape,
     #[error("connected-to-connected directory work is unsupported")]
     ConnectedToConnected,
+    #[error("directory page stopped at '{path}' after {completed} confirmed operations: {source}")]
+    PageStopped {
+        path: RelativePath,
+        completed: usize,
+        #[source]
+        source: Box<DirectoryError>,
+    },
 }
 type Result<T> = std::result::Result<T, DirectoryError>;
 
@@ -401,6 +408,56 @@ fn capture_local_directory(
     })
 }
 
+#[cfg(unix)]
+mod page;
+#[cfg(unix)]
+pub(crate) use page::{create_page, finalize_page};
+
+#[cfg(unix)]
+fn create_native(
+    destination: &crate::rooted_fs::RootedFs,
+    path: &RelativePath,
+    private: bool,
+    pins: Option<&crate::rooted_fs::dir_pins::DirPinCache>,
+) -> Result<EntryIdentity> {
+    destination.verify_root_path_blocking()?;
+    let identity = destination.create_directory_pinned_blocking(path, private, pins)?;
+    crate::endpoint::local::verify_committed_root(
+        destination,
+        &destination.root_path().join(path.as_path()),
+    )?;
+    Ok(identity)
+}
+
+#[cfg(unix)]
+fn finalize_native(
+    destination: &crate::rooted_fs::RootedFs,
+    metadata: &FinalizeMetadata,
+    expected: EntryIdentity,
+    captured: Option<crate::endpoint::source_metadata::CapturedMetadata>,
+    pins: Option<&crate::rooted_fs::dir_pins::DirPinCache>,
+) -> Result<()> {
+    let update = finalize_update(metadata, captured)?;
+    destination.verify_root_path_blocking()?;
+    destination.finalize_directory_pinned_blocking(
+        &metadata.path,
+        expected,
+        update.unix_mode,
+        update.modified,
+        &crate::rooted_fs::DirectoryPreservation {
+            xattrs: update.preservation.xattrs,
+            acl: update.preservation.acl,
+            bsd_flags: update.flags,
+        },
+        pins,
+    )?;
+    crate::endpoint::local::verify_committed_root(
+        destination,
+        &destination.root_path().join(metadata.path.as_path()),
+    )?;
+    Ok(())
+}
+
 /// Local directory operations share a native worker for closed SOURCE capture
 /// and destination publication. Connected roles retain the same phase helpers.
 pub(crate) async fn create(
@@ -436,13 +493,7 @@ pub(crate) async fn create(
                 CaptureRequest::default(),
                 pins,
             )?;
-            destination.verify_root_path_blocking()?;
-            let identity = destination.create_directory_pinned_blocking(&path, private, pins)?;
-            crate::endpoint::local::verify_committed_root(
-                &destination,
-                &destination.root_path().join(path.as_path()),
-            )?;
-            Ok(identity)
+            create_native(&destination, &path, private, pins)
         })
         .await;
     }
@@ -524,25 +575,7 @@ pub(crate) async fn finalize(
             } else {
                 None
             };
-            let update = finalize_update(&metadata, captured)?;
-            destination.verify_root_path_blocking()?;
-            destination.finalize_directory_pinned_blocking(
-                &metadata.path,
-                expected,
-                update.unix_mode,
-                update.modified,
-                &crate::rooted_fs::DirectoryPreservation {
-                    xattrs: update.preservation.xattrs,
-                    acl: update.preservation.acl,
-                    bsd_flags: update.flags,
-                },
-                pins,
-            )?;
-            crate::endpoint::local::verify_committed_root(
-                &destination,
-                &destination.root_path().join(metadata.path.as_path()),
-            )?;
-            Ok(())
+            finalize_native(&destination, &metadata, expected, captured, pins)
         })
         .await;
     }

@@ -1319,7 +1319,9 @@ impl ServerRemoteSession {
             }),
             FrameKind::HashRequest => Ok(Some(IncomingRequest::Hash(incoming))),
             FrameKind::SignatureRequest => Ok(Some(IncomingRequest::Signatures(incoming))),
-            FrameKind::FetchPage if self.operation() == Operation::Pull => {
+            FrameKind::FetchPage | FrameKind::FetchDirectoryPage
+                if self.operation() == Operation::Pull =>
+            {
                 Ok(Some(IncomingRequest::FetchPage(incoming)))
             }
             FrameKind::FileFetchRequest | FrameKind::DeltaFetchRequest
@@ -1470,12 +1472,13 @@ impl ServerRemoteSession {
                     kind: incoming.first.frame().kind(),
                 })
             }
-            FrameKind::FetchPage | FrameKind::FileFetchRequest | FrameKind::DeltaFetchRequest => {
-                Err(RemoteSessionError::OperationMismatch {
-                    operation: self.opened.operation,
-                    kind: incoming.first.frame().kind(),
-                })
-            }
+            FrameKind::FetchPage
+            | FrameKind::FetchDirectoryPage
+            | FrameKind::FileFetchRequest
+            | FrameKind::DeltaFetchRequest => Err(RemoteSessionError::OperationMismatch {
+                operation: self.opened.operation,
+                kind: incoming.first.frame().kind(),
+            }),
             actual => Err(RemoteSessionError::UnsupportedRequest(actual)),
         }?;
         if let Some(requested) = &request {
@@ -1526,14 +1529,14 @@ impl ServerRemoteSession {
                 }
                 return Err(error);
             }
-            if kind == FrameKind::FetchPage
-                && !self
-                    .opened
-                    .ready
-                    .capabilities
-                    .contains(CapabilitySet::FETCH_PAGE | CapabilitySet::BLAKE3)
-            {
-                return Err(RemoteSessionError::UnsupportedRequest(kind));
+            if matches!(requested, IncomingRequest::FetchPage(_)) {
+                let mut required = CapabilitySet::FETCH_PAGE | CapabilitySet::BLAKE3;
+                if kind == FrameKind::FetchDirectoryPage {
+                    required.insert(CapabilitySet::DIRECTORY_PAGE);
+                }
+                if !self.opened.ready.capabilities.contains(required) {
+                    return Err(RemoteSessionError::UnsupportedRequest(kind));
+                }
             }
         }
         Ok(request)

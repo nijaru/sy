@@ -146,6 +146,8 @@ bitflags! {
         const WIDE_FILE_WINDOW = 1 << 28;
         /// Bounded, ordered pages of basic whole-file SOURCE captures.
         const FETCH_PAGE = 1 << 29;
+        /// Read-only basic directory observations on bounded page streams.
+        const DIRECTORY_PAGE = 1 << 30;
     }
 }
 

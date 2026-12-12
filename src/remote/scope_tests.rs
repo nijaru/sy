@@ -288,19 +288,21 @@ async fn entry_sessions_refuse_tree_sibling_and_descendant_read_openers() {
             .await;
         }
     }
-    reject(
-        &selected,
-        Operation::Pull,
-        FrameKind::FetchPage,
-        crate::protocol::fetch_page::encode(&[WireFileFetchRequest::new(
-            sibling_path.clone(),
-            6,
-            sibling_identity,
-            WireFetchCompression::None,
-        )])
-        .unwrap(),
-    )
-    .await;
+    for kind in [FrameKind::FetchPage, FrameKind::FetchDirectoryPage] {
+        reject(
+            &selected,
+            Operation::Pull,
+            kind,
+            crate::protocol::fetch_page::encode(&[WireFileFetchRequest::new(
+                sibling_path.clone(),
+                0,
+                sibling_identity,
+                WireFetchCompression::None,
+            )])
+            .unwrap(),
+        )
+        .await;
+    }
     reject(
         &selected,
         Operation::Pull,

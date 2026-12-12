@@ -5,6 +5,165 @@ use crate::remote::runtime::ClientRemoteSession;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+async fn setup(
+    reader: impl tokio::io::AsyncRead + Send + Unpin + 'static,
+    writer: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
+    source: &tempfile::TempDir,
+    destination: &tempfile::TempDir,
+) -> (
+    ClientRemoteSession,
+    SyncExecutor,
+    crate::engine::controller::SyncPlan,
+) {
+    let client = ClientRemoteSession::connect(
+        reader,
+        writer,
+        crate::remote::operand::SessionQuery::Source {
+            path: source.path(),
+            contents: true,
+            intent: Default::default(),
+        },
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let mut executor = SyncExecutor::new(
+        EndpointPair::Pull {
+            source: client.request_handle(),
+            destination: destination.path().to_owned().into(),
+        },
+        Scheduler::new(Default::default()).unwrap(),
+    )
+    .with_fetch_pages();
+    let request = ScanRequest {
+        metadata: EntryMetadataRequest {
+            identity: true,
+            unix_mode: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (namespace, old) = executor.destination_entries(request).await.unwrap();
+    let entries = client.request_handle().scan(request).await.unwrap();
+    let plan = preflight_sync(
+        entries,
+        old,
+        crate::engine::planner::ComparisonPolicy {
+            preserve_times: true,
+            preserve_permissions: true,
+            ..Default::default()
+        },
+        None,
+        crate::engine::namespace::NamespacePreflight::new(namespace.as_ref()),
+        |_| false,
+    )
+    .await
+    .unwrap();
+
+    (client, executor, plan)
+}
+
+#[tokio::test]
+async fn directory_pages_recapture_after_children_and_stop_at_late_arrivals() {
+    use crate::protocol::{read_frame_or_eof, write_frame, FrameKind, ReadFrame};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !crate::resource::ProcessProfile::supports_wide_transfers() {
+        return;
+    }
+    for race in [false, true] {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        for n in 0..35 {
+            let path = source.path().join(format!("d{n:02}"));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("child"), [n]).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let (reader, tx) = tokio::io::duplex(4096);
+        let (mut rx, writer) = tokio::io::duplex(4096);
+        let (mut forward, input) = tokio::io::duplex(4096);
+        let server = tokio::spawn(crate::remote::serve::serve_transport(
+            input,
+            tx,
+            Default::default(),
+        ));
+        let original = source.path().join("d01");
+        let published = destination.path().join("d01/child");
+        let relay = tokio::spawn(async move {
+            let mut phases = Vec::new();
+            while let ReadFrame::Frame(frame) = read_frame_or_eof(&mut rx).await.unwrap() {
+                match frame.kind() {
+                    FrameKind::FetchDirectoryPage => {
+                        if phases.contains(&FrameKind::FetchPage) {
+                            assert!(published.exists());
+                        }
+                        phases.push(frame.kind());
+                    }
+                    FrameKind::FetchPage => {
+                        // Preparation has finished. A timestamp copied from either
+                        // scan or the first directory page would now be stale.
+                        filetime::set_file_mtime(
+                            &original,
+                            filetime::FileTime::from_unix_time(123456, 0),
+                        )
+                        .unwrap();
+                        phases.push(frame.kind());
+                    }
+                    _ => (),
+                }
+                if write_frame(&mut forward, &frame).await.is_err() {
+                    break;
+                }
+            }
+            phases
+        });
+        let (mut client, executor, plan) = setup(reader, writer, &source, &destination).await;
+        let late = destination.path().join("d03");
+        if race {
+            std::fs::write(&late, b"late").unwrap();
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            SyncController::new(executor, NonZeroUsize::MIN).execute(plan),
+        )
+        .await
+        .unwrap();
+        if race {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("d03") && error.contains("3 confirmed"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(late).unwrap(), b"late");
+            assert!(!destination.path().join("d04").exists());
+            assert!(!destination.path().join("d01/child").exists());
+            let _ = client.shutdown().await;
+        } else {
+            let summary = result.unwrap();
+            assert_eq!(
+                (
+                    summary.dirs_created,
+                    summary.files_transferred,
+                    summary.finalized_metadata
+                ),
+                (35, 35, 35)
+            );
+            let metadata = std::fs::metadata(destination.path().join("d01")).unwrap();
+            assert_eq!(metadata.mtime(), 123456);
+            assert_eq!(metadata.mode() & 0o777, 0o750);
+            client.finish().await.unwrap();
+        }
+        drop(client);
+        let phases = relay.await.unwrap();
+        let joined = server.await.unwrap();
+        if !race {
+            joined.unwrap();
+            use FrameKind::{FetchDirectoryPage as D, FetchPage as F};
+            assert_eq!(phases, [D, D, F, F, D, D]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn fetch_page_drains_a_short_tail_and_preserves_a_late_arrival() {
     if !crate::resource::ProcessProfile::supports_wide_transfers() {
@@ -26,46 +185,7 @@ async fn fetch_page_drains_a_short_tail_and_preserves_a_late_arrival() {
             Default::default(),
         ));
         let (reader, writer) = tokio::io::split(client);
-        let mut client = ClientRemoteSession::connect(
-            reader,
-            writer,
-            crate::remote::operand::SessionQuery::Source {
-                path: source.path(),
-                contents: true,
-                intent: Default::default(),
-            },
-            Default::default(),
-        )
-        .await
-        .unwrap();
-        let mut executor = SyncExecutor::new(
-            EndpointPair::Pull {
-                source: client.request_handle(),
-                destination: destination.path().to_owned().into(),
-            },
-            Scheduler::new(Default::default()).unwrap(),
-        )
-        .with_fetch_pages();
-        let request = ScanRequest {
-            metadata: EntryMetadataRequest {
-                identity: true,
-                unix_mode: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let (namespace, old) = executor.destination_entries(request).await.unwrap();
-        let entries = client.request_handle().scan(request).await.unwrap();
-        let plan = preflight_sync(
-            entries,
-            old,
-            Default::default(),
-            None,
-            crate::engine::namespace::NamespacePreflight::new(namespace.as_ref()),
-            |_| false,
-        )
-        .await
-        .unwrap();
+        let (mut client, executor, plan) = setup(reader, writer, &source, &destination).await;
         let late = destination.path().join("f33");
         if race {
             std::fs::write(&late, b"late").unwrap();

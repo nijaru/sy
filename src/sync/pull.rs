@@ -189,7 +189,7 @@ struct PullScan {
     first_entry_delay: Option<std::time::Duration>,
     files: u64,
     largest: u64,
-    nested: bool,
+    outside_page_shape: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -243,7 +243,7 @@ impl PullScan {
         {
             return PullSchedule::Ordinary;
         }
-        if pages && !self.nested {
+        if pages && !self.outside_page_shape {
             return PullSchedule::Pages;
         }
         match self.first_entry_delay {
@@ -396,9 +396,15 @@ async fn execute_bound(
                         // but excludes SSH startup and the rest of the scan.
                         scan.first_entry_delay
                             .get_or_insert_with(|| request_started.elapsed());
+                        // All directory jobs in a page must be independent. Leave
+                        // deeper trees on the dependency-aware scalar window.
+                        let path = entry.path.as_path();
+                        scan.outside_page_shape |= path.as_os_str().len() > 1024
+                            || path
+                                .components()
+                                .nth(if entry.is_directory() { 1 } else { 2 })
+                                .is_some();
                         if entry.is_file() {
-                            scan.nested |= entry.path.as_path().components().count() != 1
-                                || entry.path.as_path().as_os_str().len() > 1024;
                             scan.files += 1;
                             scan.largest = scan.largest.max(entry.size);
                         }
@@ -543,7 +549,12 @@ async fn execute_bound(
         remote.supports_wide_pull() && sy::resource::ProcessProfile::supports_wide_transfers(),
         cfg!(unix)
             && shared_staging
-            && plan.operations() == plan.planned_file_creates()
+            && plan.operations() == plan.planned_file_creates() + plan.planned_directory_creates()
+            && (plan.planned_directory_creates() == 0
+                || remote
+                    .binding()
+                    .capabilities
+                    .contains(sy::protocol::CapabilitySet::DIRECTORY_PAGE))
             && remote.binding().capabilities.contains(
                 sy::protocol::CapabilitySet::FETCH_PAGE | sy::protocol::CapabilitySet::BLAKE3,
             ),
@@ -725,7 +736,7 @@ mod tests {
             first_entry_delay: Some(Duration::from_millis(20)),
             files: 512,
             largest: 16 * 1024,
-            nested: false,
+            outside_page_shape: false,
         };
         assert_eq!(scan.schedule(&config, 64, 512, true, false), Wide);
         for (shared, files, mib) in [(true, 256, 64), (false, 128, 32)] {
@@ -752,9 +763,9 @@ mod tests {
             scan.schedule(&config, 64, 512, true, true),
             PullSchedule::Pages
         );
-        scan.nested = true;
+        scan.outside_page_shape = true;
         assert_eq!(scan.schedule(&config, 64, 512, true, true), CompactStart);
-        scan.nested = false;
+        scan.outside_page_shape = false;
         config.automatic_parallel = false;
         assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
         config.automatic_parallel = true;

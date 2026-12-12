@@ -779,6 +779,10 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
         };
         Ok(location.lower(op, policy, self.xattrs || self.acls || self.bsd_flags)?)
     }
+    fn directory_page_size(&self) -> Option<std::num::NonZeroUsize> {
+        self.file_page_size()
+    }
+
     fn file_page_size(&self) -> Option<std::num::NonZeroUsize> {
         self.page_writers
             .as_ref()
@@ -847,6 +851,21 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
         self.directory_chains
             && matches!(&self.endpoints, EndpointPair::Push { destination, .. }
             if destination.supports_directory_chains())
+    }
+
+    #[cfg(unix)]
+    async fn execute_directory_page(
+        &self,
+        items: Vec<WorkItem<Action>>,
+    ) -> Result<Vec<EntryIdentity>> {
+        crate::engine::directory::create_page(
+            &self.endpoints,
+            items,
+            Arc::clone(&self.run_admission),
+            self.reporter.clone(),
+        )
+        .await
+        .map_err(Into::into)
     }
 
     async fn execute_directory_chain(
@@ -1082,6 +1101,20 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
             && matches!(&self.endpoints, EndpointPair::Push { destination, .. }
             if destination.supports_finalize_chains())
     }
+    #[cfg(unix)]
+    async fn execute_finalize_page(
+        &self,
+        items: Vec<crate::engine::finalize_journal::FinalizeMetadata>,
+    ) -> Result<()> {
+        crate::engine::directory::finalize_page(
+            &self.endpoints,
+            items,
+            Arc::clone(&self.run_admission),
+        )
+        .await
+        .map_err(Into::into)
+    }
+
     async fn execute_finalize_chain(
         &self,
         items: Vec<crate::engine::finalize_journal::FinalizeMetadata>,
