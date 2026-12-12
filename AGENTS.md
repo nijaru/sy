@@ -1,30 +1,18 @@
-# sy — Fast File Sync
+# sy — fast one-way file sync
 
-Build a modern rsync-like utility, not rsync wire compatibility or a general
-filesystem transaction system.
+Aim to match or beat current rsync with ordinary defaults. Optimize elapsed
+time within resource limits; verify equivalent work and report trade-offs.
+Keep synchronization policy shared across local copies, PUSH and PULL.
+Internal APIs, scheduling choices and the private wire protocol can change.
 
-## Owners and boundaries
-
-- `docs/architecture-0.5.md` owns the 0.5 target, safety contract, implementation
-  cut and release gates; read affected sections before changing synchronization
-  behavior. Earlier architecture drafts are not requirements.
-- `README.md` owns delivered usage and release status; green tests do not prove
-  the target design is complete.
-- Keep synchronization policy in one engine. Local/remote adapters implement
-  source and destination operations; byte strategies do not publish.
-- Use `rust-reference` for Rust work and `rust-cli` for CLI changes. Keep the
-  usage-rs facade and generated help, manpage and completions.
-- Keep the declared edition and stable toolchain; an edition migration is a
-  separate change. Consult relevant private sy constraints when revisiting
-  consequential ownership, delivery or product decisions.
-
-## Navigation and checks
-
-Non-obvious pointers: `examples/man-gen.rs` generates the manpage, and the
-private agent is the same binary's `__serve` entry point.
-
-`CONTRIBUTING.md#verification` lists local gates; `.github/workflows/ci.yml`
-owns required platforms, features, security, generated artifacts and static-musl
-checks. Linux and macOS require semantic tests; Windows compilation alone does
-not qualify synchronization. Run relevant unsafe/path code under Miri where
-practical. Do not respond to issue #26 unless asked.
+- Read affected sections of `docs/architecture.md` for behavior and release
+  gates. `README.md` owns delivered usage and status. Historical experiments
+  are evidence, not requirements.
+- Keep the declared edition and stable toolchain. Use `rust-reference` for
+  Rust work and `rust-cli` for CLI changes. Preserve the usage-rs facade and
+  generated help, manpage (`examples/man-gen.rs`) and completions.
+- The remote agent is the same binary's `__serve` entry point. Exercise real
+  process pipes for transport changes. Run benchmarks on desktop.
+- `CONTRIBUTING.md#verification` lists local checks; `.github/workflows/ci.yml`
+  owns CI coverage. Test semantics on Linux and macOS. Run relevant unsafe
+  and path code under Miri where practical. Do not respond to issue #26 unless asked.

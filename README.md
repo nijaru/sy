@@ -272,7 +272,7 @@ SSH transfers are always BLAKE3-verified before the destination commit;
 
 `sy` provides practical, observational synchronization rather than filesystem
 snapshots or whole-run rollback. Full contracts and release gates live in
-[docs/architecture-0.5.md](docs/architecture-0.5.md). Key operational details:
+[docs/architecture.md](docs/architecture.md). Key operational details:
 
 - **Overlap checks**: Local sync refuses obvious self-sync and overlapping
   `SOURCE`, `DESTINATION`, and `--backup-dir` paths before scanning (including

@@ -1,6 +1,6 @@
 # Contributing to sy
 
-Read [the architecture](docs/architecture-0.5.md) for the sync engine's scope
+Read [the architecture](docs/architecture.md) for the sync engine's scope
 and contracts. [README.md](README.md) describes delivered usage and release
 status.
 
