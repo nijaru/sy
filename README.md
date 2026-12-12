@@ -354,6 +354,13 @@ the remaining names for inspection.
 
 ## Benchmarks
 
+[Current Btrfs comparison and reproduction steps](docs/benchmarks.md): at
+`da18894`, sy was faster in all 15 local cases. Over process pipes, rsync was
+faster on the 2,800-file trees, even without added delay. Single-file results
+were closer. The pipe tests exercise both remote protocols without OpenSSH.
+
+### Earlier local and SSH results
+
 Compared against `rsync 3.5.2` using [scripts/benchmark.py](scripts/benchmark.py)
 (5 iterations, warm cache, archive-style copies, exact destination tree verified
 outside timing):
