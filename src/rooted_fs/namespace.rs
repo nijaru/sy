@@ -686,16 +686,35 @@ impl Catalogue {
     }
     fn seal(&mut self) -> Result<()> {
         self.operation(|c| {
-            // The native count and ordinal index establish exact exhaustion.
+            // A walk verifies every prefix, including predicted absences. Defer
+            // it while consecutive records extend the same chain. Discovery
+            // need not be ordered: finish the chain at any other transition.
+            let mut path = PathBuf::new();
+            let mut tip = None;
             for n in 0..c.count {
                 let locator = c.index.get_bytes(ordinal(n))?.ok_or_else(invalid)?;
                 let (k, record) = c.read_locator(locator)?;
-                let path = c.record_path(k, record)?;
+                if tip == Some(record.parent) {
+                    if record.name.is_empty() {
+                        return Err(invalid());
+                    }
+                    path.push(record.name);
+                    // record_path charges one separator per component.
+                    if path.as_os_str().as_bytes().len() >= MAX_PATH {
+                        return Err(invalid());
+                    }
+                } else {
+                    if tip.is_some() {
+                        c.walk(&path, false)?;
+                    }
+                    path = c.record_path(k, record)?;
+                }
                 if key(&path) != k {
                     return Err(invalid());
                 }
-                c.walk(&path, false)?;
+                tip = Some(k);
             }
+            c.walk(&path, false)?;
             c.sealed = true;
             Ok(())
         })

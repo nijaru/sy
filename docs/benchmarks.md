@@ -439,14 +439,44 @@ both trees and the destination files' original identities.
 | 700 directories, 4 files each | 9 | 33 | 30 | 66 |
 
 Depth still matters: at 270 levels sy used 424 ms of CPU against rsync's
-83 ms. The remaining root-to-directory checks at seal grow quadratically
-on a single chain.
+83 ms. At this revision the remaining root-to-directory checks at seal
+grew quadratically on a single chain.
 
 Over local pipes, six interleaved wide PUSH rotations without delay took
 82 → 63 ms unchanged and 209 → 189 ms for 70 edits (rsync 77 and 79 ms).
 With 30 ms peer-output delay, the differences were small: 347 → 345 ms
 and 576 → 571 ms (rsync 305 and 346 ms). Reusing profiles did not remove
 any protocol rounds.
+
+## Verify consecutive directory records in one walk
+
+When consecutive catalogue records extend the same path, sealing now walks
+only to the last directory in that chain. The walk checks every ancestor's
+original binding or predicted absence. A sibling or unrelated record ends
+the chain. The 120-level fixture above needs 121 component visits instead
+of 7,381 at seal. This counts only that phase, not discovery or execution.
+
+Same unchanged local fixtures and checks as above. Interleaved release
+builds on Gentoo Btrfs, median wall milliseconds:
+
+| Local tree | Rotations | sy `1bcbe36` | sy grouped seal | rsync 3.5.2 |
+|---|---:|---:|---:|---:|
+| 90 levels | 6 | 32 | 24 | 56 |
+| 120 levels | 9 | 50 | 36 | 60 |
+| 180 levels | 6 | 91 | 64 | 81 |
+| 270 levels | 6 | 191 | 136 | 121 |
+| 150 branches, 8 levels each | 9 | 62 | 48 | 82 |
+| 700 directories, 4 files each | 9 | 31 | 27 | 62 |
+
+The grouped seal won all 27 single-chain pairs against `1bcbe36`. At 270
+levels sy still used 357 ms of CPU against rsync's 82 ms. This change does
+not eliminate repeated ancestor checks in the scanners.
+
+Wide PUSH over zero-delay pipes gave mixed results. In six rotations,
+unchanged took 64 → 68 ms and 70 edits took 224 → 237 ms (rsync 90 and
+94 ms). A 12-pair repeat with the sy builds starting in reverse order gave
+72 → 65 ms and 224 → 199 ms. There are few consecutive parent–child
+records in this shallow tree, so these runs do not establish a PUSH win.
 
 ## Reproduce
 

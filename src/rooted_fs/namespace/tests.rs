@@ -761,6 +761,33 @@ async fn native_casefold_profile_change_refuses_admission() {
 }
 
 #[tokio::test]
+async fn seal_checks_intermediate_bindings_on_both_sides_of_a_branch() {
+    for changed in ["left", "right"] {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path();
+        let root = RootedFs::open(path.to_path_buf()).await.unwrap();
+        let (root, proof) = root.with_namespace_qualification().await.unwrap();
+        for branch in ["left", "right"] {
+            let leaf = format!("shared/{branch}/leaf");
+            std::fs::create_dir_all(path.join(&leaf)).unwrap();
+            proof
+                .qualify(NamespaceParent::Directory(rel(&leaf)))
+                .await
+                .unwrap();
+        }
+        // Keep the leaf inode and spelling, replacing only its parent. The
+        // first chain ends at the branch; the second ends at exhaustion.
+        let parent = path.join("shared").join(changed);
+        std::fs::rename(&parent, path.join("old")).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::rename(path.join("old/leaf"), parent.join("leaf")).unwrap();
+        assert!(proof.seal().await.is_err());
+        assert!(root.create_directories_blocking(&rel("new")).is_err());
+        assert!(!path.join("new").exists());
+    }
+}
+
+#[tokio::test]
 async fn vanished_observed_parent_is_a_destination_change() {
     let fixture = tempfile::tempdir().unwrap();
     std::fs::create_dir(fixture.path().join("dir")).unwrap();
