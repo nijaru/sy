@@ -145,6 +145,52 @@ fn reopening_validates_every_ancestor_even_when_leaf_inode_is_unchanged() {
 
 #[cfg(unix)]
 #[test]
+fn rooted_scan_rejects_a_replaced_directory_before_completing() {
+    use crate::rooted_fs::{RootedFs, RootedFsError};
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    let child = root.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    for name in ["a", "b", "c", "d"] {
+        std::fs::write(child.join(name), b"original").unwrap();
+    }
+    let rooted = RootedFs::open_local_source_blocking(root).unwrap();
+    // One buffered entry prevents the scan from exhausting the held child
+    // before we replace its name. No timing assumption or test hook needed.
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let worker = std::thread::spawn(move || {
+        walk_tree_rooted(
+            &rooted,
+            ScanRequest::default(),
+            &sender,
+            SortBudget::default(),
+            &crate::filter::FilterEngine::new(),
+        )
+    });
+    for path in ["child", "child/a"] {
+        let entry = receiver.blocking_recv().unwrap().unwrap();
+        assert_eq!(entry.path.as_path(), Path::new(path));
+    }
+    std::fs::rename(&child, fixture.path().join("original")).unwrap();
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(child.join("replacement"), b"late").unwrap();
+    while let Some(entry) = receiver.blocking_recv() {
+        assert_ne!(
+            entry.unwrap().path.as_path(),
+            Path::new("child/replacement")
+        );
+    }
+    let Err(LocalScanError::Walk(error)) = worker.join().unwrap() else {
+        panic!("a displaced source directory must fail the scan");
+    };
+    assert!(matches!(
+        error.get_ref().and_then(|e| e.downcast_ref::<RootedFsError>()),
+        Some(RootedFsError::SourceBindingChanged(path)) if path == Path::new("child")
+    ));
+}
+
+#[cfg(unix)]
+#[test]
 fn parallel_direct_source_matches_sequential_with_rules_links_and_depth_limits() {
     let root = tempfile::tempdir().unwrap();
     crate::engine::scan_prefetch::tests::tree(root.path());

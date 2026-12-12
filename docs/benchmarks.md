@@ -323,6 +323,69 @@ in eight. Absolute times varied: two other series measured 205 → 174 ms
 and 306 → 248 ms against the scalar baseline. Across all three series, the
 new build won 25 of 26 pairs against that baseline but none against rsync.
 
+## PUSH source discovery
+
+PUSH used to reopen the ancestry and look up an entry once to classify it
+and again to build its scan record. Rooted Unix scans that do not follow
+links now use the directory already open for enumeration, as local copies
+do. They check ancestry again on exhaustion and resume. This changes neither
+source capture nor destination publication checks.
+
+On the same Gentoo Btrfs 700-directory fixture, eight interleaved rotations
+and a nine-rotation repeat gave these median wall times in milliseconds.
+The delay is on peer stdout, not a live SSH connection.
+
+| Wide PUSH | sy `2f53584` | sy with shared scan | rsync 3.5.2 |
+|---|---:|---:|---:|
+| 0 ms | 160 | 125 | 94 |
+| 0 ms, repeat | 160 | 126 | 121 |
+| 30 ms | 457.5 | 459.5 | 310 |
+
+The shared scan won all 17 zero-delay pairs against the previous sy, but
+only four against rsync. With delay, source discovery overlapped two
+remote setup requests. Both builds sent their first parent predictions at
+126 ms in a separate trace. Faster scanning did not shorten that wait.
+
+A fourth arm also grouped native directory checks into one blocking job
+per page. It took 123 ms without delay and 458 ms with delay. It beat the
+shared scan alone in only four of eight zero-delay pairs, so the extra
+execution path was not retained.
+
+Five separate zero-delay runs used Linux inotify on the destination. Median
+milliseconds from launch to each observed event:
+
+| Event | sy `2f53584` | sy with shared scan | rsync |
+|---|---:|---:|---:|
+| First directory | 82 | 53 | 21 |
+| Last directory | 108 | 76 | 22 |
+| First file at final name | 109 | 78 | 28 |
+| Last file at final name | 137 | 105 | 60 |
+
+All 700 directory and 2,800 file arrivals were observed in each run.
+These are event-delivery times, not syscall timings or proof of completion.
+The largest gap was before the first file appeared. sy finishes discovery,
+namespace qualification and directory preparation before publishing files.
+The two tools spent comparable time between the first and last file arrivals.
+
+A separate four-iteration run of `scripts/benchmark_pipe.py` compared the
+same build with rsync across PUSH workloads. Median wall milliseconds,
+sy / rsync. Compare within rows: desktop load varied between series.
+
+| PUSH | 0 ms | 30 ms |
+|---|---:|---:|
+| Fresh, 700 directories | 194 / 122 | 675 / 391 |
+| Fresh, flat | 81 / 118 | 271 / 277 |
+| Unchanged, 700 directories | 65 / 77 | 386 / 277 |
+| 70 edits, 700 directories | 178 / 83 | 685 / 338 |
+| Fresh 8 MiB file | 48 / 67 | 246 / 254 |
+| 64 KiB edit to 8 MiB | 38 / 65 | 223 / 230 |
+
+A separate delayed trace of the 70 edits took 664 ms. The agent sent 3,500
+scan records. The client issued 16 namespace requests, including three waves
+of four, before sending the first file at 461 ms. Each edit used its own
+file stream; 70 directory metadata requests followed. The unchanged trace
+sent no files but still issued 14 namespace requests.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

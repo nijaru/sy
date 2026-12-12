@@ -459,8 +459,10 @@ fn walk_tree_with_root(
     let scratch_parent = directory.scratch_parent()?;
     let mut spool = NameSpool::new_in(budget, &scratch_parent)?;
     #[cfg(unix)]
-    let direct =
-        rooted.filter(|rooted| rooted.uses_direct_source_address() && !request.follow_symlinks);
+    // Any rooted no-follow scan can observe names through the directory it
+    // already holds. Recheck its ancestry on exhaustion and resume. This
+    // does not change the authority used for subsequent reads or removal.
+    let direct = rooted.filter(|_| !request.follow_symlinks);
     #[cfg(not(unix))]
     let direct: Option<&crate::rooted_fs::RootedFs> = None;
     if direct.is_some() {
