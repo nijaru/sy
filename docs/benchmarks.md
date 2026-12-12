@@ -229,6 +229,48 @@ smaller flat result without delay was inconclusive. A 12-rotation repeat
 there measured 109.5/93/90.5 ms, with five wins and two ties against the
 previous sy. On the wide tree that repeat measured 163/158.5/94.5 ms.
 
+## Fresh PUSH publication pages
+
+On the Gentoo Btrfs desktop, a flat 2,800-file PUSH went from 11,200 file
+frames outbound and 5,600 inbound to 88 publication pages and 88 receipts.
+Scalar PUSH already pipelined the publish decision. The savings came from
+handling groups of files per stream and native job and reusing private staging,
+not from removing a round trip per file.
+
+Median wall milliseconds over process pipes, not SSH. Seven rotations per
+2,800-file cell and four for the 6,901-file mix of empty, 1 KiB and 16 KiB
+files. Delay applies only to peer stdout. The CPU column gives median total
+child CPU milliseconds in the same order, including the connector.
+
+| Fresh PUSH | Delay | sy `76b4c16` | sy pages | rsync 3.5.2 | CPU ms |
+|---|---:|---:|---:|---:|---:|
+| Flat | 0 ms | 274 | 86 | 116 | 1,836 / 378 / 87 |
+| Flat | 30 ms | 922 | 317 | 293 | 4,387 / 671 / 110 |
+| 700 directories | 0 ms | 842 | 371 | 121 | 6,116 / 1,779 / 105 |
+| 700 directories | 30 ms | 1,426 | 950 | 395 | 5,693 / 2,305 / 183 |
+| 6,901 files | 0 ms | 823.5 | 169 | 191 | 6,287 / 936 / 185 |
+| 6,901 files | 30 ms | 1,712.5 | 398.5 | 374 | 9,951.5 / 1,204 / 221.5 |
+
+Pages beat the previous sy in all 36 pairs. They beat rsync in 10 of 11 flat
+pairs without delay, three of 11 with delay and none of the 14 wide pairs.
+Directory preparation and finalization still use scalar requests. Both
+mixed-version pairings copied the flat fixture correctly using scalar PUSH.
+
+To isolate staging, a second build kept the same protocol and workers but
+disabled the page staging pool. In six flat rotations, separate stages / pooled
+stages / rsync took 135.5/101/110.5 ms without delay and 353/313.5/300.5 ms
+with delay. The pool also enables qualified Linux unnamed stages, so this
+comparison measures both changes together.
+
+A delayed wide trace took 985 ms. The first directory create left at 347 ms,
+the first file page at 655 ms and the first directory finalization at 798 ms.
+The 700 creates and 700 finalizations still dominate the request count.
+
+A separate 14,000-file run (3,500 directories, one empty and three 16 KiB
+files each) used 438 pages and sent 173,386,417 bytes to the agent and 310,674
+back. Sampled client/agent peaks were 26/246 descriptors and 90,504/49,588 KiB
+VmHWM, including directory work. These are observations, not limits.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

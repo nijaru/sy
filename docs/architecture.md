@@ -40,8 +40,8 @@ request or network round trip. Group independent work and overlap stages when
 the dependencies below permit it. Change internal interfaces, scheduling,
 storage, byte algorithms and the private protocol as measurements warrant.
 Retire superseded paths rather than maintaining competing engines.
-[Bulk execution](bulk-execution.md) distinguishes the implemented shallow-tree
-PULL path from proposed extensions to other workloads.
+[Bulk execution](bulk-execution.md) describes shallow-tree PULL capture and
+PUSH publication pages and distinguishes them from proposed extensions.
 
 ## Scope and failure model
 
@@ -239,8 +239,10 @@ prevent control messages needed to drain it. Reserve receive capacity and
 release scan credit continuously; a larger queue alone cannot prevent cycles.
 
 An acknowledgement of verified capture is not a publication receipt. PUSH
-requires explicit publication; PULL closes the source producer before local
-publication. A batch must identify confirmed effects and stop on error.
+requires explicit publication for each file. For fresh creates the client can
+send that decision with the verified literal after closing the source. PULL
+closes the source producer before local publication. A batch must identify
+confirmed effects and stop on error.
 Do not infer success or retry an uncertain mutation after lost contact.
 
 Cancellation closes new work/publication admission promptly. A running native

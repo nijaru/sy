@@ -330,6 +330,15 @@ async fn entry_push_refuses_sibling_mutators_without_native_effects() {
     std::fs::write(&sibling, b"original sibling").unwrap();
     std::fs::create_dir(&directory).unwrap();
     let before = std::fs::symlink_metadata(&sibling).unwrap();
+    if crate::resource::ProcessProfile::supports_wide_transfers() {
+        reject(
+            &selected,
+            Operation::Push,
+            FrameKind::PublishPage,
+            Bytes::new(),
+        )
+        .await;
+    }
     let sibling_identity = identity(&sibling, EntryKind::File);
     let sibling_path = wire_path(Path::new("sibling"));
     let selected_path = wire_path(Path::new(selected.file_name().unwrap()));

@@ -225,15 +225,30 @@ fn next_shared_file_name() -> OsString {
 
 #[cfg(unix)]
 impl RootedFs {
+    /// One private pool per independent page. Its owner drains it before
+    /// returning a receipt, even when publication stops partway through.
+    pub(crate) fn for_publication_page(mut self) -> Self {
+        self.verify_destination_address = true;
+        self.staging_pool = Some(Arc::default());
+        self
+    }
+
     /// A fresh file with no later group links, replacement or metadata setters.
     pub(crate) fn begin_verified_create_blocking(
         &self,
         relative: &RelativePath,
     ) -> Result<RootedStagedFile> {
+        // Page parents have already been prepared. A leaf order never
+        // authorizes creation of missing ancestors.
+        self.verify_root_path_blocking()?;
+        let namespace = self.begin_namespace_blocking(
+            relative.as_path(),
+            ExpectedDestination::Absent,
+            StagingOrigin::Created,
+        )?;
         #[cfg(target_os = "linux")]
         {
-            let mut namespace =
-                self.begin_local_namespace_blocking(relative, ExpectedDestination::Absent)?;
+            let mut namespace = namespace;
             match namespace.try_unnamed_create() {
                 Ok(Some(file)) => Ok(RootedStagedFile { file, namespace }),
                 Ok(None) => Self::create_regular_stage(namespace),
@@ -241,7 +256,7 @@ impl RootedFs {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        self.begin_local_staged_file_blocking(relative, ExpectedDestination::Absent)
+        Self::create_regular_stage(namespace)
     }
 
     pub(super) fn checkout_staging_directory(

@@ -1760,8 +1760,13 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         let mut leaf_window = workers::LeafWindow::new(self.max_in_flight, compact_start);
         let main_result: Result<()> = async {
             if let Some(size) = self.executor.file_page_size() {
+                // Directory windows may be wider than the literal byte budget.
+                let flight = self
+                    .max_in_flight
+                    .get()
+                    .min(crate::protocol::fetch_page::FLIGHT);
                 loop {
-                    while workers.len() >= self.max_in_flight.get() {
+                    while workers.len() >= flight {
                         collect_one::<E>(&mut workers, &mut summary).await?;
                     }
                     self.check_active()?;

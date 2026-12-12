@@ -10,6 +10,8 @@ pub(crate) mod fetch_page;
 pub(crate) mod group;
 pub mod hash;
 mod namespace;
+#[cfg(unix)]
+pub(crate) mod publish_page;
 pub use namespace::NamespaceRpcError;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod intent_tests;
@@ -231,7 +233,8 @@ where
     }
     if !capabilities.contains(CapabilitySet::WIDE_PUSH_WINDOW) {
         capabilities.remove(
-            CapabilitySet::MKDIR_CHAINS
+            CapabilitySet::PUBLISH_PAGE
+                | CapabilitySet::MKDIR_CHAINS
                 | CapabilitySet::FINALIZE_CHAINS
                 | CapabilitySet::FETCH_PAGE
                 | CapabilitySet::DIRECTORY_PAGE,
@@ -526,7 +529,8 @@ fn process_capabilities() -> CapabilitySet {
     }
     if cfg!(unix) {
         capabilities.insert(
-            CapabilitySet::MKDIR_CHAINS
+            CapabilitySet::PUBLISH_PAGE
+                | CapabilitySet::MKDIR_CHAINS
                 | CapabilitySet::FINALIZE_CHAINS
                 | CapabilitySet::FETCH_PAGE
                 | CapabilitySet::DIRECTORY_PAGE,

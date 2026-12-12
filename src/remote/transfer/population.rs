@@ -112,6 +112,37 @@ impl PreparedReconstruction {
     }
 }
 
+pub(in crate::remote) fn publication_failure(
+    path: &RelativePath,
+    error: RootedFsError,
+) -> RemoteTransferError {
+    match error {
+        RootedFsError::CommittedFinalizationFailed { .. }
+        | RootedFsError::CommittedParentChanged { .. }
+        | RootedFsError::CommittedCleanupPending { .. } => {
+            RemoteTransferError::PublishedButFinalizationFailed {
+                path: path.clone(),
+                detail: error.to_string(),
+            }
+        }
+        RootedFsError::DestinationChanged(_)
+        | RootedFsError::NonEmptyDirectoryReplacement(_)
+        | RootedFsError::MountExchangeUnsupported(_)
+        | RootedFsError::RootChanged(_)
+        | RootedFsError::StagingEntryChanged(_)
+        | RootedFsError::StagingDirectoryChanged
+        | RootedFsError::CommitCancelled
+        | RootedFsError::CommitAdmissionExhausted
+        | RootedFsError::ReadOnlyRoot => error.into(),
+        // An unclassified filesystem error can be a failed or replayed
+        // publication syscall. Only proven pre-publication failures refuse.
+        _ => RemoteTransferError::PublicationUnconfirmed {
+            path: path.clone(),
+            source: Box::new(error.into()),
+        },
+    }
+}
+
 impl ReadyReconstruction {
     pub(super) fn uses_small_commit_slots(&self) -> bool {
         self.prepared.destination.is_none()
@@ -177,26 +208,7 @@ impl ReadyReconstruction {
                 path: path.clone(),
                 detail: error.to_string(),
             };
-        let publication_error = |error| match error {
-            RootedFsError::CommittedFinalizationFailed { .. }
-            | RootedFsError::CommittedParentChanged { .. }
-            | RootedFsError::CommittedCleanupPending { .. } => committed_failure(error),
-            RootedFsError::DestinationChanged(_)
-            | RootedFsError::NonEmptyDirectoryReplacement(_)
-            | RootedFsError::MountExchangeUnsupported(_)
-            | RootedFsError::RootChanged(_)
-            | RootedFsError::StagingEntryChanged(_)
-            | RootedFsError::StagingDirectoryChanged
-            | RootedFsError::CommitCancelled
-            | RootedFsError::CommitAdmissionExhausted
-            | RootedFsError::ReadOnlyRoot => error.into(),
-            // An unclassified filesystem error can be a failed or replayed
-            // publication syscall. Only proven pre-publication failures refuse.
-            _ => RemoteTransferError::PublicationUnconfirmed {
-                path: path.clone(),
-                source: Box::new(error.into()),
-            },
-        };
+        let publication_error = |error| publication_failure(&path, error);
         #[cfg(unix)]
         if final_flags.is_none() {
             let proof = staged

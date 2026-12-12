@@ -326,7 +326,7 @@ async fn execute_bound(
         stop_scan.send_replace(true);
         remote.cancel_requests();
     };
-    let (plan, empty_destination_delay) = ssh_run
+    let (plan, empty_destination_delay, page_shape) = ssh_run
         .interrupt
         .during_preflight(stop_work, async {
             let overlap = sy::resource::ProcessProfile::current()
@@ -388,12 +388,24 @@ async fn execute_bound(
                     empty_destination_delay,
                 ))
             };
+            let mut page_shape = overlap;
             let (source, old) = if overlap {
                 let mut progress = reporter.planning_observer();
                 let capture = capture_push_source(
                     stop.watch(start_source()),
                     config.filter_engine.is_empty(),
-                    |entry| progress(PlanningPhase::SourceDiscovery, entry.path.as_path()),
+                    |entry| {
+                        let path = entry.path.as_path();
+                        page_shape &= path.as_os_str().as_encoded_bytes().len() <= 1024
+                            && if entry.is_directory() {
+                                path.components().count() == 1
+                            } else {
+                                entry.is_file()
+                                    && entry.size <= crate::protocol::fetch_page::FILE_BYTES
+                                    && path.components().count() <= 2
+                            };
+                        progress(PlanningPhase::SourceDiscovery, path)
+                    },
                 );
                 let (source, old) =
                     discover_push_inputs(capture, scan_destination, &stop_scan).await?;
@@ -473,7 +485,7 @@ async fn execute_bound(
                     .map_err(map_controller_error)?;
             }
 
-            Ok((plan, empty_destination_delay))
+            Ok((plan, empty_destination_delay, page_shape))
         })
         .await?;
 
@@ -490,6 +502,29 @@ async fn execute_bound(
     }
 
     let headroom = sy::resource::ProcessProfile::supports_wide_transfers();
+    let binding = remote.binding();
+    let pages = page_shape
+        && headroom
+        && config.automatic_parallel
+        && empty_destination_delay.is_some()
+        && !binding.pending
+        && !binding.copied_root
+        && binding.capabilities.contains(
+            crate::protocol::CapabilitySet::PUBLISH_PAGE | crate::protocol::CapabilitySet::BLAKE3,
+        )
+        && remote.supports_wide_transfers()
+        && plan.planned_file_creates() >= 512
+        && plan.operations() == plan.planned_file_creates() + plan.planned_directory_creates()
+        && config.timeout.is_none()
+        && config.backup.is_none()
+        && !config.remove_source_files
+        && !config.preserve.hardlinks
+        && !config.preserve.xattrs
+        && !config.preserve.acls
+        && !config.preserve.flags
+        && !config.delete.is_enabled()
+        && config.bwlimit.is_none()
+        && compression_policy(config).is_none();
     let PushSchedule {
         budget,
         directory_chains,
@@ -521,6 +556,7 @@ async fn execute_bound(
     .with_delta_bandwidth_hint(config.bwlimit)
     .with_backup(backup_plan)
     .with_compression(compression_policy(config))
+    .with_publish_pages(pages)
     .with_directory_chains(directory_chains)
     .with_hardlinks(config.preserve.hardlinks)
     .with_xattrs(config.preserve.xattrs)

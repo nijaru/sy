@@ -148,6 +148,7 @@ bitflags! {
         const FETCH_PAGE = 1 << 29;
         /// Read-only basic directory observations on bounded page streams.
         const DIRECTORY_PAGE = 1 << 30;
+        const PUBLISH_PAGE = 1 << 31;
     }
 }
 

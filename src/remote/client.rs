@@ -148,7 +148,7 @@ impl ClientRemoteHandle {
     }
 
     #[cfg(feature = "ssh")]
-    pub(crate) fn supports_wide_pull(&self) -> bool {
+    pub(crate) fn supports_wide_transfers(&self) -> bool {
         // Older agents advertising the same router capacity may still
         // schedule only 64 fetches. They queue the rest before capture.
         self.supports_wide_file_window()

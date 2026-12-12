@@ -101,6 +101,8 @@ pub enum FrameKind {
     FetchPage = 55,
     FetchPageResult = 56,
     FetchDirectoryPage = 57,
+    PublishPage = 58,
+    PublishPageResult = 59,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -164,6 +166,8 @@ impl TryFrom<u8> for FrameKind {
             55 => Ok(Self::FetchPage),
             56 => Ok(Self::FetchPageResult),
             57 => Ok(Self::FetchDirectoryPage),
+            58 => Ok(Self::PublishPage),
+            59 => Ok(Self::PublishPageResult),
             other => Err(ProtocolError::UnknownFrameKind(other)),
         }
     }
@@ -396,6 +400,8 @@ impl FrameHeader {
             FileFetchRequest => super::fetch::MAX_FILE_FETCH_BYTES,
             FetchPage | FetchDirectoryPage => super::fetch_page::MAX_REQUEST,
             FetchPageResult => super::fetch_page::MAX_RESPONSE,
+            PublishPage => super::fetch_page::MAX_PUBLISH,
+            PublishPageResult => super::fetch_page::MAX_RECEIPT,
             DeltaFetchRequest => super::fetch::MAX_DELTA_FETCH_BYTES,
             XattrRequest | AclRequest | BsdFlagsRequest => {
                 super::source_metadata::MAX_SOURCE_METADATA_BYTES

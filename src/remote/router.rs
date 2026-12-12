@@ -286,6 +286,7 @@ enum StreamRoute {
         sender: mpsc::UnboundedSender<RoutedFrame>,
         signature_remaining: Option<u64>,
         source_scan: bool,
+        inbound_complete: bool,
     },
     // The local owner failed before its fetch footer. Bytes already sent by
     // the peer can cross Cancel on the pipe while the session shuts down.
@@ -578,7 +579,11 @@ impl RouterSender {
         };
         let (written, completion) = if matches!(
             frame.kind(),
-            FrameKind::Ack | FrameKind::GroupResult | FrameKind::FileAborted | FrameKind::Error
+            FrameKind::Ack
+                | FrameKind::PublishPageResult
+                | FrameKind::GroupResult
+                | FrameKind::FileAborted
+                | FrameKind::Error
         ) {
             let (written, completion) = oneshot::channel();
             (Some(written), Some(completion))
@@ -1536,6 +1541,7 @@ fn uses_completion_reserve(kind: FrameKind, payload_len: usize) -> bool {
             | FrameKind::FileGroup
             | FrameKind::GroupMembersEnd
             | FrameKind::GroupResult
+            | FrameKind::PublishPageResult
             | FrameKind::GroupStep
             | FrameKind::HashResult
             | FrameKind::NamespaceResult
@@ -1764,6 +1770,18 @@ fn validate_inbound_header(
     if inner.terminal.borrow().is_some() {
         return Err(RouterError::ShuttingDown);
     }
+    if matches!(
+        streams.get(&stream_id),
+        Some(StreamRoute::Deliver {
+            inbound_complete: true,
+            ..
+        })
+    ) {
+        return Err(crate::protocol::ProtocolError::InvalidMessage(
+            "extra frame after publication page",
+        )
+        .into());
+    }
     if inner.role == RouterRole::Server
         && matches!(
             streams.get(&stream_id),
@@ -1881,11 +1899,18 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
     if inner.terminal.borrow().is_some() {
         return Err(RouterError::ShuttingDown);
     }
-    if let Some(route) = streams.get(&stream_id) {
+    if let Some(route) = streams.get_mut(&stream_id) {
         match route {
-            StreamRoute::Deliver { sender, .. } => sender
-                .send(routed)
-                .map_err(|_| RouterError::StreamClosed(stream_id.get())),
+            StreamRoute::Deliver {
+                sender,
+                inbound_complete,
+                ..
+            } => {
+                *inbound_complete = routed.frame.kind() == FrameKind::PublishPageResult;
+                sender
+                    .send(routed)
+                    .map_err(|_| RouterError::StreamClosed(stream_id.get()))
+            }
             StreamRoute::DiscardRefused(kind) => {
                 if kind.ends_at(routed.frame.kind(), routed.frame.flags()) {
                     streams.remove(&stream_id);
@@ -1941,6 +1966,7 @@ fn route_inbound(inner: &Arc<RouterInner>, routed: RoutedFrame) -> Result<(), Ro
                 sender,
                 signature_remaining,
                 source_scan: false,
+                inbound_complete: routed.frame.kind() == FrameKind::PublishPage,
             },
         );
         inner.update_boundary_expectation(&streams);
@@ -1970,6 +1996,7 @@ fn is_stream_opening_kind(kind: FrameKind) -> bool {
             | FrameKind::FileFetchRequest
             | FrameKind::FetchPage
             | FrameKind::FetchDirectoryPage
+            | FrameKind::PublishPage
             | FrameKind::DeltaFetchRequest
             | FrameKind::SignatureRequest
             | FrameKind::FileBegin
@@ -2013,6 +2040,7 @@ fn register_stream(
             sender,
             signature_remaining: None,
             source_scan: false,
+            inbound_complete: false,
         },
     );
     inner.update_boundary_expectation(&streams);

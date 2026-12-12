@@ -944,6 +944,37 @@ pub(super) async fn send_producer_item(
     Ok(())
 }
 
+/// Shared preparation for fresh PUSH and PULL literals. Hashing seals the stage.
+#[cfg(unix)]
+pub(crate) fn prepare_literal(
+    root: &RootedFs,
+    path: &RelativePath,
+    metadata: crate::endpoint::transfer::ResolvedMetadata,
+    bytes: &[u8],
+    digest: &[u8; 32],
+) -> Result<crate::rooted_fs::RootedStagedFile> {
+    use std::io::Write;
+    let mut stage = root.begin_verified_create_blocking(path)?;
+    let prepare = (|| -> Result<()> {
+        stage.file_mut().write_all(bytes)?;
+        stage.apply_preservation_blocking(metadata.unix_mode, metadata.modified, None, None)?;
+        if stage.staged_hash_blocking()?.as_bytes() != digest {
+            return Err(RemoteTransferError::DigestMismatch);
+        }
+        Ok(())
+    })();
+    if let Err(operation) = prepare {
+        return Err(match stage.abort() {
+            Ok(()) => operation,
+            Err(abort) => RemoteTransferError::ReconstructionAbortFailed {
+                operation: Box::new(operation),
+                abort: Box::new(abort.into()),
+            },
+        });
+    }
+    Ok(stage)
+}
+
 /// One bounded read window, including EOF/size validation and SOURCE closure.
 /// Taking at most size + 1 bytes detects growth without unbounded allocation.
 pub(super) fn capture_small_source(

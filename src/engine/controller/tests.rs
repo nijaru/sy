@@ -1245,6 +1245,8 @@ async fn runtime_push_commits_delete_before_restoring_parent_metadata() {
                 }
                 IncomingRequest::SourceIgnore(_) => panic!("unexpected source ignore request"),
                 IncomingRequest::Hash(_) => panic!("unexpected hash request"),
+                #[cfg(unix)]
+                IncomingRequest::PublishPage(_) => panic!("unexpected publication page"),
                 IncomingRequest::FileFetch(_) | IncomingRequest::FetchPage(_) => {
                     panic!("unexpected fetch request")
                 }

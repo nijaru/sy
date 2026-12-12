@@ -3,8 +3,8 @@ use super::*;
 use crate::engine::controller::SyncPlanExecutor;
 use crate::engine::file::FileError;
 use crate::remote::fetch_page::{self, Capture};
+use crate::remote::publish_page;
 use crate::rooted_fs::RootedFsError;
-use std::io::Write;
 
 #[cfg(all(test, feature = "ssh"))]
 mod tests;
@@ -14,6 +14,54 @@ impl SyncExecutor {
         self: &Arc<Self>,
         items: Vec<WorkItem<Action>>,
     ) -> Result<Vec<Result<WorkResult>>> {
+        if let EndpointPair::Push {
+            source,
+            destination,
+        } = &self.endpoints
+        {
+            for item in &items {
+                item.action().validate()?;
+            }
+            let root = source.clone();
+            let peer = destination.peer_platform();
+            let reader = self
+                .page_workers
+                .as_ref()
+                .expect("page mode")
+                .acquire()
+                .await
+                .map_err(|_| RootedFsError::CommitCancelled)?;
+            let orders =
+                tokio::task::spawn_blocking(move || publish_page::capture(root, peer, items))
+                    .await
+                    .map_err(|e| RootedFsError::Worker(e.to_string()))?
+                    .map_err(FileError::from)?;
+            drop(reader);
+            let receipt =
+                publish_page::publish(&destination.sender(), &orders, &self.run_admission)
+                    .await
+                    .map_err(FileError::from)?;
+            let mut results = Vec::with_capacity(orders.files.len());
+            for (path, summary) in orders.files.into_iter().take(receipt.confirmed) {
+                crate::engine::file::report_transfer(
+                    self.reporter.as_deref(),
+                    false,
+                    &path,
+                    summary.file_size,
+                    summary.literal_bytes,
+                    false,
+                );
+                results.push(Ok(WorkResult::Transfer(summary)));
+            }
+            if let Some(detail) = receipt.failure {
+                self.cancel_mutations();
+                results.push(Err(FileError::from(
+                    crate::remote::transfer::RemoteTransferError::PeerPublication(detail),
+                )
+                .into()));
+            }
+            return Ok(results);
+        }
         let EndpointPair::Pull {
             source: remote,
             destination,
@@ -41,7 +89,7 @@ impl SyncExecutor {
             .await
             .map_err(FileError::from)?;
         let _writer = self
-            .page_writers
+            .page_workers
             .as_ref()
             .expect("page mode")
             .acquire()
@@ -84,32 +132,14 @@ impl SyncExecutor {
             .admit()
             .map_err(|_| RootedFsError::CommitCancelled)?;
         let resolved = metadata.resolve(&capture.metadata)?;
-        let mut stage = root.begin_verified_create_blocking(&destination_path)?;
-        let prepare = (|| -> Result<()> {
-            stage
-                .file_mut()
-                .write_all(&capture.bytes)
-                .map_err(RootedFsError::Io)?;
-            stage.apply_preservation_blocking(resolved.unix_mode, resolved.modified, None, None)?;
-            if stage.staged_hash_blocking()?.as_bytes() != &capture.summary.digest {
-                return Err(FileError::from(
-                    crate::remote::transfer::RemoteTransferError::DigestMismatch,
-                )
-                .into());
-            }
-            // staged_hash_blocking already sealed both descriptors.
-            Ok(())
-        })();
-        if let Err(operation) = prepare {
-            return Err(match stage.abort() {
-                Ok(()) => operation,
-                Err(abort) => RootedFsError::StagingOperationAbortFailed {
-                    operation: operation.to_string(),
-                    abort: abort.to_string(),
-                }
-                .into(),
-            });
-        }
+        let stage = crate::remote::transfer::prepare_literal(
+            root,
+            &destination_path,
+            resolved,
+            &capture.bytes,
+            &capture.summary.digest,
+        )
+        .map_err(FileError::from)?;
         stage.commit_finalized_blocking(&self.run_admission)?;
         crate::engine::file::report_transfer(
             self.reporter.as_deref(),

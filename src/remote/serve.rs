@@ -64,6 +64,8 @@ struct NativeRequestHandlers {
     resolved: crate::protocol::ResolvedOperand,
     group_slot: std::sync::Arc<tokio::sync::Semaphore>,
     push_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    #[cfg(unix)]
+    publish_pages: super::publish_page::Limits,
 }
 
 /// Pull-session whole/delta source producer. The compression policy mirrors
@@ -309,6 +311,8 @@ impl RequestHandlers {
                     fetch: fetch_handler(session)?,
                     resolved: session.ready().resolved.clone(),
                     group_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                    #[cfg(unix)]
+                    publish_pages: Default::default(),
                     push_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
                         session.push_file_window(),
                     )),
@@ -426,6 +430,18 @@ fn spawn_request(
                     .serve(incoming)
                     .await
                     .map_err(|error| error.to_string())
+            });
+        }
+        #[cfg(unix)]
+        IncomingRequest::PublishPage(incoming) => {
+            let native = handlers.native()?;
+            let handler = native.file.clone();
+            let limits = native.publish_pages.clone();
+            tasks.spawn(async move {
+                handler
+                    .publish_page(incoming, limits)
+                    .await
+                    .map_err(|e| e.to_string())
             });
         }
         IncomingRequest::FetchPage(incoming) => {

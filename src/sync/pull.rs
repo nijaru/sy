@@ -555,7 +555,7 @@ async fn execute_bound(
         config,
         max_in_flight.get(),
         plan.planned_file_creates(),
-        remote.supports_wide_pull() && sy::resource::ProcessProfile::supports_wide_transfers(),
+        remote.supports_wide_transfers() && sy::resource::ProcessProfile::supports_wide_transfers(),
         cfg!(unix)
             && shared_staging
             && plan.operations() == plan.planned_file_creates() + plan.planned_directory_creates()
@@ -571,7 +571,7 @@ async fn execute_bound(
     let max_in_flight = if schedule == PullSchedule::Pages {
         // 64 pages of at most 32 × 16 KiB, independent of native writers.
         executor = executor.with_fetch_pages();
-        NonZeroUsize::new(64).unwrap()
+        NonZeroUsize::new(crate::protocol::fetch_page::FLIGHT).unwrap()
     } else if schedule == PullSchedule::Wide {
         let budget = wide_pull_budget(shared_staging);
         executor = executor.with_scheduler(Scheduler::new(budget).map_err(map_io)?);

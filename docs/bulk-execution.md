@@ -1,10 +1,12 @@
 # Bulk execution for one-way sync
 
-**Implemented for eligible fresh PULLs up to one directory level deep.**
+**Implemented for eligible fresh PUSH and PULL trees up to one directory level deep.**
 The broader model below is a proposal, not a description of every transfer.
 The [architecture contract](architecture.md) applies to both paths.
 
 ## Current implementation
+
+### PULL capture
 
 With automatic parallelism and adequate headroom on both peers, a sealed
 plan of at least 512 ordinary file creates can use `FETCH_PAGE`. All scanned
@@ -66,6 +68,39 @@ serialize on the parent lock, so preparation uses one native writer while
 keeping the source requests in flight. Finalization retains parallel workers.
 Neither the early response nor the scan supplies the final timestamps.
 Deep trees keep the dependency-aware scalar path.
+
+### PUSH publication
+
+`PUBLISH_PAGE` covers fresh tree copies to an existing, empty destination.
+The sealed plan must contain at least 512 file creates and no other work
+except top-level directory creates. The client checks the source shape during
+capture: regular files up to 16 KiB, paths up to 1,024 bytes and at most one
+directory level. Both peers need automatic headroom. As with PULL, extended
+preservation, hardlinks, backups, deletion, compression, timeouts and rate
+limits keep the scalar path. So do source removal, pending or copied roots
+and older peers. Directory setup and finalization retain their own windows.
+
+The client closes every source before dispatch and admits each publish order
+against both the run and connection. A page contains up to 32 ordered creates,
+each with an ordinal, a bounded `WireFileBegin` (at most 2,048 bytes), a BLAKE3
+digest and the exact literal. One checksum covers the complete request. This
+pipelines the decision like scalar PUSH: the agent need not hold a prepared
+file while waiting for another round trip. It checks the whole request before
+staging, then checks absence, metadata, staged bytes and publication admission
+for each name. A leaf order never authorizes creating a missing parent.
+
+At most 64 pages carry 32 MiB of literals in total, plus headers, allocation
+slack and transport buffers. Four client readers and eight agent writers work
+independently of that limit. Each writer owns one private staging pool for its
+page and opens one stage at a time. It drains the pool before replying.
+
+The checksummed receipt binds the request digest and every ordinal. Within a
+page, a writer confirms a prefix, reports the first failure (refused, uncertain
+or committed with a finalization error), and marks the tail not started. A
+cleanup failure after all commits still fails the run. Pages can complete out
+of order, so a prefix says nothing about any other page. A missing or invalid
+receipt leaves the dispatched names unconfirmed. Never retry them as scalar
+work.
 
 ## Decision
 
@@ -136,9 +171,10 @@ captures. Only the client can admit local publication. A capture record is
 not permission to mutate its destination.
 
 **PUSH:** the client still owns the plan and captures the source. The agent
-validates each destination binding and prepares the stage. Return prepared
-IDs in groups, require an explicit publish decision for each ID, and report
-individual outcomes. Bound prepared stages independently of queued bytes.
+validates each destination binding and prepares the stage. Require an explicit
+publish decision for each ID and report individual outcomes. Fresh creates can
+carry the decision with the literal. Work that requires a later decision must
+bound prepared stages independently of queued bytes.
 A full prepared queue must still accept publish and abort decisions. Do not
 reuse a PULL receipt as a PUSH commit, or promise the same latency for both.
 

@@ -4,9 +4,12 @@
 use super::{ProtocolError, Result, WireFetchCompression, WireFileFetchRequest};
 use bytes::{BufMut, Bytes, BytesMut};
 
+pub(crate) const FLIGHT: usize = 64;
 pub(crate) const RECORDS: usize = 32;
 pub(crate) const FILE_BYTES: u64 = 16 * 1024;
-const REQUEST_BYTES: usize = 2048;
+pub(crate) const REQUEST_BYTES: usize = 2048;
+pub(crate) const MAX_PUBLISH: usize = 32 + RECORDS * (3 + REQUEST_BYTES + 32 + FILE_BYTES as usize);
+pub(crate) const MAX_RECEIPT: usize = 32 + RECORDS * 2 + 4096 + 32;
 pub(crate) const MAX_REQUEST: usize = RECORDS * (2 + REQUEST_BYTES);
 pub(crate) const MAX_RESPONSE: usize =
     32 + RECORDS * (2 + super::file_metadata::MAX_FILE_METADATA_BYTES + 32 + FILE_BYTES as usize);

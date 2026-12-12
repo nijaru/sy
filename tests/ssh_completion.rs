@@ -706,6 +706,45 @@ async fn ordinary_error_reaps_ssh_without_replacing_operation_error() {
 }
 
 #[tokio::test]
+async fn fresh_push_reports_every_create_across_a_short_publication_page() {
+    let fake = FakeSsh::new("exec \"$SY_TEST_AGENT\" __serve");
+    let source = fake.root.path().join("source");
+    let destination = fake.root.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    // Sixteen full pages plus an empty-file tail. A complete page is larger
+    // than the pipe, and the summary must count files rather than receipts.
+    let bytes = |i: usize| vec![i as u8; if i == 512 { 0 } else { 16 * 1024 }];
+    for i in 0..513 {
+        std::fs::write(source.join(format!("f{i:03}")), bytes(i)).unwrap();
+    }
+    let output = fake
+        .copy(&source, &destination, false, &["--json", "--perf"])
+        .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = assert_terminal_reports(&output, true);
+    let summary = events.iter().find(|e| e["type"] == "summary").unwrap();
+    assert_eq!(summary["files_created"], 513);
+    assert_eq!(summary["bytes_transferred"], 512 * 16 * 1024);
+    let names: std::collections::HashSet<_> = events
+        .iter()
+        .filter(|e| e["type"] == "create")
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 513);
+    for i in 0..513 {
+        let name = format!("f{i:03}");
+        assert!(names.contains(name.as_str()));
+        assert_eq!(std::fs::read(destination.join(name)).unwrap(), bytes(i));
+    }
+    fake.assert_reaped().await;
+}
+
+#[tokio::test]
 async fn parallel_bulk_transfers_drain_real_pipes_before_mirror_deletion() {
     // The payload is larger than the router's aggregate 16 MiB budget;
     // the whole workload cannot fit in queues. Leave compression off.

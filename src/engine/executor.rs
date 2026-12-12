@@ -115,7 +115,7 @@ pub struct SyncExecutor {
     remove_source_files: bool,
     hardlinks: bool,
     directory_chains: bool,
-    page_writers: Option<tokio::sync::Semaphore>,
+    page_workers: Option<tokio::sync::Semaphore>,
     source_removals: crate::engine::source_removals::SourceRemovalJournal,
     xattrs: bool,
     acls: bool,
@@ -140,7 +140,7 @@ impl SyncExecutor {
             remove_source_files: false,
             hardlinks: false,
             directory_chains: false,
-            page_writers: None,
+            page_workers: None,
             source_removals: Default::default(),
             xattrs: false,
             acls: false,
@@ -161,7 +161,15 @@ impl SyncExecutor {
 
     #[cfg(feature = "ssh")]
     pub(crate) fn with_fetch_pages(mut self) -> Self {
-        self.page_writers = Some(tokio::sync::Semaphore::new(8));
+        self.page_workers = Some(tokio::sync::Semaphore::new(8));
+        self
+    }
+
+    #[cfg(feature = "ssh")]
+    pub(crate) fn with_publish_pages(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.page_workers = Some(tokio::sync::Semaphore::new(4));
+        }
         self
     }
 
@@ -780,11 +788,15 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
         Ok(location.lower(op, policy, self.xattrs || self.acls || self.bsd_flags)?)
     }
     fn directory_page_size(&self) -> Option<std::num::NonZeroUsize> {
-        self.file_page_size()
+        if matches!(self.endpoints, EndpointPair::Pull { .. }) {
+            self.file_page_size()
+        } else {
+            None
+        }
     }
 
     fn file_page_size(&self) -> Option<std::num::NonZeroUsize> {
-        self.page_writers
+        self.page_workers
             .as_ref()
             .and_then(|_| std::num::NonZeroUsize::new(crate::protocol::fetch_page::RECORDS))
     }
@@ -1151,7 +1163,7 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
     }
     fn cancel_mutations(&self) {
         self.run_admission.close();
-        if let Some(writers) = &self.page_writers {
+        if let Some(writers) = &self.page_workers {
             writers.close();
         }
         self.endpoints.destination_admission().close();

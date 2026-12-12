@@ -107,7 +107,7 @@ pub(crate) fn authorize(
         }
         FrameKind::HashRequest => WireHashRequest::decode(payload)?.path,
         FrameKind::SignatureRequest => WireSignatureRequest::decode(payload)?.path,
-        FrameKind::FetchPage | FrameKind::FetchDirectoryPage => {
+        FrameKind::FetchPage | FrameKind::FetchDirectoryPage | FrameKind::PublishPage => {
             return Err(mismatch(RequestedScope::Tree))
         }
         FrameKind::FileFetchRequest => WireFileFetchRequest::decode(payload)?.path,

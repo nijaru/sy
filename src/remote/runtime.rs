@@ -469,6 +469,8 @@ pub enum IncomingRequest {
     File(IncomingStream),
     FileFetch(IncomingStream),
     FetchPage(IncomingStream),
+    #[cfg(unix)]
+    PublishPage(IncomingStream),
     Group(IncomingStream),
     Metadata(IncomingStream),
     Mutation(IncomingStream),
@@ -550,6 +552,22 @@ pub struct ServerFileHandler {
 }
 
 impl ServerFileHandler {
+    #[cfg(unix)]
+    pub(super) async fn publish_page(
+        &self,
+        incoming: IncomingStream,
+        limits: super::publish_page::Limits,
+    ) -> crate::remote::transfer::Result<()> {
+        super::publish_page::serve(
+            self.rooted.clone(),
+            self.peer,
+            incoming,
+            &self.sender,
+            limits,
+        )
+        .await
+    }
+
     pub async fn serve(
         &self,
         incoming: IncomingStream,
@@ -1407,6 +1425,18 @@ impl ServerRemoteSession {
                 }
                 Ok(Some(IncomingRequest::Group(incoming)))
             }
+            #[cfg(unix)]
+            FrameKind::PublishPage
+                if self.operation() == Operation::Push
+                    && !self.opened.ready.copied_root
+                    && self
+                        .opened
+                        .ready
+                        .capabilities
+                        .contains(CapabilitySet::PUBLISH_PAGE | CapabilitySet::BLAKE3) =>
+            {
+                Ok(Some(IncomingRequest::PublishPage(incoming)))
+            }
             FrameKind::FileBegin if self.opened.operation == Operation::Push => {
                 Ok(Some(IncomingRequest::File(incoming)))
             }
@@ -1484,6 +1514,8 @@ impl ServerRemoteSession {
         if let Some(requested) = &request {
             let incoming = match requested {
                 IncomingRequest::CopiedRoot(_) => return Ok(request),
+                #[cfg(unix)]
+                IncomingRequest::PublishPage(incoming) => incoming,
                 IncomingRequest::AcquireRoot(incoming)
                 | IncomingRequest::Scan(incoming)
                 | IncomingRequest::SourceIgnore(incoming)
@@ -1828,6 +1860,8 @@ mod tests {
 
             for _ in 0..2 {
                 match session.next_request().await.unwrap().unwrap() {
+                    #[cfg(unix)]
+                    IncomingRequest::PublishPage(_) => panic!("unexpected publication page"),
                     IncomingRequest::Scan(incoming) => {
                         let handler = scan_handler.clone();
                         tasks.spawn(async move {
