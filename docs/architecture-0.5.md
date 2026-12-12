@@ -501,6 +501,17 @@ The client considers it only for automatic scheduling of a large, basic fresh
 copy. Both sides need descriptor and process headroom, and the shorter of the
 completed Namespace Begin and empty OLD scan requests must show delay. This
 changes scheduling and its byte budget, not namespace or staging authority.
+
+For automatic PULL, a wide router and process headroom on both sides allow
+128 small whole-file fetches with a 32 MiB client working budget. The first
+SOURCE entry must take at least 20 ms after the scan request (including
+enumeration, not SSH startup), and all scanned regular files must be planned
+creates, at least 512 files of at most 16 KiB each. Explicit worker limits,
+timeouts, rate limits, compression, deletion, backups, hardlinks and extended
+preservation keep the ordinary budget. The SOURCE keeps its 64 MiB byte
+ceiling and holds each fetch permit through capture acknowledgement. Older
+wide routers may queue requests behind a 64-fetch scheduler.
+
 Reserve/advertise receive capacity before producers send; metadata/control
 operations must not wait for buffers held by the work they resolve. Discovery capture releases network
 permits continuously. A PULL source reports special files in scan order so the

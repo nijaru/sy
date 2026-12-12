@@ -281,9 +281,7 @@ fn fetch_handler(session: &ServerRemoteSession) -> Result<ServerFetchHandler> {
                 // Delta SOURCE indexes require 24 MiB; retain the existing server
                 // byte ceiling while widening only its file/operation permits.
                 buffered_bytes: crate::engine::scheduler::ResourceBudget::default().buffered_bytes,
-                ..crate::engine::scheduler::ResourceBudget::remote(
-                    crate::resource::ProcessProfile::current().file_window(64) as u32,
-                )
+                ..crate::engine::scheduler::ResourceBudget::remote(session.fetch_file_window())
             },
         )
         .map_err(|error| ServeError::Request(error.to_string()))?,

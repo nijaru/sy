@@ -184,6 +184,54 @@ pub(super) async fn execute_with_handle(
     .map(|(stats, _)| stats)
 }
 
+#[derive(Default)]
+struct PullScan {
+    first_entry_delay: Option<std::time::Duration>,
+    files: u64,
+    largest: u64,
+}
+
+impl PullScan {
+    fn wide_budget(
+        &self,
+        config: &SyncConfig,
+        baseline: usize,
+        creates: u64,
+        headroom: bool,
+    ) -> Option<ResourceBudget> {
+        use sy::engine::action::whole_file_working_set;
+        // Count all scanned files, not just selected ones. Equality with the
+        // sealed create count excludes updates with potentially large bases.
+        if !headroom
+            || !config.automatic_parallel
+            || baseline < 64
+            || !self
+                .first_entry_delay
+                .is_some_and(|d| d >= std::time::Duration::from_millis(20))
+            || creates < 512
+            || creates != self.files
+            || whole_file_working_set(self.largest) != whole_file_working_set(0)
+            || config.timeout.is_some()
+            || config.bwlimit.is_some()
+            || compression_policy(config).is_some()
+            || config.backup.is_some()
+            || config.delete.is_enabled()
+            || config.preserve.hardlinks
+            || config.preserve.xattrs
+            || config.preserve.acls
+            || config.preserve.flags
+        {
+            return None;
+        }
+        // Both the controller and the byte budget must cover the same
+        // flight. Each fetch still owns its permit through capture ACK.
+        Some(ResourceBudget {
+            buffered_bytes: u64::from(sy::remote::WIDE_PULL_FILES) * whole_file_working_set(0),
+            ..ResourceBudget::remote(sy::remote::WIDE_PULL_FILES)
+        })
+    }
+}
+
 async fn execute_bound(
     source_root: &Path,
     destination: sy::rooted_fs::operand::BoundDestination,
@@ -285,6 +333,7 @@ async fn execute_bound(
         stop_scan.send_replace(true);
         remote.cancel_requests();
     };
+    let mut scan = PullScan::default();
     let plan = ssh_run
         .interrupt
         .during_preflight(stop_work, async {
@@ -311,11 +360,20 @@ async fn execute_bound(
                 sy::engine::domain::SyncScope::SelectedLeaf { source, .. } => Some(source.clone()),
             };
             let mut progress = reporter.planning_observer();
+            let request_started = Instant::now();
             let source_scan = remote
                 .scan_observed(
                     source_scan_request(config, scan_options),
                     selected,
                     |entry| {
+                        // Time to first entry includes remote enumeration,
+                        // but excludes SSH startup and the rest of the scan.
+                        scan.first_entry_delay
+                            .get_or_insert_with(|| request_started.elapsed());
+                        if entry.is_file() {
+                            scan.files += 1;
+                            scan.largest = scan.largest.max(entry.size);
+                        }
                         progress(
                             sy::engine::reconcile::PlanningPhase::SourceDiscovery,
                             entry.path.as_path(),
@@ -450,6 +508,17 @@ async fn execute_bound(
 
     let scan_elapsed = scan_started.elapsed();
     let transfer_started = Instant::now();
+    let max_in_flight = if let Some(budget) = scan.wide_budget(
+        config,
+        max_in_flight.get(),
+        plan.planned_file_creates(),
+        remote.supports_wide_pull() && sy::resource::ProcessProfile::supports_wide_transfers(),
+    ) {
+        executor = executor.with_scheduler(Scheduler::new(budget).map_err(map_io)?);
+        NonZeroUsize::new(budget.active_files as usize).expect("validated scheduler budget")
+    } else {
+        max_in_flight
+    };
     let controller = SyncController::new(executor, max_in_flight);
     let summary: SyncSummary = controller
         .execute_until(plan, ssh_run.interrupt.controller_stop())
@@ -601,6 +670,38 @@ mod tests {
         let mut config = crate::sync::SyncConfig::test_default();
         config.max_concurrent = 2;
         config
+    }
+
+    #[test]
+    fn wider_pull_requires_delayed_automatic_small_creates_and_headroom() {
+        use std::time::Duration;
+        let mut config = supported_config();
+        config.automatic_parallel = true;
+        let mut scan = PullScan {
+            first_entry_delay: Some(Duration::from_millis(20)),
+            files: 512,
+            largest: 16 * 1024,
+        };
+        let budget = scan.wide_budget(&config, 64, 512, true).unwrap();
+        assert_eq!(budget.active_files, 128);
+        assert_eq!(budget.buffered_bytes, 32 << 20);
+        assert!(scan.wide_budget(&config, 64, 512, false).is_none());
+        assert!(scan.wide_budget(&config, 1, 512, true).is_none());
+        assert!(scan.wide_budget(&config, 64, 511, true).is_none());
+        scan.files += 1;
+        assert!(scan.wide_budget(&config, 64, 512, true).is_none());
+        scan.files -= 1;
+        scan.largest += 1;
+        assert!(scan.wide_budget(&config, 64, 512, true).is_none());
+        scan.largest -= 1;
+        scan.first_entry_delay = Some(Duration::from_millis(19));
+        assert!(scan.wide_budget(&config, 64, 512, true).is_none());
+        scan.first_entry_delay = Some(Duration::from_millis(30));
+        config.automatic_parallel = false;
+        assert!(scan.wide_budget(&config, 64, 512, true).is_none());
+        config.automatic_parallel = true;
+        config.preserve.hardlinks = true;
+        assert!(scan.wide_budget(&config, 64, 512, true).is_none());
     }
 
     /// The full pull pipeline over an in-memory duplex: remote scan + whole-

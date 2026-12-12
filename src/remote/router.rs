@@ -446,6 +446,11 @@ impl RouterSender {
         self.inner.short_push_turn.load(Ordering::Relaxed)
     }
 
+    #[cfg(feature = "ssh")]
+    pub(super) fn has_wide_stream_budget(&self) -> bool {
+        self.inner.config.max_active_streams >= 256
+    }
+
     pub(super) fn preflight_window(&self) -> std::num::NonZeroUsize {
         std::num::NonZeroUsize::new(self.inner.config.max_active_streams.min(16) as usize)
             .expect("validated nonzero stream budget")

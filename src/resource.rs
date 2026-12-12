@@ -26,7 +26,7 @@ fn current_limits() -> &'static Limits {
 }
 
 impl Limits {
-    fn supports_wide_push(&self) -> bool {
+    fn supports_wide_transfers(&self) -> bool {
         self.descriptors.is_some_and(|n| n >= 1024)
             && self.memory.is_none_or(|n| n >= 128 * MB)
             && self.memory_high.is_none_or(|n| n >= 128 * MB)
@@ -48,8 +48,8 @@ impl ProcessProfile {
         Self::from_limits(current_limits())
     }
 
-    pub(crate) fn supports_wide_push() -> bool {
-        current_limits().supports_wide_push()
+    pub(crate) fn supports_wide_transfers() -> bool {
+        current_limits().supports_wide_transfers()
     }
 
     fn from_limits(limits: &Limits) -> Self {
@@ -158,12 +158,12 @@ mod tests {
     }
 
     #[test]
-    fn wider_push_requires_descriptor_memory_and_task_headroom() {
+    fn wider_transfers_require_descriptor_memory_and_task_headroom() {
         let ample = Limits {
             descriptors: Some(1024),
             ..Limits::default()
         };
-        assert!(ample.supports_wide_push());
+        assert!(ample.supports_wide_transfers());
         for limits in [
             Limits {
                 descriptors: None,
@@ -186,7 +186,7 @@ mod tests {
                 ..ample
             },
         ] {
-            assert!(!limits.supports_wide_push());
+            assert!(!limits.supports_wide_transfers());
         }
     }
 

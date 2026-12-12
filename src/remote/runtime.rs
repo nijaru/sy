@@ -946,6 +946,16 @@ impl ServerRemoteSession {
         })
     }
 
+    pub(super) fn fetch_file_window(&self) -> u32 {
+        if self.opened.serial_file_window {
+            1
+        } else if self.opened.wide_file_window {
+            super::WIDE_PULL_FILES
+        } else {
+            64
+        }
+    }
+
     pub(super) fn push_file_window(&self) -> usize {
         if self.opened.serial_file_window {
             1

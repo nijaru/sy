@@ -149,6 +149,12 @@ impl SyncExecutor {
         }
     }
 
+    #[cfg(feature = "ssh")]
+    pub(crate) fn with_scheduler(mut self, scheduler: Scheduler) -> Self {
+        self.scheduler = scheduler;
+        self
+    }
+
     pub(crate) fn with_directory_chains(mut self, enabled: bool) -> Self {
         self.directory_chains = enabled;
         self

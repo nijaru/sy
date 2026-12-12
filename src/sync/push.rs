@@ -489,7 +489,7 @@ async fn execute_bound(
         return Ok((stats, timings));
     }
 
-    let headroom = sy::resource::ProcessProfile::supports_wide_push();
+    let headroom = sy::resource::ProcessProfile::supports_wide_transfers();
     let PushSchedule {
         budget,
         directory_chains,

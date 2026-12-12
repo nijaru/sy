@@ -126,6 +126,10 @@ struct OpenedServerSession {
     ready: SessionReady,
 }
 
+/// Maximum concurrent PULL captures on a wide router. Both endpoints
+/// retain their own independent byte and task limits.
+pub(crate) const WIDE_PULL_FILES: u32 = 128;
+
 /// Perform the client control-plane handshake over an already-connected
 /// transport. No file data is exchanged here.
 async fn client_handshake<R, W>(
@@ -219,7 +223,7 @@ where
         capabilities.insert(CapabilitySet::SERIAL_FILE_WINDOW);
     } else if router_config.idle_timeout.is_none()
         && router_config.max_active_streams >= 256
-        && crate::resource::ProcessProfile::supports_wide_push()
+        && crate::resource::ProcessProfile::supports_wide_transfers()
     {
         capabilities.insert(CapabilitySet::WIDE_PUSH_WINDOW);
         capabilities.insert(CapabilitySet::WIDE_FILE_WINDOW);

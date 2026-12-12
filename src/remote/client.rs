@@ -147,6 +147,15 @@ impl ClientRemoteHandle {
         self.wide_file_window && self.supports_wide_push()
     }
 
+    #[cfg(feature = "ssh")]
+    pub(crate) fn supports_wide_pull(&self) -> bool {
+        // Older agents advertising the same router capacity may still
+        // schedule only 64 fetches. They queue the rest before capture.
+        self.supports_wide_file_window()
+            && self.sender.has_wide_stream_budget()
+            && !self.sender.has_idle_timeout()
+    }
+
     pub(crate) fn supports_directory_chains(&self) -> bool {
         let binding = self.binding();
         binding.capabilities.contains(CapabilitySet::MKDIR_CHAINS)
