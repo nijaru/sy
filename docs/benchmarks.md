@@ -54,6 +54,30 @@ subdirectories helped, but even flat PULL took 1,615–1,626 ms against
 By contrast, the +30 ms single-file PUSH ranges overlap (247–267 ms against
 242–260 ms). A five-sample median alone doesn't establish a winner there.
 
+## Small-file follow-up at `23136c7`
+
+After the PULL staging and scheduling changes, rsync still won all 50 pairs
+in this subset. Median milliseconds, **sy / rsync**, five pairs per cell:
+
+| Fixture | +0 ms | +30 ms |
+|---|---:|---:|
+| PUSH fresh, 700 directories | 912 / 136 | 1,207 / 397 |
+| PULL fresh, 700 directories | 670 / 117 | 1,506 / 354 |
+| PULL fresh, flat | 178 / 120 | 1,007 / 315 |
+| PULL unchanged, 700 directories | 135 / 81 | 567 / 271 |
+| PULL 70 edits, 700 directories | 207 / 107 | 642 / 352 |
+
+Flat PULL without added delay was variable: sy took 137–519 ms, rsync
+105–123 ms. With 30 ms added, sy took 997–1,016 ms flat and 1,421–1,540 ms
+across 700 directories. These are separate runs from the earlier table,
+not paired comparisons between sy versions.
+
+Use the runner with the directory timestamp fix and add `--case push-fresh
+--case pull-fresh --case pull-flat --case pull-unchanged --case pull-edit`
+to the pipe command below. The runner sets fixture directory mtimes two
+seconds earlier so rsync's whole-second comparison won't skip restoring a
+new directory's timestamp. It still checks exact nanoseconds for both tools.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

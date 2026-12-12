@@ -54,6 +54,11 @@ def fixture(src, basis, operation):
         directory.mkdir()
         for j in range(4):
             (directory / str(j)).write_bytes(bytes([j]) * 1024)
+        # rsync can skip restoring a new directory's mtime if it matches
+        # within the same second. Keep exact ns verification independent
+        # of when the first timed copy starts.
+        stamp = directory.stat().st_mtime_ns - 2_000_000_000
+        os.utime(directory, ns=(stamp, stamp))
     if operation != "fresh":
         shutil.copytree(src, basis, dirs_exist_ok=True)
     if operation == "edit":

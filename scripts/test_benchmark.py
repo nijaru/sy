@@ -230,10 +230,10 @@ class RealBenchmarkHarnessTests(unittest.TestCase):
                         summary = json.loads(stdout.splitlines()[-1])
                         self.assertEqual(summary["files_updated"], 1)
 
-    def test_original_bare_sy_and_basename_operands_are_rejected(self):
+    def test_forced_recopy_and_basename_operands_are_rejected(self):
         run = benchmark.run_command
         for variant, diagnostic in (
-            ("bare-sy", "file_transfer"),
+            ("forced-recopy", "file_transfer"),
             ("basename", "content mismatch"),
         ):
             with self.subTest(variant=variant):
@@ -241,8 +241,9 @@ class RealBenchmarkHarnessTests(unittest.TestCase):
                 def original_command(args, variant=variant):
                     if args[0] == str(self.binary):
                         args = args.copy()
-                        if variant == "bare-sy":
-                            args.remove("-a")
+                        if variant == "forced-recopy":
+                            # Bare sy now preserves mtimes and skips unchanged files.
+                            args.insert(1, "--ignore-times")
                         else:
                             args[-2] = args[-2].rstrip(os.sep)
                     return run(args)

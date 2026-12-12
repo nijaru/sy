@@ -72,6 +72,16 @@ class PipeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pipe.verify_output("rsync", "delete", "\n".join(lines), manifest)
 
+    def test_wide_fixture_separates_directory_times_from_creation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, basis = Path(tmp) / "src", Path(tmp) / "basis"
+            pipe.fixture(src, basis, "fresh")
+            for directory in src.iterdir():
+                self.assertLess(
+                    directory.stat().st_mtime_ns // 1_000_000_000,
+                    (directory / "3").stat().st_mtime_ns // 1_000_000_000,
+                )
+
     def test_alternating_pairs_restore_basis_and_reject_false_success(self):
         def fixture(src, basis, operation):
             src.mkdir()
