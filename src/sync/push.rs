@@ -528,13 +528,12 @@ async fn execute_bound(
         && !config.delete.is_enabled()
         && config.bwlimit.is_none()
         && compression_policy(config).is_none();
-    // Directory pages save transport turns but can delay the first mkdir on
-    // fast pipes. Use the same latency threshold as direct descent chains.
-    let directory_pages = delayed_empty_destination(empty_destination_delay)
+    let directory_pages = pages
         && config.preserve.times
-        && !config.preserve.permissions;
+        && !config.preserve.permissions
+        && remote.supports_directory_pages();
     let PushSchedule {
-        budget,
+        mut budget,
         directory_chains,
     } = push_schedule(
         config,
@@ -548,6 +547,11 @@ async fn execute_bound(
             directory_chains: headroom && remote.supports_directory_chains(),
         },
     )?;
+    if directory_pages && !delayed_empty_destination(empty_destination_delay) {
+        // Siblings share one native creation lock. Keep a few pages ready
+        // without queuing a worker per stream behind the same parent.
+        budget.metadata_ops = budget.metadata_ops.min(4);
+    }
     let max_in_flight = NonZeroUsize::new(budget.active_files as usize).ok_or_else(|| {
         SyncError::Config("parallel transfer count must be greater than zero".to_string())
     })?;

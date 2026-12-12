@@ -170,8 +170,7 @@ impl SyncExecutor {
     #[cfg(feature = "ssh")]
     pub(crate) fn with_publish_pages(mut self, enabled: bool, directory_pages: bool) -> Self {
         if enabled {
-            self.push_directory_pages = directory_pages
-                && matches!(&self.endpoints, EndpointPair::Push { destination, .. } if destination.supports_directory_pages());
+            self.push_directory_pages = directory_pages;
             self.page_workers = Some(tokio::sync::Semaphore::new(4));
         }
         self

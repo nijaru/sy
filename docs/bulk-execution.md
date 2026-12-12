@@ -111,10 +111,12 @@ the plan before creating directories.
 
 On a fresh PUSH eligible for file pages, peers with `PUSH_DIRECTORY_PAGE`
 can also group up to 16 distinct top-level directories per mutation. This
-requires timestamp preservation without permission copying and at least
-20 ms of observed delay on both namespace setup and the empty scan. Faster
-connections keep scalar directory operations. Deep trees use a separate
-direct-descent chain format.
+requires timestamp preservation without permission copying. Sibling creates
+share a parent lock, so fast connections admit at most four directory pages
+at once. When both namespace setup and the empty scan take at least 20 ms,
+the client retains the full negotiated window to cover the round trip.
+Neither setting limits file pages. Deep trees use a separate direct-descent
+chain format.
 
 The agent decodes all names before starting work, then admits each mkdir
 separately. Its ordered receipt returns the identities of the confirmed

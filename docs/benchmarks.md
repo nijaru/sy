@@ -290,10 +290,38 @@ requests in one window instead of three. A trace showed 44 mkdir requests,
 
 Without delay, the new build beat the baseline in five of seven pairs.
 Grouping directory mutations unconditionally did not help in a separate
-eight-rotation trial (380 ms vs 375.5 ms before). Fast connections therefore
-keep scalar directory mutations; only the prediction window changed. Both
-mixed-version pairings copied the wide fixture correctly with and without
-delay.
+eight-rotation trial (380 ms vs 375.5 ms before). That build kept scalar
+directory mutations on fast connections. Both mixed-version pairings copied
+the wide fixture correctly with and without delay.
+
+## Fast PUSH directory concurrency
+
+On the same 700-directory fixture, the agent reached 74 threads during
+scalar directory creation. Siblings contend for the same parent lock.
+In a five-rotation sweep, directory page limits of 1, 2, 4, 8 and 64 took
+194, 175, 160, 166 and 163 ms respectively. Four kept the writer supplied
+without tying up as many workers as the wider windows.
+
+The production change caps concurrent directory metadata operations at four
+on fast connections eligible for PUSH directory pages. It leaves delayed
+connections and file transfers alone. A pipe trace showed at most four
+outstanding directory requests without delay and 44 with 30 ms added.
+
+The table shows median milliseconds from ten interleaved rotations over
+local pipes without added delay. The 64-page limit comes from a separate
+experimental build. Every run checked both trees, including timestamps.
+
+| Wide PUSH | Wall ms | Range ms | Total child CPU ms |
+|---|---:|---:|---:|
+| sy `cac0a5f`, scalar directories | 199 | 169–243 | 559.5 |
+| sy, 64-page limit | 155 | 142–170 | 547.5 |
+| sy, four-page limit | 145.5 | 139–158 | 438.5 |
+| rsync 3.5.2 | 88 | 82–109 | 64.5 |
+
+Four pages beat the scalar baseline in all ten pairs and the 64-page control
+in eight. Absolute times varied: two other series measured 205 → 174 ms
+and 306 → 248 ms against the scalar baseline. Across all three series, the
+new build won 25 of 26 pairs against that baseline but none against rsync.
 
 ## Reproduce
 

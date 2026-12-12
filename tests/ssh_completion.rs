@@ -712,11 +712,22 @@ async fn fresh_push_reports_every_create_across_a_short_publication_page() {
     let destination = fake.root.path().join("destination");
     std::fs::create_dir(&source).unwrap();
     std::fs::create_dir(&destination).unwrap();
-    // Sixteen full pages plus an empty-file tail. A complete page is larger
-    // than the pipe, and the summary must count files rather than receipts.
+    // Fill four directory pages plus a scalar tail, and sixteen file pages
+    // plus an empty file. Each full file page is larger than the pipe.
     let bytes = |i: usize| vec![i as u8; if i == 512 { 0 } else { 16 * 1024 }];
+    let file = |i: usize| format!("d{:02}/f{i:03}", i / 8);
+    let stamp = |i: u64| std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i);
+    for i in 0..65 {
+        std::fs::create_dir(source.join(format!("d{i:02}"))).unwrap();
+    }
     for i in 0..513 {
-        std::fs::write(source.join(format!("f{i:03}")), bytes(i)).unwrap();
+        std::fs::write(source.join(file(i)), bytes(i)).unwrap();
+    }
+    for i in 0..65 {
+        std::fs::File::open(source.join(format!("d{i:02}")))
+            .unwrap()
+            .set_modified(stamp(i))
+            .unwrap();
     }
     let output = fake
         .copy(&source, &destination, false, &["--json", "--perf"])
@@ -735,9 +746,22 @@ async fn fresh_push_reports_every_create_across_a_short_publication_page() {
         .filter(|e| e["type"] == "create")
         .map(|e| e["path"].as_str().unwrap())
         .collect();
-    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 513);
+    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 65);
+    for i in 0..65 {
+        let name = format!("d{i:02}");
+        assert!(names.contains(name.as_str()));
+        let dir = destination.join(name);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            if i == 64 { 1 } else { 8 }
+        );
+        assert_eq!(
+            std::fs::metadata(dir).unwrap().modified().unwrap(),
+            stamp(i)
+        );
+    }
     for i in 0..513 {
-        let name = format!("f{i:03}");
+        let name = file(i);
         assert!(names.contains(name.as_str()));
         assert_eq!(std::fs::read(destination.join(name)).unwrap(), bytes(i));
     }
