@@ -102,6 +102,28 @@ of order, so a prefix says nothing about any other page. A missing or invalid
 receipt leaves the dispatched names unconfirmed. Never retry them as scalar
 work.
 
+### PUSH directories
+
+When predicting missing parents, the client can send up to 16 independent
+qualification requests at once, subject to the router limit. Each request
+still covers at most 64 paths. The client must finish qualification and seal
+the plan before creating directories.
+
+On a fresh PUSH eligible for file pages, peers with `PUSH_DIRECTORY_PAGE`
+can also group up to 16 distinct top-level directories per mutation. This
+requires timestamp preservation without permission copying and at least
+20 ms of observed delay on both namespace setup and the empty scan. Faster
+connections keep scalar directory operations. Deep trees use a separate
+direct-descent chain format.
+
+The agent decodes all names before starting work, then admits each mkdir
+separately. Its ordered receipt returns the identities of the confirmed
+prefix. After file publication and staging cleanup, the client recaptures
+source timestamps and pairs each with its destination identity. The agent
+applies them in request order, checking each binding and admission again.
+Both phases stop the page on the first error and use the chain protocol's
+prefix receipts. No receipt means no inferred success or automatic retry.
+
 ## Decision
 
 Let the receiver request work well ahead of the writer. Bound that distance

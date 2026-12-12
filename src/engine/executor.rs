@@ -115,6 +115,7 @@ pub struct SyncExecutor {
     remove_source_files: bool,
     hardlinks: bool,
     directory_chains: bool,
+    push_directory_pages: bool,
     page_workers: Option<tokio::sync::Semaphore>,
     source_removals: crate::engine::source_removals::SourceRemovalJournal,
     xattrs: bool,
@@ -140,6 +141,7 @@ impl SyncExecutor {
             remove_source_files: false,
             hardlinks: false,
             directory_chains: false,
+            push_directory_pages: false,
             page_workers: None,
             source_removals: Default::default(),
             xattrs: false,
@@ -166,8 +168,10 @@ impl SyncExecutor {
     }
 
     #[cfg(feature = "ssh")]
-    pub(crate) fn with_publish_pages(mut self, enabled: bool) -> Self {
+    pub(crate) fn with_publish_pages(mut self, enabled: bool, directory_pages: bool) -> Self {
         if enabled {
+            self.push_directory_pages = directory_pages
+                && matches!(&self.endpoints, EndpointPair::Push { destination, .. } if destination.supports_directory_pages());
             self.page_workers = Some(tokio::sync::Semaphore::new(4));
         }
         self
@@ -679,9 +683,10 @@ impl SyncExecutor {
             return Err(DirectoryError::InvalidShape.into());
         };
         if !(2..=MAX_DIRECTORY_CHAIN).contains(&items.len())
-            || items
-                .windows(2)
-                .any(|pair| pair[0].path.as_path().parent() != Some(pair[1].path.as_path()))
+            || !self.push_directory_pages
+                && items
+                    .windows(2)
+                    .any(|pair| pair[0].path.as_path().parent() != Some(pair[1].path.as_path()))
         {
             return Err(DirectoryError::InvalidShape.into());
         }
@@ -719,7 +724,7 @@ impl SyncExecutor {
             .admit()
             .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
         let receipt = destination
-            .finalize_directory_chain(&paths[paths.len() - 1], &paths[0], members)
+            .finalize_directory_chain(&paths, self.push_directory_pages, members)
             .await?;
         if let Some(stop) = receipt.stop {
             let confirmed = usize::from(receipt.completed);
@@ -790,6 +795,8 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
     fn directory_page_size(&self) -> Option<std::num::NonZeroUsize> {
         if matches!(self.endpoints, EndpointPair::Pull { .. }) {
             self.file_page_size()
+        } else if self.push_directory_pages {
+            std::num::NonZeroUsize::new(crate::protocol::directory_chain::MAX_DIRECTORY_CHAIN)
         } else {
             None
         }
@@ -870,6 +877,9 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
         &self,
         items: Vec<WorkItem<Action>>,
     ) -> Result<Vec<EntryIdentity>> {
+        if self.push_directory_pages {
+            return self.execute_directory_chain(items).await;
+        }
         crate::engine::directory::create_page(
             &self.endpoints,
             items,
@@ -909,9 +919,10 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
             else {
                 return Err(DirectoryError::InvalidShape.into());
             };
-            if paths
-                .last()
-                .is_some_and(|last| destination_path.parent().as_ref() != Some(last))
+            if !self.push_directory_pages
+                && paths
+                    .last()
+                    .is_some_and(|last| destination_path.parent().as_ref() != Some(last))
             {
                 return Err(DirectoryError::InvalidShape.into());
             }
@@ -934,7 +945,7 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
             .admit()
             .map_err(|_| crate::rooted_fs::RootedFsError::CommitCancelled)?;
         let receipt = destination
-            .create_directory_chain(&paths[0], &paths[paths.len() - 1], paths.len())
+            .create_directory_chain(&paths, self.push_directory_pages)
             .await?;
         let count = receipt.confirmed().len();
         if let Some(reporter) = &self.reporter {
@@ -1118,6 +1129,9 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
         &self,
         items: Vec<crate::engine::finalize_journal::FinalizeMetadata>,
     ) -> Result<()> {
+        if self.push_directory_pages {
+            return self.finalize_chain(items).await;
+        }
         crate::engine::directory::finalize_page(
             &self.endpoints,
             items,

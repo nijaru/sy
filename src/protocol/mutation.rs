@@ -64,6 +64,16 @@ pub(crate) enum WireMutationAction {
         #[serde(deserialize_with = "super::directory_chain::decode_members")]
         items: Vec<super::directory_chain::FinalizeChainMember>,
     },
+    CreateSiblings {
+        #[serde(deserialize_with = "super::directory_chain::decode_members")]
+        rest: Vec<RelativeWirePath>,
+    },
+    FinalizeSiblings {
+        #[serde(deserialize_with = "super::directory_chain::decode_members")]
+        rest: Vec<RelativeWirePath>,
+        #[serde(deserialize_with = "super::directory_chain::decode_members")]
+        items: Vec<super::directory_chain::FinalizeChainMember>,
+    },
 }
 
 impl WireMutationAction {
@@ -94,6 +104,18 @@ impl WireMutation {
         }
     }
 
+    pub(crate) fn directory_page(
+        path: RelativeWirePath,
+        rest: Vec<RelativeWirePath>,
+        timestamps: Option<Vec<super::directory_chain::FinalizeChainMember>>,
+    ) -> Self {
+        let action = match timestamps {
+            None => WireMutationAction::CreateSiblings { rest },
+            Some(items) => WireMutationAction::FinalizeSiblings { rest, items },
+        };
+        Self { action, path }
+    }
+
     pub(crate) const fn create_directory_chain(
         path: RelativeWirePath,
         last: RelativeWirePath,
@@ -117,6 +139,29 @@ impl WireMutation {
 
     fn validate(&self) -> Result<()> {
         use super::directory_chain::{MAX_CHAIN_PATH_BYTES, MAX_DIRECTORY_CHAIN};
+        if let WireMutationAction::CreateSiblings { rest }
+        | WireMutationAction::FinalizeSiblings { rest, .. } = &self.action
+        {
+            let mut seen = std::collections::HashSet::new();
+            if !(1..MAX_DIRECTORY_CHAIN).contains(&rest.len())
+                || std::iter::once(&self.path).chain(rest).any(|path| {
+                    path.component_count() != 1
+                        || path.as_encoded().len() > MAX_CHAIN_PATH_BYTES
+                        || !seen.insert(path.as_encoded())
+                })
+            {
+                return Err(ProtocolError::InvalidMessage("invalid directory siblings"));
+            }
+            if let WireMutationAction::FinalizeSiblings { items, .. } = &self.action {
+                if items.len() != rest.len() + 1
+                    || items
+                        .iter()
+                        .any(|item| item.modified.to_system_time().is_none())
+                {
+                    return Err(ProtocolError::InvalidMessage("invalid sibling timestamps"));
+                }
+            }
+        }
         let endpoint = match &self.action {
             WireMutationAction::CreateDirectoryChain { last } => Some(last),
             WireMutationAction::FinalizeDirectoryChain { deepest, items } => {
@@ -349,6 +394,42 @@ mod tests {
 
     fn path() -> RelativeWirePath {
         RelativeWirePath::from_components([b"dir".as_slice(), b"entry".as_slice()]).unwrap()
+    }
+
+    #[test]
+    fn directory_pages_validate_the_entire_group_before_dispatch() {
+        use super::super::directory_chain::{FinalizeChainMember, MAX_DIRECTORY_CHAIN};
+        let name =
+            |i: usize| RelativeWirePath::from_components([format!("d{i}").as_bytes()]).unwrap();
+        let timestamp = FinalizeChainMember {
+            identity: [1; 32],
+            modified: crate::engine::domain::Timestamp::UNIX_EPOCH,
+        };
+        for items in [None, Some(vec![timestamp; MAX_DIRECTORY_CHAIN])] {
+            let request = WireMutation::directory_page(
+                name(0),
+                (1..MAX_DIRECTORY_CHAIN).map(name).collect(),
+                items,
+            );
+            let bytes = request.encode().unwrap();
+            assert_eq!(WireMutation::decode(&bytes).unwrap(), request);
+            assert!(WireMutation::decode(&bytes[..bytes.len() - 1]).is_err());
+        }
+        let nested = RelativeWirePath::from_components([b"a", b"b"]).unwrap();
+        for request in [
+            WireMutation::directory_page(name(0), vec![], None),
+            WireMutation::directory_page(name(0), vec![name(1), name(0)], None),
+            WireMutation::directory_page(name(0), vec![nested], None),
+            WireMutation::directory_page(
+                name(0),
+                (1..=MAX_DIRECTORY_CHAIN).map(name).collect(),
+                None,
+            ),
+            WireMutation::directory_page(name(0), vec![name(1)], Some(vec![timestamp; 3])),
+        ] {
+            assert!(request.encode().is_err());
+            assert!(WireMutation::decode(&postcard::to_allocvec(&request).unwrap()).is_err());
+        }
     }
 
     #[test]

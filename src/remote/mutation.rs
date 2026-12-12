@@ -330,6 +330,26 @@ pub(super) async fn serve_incoming_mutation_rooted(
         return Err(error.into());
     }
     let (path, action) = mutation.into_parts();
+    if let WireMutationAction::CreateSiblings { rest }
+    | WireMutationAction::FinalizeSiblings { rest, .. } = &action
+    {
+        if !directory_chains.contains(CapabilitySet::PUSH_DIRECTORY_PAGE) {
+            return Err(
+                ProtocolError::InvalidMessage("directory pages not enabled in this run").into(),
+            );
+        }
+        // Decode every native name before admitting the first mutation.
+        let paths = std::iter::once(path)
+            .chain(rest.iter().cloned())
+            .map(|path| decode_relative_path(path, peer))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        return match action {
+            WireMutationAction::FinalizeSiblings { items, .. } => {
+                directory_chain::serve_finalize(rooted, sender, stream_id, paths, items).await
+            }
+            _ => directory_chain::serve(rooted, sender, stream_id, paths).await,
+        };
+    }
     if let WireMutationAction::CreateDirectoryChain { last } = action {
         if !directory_chains.contains(CapabilitySet::MKDIR_CHAINS) {
             return Err(
@@ -338,7 +358,13 @@ pub(super) async fn serve_incoming_mutation_rooted(
         }
         let head = decode_relative_path(path, peer)?;
         let last = decode_relative_path(last, peer)?;
-        return directory_chain::serve(rooted, sender, stream_id, head, last).await;
+        return directory_chain::serve(
+            rooted,
+            sender,
+            stream_id,
+            directory_chain::paths(head, last)?,
+        )
+        .await;
     }
     if let WireMutationAction::FinalizeDirectoryChain { deepest, items } = action {
         if !directory_chains.contains(CapabilitySet::FINALIZE_CHAINS) {
@@ -348,10 +374,9 @@ pub(super) async fn serve_incoming_mutation_rooted(
         }
         let shallowest = decode_relative_path(path, peer)?;
         let deepest = decode_relative_path(deepest, peer)?;
-        return directory_chain::serve_finalize(
-            rooted, sender, stream_id, shallowest, deepest, items,
-        )
-        .await;
+        let mut paths = directory_chain::paths(shallowest, deepest)?;
+        paths.reverse();
+        return directory_chain::serve_finalize(rooted, sender, stream_id, paths, items).await;
     }
     let result = tokio::task::spawn_blocking(move || {
         let relative = decode_relative_path(path, peer)?;
@@ -392,6 +417,8 @@ fn apply_mutation(
 ) -> Result<WireMutationResult> {
     match action {
         WireMutationAction::CreateDirectoryChain { .. }
+        | WireMutationAction::CreateSiblings { .. }
+        | WireMutationAction::FinalizeSiblings { .. }
         | WireMutationAction::FinalizeDirectoryChain { .. } => {
             Err(ProtocolError::InvalidMessage("directory chain bypassed batch handler").into())
         }

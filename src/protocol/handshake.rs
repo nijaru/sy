@@ -149,6 +149,7 @@ bitflags! {
         /// Read-only basic directory observations on bounded page streams.
         const DIRECTORY_PAGE = 1 << 30;
         const PUBLISH_PAGE = 1 << 31;
+        const PUSH_DIRECTORY_PAGE = 1 << 32;
     }
 }
 

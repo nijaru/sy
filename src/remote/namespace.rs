@@ -818,7 +818,8 @@ impl RemoteNamespaceQualification {
         // OLD scans with profiles normally do not need this fallback. Keep its
         // one-stream behavior; the initial-copy prediction path can pipeline.
         let window = if matches!(kind, ParentBatchKind::New) {
-            self.preflight_batch_window()
+            // Independent predictions can use the same bounded window as spelling lookups.
+            self.sender.preflight_window().get()
         } else {
             1
         };

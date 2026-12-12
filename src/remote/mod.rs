@@ -233,7 +233,8 @@ where
     }
     if !capabilities.contains(CapabilitySet::WIDE_PUSH_WINDOW) {
         capabilities.remove(
-            CapabilitySet::PUBLISH_PAGE
+            CapabilitySet::PUSH_DIRECTORY_PAGE
+                | CapabilitySet::PUBLISH_PAGE
                 | CapabilitySet::MKDIR_CHAINS
                 | CapabilitySet::FINALIZE_CHAINS
                 | CapabilitySet::FETCH_PAGE
@@ -529,7 +530,8 @@ fn process_capabilities() -> CapabilitySet {
     }
     if cfg!(unix) {
         capabilities.insert(
-            CapabilitySet::PUBLISH_PAGE
+            CapabilitySet::PUSH_DIRECTORY_PAGE
+                | CapabilitySet::PUBLISH_PAGE
                 | CapabilitySet::MKDIR_CHAINS
                 | CapabilitySet::FINALIZE_CHAINS
                 | CapabilitySet::FETCH_PAGE

@@ -167,6 +167,14 @@ impl ClientRemoteHandle {
             && !self.sender.has_idle_timeout()
     }
 
+    pub(crate) fn supports_directory_pages(&self) -> bool {
+        self.supports_finalize_chains()
+            && self
+                .binding()
+                .capabilities
+                .contains(CapabilitySet::PUSH_DIRECTORY_PAGE)
+    }
+
     pub(crate) fn supports_finalize_chains(&self) -> bool {
         self.supports_directory_chains()
             && self
@@ -791,12 +799,11 @@ impl ClientRemoteHandle {
 
     pub(crate) async fn create_directory_chain(
         &self,
-        head: &RelativePath,
-        last: &RelativePath,
-        count: usize,
+        paths: &[RelativePath],
+        siblings: bool,
     ) -> Result<crate::protocol::directory_chain::DirectoryChainReceipt> {
         use crate::protocol::ProtocolError;
-        if !self.supports_directory_chains() {
+        if !self.supports_directory_chains() || (siblings && !self.supports_directory_pages()) {
             return Err(
                 crate::remote::RemoteError::from(ProtocolError::InvalidMessage(
                     "directory chains not enabled in this run",
@@ -805,18 +812,18 @@ impl ClientRemoteHandle {
             );
         }
         Ok(
-            super::mutation::directory_chain::request(&self.sender, head, last, count, self.peer)
+            super::mutation::directory_chain::request(&self.sender, paths, siblings, self.peer)
                 .await?,
         )
     }
 
     pub(crate) async fn finalize_directory_chain(
         &self,
-        shallowest: &RelativePath,
-        deepest: &RelativePath,
+        paths: &[RelativePath],
+        siblings: bool,
         items: Vec<crate::protocol::directory_chain::FinalizeChainMember>,
     ) -> Result<crate::protocol::directory_chain::FinalizeChainReceipt> {
-        if !self.supports_finalize_chains() {
+        if !self.supports_finalize_chains() || (siblings && !self.supports_directory_pages()) {
             return Err(crate::remote::RemoteError::from(
                 crate::protocol::ProtocolError::InvalidMessage(
                     "finalizer chains not enabled in this run",
@@ -826,8 +833,8 @@ impl ClientRemoteHandle {
         }
         Ok(super::mutation::directory_chain::request_finalize(
             &self.sender,
-            shallowest,
-            deepest,
+            paths,
+            siblings,
             items,
             self.peer,
         )

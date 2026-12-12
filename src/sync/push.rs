@@ -191,6 +191,10 @@ struct PushSchedule {
     directory_chains: bool,
 }
 
+fn delayed_empty_destination(delay: Option<std::time::Duration>) -> bool {
+    delay.is_some_and(|delay| delay >= std::time::Duration::from_millis(20))
+}
+
 fn push_schedule(
     config: &SyncConfig,
     baseline: usize,
@@ -203,8 +207,7 @@ fn push_schedule(
         SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
     })?;
     let delayed_auto = config.automatic_parallel
-        && empty_destination_delay
-            .is_some_and(|delay| delay >= std::time::Duration::from_millis(20))
+        && delayed_empty_destination(empty_destination_delay)
         && config.timeout.is_none()
         && config.backup.is_none()
         && !config.remove_source_files
@@ -525,6 +528,11 @@ async fn execute_bound(
         && !config.delete.is_enabled()
         && config.bwlimit.is_none()
         && compression_policy(config).is_none();
+    // Directory pages save transport turns but can delay the first mkdir on
+    // fast pipes. Use the same latency threshold as direct descent chains.
+    let directory_pages = delayed_empty_destination(empty_destination_delay)
+        && config.preserve.times
+        && !config.preserve.permissions;
     let PushSchedule {
         budget,
         directory_chains,
@@ -556,7 +564,7 @@ async fn execute_bound(
     .with_delta_bandwidth_hint(config.bwlimit)
     .with_backup(backup_plan)
     .with_compression(compression_policy(config))
-    .with_publish_pages(pages)
+    .with_publish_pages(pages, directory_pages)
     .with_directory_chains(directory_chains)
     .with_hardlinks(config.preserve.hardlinks)
     .with_xattrs(config.preserve.xattrs)

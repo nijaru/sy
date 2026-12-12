@@ -1,4 +1,4 @@
-//! Bounded receipts for an ordered chain of new directories.
+//! Bounded receipts for ordered chains and pages of new directories.
 use super::codec::{decode_control, encode_control};
 use super::{ProtocolError, Result};
 use crate::engine::domain::Timestamp;
@@ -76,23 +76,23 @@ pub(crate) struct FinalizeChainMember {
     pub modified: Timestamp,
 }
 
-pub(super) fn decode_members<'de, D: serde::Deserializer<'de>>(
+pub(super) fn decode_members<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> std::result::Result<Vec<FinalizeChainMember>, D::Error> {
-    struct Members;
-    impl<'de> serde::de::Visitor<'de> for Members {
-        type Value = Vec<FinalizeChainMember>;
+) -> std::result::Result<Vec<T>, D::Error> {
+    struct Members<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Members<T> {
+        type Value = Vec<T>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "two to {MAX_DIRECTORY_CHAIN} exact directory timestamps")
+            write!(f, "up to {MAX_DIRECTORY_CHAIN} directory records")
         }
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
             self,
             mut seq: A,
         ) -> std::result::Result<Self::Value, A::Error> {
-            let bad_count = || serde::de::Error::custom("invalid finalizer chain count");
+            let bad_count = || serde::de::Error::custom("invalid directory record count");
             if seq
                 .size_hint()
-                .is_some_and(|n| !(2..=MAX_DIRECTORY_CHAIN).contains(&n))
+                .is_some_and(|n| !(1..=MAX_DIRECTORY_CHAIN).contains(&n))
             {
                 return Err(bad_count());
             }
@@ -103,13 +103,13 @@ pub(super) fn decode_members<'de, D: serde::Deserializer<'de>>(
                 }
                 items.push(item);
             }
-            if items.len() < 2 {
+            if items.is_empty() {
                 return Err(bad_count());
             }
             Ok(items)
         }
     }
-    deserializer.deserialize_seq(Members)
+    deserializer.deserialize_seq(Members(std::marker::PhantomData))
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

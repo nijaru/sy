@@ -253,7 +253,7 @@ child CPU milliseconds in the same order, including the connector.
 
 Pages beat the previous sy in all 36 pairs. They beat rsync in 10 of 11 flat
 pairs without delay, three of 11 with delay and none of the 14 wide pairs.
-Directory preparation and finalization still use scalar requests. Both
+That build still used scalar directory requests. Both
 mixed-version pairings copied the flat fixture correctly using scalar PUSH.
 
 To isolate staging, a second build kept the same protocol and workers but
@@ -264,12 +264,36 @@ comparison measures both changes together.
 
 A delayed wide trace took 985 ms. The first directory create left at 347 ms,
 the first file page at 655 ms and the first directory finalization at 798 ms.
-The 700 creates and 700 finalizations still dominate the request count.
+The 700 creates and 700 finalizations dominated the request count.
 
 A separate 14,000-file run (3,500 directories, one empty and three 16 KiB
 files each) used 438 pages and sent 173,386,417 bytes to the agent and 310,674
 back. Sampled client/agent peaks were 26/246 descriptors and 90,504/49,588 KiB
 VmHWM, including directory work. These are observations, not limits.
+
+## Shallow PUSH directories
+
+Seven interleaved rotations on the same Gentoo Btrfs desktop, 700 directories
+with four 1 KiB files each. Median wall and total child CPU milliseconds over
+process pipes, not SSH. Each run checked both trees, including directory times.
+The baseline was rebuilt for this comparison.
+
+| Added delay | sy `752cf84` | sy with directory changes | rsync 3.5.2 | CPU ms, same order |
+|---|---:|---:|---:|---:|
+| 0 ms | 384 | 368 | 121 | 1,802 / 1,840 / 108 |
+| 30 ms | 940 | 650 | 397 | 2,286 / 1,697 / 190 |
+
+With delay, sy improved in all seven pairs (845–979 ms before, 517–689 ms
+after), but rsync still won every run. The client sent 11 parent prediction
+requests in one window instead of three. A trace showed 44 mkdir requests,
+88 file pages and 44 timestamp requests, down from 700, 88 and 700.
+
+Without delay, the new build beat the baseline in five of seven pairs.
+Grouping directory mutations unconditionally did not help in a separate
+eight-rotation trial (380 ms vs 375.5 ms before). Fast connections therefore
+keep scalar directory mutations; only the prediction window changed. Both
+mixed-version pairings copied the wide fixture correctly with and without
+delay.
 
 ## Reproduce
 

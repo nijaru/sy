@@ -2290,7 +2290,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                     {
                         let mut children = Vec::new();
                         if group.accepts(&path) {
-                            // PUSH chains are a direct descent. PULL pages are
+                            // PUSH chains are a direct descent. Pages are
                             // independent root children in a sealed shallow plan.
                             let mut previous = &path;
                             while children.len() < group.limit() - 1 {

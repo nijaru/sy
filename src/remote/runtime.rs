@@ -1028,7 +1028,9 @@ impl ServerRemoteSession {
                 && self.namespace.is_some()
             {
                 self.opened.ready.capabilities
-                    & (CapabilitySet::MKDIR_CHAINS | CapabilitySet::FINALIZE_CHAINS)
+                    & (CapabilitySet::MKDIR_CHAINS
+                        | CapabilitySet::FINALIZE_CHAINS
+                        | CapabilitySet::PUSH_DIRECTORY_PAGE)
             } else {
                 CapabilitySet::empty()
             },
