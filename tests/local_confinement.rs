@@ -832,7 +832,8 @@ fn followed_source_removal_preserves_retained_data_backups_and_preview() {
                 command.arg("--backup");
             }
             "checksum" => {
-                command.arg("--checksum");
+                // Exercise the unchanged receipt, not a timestamp update.
+                command.args(["--checksum", "--no-times"]);
             }
             "preview" => {
                 command.arg("--dry-run");

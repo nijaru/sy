@@ -165,7 +165,7 @@ pub struct Cli {
     #[usage(display_order = 90, short = 'p', long)]
     pub preserve_permissions: bool,
 
-    /// Preserve modification times
+    /// Preserve modification times (default except for size-only or relaxed quick checks)
     #[usage(display_order = 100, short = 't', long)]
     pub preserve_times: bool,
 
@@ -199,7 +199,7 @@ pub struct Cli {
     #[usage(display_order = 161, long)]
     pub no_perms: bool,
 
-    /// Disable modification time preservation (-a or -t)
+    /// Do not preserve modification times, even with -a or -t
     #[usage(display_order = 162, long)]
     pub no_times: bool,
 
@@ -579,9 +579,13 @@ impl Cli {
         !self.no_perms && (self.archive || self.preserve_permissions)
     }
 
-    /// Check if modification times should be preserved (archive mode or explicit flag)
+    /// Preserve mtimes by default so the next quick check can skip unchanged files.
     pub fn should_preserve_times(&self) -> bool {
-        !self.no_times && (self.archive || self.preserve_times)
+        // A relaxed match can leave different bytes in place. Giving them
+        // the source mtime would hide the difference from later quick checks.
+        let relaxed =
+            self.size_only || (self.modify_window > 0 && !self.checksum && !self.ignore_times);
+        !self.no_times && (self.archive || self.preserve_times || !relaxed)
     }
 
     /// Check if symlinks should be preserved (archive mode enables by default)

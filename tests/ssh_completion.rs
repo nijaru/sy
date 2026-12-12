@@ -139,6 +139,14 @@ async fn push_spelling_with_preview_protection_and_deletion_over_agent_pipes() {
 }
 
 #[cfg(target_os = "macos")]
+fn write_spelling_match(source: &Path, old: &Path) {
+    // A spelling-only change requires matching preserved metadata too.
+    std::fs::write(source, std::fs::read(old).unwrap()).unwrap();
+    let time = filetime::FileTime::from_last_modification_time(&std::fs::metadata(old).unwrap());
+    filetime::set_file_mtime(source, time).unwrap();
+}
+
+#[cfg(target_os = "macos")]
 async fn check_spelling_over_agent_pipes(pull: bool) {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
@@ -156,7 +164,7 @@ async fn check_spelling_over_agent_pipes(pull: bool) {
             fs::remove_file(old).unwrap();
             continue;
         }
-        fs::write(source.join("parent").join(desired), b"unchanged").unwrap();
+        write_spelling_match(&source.join("parent").join(desired), &old);
     }
     let parent = destination.join("parent");
     let mut names: Vec<_> = fs::read_dir(&parent)
@@ -332,7 +340,7 @@ async fn push_spelling_lookups_share_the_transport_with_bulk_additions() {
         eprintln!("fixture volume is case-sensitive");
         return;
     }
-    fs::write(source.join("old"), b"retained").unwrap();
+    write_spelling_match(&source.join("old"), &destination.join("OLD"));
     for number in 0..65 {
         fs::write(source.join(format!("new-{number:02}")), b"new").unwrap();
     }

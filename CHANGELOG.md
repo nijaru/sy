@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Preserve modification times by default on local copies and SSH pushes and
+  pulls. Repeated copies can now skip unchanged files without `-t`. Use
+  `--no-times` for the previous behavior. Size-only and nonzero-window quick
+  checks still require `-t` or `-a` to preserve times.
+
 ## [0.6.1]
 
 ### Performance

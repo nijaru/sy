@@ -127,6 +127,25 @@ fn defaults_and_profile_only_invocations() {
 }
 
 #[test]
+fn relaxed_comparisons_require_explicit_timestamp_preservation() {
+    for flags in [
+        vec![],
+        vec!["--modify-window=0"],
+        vec!["--modify-window=2", "-c"],
+        vec!["--modify-window=2", "--ignore-times"],
+    ] {
+        assert!(parse(&flags).should_preserve_times(), "{flags:?}");
+    }
+    for relaxed in ["--size-only", "--modify-window=2"] {
+        assert!(!parse(&[relaxed]).should_preserve_times());
+        for explicit in ["-a", "-t"] {
+            assert!(parse(&[relaxed, explicit]).should_preserve_times());
+            assert!(!parse(&[relaxed, explicit, "--no-times"]).should_preserve_times());
+        }
+    }
+}
+
+#[test]
 fn short_aliases_and_bundles() {
     type Switch = (&'static str, &'static str, fn(&Cli) -> bool);
     let switches: &[Switch] = &[

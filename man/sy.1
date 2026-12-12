@@ -52,7 +52,7 @@ Remove source files after successful transfer (like mv)
 Preserve permissions
 .TP
 \fB\-t, \-\-preserve\-times\fR
-Preserve modification times
+Preserve modification times (default except for size\-only or relaxed quick checks)
 .TP
 \fB\-\-links\fR \fI<LINKS>\fR
 Symlink handling mode (preserve, follow, skip). Within a source tree, follow accepts only regular\-file targets and rejects directory symlinks.
@@ -79,7 +79,7 @@ Preserve BSD file flags (macOS only: hidden, immutable, nodump, etc.; refused on
 Disable permission preservation (\-a or \-p)
 .TP
 \fB\-\-no\-times\fR
-Disable modification time preservation (\-a or \-t)
+Do not preserve modification times, even with \-a or \-t
 .TP
 \fB\-l\fR
 Preserve symlinks as symlinks (the default)

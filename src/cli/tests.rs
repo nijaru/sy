@@ -1268,7 +1268,7 @@ fn test_individual_preserve_flags() {
         preserve_hardlinks: false,
         preserve_acls: false,
         preserve_flags: false,
-        preserve_permissions: true, // Only permissions enabled
+        preserve_permissions: true, // Only permissions explicitly requested
         preserve_times: false,
         archive: false,
         gitignore: false,
@@ -1288,9 +1288,8 @@ fn test_individual_preserve_flags() {
         recursive: false,
     };
 
-    // Only permissions should be enabled
     assert!(cli.should_preserve_permissions());
-    assert!(!cli.should_preserve_times());
+    assert!(cli.should_preserve_times());
 }
 
 #[test]

@@ -329,7 +329,7 @@ fn native_apfs_clone_stage_closes_source_before_open_and_aborts_source_races() {
         let mut staged = cloned.open().unwrap();
         assert_ne!(staged.file.metadata().unwrap().mtime(), 42);
         assert_eq!(std::fs::metadata(&source_path).unwrap().mtime(), 42);
-        // Adoption resets the inherited source mtime even without -t; requested
+        // Adoption resets the inherited source mtime with --no-times; requested
         // metadata then uses the same ordinary descriptor finalizer.
         let modified = Timestamp::new(1_234_567, 123_456_789).unwrap();
         staged

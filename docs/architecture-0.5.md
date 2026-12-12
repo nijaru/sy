@@ -123,6 +123,12 @@ or fail if that restriction cannot be enforced. After child work and staging
 cleanup drain, set the copied root's mtime before applying its final mode,
 then admit SOURCE retirement.
 
+Preserve modification times by default so a repeated bare copy can use the
+size-and-time quick check. Size-only and nonzero-window quick checks still
+require explicit `-t` or archive mode to avoid stamping unverified matches
+with the source time. Explicit `--no-times` wins over `-t` and archive mode;
+it does not change the comparison policy or the contents-only root rule.
+
 Preserve source symlinks by default. Explicit following is a source policy with
 cycle/depth/error handling, not a relaxation of destination path handling.
 Negotiate that policy with the source endpoint; a connector may restrict what

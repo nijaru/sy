@@ -96,7 +96,7 @@ Run `sy --help` or see [man/sy.1](man/sy.1) for the complete flag reference.
 | `--modify-window <SECS>` | Allow this timestamp difference in the quick comparison. Default `0` |
 | `--no-perms`, `--no-times`, `--no-links` | Override permission, time, and symlink handling enabled by other flags, including `-a` and `-L` |
 | `--assume-exclusive-destination` | Allow compatible destinations where `sy` cannot prove owner-only staging. Requires exclusive access to the destination mount for the run |
-| `-t, --preserve-times` | Preserve source modification times |
+| `-t, --preserve-times` | Preserve source modification times (default in this checkout) |
 | `-p, --preserve-permissions` | Preserve permission bits |
 | `-X, -A, -H, -F` | Preserve xattrs, ACLs (`acl` feature), hardlinks, BSD flags (macOS) |
 | `-v, --verbose` / `-q, --quiet` | Increase verbosity (repeatable) / print errors only |
@@ -108,9 +108,14 @@ Run `sy --help` or see [man/sy.1](man/sy.1) for the complete flag reference.
 | `-z, --compress[=MODE]` | zstd compression (`auto`, `extension`, `always`, `never`) |
 | `-j, --parallel <N>` | Upper limit on file concurrency; defaults adapt to the operation and resource limits |
 
-Pass `-t` or `-a` if you want incremental runs to skip unchanged files by
-timestamp. Without `-t`, `sy` does not copy source mtimes, so a later bare sync
-may recopy files whose timestamps differ.
+This checkout preserves modification times by default, so repeating `sy src/ dest/`
+skips files whose size and timestamp match. Use `--no-times` to opt out, even
+with `-a` or `-t`. This can cause later runs to recopy unchanged files. With
+released 0.6.0, pass `-t` or `-a` to get incremental copies by timestamp.
+
+With `--size-only` or a positive `--modify-window` on a quick check, time
+preservation still requires `-t` or `-a`. Otherwise a skipped file with different
+contents could acquire the source timestamp and fool the next quick check.
 
 `sy -a src dest` copies `src` as `dest/src` and preserves that directory's
 mode and mtime. `sy -a src/ dest` copies just the contents and leaves the
@@ -305,10 +310,12 @@ Local sync, SSH pull, and SSH push with a supporting agent can change an
 existing file's case or Unicode normalization on an APFS destination to
 match the source. Both destination names must resolve to the same single-link
 regular file, the parent spelling must already match, and the selected
-comparison must find no other update. Use `-ni` to preview `old -> new`. The
-rename writes no file data and does not count toward `--max-delete`. If an SSH
-push loses confirmation of a rename, `sy` reports that it may have committed
-and stops before mirror deletion. A new run checks the destination again.
+comparison must find no other update. If contents match but timestamps differ,
+use `--checksum --no-times` to request only the spelling change. Use `-ni` to
+preview `old -> new`. The rename writes no file data and does not count toward
+`--max-delete`. If an SSH push loses confirmation of a rename, `sy` reports
+that it may have committed and stops before mirror deletion. A new run checks
+the destination again.
 
 This applies to regular files in tree syncs, not directory names or
 individually selected files. A spelling change cannot be combined with

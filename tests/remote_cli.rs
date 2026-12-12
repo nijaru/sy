@@ -245,13 +245,17 @@ async fn remote_selection_checksum_and_absent_preview_follow_shared_cli_policy()
 }
 
 #[tokio::test]
-async fn transferred_file_times_follow_explicit_policy_in_every_direction() {
+async fn transferred_file_times_default_on_and_allow_opt_out_in_every_direction() {
     let fixture = tempfile::tempdir().unwrap();
     let search_path = ssh_path(fixture.path());
     let old = filetime::FileTime::from_unix_time(1_600_000_000, 123_456_000);
     for direction in ["local", "local-stream", "push", "pull"] {
-        for preserve in [false, true] {
-            let scope = fixture.path().join(format!("{direction}-{preserve}"));
+        for (label, time_flag) in [
+            ("default", None),
+            ("explicit", Some("-t")),
+            ("off", Some("--no-times")),
+        ] {
+            let scope = fixture.path().join(format!("{direction}-{label}"));
             let source = scope.join("source");
             let destination = scope.join("destination");
             std::fs::create_dir_all(&source).unwrap();
@@ -281,10 +285,7 @@ async fn transferred_file_times_follow_explicit_policy_in_every_direction() {
                 destination.as_os_str().to_owned()
             };
             let before = std::time::SystemTime::now() - Duration::from_secs(2);
-            let mut flags = Vec::new();
-            if preserve {
-                flags.push("-t");
-            }
+            let mut flags: Vec<_> = time_flag.into_iter().collect();
             if direction == "local-stream" {
                 flags.push("--bwlimit=1M");
             }
@@ -294,7 +295,7 @@ async fn transferred_file_times_follow_explicit_policy_in_every_direction() {
                 let file = destination.join(name);
                 assert_eq!(std::fs::read(&file).unwrap(), b"selected source bytes");
                 let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
-                if preserve {
+                if time_flag != Some("--no-times") {
                     assert_eq!(
                         filetime::FileTime::from_system_time(modified),
                         old,

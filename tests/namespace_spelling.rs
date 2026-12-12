@@ -134,6 +134,14 @@ fn json_spelling_events_distinguish_preview_and_apply() {
     let Some((_work, source, destination)) = fixture("FILE", "file") else {
         return;
     };
+    // Respelling requires an unchanged file, including preserved metadata.
+    let time = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    for path in [
+        source.join("exact-parent/file"),
+        destination.join("exact-parent/FILE"),
+    ] {
+        filetime::set_file_mtime(path, time).unwrap();
+    }
     for dry_run in [true, false] {
         let args = if dry_run {
             &["--checksum", "--json", "--dry-run", "--diff"][..]

@@ -98,7 +98,11 @@ fn test_size_only_skips_mtime_check() {
         .unwrap();
     assert!(output.status.success());
 
-    // Same size, --size-only should skip
+    // A relaxed match must not mask different bytes from a later quick check.
+    let path = dest.path().join("file.txt");
+    fs::write(&path, "changed").unwrap();
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    filetime::set_file_mtime(&path, old).unwrap();
     let output = Command::new(sy_bin())
         .args(sync_args(&source, &dest, &["--size-only"]))
         .output()
@@ -107,6 +111,16 @@ fn test_size_only_skips_mtime_check() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Files skipped:     1"));
+    assert_eq!(
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&path).unwrap()),
+        old
+    );
+    let output = Command::new(sy_bin())
+        .args(sync_args(&source, &dest, &[]))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(fs::read(&path).unwrap(), b"content");
 }
 
 #[test]
@@ -141,10 +155,11 @@ fn test_default_uses_mtime_and_size() {
 
     fs::write(source.path().join("file.txt"), "content").unwrap();
 
-    // Establish equal timestamps explicitly; bare copies no longer preserve
-    // source times as an accidental local-only default.
+    // A fresh copy timestamp must not accidentally satisfy the quick check.
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    filetime::set_file_mtime(source.path().join("file.txt"), old).unwrap();
     let output = Command::new(sy_bin())
-        .args(sync_args(&source, &dest, &["-t"]))
+        .args(sync_args(&source, &dest, &[]))
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -750,6 +765,10 @@ fn modify_window_changes_only_quick_content_comparison() {
 
     run(&["--modify-window=2"]);
     assert_eq!(fs::read(&destination).unwrap(), b"old");
+    assert_ne!(
+        FileTime::from_last_modification_time(&fs::metadata(&destination).unwrap()),
+        source_time
+    );
     run(&["--modify-window=2", "--checksum"]);
     assert_eq!(fs::read(&destination).unwrap(), b"new");
 

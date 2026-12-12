@@ -826,8 +826,7 @@ mod tests {
         let dest = TempDir::new().unwrap();
         std::fs::write(source.path().join("file"), b"content").unwrap();
 
-        // Size+mtime quick equality needs timestamps preserved on the first
-        // transfer; bare copies now consistently honor the absence of -t.
+        // Match the CLI default so the first transfer preserves quick equality.
         let mut config = test_config();
         config.preserve.times = true;
         let first = local_session(&source, &dest, config.clone())
