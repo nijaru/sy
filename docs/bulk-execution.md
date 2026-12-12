@@ -1,0 +1,210 @@
+# Bulk execution for one-way sync
+
+**Proposal, not shipped behavior.** Replace the one-stream-per-small-file
+execution path, not the planner, CLI or filesystem contract. Start with fresh
+PULL. Keep [the architecture contract](architecture.md) as the acceptance test.
+
+## Decision
+
+Let the receiver request work well ahead of the writer. Bound that distance
+by **bytes and records**, not by the number of open files. A session can have
+thousands of small reads authorized, a few active source readers and one or a
+few destination writers. No file needs a round trip to release a disk worker.
+
+The planner still decides *what* may change. The source decides *how* to read
+an authorized input. The destination decides *whether* a prepared change can
+commit. The wire carries work and outcomes; it does not own those decisions.
+
+### Why change the unit of work?
+
+At `3db9217`, `src/engine/file.rs` opens the destination stage before calling
+`ConnectedSource::capture_into`. `src/remote/serve.rs` holds a scheduler permit
+through `serve_decoded_file_fetch`, which waits for an ACK. For ordinary PULL,
+`PreparedFileOperation::publish` sends that ACK **after** local publication.
+It closes the read transaction, not a remote publication. A lost ACK can leave
+a committed local file. This couples source capacity to destination latency.
+
+Even without disk cost, 2,800 independent files behind 256 slots require at
+least 11 reply waves if each slot needs a reply before reuse. At 30 ms per
+wave that's 330 ms before setup or directory work. The router already
+coalesces writes. Packing the three parts of one response into one frame is a
+useful CPU experiment, but it cannot remove that dependency. Widening the
+same window opened too many descriptors on a nonempty destination in testing.
+
+The [rsync pipeline](https://rsync.samba.org/how-rsync-works.html) passes file
+indices from generator to sender and streams results to a receiver. Borrow
+that separation. Unlike [Syncthing](https://docs.syncthing.net/specs/bep-v1.html),
+sy has no replicated index or version reconciliation. Unlike [restic packs](https://restic.readthedocs.io/en/stable/100_references.html),
+a transfer page needs no durable content address or repository lifecycle.
+Don't prehash unchanged trees to build a deduplication index.
+
+## Execution model
+
+1. **Discover and reconcile.** Keep the ordered, spillable scans, namespace
+   checks and sealed plan. Reconcile once, with the same selection, collision,
+   comparison and deletion policy for all directions. An unchanged run creates
+   no payload pipeline. A preview never opens a writer.
+2. **Schedule ready work.** A bounded cursor reads the plan. It can send a
+   run of independent ordinary creates ahead of native admission. Stop at
+   dependency boundaries, including backup work, respelling, replacements
+   and hardlink groups. Drain before switching to an exclusive operation.
+   Never reserve future work across a barrier that needs the same capacity.
+3. **Capture.** The source validates the selected path, identity and kind,
+   checks the opened version, reads bytes and requested metadata, then checks
+   the handle again. For small files one worker can do this for several
+   records sequentially. Close the reader before handing off a complete record.
+   A failed capture never emits a successful record for that item.
+4. **Receive and apply.** Match each record to an outstanding authorized item,
+   check its length and digest, then open a stage only when a native worker is
+   ready. Apply the actual captured metadata and reuse the existing destination
+   preparation, expectation, admission and publication operations. Report each
+   result, not the size of the batch. A worker may process many files; a file
+   owns its stage until commit or abort.
+5. **Drain.** Join every admitted worker. Only successful completion, including
+   required receipts and cleanup, permits the next destructive phase. Preserve
+   deletion, directory finalization and source removal dependencies. Connector
+   exit remains part of overall success.
+
+**Local:** lower the same decisions to native work. Keep direct copying,
+reflinks and sparse extents. No loopback protocol or mandatory digest pass.
+
+**PULL:** the client owns the plan and issues read requests. The agent returns
+captures. Only the client can admit local publication. A capture record is
+not permission to mutate its destination.
+
+**PUSH:** the client still owns the plan and captures the source. The agent
+validates each destination binding and prepares the stage. Return prepared
+IDs in groups, require an explicit publish decision for each ID, and report
+individual outcomes. Bound prepared stages independently of queued bytes.
+A full prepared queue must still accept publish and abort decisions. Do not
+reuse a PULL receipt as a PUSH commit, or promise the same latency for both.
+
+## Transport and resource ownership
+
+Use one negotiated bulk operation on the existing framed transport. Keep
+control and error traffic independently drainable. Start with a single ordered
+producer per direction; don't introduce a general task graph or per-file
+router entries. Keep large files, signatures and deltas on the existing
+streaming path. Flush a short page on a boundary or when no additional ready
+work is available; a partial page must never wait for its own reply.
+
+| Message | Meaning |
+|---|---|
+| Request page | Session-local ordinal range and bounded list of native relative paths, expected identities, sizes and capture intent. Reserve reply capacity first. |
+| Capture records | Exact requested ordinal, observed metadata, payload and digest, or explicit failure. Records can cross request-page boundaries in the response stream. |
+| Retirement | Contiguous prefix of consumed records, not a commit count. The next request can carry released capacity. |
+| Finish / abort | Confirm the final count and drain or cancel outstanding work. Missing records, extra data or premature EOF fail the operation. |
+
+Use ordinals only within the current operation. Start with paths and expected
+observations rather than an unbounded agent-side path table. Consider scan
+indices only if lookup storage and cleanup beat resending names. Reject wrong
+roles, ordinals, duplicates, size mismatches and oversized fields before
+allocation or mutation. Version the schema explicitly. Select the old path
+before dispatch when the capability is absent; never fall back after an
+uncertain effect.
+
+### Three independent limits
+
+- **Flight:** the receiver reserves a slot and the maximum decoded record
+  bytes, including metadata, before issuing a request. Count empty files.
+  Bound encoded requests and outstanding descriptions too. The sender may
+  not exceed the grant. Charge compression by decoded size. Reject records
+  too large for the lane before dispatch; send them through ordinary streaming.
+- **Native work:** use bounded, joined readers and writers. Charge descriptors,
+  scratch and stages separately. Explicit worker limits and constrained peers
+  remain ceilings. A read request does not reserve a destination handle.
+- **Outcomes:** keep a bounded ring keyed by ordinal. Release payload bytes
+  only when their last owner drops them. Release the outcome slot only after
+  the result is recorded. If a slow item blocks ordered retirement, stop
+  issuing work rather than growing the ring. A cumulative receipt is valid
+  only for a gap-free prefix; it cannot encode noncontiguous commits.
+
+Refill while work is draining, not after an entire window finishes. Initially
+use fixed bounded grants. Later size flight from observed useful throughput
+and reply delay, clamped to the two endpoints' limits. A scan duration alone
+is not a network measurement. If the plan ends, flush remaining work without
+waiting for another grant. Never hold inbound router permits while waiting
+for native work or for a control message queued behind that same permit.
+
+### Failure example
+
+Files 37 and 38 are ready. Writer 38 publishes first. Writer 37 encounters a
+late arrival. Stop new publication admission, preserve the arrival, join
+already admitted workers, abort owned unused stages and report 38 as committed.
+Neither the highest ordinal seen nor the last contiguous success describes
+this result. If PUSH loses a receipt, report dispatched but unconfirmed names
+as uncertain. Don't replay, mirror-delete or remove sources. Keep cleanup
+and transport errors alongside the primary failure.
+
+## Directory and setup costs
+
+Treat observations, not mutations, as the first directory batching unit.
+At preparation, request bounded groups of independent source directory checks.
+Use the same ordered dependency window for working access and parent creation.
+At finalization, **recapture** required source metadata after affected children,
+staging cleanup and deletion. Return per-name errors; don't replace late
+validation with scan metadata. A deep single chain and many siblings have
+different dependency shapes. Never require collecting the entire tree in RAM.
+
+Retain today's phase barriers in the first implementation. Measure handshake,
+scan, namespace qualification, plan sealing and shutdown separately. Combine
+independent reads or messages before relaxing any barrier. Only then consider
+admitting leaves under prepared parents while other branches prepare. Let idle
+workers take ready work; a permanent directory/file split wastes capacity and
+has regressed delayed copies in prior trials.
+
+## Evidence and limits
+
+A disposable feasibility test on Gentoo Linux 6.18, Btrfs, i9-13900KF, Rust
+1.99.1 and rsync 3.5.2 used the [pipe relay](benchmarks.md) with 2,800 × 1 KiB
+files. Six rotated samples per cell, median elapsed milliseconds. Delay applies
+to peer stdout only. The comparison used `-a --no-perms` for sy and rsync.
+Names, contents and descendant mtimes were checked after
+each run, including the source. This is not an SSH measurement.
+
+| Fresh PULL | sy `3db9217` | rsync | Probe: 256 ahead | Probe: 4,096 ahead |
+|---|---:|---:|---:|---:|
+| Flat, +0 ms | 358 | 86 | 61 | 61 |
+| Flat, +30 ms | 822 | 307 | 434 | 138 |
+| 700 directories, +0 ms | 674 | 94 | 77 | 71 |
+| 700 directories, +30 ms | 1,260 | 346 | 632 | 222 |
+
+The controlled comparison is **between the two probe columns**. Both used
+32-record requests, one sequential reader, one writer, a manifest, separate
+early and late directory reads, BLAKE3, staging and no-replace hardlink
+publication. The larger flight could request the entire fixture before the
+first file arrived. It did not open more destination files. At +30 ms the
+wide ranges were 630–634 versus 214–230 ms. At +0 ms the flat sy samples
+ranged from 140 to 549 ms; don't infer a stable baseline from that median.
+
+The probe knew the fixture shape, kept its manifest in memory and omitted sy's
+full planning, path confinement, negotiation, cancellation, cleanup and error
+semantics. It used a single terminal acknowledgement. **It is not a faster sy
+build.** The result supports decoupling read flight from open files. It does
+not establish production parity, the right credit size, or the cost of a
+fully checked receiver.
+
+## Migration and rejection criteria
+
+1. **Flat PULL vertical slice.** Use the existing sealed plan and real agent
+   for ordinary fresh small-file creates with basic metadata. Fall back to the
+   existing path for extended preservation, backups, hardlinks, deletion, rate
+   limits and timeouts until the lane supports them. Compare
+   the same receiver with limited and extended byte flight and against the
+   current scalar path. Instrument stage opens, CPU, wait time and wire bytes.
+2. **Wide PULL.** Batch the two directory observation phases independently.
+   Test mixed sizes and slow consumers, zero-length files, nonempty destinations,
+   deep chains and a narrow peer. Prove bounded memory and descriptor use on
+   trees much larger than flight. Exercise corrupt and missing records, partial
+   publication, late arrivals, cancellation and pipe saturation.
+3. **PUSH and consolidation.** Reuse record encoding and flow control, not
+   mutation authority. Test missing publish receipts and cleanup on peer loss.
+   Once the bulk path wins with equivalent behavior, remove redundant small-file
+   scheduling thresholds and per-file machinery for that workload. Keep scalar
+   operations where they serve a different contract.
+
+Compare against current sy and rsync on identical inputs, including unchanged,
+sparse-edit and large-file controls, constrained links and real SSH. Reject a
+new default that depends on unbounded lookahead, weakens the contract or cannot
+beat the simpler implementation reliably on its intended workloads. If the
+full receiver dominates, optimize its native work before adding protocol modes.

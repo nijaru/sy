@@ -2,8 +2,8 @@
 //!
 //! The server opens and validates the scanned source entry, streams its
 //! bytes, then closes the verified capture with `FileEnd` and a BLAKE3 digest.
-//! The client acknowledges verified capture before publishing its private
-//! destination stage. The ACK ends the read-only operation; it does not
+//! The caller owns the capture receipt. Ordinary PULL sends it after local
+//! publication; the ACK ends the read-only operation and does not itself
 //! report destination success.
 
 use crate::endpoint::{io::Preservation, Capabilities};

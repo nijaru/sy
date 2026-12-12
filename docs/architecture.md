@@ -40,6 +40,8 @@ request or network round trip. Group independent work and overlap stages when
 the dependencies below permit it. Change internal interfaces, scheduling,
 storage, byte algorithms and the private protocol as measurements warrant.
 Retire superseded paths rather than maintaining competing engines.
+The [bulk execution proposal](bulk-execution.md) describes a possible migration,
+not a requirement or a shipped feature.
 
 ## Scope and failure model
 
