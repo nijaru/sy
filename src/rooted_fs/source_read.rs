@@ -108,6 +108,16 @@ impl<'a> SourceRead<'a> {
         Err(RootedFsError::UnsupportedPlatform)
     }
 
+    pub(crate) fn require_binding(&self, expected: [u8; 32]) -> Result<()> {
+        #[cfg(unix)]
+        if self.binding != expected {
+            return Err(self.changed());
+        }
+        #[cfg(not(unix))]
+        let _ = expected;
+        Ok(())
+    }
+
     pub(crate) fn changed(&self) -> RootedFsError {
         self.rooted.changed_source_read(&self.path)
     }

@@ -202,20 +202,21 @@ impl RootedFs {
     ) -> Result<T> {
         self.check_source_run()?;
         self.verify_source_root_path_blocking()?;
-        let (mut parent, mut name) = match pin {
-            Some(_) => (
-                None,
-                path.as_path()
-                    .file_name()
-                    .ok_or(RootedFsError::InvalidRelativePath)?
-                    .to_owned(),
-            ),
-            None => {
-                let (fd, name) = self
-                    .open_parent_blocking(path.as_path())
-                    .map_err(|error| source_read_race(error, path.as_path()))?;
-                (Some(fd), name)
-            }
+        // A top-level leaf already has a held parent. Borrow the root just
+        // as we borrow a directory pin; a followed link can still replace it.
+        let root_leaf =
+            self.destination_namespace.is_none() && path.as_path().parent() == Some(Path::new(""));
+        let (mut parent, mut name) = if pin.is_some() || root_leaf {
+            let name = path
+                .as_path()
+                .file_name()
+                .ok_or(RootedFsError::InvalidRelativePath)?;
+            (None, name.to_owned())
+        } else {
+            let (fd, name) = self
+                .open_parent_blocking(path.as_path())
+                .map_err(|error| source_read_race(error, path.as_path()))?;
+            (Some(fd), name)
         };
         let pinned_fd = pin.map_or(self.root_fd.as_raw_fd(), |pin| pin.raw());
         let mut parent_raw = parent.as_ref().map_or(pinned_fd, |fd| fd.as_raw_fd());

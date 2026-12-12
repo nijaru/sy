@@ -955,8 +955,8 @@ pub(super) fn capture_small_source(
     TransferSummary,
     crate::endpoint::source_input::ClosedInput,
 )> {
-    let (source, bytes) = source.read(|file| {
-        let mut bytes = Vec::with_capacity(expected_size as usize);
+    let (closed, bytes) = source.read_and_finish(|file| {
+        let mut bytes = Vec::with_capacity(expected_size as usize + 1);
         file.take(expected_size + 1).read_to_end(&mut bytes)?;
         Ok(bytes)
     })?;
@@ -977,7 +977,6 @@ pub(super) fn capture_small_source(
     } else {
         Some(LiteralEncoder::new(compression.as_ref(), expected_size).encode(Bytes::from(bytes))?)
     };
-    let closed = source.finish()?;
     Ok((item, summary, closed))
 }
 

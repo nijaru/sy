@@ -118,13 +118,7 @@ impl SourceFile {
         size: u64,
         request: crate::endpoint::source_capture::CaptureRequest,
     ) -> crate::remote::transfer::Result<crate::endpoint::source_capture::SourceCapture> {
-        let source = Self::capture_blocking(rooted, relative, identity, size)?;
-        let input = crate::endpoint::io::NativeSource::from_opening(
-            source.file,
-            Some(source.observation.rooted),
-            source.observation.relative,
-            source.version,
-        )?;
+        let input = Self::capture_blocking(rooted, relative, identity, size)?.into_input()?;
         let capture =
             crate::endpoint::source_capture::SourceCapture::capture_blocking(input, request)?;
         if capture.metadata().size != size {
@@ -152,7 +146,13 @@ impl SourceFile {
             .map_err(|error| changed(error, &relative))?;
         let metadata = file.metadata()?;
         let version = crate::endpoint::FileVersion::capture_from_metadata(&metadata)?;
-        let source = Self {
+        if metadata.len() != size
+            || crate::endpoint::source_identity::metadata_identity(&metadata, EntryKind::File)
+                != Some(identity)
+        {
+            return Err(changed(rooted.changed_source_read(&relative), &relative));
+        }
+        Ok(Self {
             observation: SourceObservation {
                 binding,
                 rooted,
@@ -162,43 +162,17 @@ impl SourceFile {
             },
             file,
             version,
-        };
-        // The single rooted walk already bound the path binding, leaf
-        // identity/size, and descriptor observation. Remaining capture-time
-        // checks are descriptor-only; full path revalidation still runs on
-        // later member/finish validation through `validate_blocking`.
-        let metadata = source.file.metadata()?;
-        let observation = &source.observation;
-        if !metadata.is_file()
-            || metadata.len() != observation.size
-            || crate::endpoint::source_identity::metadata_identity(&metadata, EntryKind::File)
-                != Some(observation.identity)
-        {
-            return Err(changed(
-                observation
-                    .rooted
-                    .changed_source_read(&observation.relative),
-                &observation.relative,
-            ));
-        }
-        let version_error = |error: crate::error::SyncError| match error {
-            crate::error::SyncError::SourceChanged { .. } => changed(
-                observation
-                    .rooted
-                    .changed_source_read(&observation.relative),
-                &observation.relative,
-            ),
-            error => SourceFileError::Input(error),
-        };
-        source
-            .version
-            .verify_metadata(&metadata, &observation.relative)
-            .map_err(version_error)?;
-        source
-            .version
-            .verify(&source.file, &observation.relative)
-            .map_err(version_error)?;
-        Ok(source)
+        })
+    }
+
+    fn into_input(self) -> crate::error::Result<crate::endpoint::io::NativeSource> {
+        crate::endpoint::io::NativeSource::from_opening(
+            self.file,
+            self.observation.rooted,
+            self.observation.relative,
+            self.version,
+            self.observation.binding,
+        )
     }
 
     #[cfg(all(test, unix))]
@@ -693,7 +667,10 @@ mod tests {
             root.path().join("alternate/file"),
         )
         .unwrap();
+        // Independent runs: any detected race cuts off that run.
         let source = capture(root.path(), "selected/file");
+        let opening = capture(root.path(), "selected/file");
+        let input = capture(root.path(), "selected/file").into_input().unwrap();
         let original = source.observation.identity;
         std::fs::rename(root.path().join("selected"), root.path().join("held")).unwrap();
         std::fs::rename(root.path().join("alternate"), root.path().join("selected")).unwrap();
@@ -716,6 +693,16 @@ mod tests {
         assert!(matches!(
             source.validate_blocking(),
             Err(SourceFileError::Changed { .. })
+        ));
+        // The production handoff must not rediscover the alternate
+        // parent and adopt it as the original opening.
+        assert!(matches!(
+            opening.into_input(),
+            Err(crate::error::SyncError::SourceChanged { .. })
+        ));
+        assert!(matches!(
+            input.read_and_finish::<()>(|_| panic!("admitted a rebound parent")),
+            Err(crate::error::SyncError::SourceChanged { .. })
         ));
         assert_eq!(
             std::fs::read(root.path().join("held/file")).unwrap(),

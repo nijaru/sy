@@ -28,9 +28,12 @@ every binding and discards the cache before execution.
 
 Each of 64 controller slots owns one stream of up to 32 requests, including
 empty files. A request record is at most 2,048 bytes plus a two-byte length.
-The agent checks each source against its planned identity and size and closes
-the input before returning the page. The reply binds the request digest to
-ordered records with metadata, literal bytes and individual BLAKE3 digests.
+The agent checks each source against its planned identity and size. It checks
+metadata and byte reads against the parent identity and name recorded at open.
+A different parent containing a hardlink to the same inode fails that check.
+A single-pass read verifies and closes the input before encoding its bytes.
+The reply binds the request digest to ordered records with metadata, literal
+bytes and individual BLAKE3 digests.
 The client verifies the entire reply before acknowledging the read. A bad or
 missing record fails the run; the client does not retry the page as scalar work.
 

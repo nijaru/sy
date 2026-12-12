@@ -204,6 +204,31 @@ fixture where sy lost to its own previous build in four of five pairs.
 These results do not establish a general lead over rsync or predict SSH
 performance.
 
+## Carrying the source binding through capture
+
+Reusing the original parent identity and name removed repeated lookups.
+In eight alternating, instrumented runs without delay, median CPU time in
+flat file capture fell from 180 to 94 ms. That counts the agent's native
+reader threads, not elapsed time. On the wide tree, capture fell from 174
+to 161 ms while destination writer CPU rose from 241 to 389 ms.
+
+Median elapsed milliseconds in separate uninstrumented runs, same Gentoo
+Btrfs pipe setup. Nine rotations per cell for 2,800 files and six for 6,901.
+
+| Fresh PULL | Added delay | sy `502300d` | sy retaining the opening binding | rsync |
+|---|---:|---:|---:|---:|
+| Flat | 0 ms | 88 | 96 | 93 |
+| Flat | 30 ms | 238 | 234 | 306 |
+| 700 directories | 0 ms | 166 | 151 | 104 |
+| 700 directories | 30 ms | 386 | 376 | 349 |
+| 6,901 files | 0 ms | 182 | 163 | 182 |
+| 6,901 files | 30 ms | 686.5 | 682.5 | 748.5 |
+
+The new build beat rsync in all 15 delayed flat comparisons, but the
+smaller flat result without delay was inconclusive. A 12-rotation repeat
+there measured 109.5/93/90.5 ms, with five wins and two ties against the
+previous sy. On the wide tree that repeat measured 163/158.5/94.5 ms.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

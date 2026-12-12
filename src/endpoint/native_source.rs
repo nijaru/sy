@@ -14,7 +14,8 @@ mod tests;
 enum Input {
     Unopened {
         file: File,
-        rooted: Option<RootedFs>,
+        rooted: RootedFs,
+        binding: [u8; 32],
     },
     Source(SourceRead<'static>),
     Local(File),
@@ -108,7 +109,6 @@ pub struct NativeSource {
     version: FileVersion,
     path: RelativePath,
     preservation: Option<[u8; 32]>,
-    binding: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for NativeSource {
@@ -124,28 +124,38 @@ impl NativeSource {
     #[cfg(any(unix, test))]
     pub(crate) fn new(file: File, rooted: Option<RootedFs>, path: RelativePath) -> Result<Self> {
         let version = FileVersion::capture(&file)?;
-        Self::from_opening(file, rooted, path, version)
+        let Some(rooted) = rooted else {
+            return Ok(Self {
+                input: Input::Local(file),
+                version,
+                path,
+                preservation: None,
+            });
+        };
+        let binding = rooted
+            .source_input_binding_blocking(&path)
+            .map_err(super::local::map_source_rooted_fs_error)?;
+        Self::from_opening(file, rooted, path, version, binding)
     }
 
     pub(crate) fn from_opening(
         file: File,
-        rooted: Option<RootedFs>,
+        rooted: RootedFs,
         path: RelativePath,
         version: FileVersion,
+        binding: [u8; 32],
     ) -> Result<Self> {
-        let binding = rooted
-            .as_ref()
-            .map(|rooted| rooted.source_input_binding_blocking(&path))
-            .transpose()
-            .map_err(super::local::map_source_rooted_fs_error)?;
         let input = Self {
-            binding,
-            input: Input::Unopened { file, rooted },
+            input: Input::Unopened {
+                file,
+                rooted,
+                binding,
+            },
             version,
             path,
             preservation: None,
         };
-        input.verify_version()?;
+        input.verify()?;
         Ok(input)
     }
 
@@ -167,55 +177,45 @@ impl NativeSource {
 
     pub(super) fn opened_by_direct_tree(&self, owner: &RootedFs, path: &RelativePath) -> bool {
         &self.path == path
-            && matches!(&self.input, Input::Unopened { rooted: Some(rooted), .. }
+            && matches!(&self.input, Input::Unopened { rooted, .. }
                 if rooted.uses_direct_source_address() && rooted.same_source_run(owner))
     }
 
     fn verify_version(&self) -> Result<()> {
-        if let (
-            Some(binding),
-            Input::Unopened {
-                rooted: Some(rooted),
-                ..
-            },
-        ) = (self.binding, &self.input)
-        {
-            if rooted
-                .source_input_binding_blocking(&self.path)
-                .map_err(super::local::map_source_rooted_fs_error)?
-                != binding
-            {
-                return Err(super::local::map_source_rooted_fs_error(
-                    rooted.changed_source_read(&self.path),
-                ));
-            }
-        }
         let result = self.version.verify(self.file(), &self.path);
         if matches!(&result, Err(SyncError::SourceChanged { .. })) {
             let changed = match &self.input {
-                Input::Unopened {
-                    rooted: Some(rooted),
-                    ..
-                } => Some(rooted.changed_source_read(&self.path)),
-                Input::Source(read) => Some(read.changed()),
-                _ => None,
+                Input::Unopened { rooted, .. } => rooted.changed_source_read(&self.path),
+                Input::Source(read) => read.changed(),
+                Input::Local(_) => return result,
             };
-            if let Some(error) = changed {
-                return Err(super::local::map_source_rooted_fs_error(error));
-            }
+            return Err(super::local::map_source_rooted_fs_error(changed));
         }
         result
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
-        self.verify_version()?;
-        let Input::Source(read) = &self.input else {
-            return Ok(());
-        };
-        read.verify()
-            .map_err(super::local::map_source_rooted_fs_error)?;
-        // Binding replay may perform native lookups. Keep the same opening
-        // version on both sides; an edit during that check is still in-window.
+        match &self.input {
+            Input::Unopened {
+                rooted, binding, ..
+            } => {
+                if rooted
+                    .source_input_binding_blocking(&self.path)
+                    .map_err(super::local::map_source_rooted_fs_error)?
+                    != *binding
+                {
+                    return Err(super::local::map_source_rooted_fs_error(
+                        rooted.changed_source_read(&self.path),
+                    ));
+                }
+            }
+            // The admitted window brackets the named lookup with strict
+            // native stats. Also compare its result to the original version.
+            Input::Source(read) => read
+                .verify()
+                .map_err(super::local::map_source_rooted_fs_error)?,
+            Input::Local(_) => {}
+        }
         self.verify_version()
     }
 
@@ -250,10 +250,13 @@ impl NativeSource {
         let captured = match &self.input {
             Input::Unopened {
                 file,
-                rooted: Some(rooted),
+                rooted,
+                binding,
             } => {
                 let read = rooted
                     .begin_source_input_read_blocking(&self.path, file)
+                    .map_err(super::local::map_source_rooted_fs_error)?;
+                read.require_binding(*binding)
                     .map_err(super::local::map_source_rooted_fs_error)?;
                 let captured = capture(&read).map_err(super::local::map_source_rooted_fs_error)?;
                 read.finish()
@@ -263,7 +266,7 @@ impl NativeSource {
             Input::Source(read) => {
                 capture(read).map_err(super::local::map_source_rooted_fs_error)?
             }
-            Input::Unopened { rooted: None, .. } | Input::Local(_) => {
+            Input::Local(_) => {
                 return Err(SyncError::Config(
                     "input cannot bind requested preservation to its held file".into(),
                 ));
@@ -274,22 +277,39 @@ impl NativeSource {
     }
 
     fn begin(self) -> Result<Self> {
-        self.verify()?;
-        // Admission is lazy, but never resets the opening version captured by
-        // `new`, including across preservation, fallback and second passes.
-        let input = match self.input {
-            Input::Unopened {
-                file,
-                rooted: Some(rooted),
-            } => Input::Source(
-                rooted
-                    .begin_owned_source_input_read_blocking(self.path.clone(), file)
-                    .map_err(super::local::map_source_rooted_fs_error)?,
-            ),
-            Input::Unopened { file, rooted: None } => Input::Local(file),
-            input => input,
+        // Use the same rooted walk to admit the file and check its original
+        // parent. Do not adopt a new binding between verification and read.
+        let Input::Unopened {
+            file,
+            rooted,
+            binding,
+        } = self.input
+        else {
+            self.verify()?;
+            return Ok(self);
         };
-        Ok(Self { input, ..self })
+        let read = rooted
+            .begin_owned_source_input_read_blocking(self.path.clone(), file)
+            .map_err(super::local::map_source_rooted_fs_error)?;
+        read.require_binding(binding)
+            .map_err(super::local::map_source_rooted_fs_error)?;
+        let input = Self {
+            input: Input::Source(read),
+            ..self
+        };
+        input.verify_version()?;
+        Ok(input)
+    }
+
+    /// A single-pass producer needs one closing check, not a verified
+    /// intermediate handle followed immediately by a second closing check.
+    pub(crate) fn read_and_finish<T>(
+        self,
+        read: impl FnOnce(&File) -> std::io::Result<T>,
+    ) -> Result<(super::source_input::ClosedInput, T)> {
+        let input = self.begin()?;
+        let value = read(input.file())?;
+        Ok((input.finish()?, value))
     }
 
     /// Run blocking IO and retain the same input version for subsequent passes.
