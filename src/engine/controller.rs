@@ -22,6 +22,9 @@ use std::sync::Arc;
 mod workers;
 use workers::{dispatch_batch, DirectoryPool, WorkerSet as JoinSet};
 
+/// Completed transfers per adaptive leaf-window sample.
+pub(crate) const COMPACT_SAMPLE_FILES: u64 = 128;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ControllerError {
     #[error(transparent)]
@@ -290,6 +293,11 @@ impl SyncPlan {
 
     pub(crate) const fn planned_file_creates(&self) -> u64 {
         self.semantic_summary.files_created
+    }
+
+    #[cfg(feature = "ssh")]
+    pub(crate) const fn planned_file_updates(&self) -> u64 {
+        self.semantic_summary.files_updated
     }
 
     pub(crate) const fn planned_directory_creates(&self) -> u64 {

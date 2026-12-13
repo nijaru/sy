@@ -28,7 +28,7 @@ impl LeafWindow {
         let Some((previous, start)) = self.sample else {
             return self.ceiling;
         };
-        if completed - previous >= 128 {
+        if completed - previous >= COMPACT_SAMPLE_FILES {
             let now = now();
             if now.duration_since(start) > Duration::from_millis(20) {
                 self.sample = None;

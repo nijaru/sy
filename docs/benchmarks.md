@@ -818,7 +818,7 @@ that phase took 77 ms at the automatic setting and 6 ms with `-j8`.
 The client had 107 versus 21 threads at the end of the phase. Restricting
 only stage creation did not reproduce the full gain in release comparisons.
 
-PULL now also uses its existing adaptive start for eligible updates with
+At `97c59e1`, PULL began using its adaptive start for eligible updates with
 at least 512 scanned source files, no source or basis file over 16 KiB,
 and a first scan entry in under 2 ms. It starts with eight concurrent
 file operations and restores the normal window if a sample of 128 transfers
@@ -841,6 +841,36 @@ At zero delay on Btrfs, median child CPU time for 70 edits fell from 355
 to 177 ms, versus 73 ms for rsync. Elapsed time still varied from 53 to
 177 ms for the candidate, and from 216 to 754 ms for the dense edit.
 Neither delayed comparison showed a clear improvement.
+
+### Short bursts of updates
+
+For the same small-file update workload, PULL now accepts a first entry
+in under 5 ms when planned file creates and updates total at most 128.
+That much work can finish before the scheduler would adjust the window.
+Applying the longer cutoff to all updates slowed some dense runs, so larger
+plans and fresh copies keep the 2 ms cutoff.
+
+Median elapsed ms for 70 edits on Gentoo Btrfs, nine interleaved release
+runs per delay, **`97c59e1` / after / rsync 3.5.2**. The pipe delays replies
+only; the first-entry measurement also includes remote enumeration.
+
+| Added delay | Elapsed | Wins vs `97c59e1` |
+|---|---:|---:|
+| 0 ms | 74 / 76 / 81 | 3/9 |
+| 1 ms | 169 / 98 / 104 | 9/9 |
+| 2 ms | 173 / 121 / 112 | 9/9 |
+| 3 ms | 178 / 143 / 123 | 9/9 |
+| 5 ms | 195 / 191 / 146 | 5/9 |
+
+At 1 ms, median child CPU time fell from 362 to 208 ms, still more than
+twice rsync's 90 ms. With all processes pinned to CPUs 0 and 1, elapsed
+time at 1 ms fell from 135 to 75 ms (6/6 wins; rsync 55 ms). Neither the
+zero-delay nor 5 ms control showed a clear improvement.
+
+At 2 ms, the new build won all six pairs each with 16 and 128 edits,
+and three of six each with 129 and 512 edits. With all 2,800 files edited,
+the schedule was unchanged and timings varied: 625 → 700 ms at 1 ms
+(2/5 wins) and 632 → 604 ms at 2 ms (3/5).
 
 ## Reproduce
 

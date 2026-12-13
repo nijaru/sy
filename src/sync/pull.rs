@@ -219,7 +219,7 @@ impl PullScan {
         &self,
         config: &SyncConfig,
         baseline: usize,
-        creates: u64,
+        (creates, updates): (u64, u64),
         operations: u64,
         headroom: bool,
         pages: bool,
@@ -253,9 +253,18 @@ impl PullScan {
             && creates < self.files
             && small
             && whole_file_working_set(self.largest_basis) == whole_file_working_set(0);
+        // A short burst can finish before the adaptive window takes its
+        // first sample. On longer runs, extra fetch turns outweigh the
+        // startup savings unless the first entry arrived very quickly.
+        let compact_ms =
+            if small_updates && creates + updates <= sy::engine::controller::COMPACT_SAMPLE_FILES {
+                5
+            } else {
+                2
+            };
         match self.first_entry_delay {
             Some(delay)
-                if delay < std::time::Duration::from_millis(2)
+                if delay < std::time::Duration::from_millis(compact_ms)
                     && ((fresh_shape && operations == creates) || small_updates) =>
             {
                 PullSchedule::CompactStart
@@ -616,7 +625,7 @@ async fn execute_bound(
     let schedule = scan.schedule(
         config,
         max_in_flight.get(),
-        plan.planned_file_creates(),
+        (plan.planned_file_creates(), plan.planned_file_updates()),
         plan.operations(),
         remote.supports_wide_transfers() && sy::resource::ProcessProfile::supports_wide_transfers(),
         cfg!(unix)
@@ -809,57 +818,84 @@ mod tests {
             largest_basis: 16 * 1024,
             outside_page_shape: false,
         };
-        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Wide);
+        let fresh = (512, 0);
+        let schedule = |scan: &PullScan, files| scan.schedule(&config, 64, files, 512, true, false);
+        assert_eq!(schedule(&scan, fresh), Wide);
         for (shared, files, mib) in [(true, 256, 64), (false, 128, 32)] {
             let budget = wide_pull_budget(shared);
             assert_eq!(budget.active_files, files);
             assert_eq!(budget.buffered_bytes, mib << 20);
         }
-        assert_eq!(scan.schedule(&config, 64, 512, 512, false, false), Ordinary);
-        assert_eq!(scan.schedule(&config, 1, 512, 512, true, false), Ordinary);
-        assert_eq!(scan.schedule(&config, 64, 511, 511, true, false), Ordinary);
+        assert_eq!(
+            scan.schedule(&config, 64, fresh, 512, false, false),
+            Ordinary
+        );
+        assert_eq!(scan.schedule(&config, 1, fresh, 512, true, false), Ordinary);
+        assert_eq!(
+            scan.schedule(&config, 64, (511, 0), 511, true, false),
+            Ordinary
+        );
         // On a slow link, a large existing-destination plan also widens;
         // the byte budget, not the create shape, bounds resident data.
         scan.files += 1;
-        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Wide);
+        assert_eq!(schedule(&scan, fresh), Wide);
         scan.files -= 1;
         scan.largest += 1;
-        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Wide);
+        assert_eq!(schedule(&scan, fresh), Wide);
         scan.largest -= 1;
         scan.first_entry_delay = Some(Duration::from_millis(19));
-        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Ordinary);
+        assert_eq!(schedule(&scan, fresh), Ordinary);
         scan.first_entry_delay = Some(Duration::from_millis(2));
-        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Ordinary);
+        assert_eq!(schedule(&scan, fresh), Ordinary);
+        assert_eq!(schedule(&scan, (0, 128)), CompactStart);
+        assert_eq!(schedule(&scan, (1, 128)), Ordinary);
+        scan.first_entry_delay = Some(Duration::from_millis(4));
+        assert_eq!(schedule(&scan, (64, 64)), CompactStart);
+        scan.first_entry_delay = Some(Duration::from_millis(5));
+        assert_eq!(schedule(&scan, (0, 70)), Ordinary);
         scan.first_entry_delay = Some(Duration::from_millis(1));
+        assert_eq!(schedule(&scan, (0, 512)), CompactStart);
+        assert_eq!(schedule(&scan, fresh), CompactStart);
         assert_eq!(
-            scan.schedule(&config, 64, 512, 512, true, false),
-            CompactStart
-        );
-        assert_eq!(
-            scan.schedule(&config, 64, 512, 512, true, true),
+            scan.schedule(&config, 64, fresh, 512, true, true),
             PullSchedule::Pages
         );
-        assert_eq!(scan.schedule(&config, 64, 512, 513, true, false), Ordinary);
-        assert_eq!(scan.schedule(&config, 64, 0, 512, true, true), CompactStart);
+        assert_eq!(
+            scan.schedule(&config, 64, fresh, 513, true, false),
+            Ordinary
+        );
+        assert_eq!(
+            scan.schedule(&config, 64, (0, 70), 512, true, true),
+            CompactStart
+        );
         scan.largest_basis += 1;
-        assert_eq!(scan.schedule(&config, 64, 0, 512, true, false), Ordinary);
+        assert_eq!(schedule(&scan, (0, 70)), Ordinary);
         scan.largest_basis -= 1;
         scan.outside_page_shape = true;
         assert_eq!(
-            scan.schedule(&config, 64, 512, 512, true, true),
+            scan.schedule(&config, 64, fresh, 512, true, true),
             CompactStart
         );
         scan.outside_page_shape = false;
         config.automatic_parallel = false;
-        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Ordinary);
+        assert_eq!(
+            scan.schedule(&config, 64, fresh, 512, true, false),
+            Ordinary
+        );
         config.automatic_parallel = true;
         config.preserve.hardlinks = true;
-        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Ordinary);
+        assert_eq!(
+            scan.schedule(&config, 64, fresh, 512, true, false),
+            Ordinary
+        );
         config.preserve.hardlinks = false;
         scan.first_entry_delay = Some(Duration::from_millis(20));
         scan.files = 2800;
-        assert_eq!(scan.schedule(&config, 64, 70, 511, true, false), Ordinary);
-        assert_eq!(scan.schedule(&config, 64, 70, 512, true, false), Wide);
+        assert_eq!(
+            scan.schedule(&config, 64, (70, 0), 511, true, false),
+            Ordinary
+        );
+        assert_eq!(scan.schedule(&config, 64, (70, 0), 512, true, false), Wide);
     }
 
     /// The full pull pipeline over an in-memory duplex: remote scan + whole-
