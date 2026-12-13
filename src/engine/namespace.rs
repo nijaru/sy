@@ -302,6 +302,20 @@ pub trait NamespaceQualification: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Batch form of `qualify_namespace_write`. The default checks each
+    /// path in order; implementations may coalesce the blocking work.
+    fn qualify_namespace_writes<'a>(
+        &'a self,
+        paths: &'a [RelativePath],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            for path in paths {
+                self.qualify_namespace_write(path).await?;
+            }
+            Ok(())
+        })
+    }
+
     fn qualify_directory_replacement<'a>(
         &'a self,
         _path: &'a RelativePath,

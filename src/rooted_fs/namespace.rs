@@ -70,6 +70,7 @@ pub struct DestinationNamespace {
     mount_policy: DestinationMountPolicy,
     pub(super) pending_copied_root: bool,
     planning_profiles: Arc<Mutex<Option<PlanningProfiles>>>,
+    mirror: Option<Arc<Mirror>>,
 }
 impl std::fmt::Debug for DestinationNamespace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -795,6 +796,49 @@ fn observed_open_error(error: RootedFsError, path: &Path) -> RootedFsError {
 }
 
 impl DestinationNamespace {
+    /// Batch form of `check_parent_writable`: one blocking hop and one
+    /// catalogue acquisition for the whole batch, with the same per-parent
+    /// planning-cache updates and first-failure error as sequential calls.
+    async fn check_parents_writable(&self, parents: Vec<PathBuf>) -> NamespaceResult<()> {
+        let owner = Arc::clone(&self.owner);
+        let planning = Arc::clone(&self.planning_profiles);
+        tokio::task::spawn_blocking(move || {
+            let mut catalogue = owner.lock().map_err(|_| invalid())?;
+            catalogue.operation(|catalogue| {
+                let anchor = Arc::clone(&catalogue.anchor);
+                for parent in &parents {
+                    {
+                        let cache = planning.lock().map_err(|_| invalid())?;
+                        if cache.as_ref().is_some_and(|cache| {
+                            cache.writable_parent.as_ref().is_some_and(|checked| {
+                                checked == parent
+                                    || (checked.as_os_str().is_empty()
+                                        && cache.predicted.contains_key(parent))
+                            })
+                        }) {
+                            continue;
+                        }
+                    }
+                    catalogue.walk_from_checked(
+                        Path::new(""),
+                        &anchor,
+                        parent,
+                        true,
+                        WalkCheck::WriteParent,
+                    )?;
+                    // This is a planning observation, not mutation authority.
+                    if let Some(cache) = planning.lock().map_err(|_| invalid())?.as_mut() {
+                        cache.writable_parent = Some(parent.clone());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| NamespacePreflightError::Worker(e.to_string()))?
+        .map_err(namespace_error)
+    }
+
     async fn check_parent_writable(&self, parent: PathBuf) -> NamespaceResult<()> {
         let owner = Arc::clone(&self.owner);
         let planning = Arc::clone(&self.planning_profiles);
@@ -851,6 +895,26 @@ impl DestinationNamespace {
                 if let Some((_, profile)) = cache.recent.iter().find(|(parent, _)| parent == &path)
                 {
                     return Ok(*profile);
+                }
+            }
+        }
+        // Pre-seal, an observed record's stored profile is exactly what the
+        // locked path below returns without walking. The mirror holds the
+        // same records scan-time discovery inserted, so a hit needs no
+        // catalogue lock or blocking hop. Misses, predicted records and a
+        // poisoned catalogue keep the locked path and its exact errors.
+        if let Some(mirror) = &self.mirror {
+            if !mirror.sealed.load(Ordering::Relaxed)
+                && mirror.enabled.load(Ordering::Relaxed)
+                && !mirror.poisoned.load(Ordering::Relaxed)
+                && bounded(&path).is_ok()
+            {
+                if let Ok(map) = mirror.map.read() {
+                    if let Some(record) = map.get(&key(&path)) {
+                        if record.observed.is_some() {
+                            return Ok(record.profile);
+                        }
+                    }
                 }
             }
         }
@@ -1125,6 +1189,22 @@ impl NamespaceQualification for DestinationNamespace {
                 None => self.prefix.clone(),
             };
             self.check_parent_writable(parent).await
+        })
+    }
+
+    fn qualify_namespace_writes<'a>(
+        &'a self,
+        paths: &'a [RelativePath],
+    ) -> BoxFuture<'a, NamespaceResult<()>> {
+        Box::pin(async move {
+            let parents = paths
+                .iter()
+                .map(|path| match path.parent() {
+                    Some(parent) => self.prefix.join(parent.as_path()),
+                    None => self.prefix.clone(),
+                })
+                .collect();
+            self.check_parents_writable(parents).await
         })
     }
 
@@ -1621,7 +1701,7 @@ impl RootedFs {
             let mirror = Arc::clone(&c.mirror);
             let owner = Arc::new(Mutex::new(c));
             self.destination_namespace = Some(Arc::clone(&owner));
-            self.destination_mirror = Some(mirror);
+            self.destination_mirror = Some(Arc::clone(&mirror));
             self.namespace_qualification_required = true;
             let planning_profiles = Arc::new(Mutex::new(Some(PlanningProfiles::default())));
             let mount_policy = self.mount_policy;
@@ -1633,6 +1713,7 @@ impl RootedFs {
                     mount_policy,
                     pending_copied_root: false,
                     planning_profiles,
+                    mirror: Some(mirror),
                 },
             ))
         })

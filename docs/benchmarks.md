@@ -599,6 +599,36 @@ median to 529 ms in the split accounting of the first set. Dense wall
 time is now at parity with rsync in median, though total CPU remains
 several times higher.
 
+## Namespace qualification batches on PUSH
+
+Handler timers on the agent put the remaining planning-phase wall time in
+namespace requests: 24 requests whose per-path work was mostly hopping
+to a blocking thread and acquiring the catalogue lock (actual profile
+work measured ~9 µs per path against ~90–180 µs wall). Two changes:
+
+- `profile()` pre-seal now returns an observed record's stored profile
+  from the catalogue mirror when present. Scan-time discovery inserts
+  those records before qualification requests arrive, so the common case
+  needs neither the catalogue lock nor a blocking hop. Misses, predicted
+  records, a sealed catalogue and tape spill keep the locked walk.
+- Write-access checks for a batch of paths run as one blocking hop under
+  one catalogue acquisition (`qualify_namespace_writes`), with the same
+  per-parent planning-cache updates and first-failure error as sequential
+  calls. The engine trait default keeps the sequential loop for other
+  implementations.
+
+Pooled interleaved rotations on Gentoo Btrfs, median wall milliseconds:
+
+| PUSH | sy `c8e62b4` | revised | rsync |
+|---|---:|---:|---:|
+| 700 edits (21 pairs) | 154 | 143 (11/21 wins) | 98 |
+| 70 edits (9 pairs) | 75 | 68 (5/9 wins, ahead of rsync's 97 median) | 97 |
+| unchanged (3 pairs) | 66 | 59 | 74 |
+
+Total CPU was unchanged in median on the dense shape (734 vs 736 ms)
+while agent CPU fell from 463 to 439 ms in the first set's split
+accounting. The win is planning-phase latency, not transfer work.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

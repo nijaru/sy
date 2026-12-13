@@ -250,11 +250,12 @@ impl NamespaceHandler {
     }
 
     async fn check_parents_write(&self, paths: Vec<RelativeWirePath>) -> Result<()> {
+        let mut decoded = Vec::with_capacity(paths.len());
         for path in paths {
             self.sender.check_active()?;
-            let path = decode_relative_path(path, self.peer)?;
-            self.authority.qualify_namespace_write(&path).await?;
+            decoded.push(decode_relative_path(path, self.peer)?);
         }
+        self.authority.qualify_namespace_writes(&decoded).await?;
         Ok(())
     }
 
