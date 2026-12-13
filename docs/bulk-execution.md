@@ -17,8 +17,14 @@ respelling or type replacement keeps the plan on the scalar path.
 
 Scanned source files must be at most 16 KiB. Fresh copies require shared
 private staging. Plans with updates also limit scanned basis files to
-16 KiB and can use ordinary staging in each destination parent. Directory
-work requires `DIRECTORY_PAGE`. Extended preservation, hardlinks, backups,
+16 KiB and can use ordinary staging in each destination parent. Source paths
+longer than 1,024 bytes disable pages. Plans with directory work still require
+`DIRECTORY_PAGE`, but only shallow trees group independent sibling directories.
+For nested updates the controller prepares directories in dependency order,
+fetches file pages after all parents are ready, then finalizes directories
+in postorder. Fresh nested copies keep the ordinary file window.
+
+Extended preservation, hardlinks, backups,
 deletion, compression, timeouts and rate limits keep their ordinary execution
 paths. No protocol change is needed to fetch updates from a page-capable peer.
 

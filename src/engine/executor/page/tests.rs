@@ -10,6 +10,7 @@ async fn setup(
     writer: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
     source: &tempfile::TempDir,
     destination: &tempfile::TempDir,
+    directory_pages: bool,
 ) -> (
     ClientRemoteSession,
     SyncExecutor,
@@ -61,7 +62,7 @@ async fn setup(
 
     (
         client,
-        executor.with_fetch_pages(plan.planned_file_updates() > 0),
+        executor.with_fetch_pages(plan.planned_file_updates() > 0, directory_pages),
         plan,
     )
 }
@@ -120,7 +121,7 @@ async fn directory_pages_recapture_after_children_and_stop_at_late_arrivals() {
             }
             phases
         });
-        let (mut client, executor, plan) = setup(reader, writer, &source, &destination).await;
+        let (mut client, executor, plan) = setup(reader, writer, &source, &destination, true).await;
         assert!(!plan.supports_file_pages(false));
         assert!(plan.supports_file_pages(true));
         let late = destination.path().join("d03");
@@ -170,6 +171,54 @@ async fn directory_pages_recapture_after_children_and_stop_at_late_arrivals() {
 }
 
 #[tokio::test]
+async fn nested_updates_page_files_between_ordered_directory_phases() {
+    if !crate::resource::ProcessProfile::supports_wide_transfers() {
+        return;
+    }
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(source.path().join("a/b/c")).unwrap();
+    std::fs::create_dir_all(destination.path().join("a/b")).unwrap();
+    std::fs::write(destination.path().join("a/b/update"), b"old").unwrap();
+    std::fs::write(source.path().join("a/b/update"), b"updated").unwrap();
+    std::fs::write(source.path().join("a/b/c/create"), b"created").unwrap();
+    let (client, server) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(server);
+    let server = tokio::spawn(crate::remote::serve::serve_transport(
+        reader,
+        writer,
+        Default::default(),
+    ));
+    let (reader, writer) = tokio::io::split(client);
+    let (mut client, executor, plan) = setup(reader, writer, &source, &destination, false).await;
+    assert!(executor.directory_page_size().is_none());
+    assert!(executor.file_page_size().is_some());
+    let summary = SyncController::new(executor, NonZeroUsize::new(4).unwrap())
+        .execute(plan)
+        .await
+        .unwrap();
+    assert_eq!(summary.files_updated, 1);
+    assert_eq!(summary.files_transferred, 2);
+    client.finish().await.unwrap();
+    server.await.unwrap().unwrap();
+    for path in ["a/b/update", "a/b/c/create"] {
+        assert_eq!(
+            std::fs::read(destination.path().join(path)).unwrap(),
+            std::fs::read(source.path().join(path)).unwrap()
+        );
+    }
+    for path in ["a", "a/b", "a/b/c"] {
+        let modified = |root: &tempfile::TempDir| {
+            std::fs::metadata(root.path().join(path))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        assert_eq!(modified(&destination), modified(&source));
+    }
+}
+
+#[tokio::test]
 async fn fetch_page_checks_both_creates_and_updates_in_a_short_tail() {
     if !crate::resource::ProcessProfile::supports_wide_transfers() {
         return;
@@ -194,7 +243,7 @@ async fn fetch_page_checks_both_creates_and_updates_in_a_short_tail() {
             Default::default(),
         ));
         let (reader, writer) = tokio::io::split(client);
-        let (mut client, executor, plan) = setup(reader, writer, &source, &destination).await;
+        let (mut client, executor, plan) = setup(reader, writer, &source, &destination, true).await;
         assert!(plan.supports_file_pages(false));
         if race {
             let replacement = destination.path().join("replacement");

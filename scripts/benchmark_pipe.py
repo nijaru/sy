@@ -20,7 +20,7 @@ CASES = [
     (direction, operation)
     for direction in ("push", "pull")
     for operation in ("fresh", "flat", "unchanged", "edit", "large", "delta")
-] + [("pull", op) for op in ("dense", "flat-edit", "delete", "checksum")]
+] + [("pull", op) for op in ("dense", "nested-edit", "flat-edit", "delete", "checksum")]
 
 
 def fixture(src, basis, operation):
@@ -52,8 +52,12 @@ def fixture(src, basis, operation):
             shutil.copytree(src, basis, dirs_exist_ok=True)
             edit_files(src.iterdir())
         return
+    parent = src
+    if operation == "nested-edit":
+        parent = src / "a/b/c/d/e/f/g"
+        parent.mkdir(parents=True)
     for i in range(700):
-        directory = src / f"dir{i}"
+        directory = parent / f"dir{i}"
         directory.mkdir()
         for j in range(4):
             (directory / str(j)).write_bytes(bytes([j]) * 1024)
@@ -64,13 +68,10 @@ def fixture(src, basis, operation):
         os.utime(directory, ns=(stamp, stamp))
     if operation != "fresh":
         shutil.copytree(src, basis, dirs_exist_ok=True)
-    if operation in ("edit", "dense"):
-        paths = (
-            src.glob("*/*")
-            if operation == "dense"
-            else (src / f"dir{i}" / "0" for i in range(0, 700, 10))
-        )
-        edit_files(paths)
+    if operation in ("dense", "nested-edit"):
+        edit_files(parent.glob("*/*"))
+    elif operation == "edit":
+        edit_files(src / f"dir{i}" / "0" for i in range(0, 700, 10))
 
 
 def edit_files(paths):

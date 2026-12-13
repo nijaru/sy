@@ -190,7 +190,8 @@ struct PullScan {
     files: u64,
     largest: u64,
     largest_basis: u64,
-    outside_page_shape: bool,
+    nested: bool,
+    long_path: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -249,7 +250,8 @@ impl PullScan {
             && small
             && whole_file_working_set(self.largest_basis) == whole_file_working_set(0);
         if pages
-            && !self.outside_page_shape
+            && !self.long_path
+            && (!self.nested || updates > 0)
             && (fresh_shape || (small_updates && creates + updates >= 512))
         {
             return PullSchedule::Pages;
@@ -451,14 +453,14 @@ async fn execute_bound(
                             // but excludes SSH startup and the rest of the scan.
                             scan.first_entry_delay
                                 .get_or_insert_with(|| request_started.elapsed());
-                            // All directory jobs in a page must be independent. Leave
-                            // deeper trees on the dependency-aware scalar window.
+                            // Nested directories require ordered preparation and replay,
+                            // but the file phase starts only after all parents are ready.
                             let path = entry.path.as_path();
-                            scan.outside_page_shape |= path.as_os_str().len() > 1024
-                                || path
-                                    .components()
-                                    .nth(if entry.is_directory() { 1 } else { 2 })
-                                    .is_some();
+                            scan.long_path |= path.as_os_str().len() > 1024;
+                            scan.nested |= path
+                                .components()
+                                .nth(if entry.is_directory() { 1 } else { 2 })
+                                .is_some();
                             parents.observe_source_directory(entry);
                             if entry.is_file() {
                                 scan.files += 1;
@@ -557,7 +559,7 @@ async fn execute_bound(
                     .with_preflight_window(remote.preflight_window(max_in_flight))
                     .with_progress(reporter.planning_observer()),
                 plan_options(config, stop, true),
-                preflight.with_new_parent_batch(batch_parents && !scan.outside_page_shape),
+                preflight.with_new_parent_batch(batch_parents && !scan.nested && !scan.long_path),
                 transfer_selection(config),
                 move |entry| {
                     let eligible = tree_scope && delete_selected(entry);
@@ -642,7 +644,7 @@ async fn execute_bound(
     );
     let max_in_flight = if schedule == PullSchedule::Pages {
         // 64 pages of at most 32 × 16 KiB, independent of native writers.
-        executor = executor.with_fetch_pages(plan.planned_file_updates() > 0);
+        executor = executor.with_fetch_pages(plan.planned_file_updates() > 0, !scan.nested);
         NonZeroUsize::new(crate::protocol::fetch_page::FLIGHT).unwrap()
     } else if schedule == PullSchedule::Wide {
         let budget = wide_pull_budget(shared_staging);
@@ -808,7 +810,7 @@ mod tests {
     #[test]
     fn pull_tuning_requires_automatic_admission_and_headroom() {
         use std::time::Duration;
-        use PullSchedule::{CompactStart, Ordinary, Wide};
+        use PullSchedule::{CompactStart, Ordinary, Pages, Wide};
         let mut config = supported_config();
         config.automatic_parallel = true;
         let mut scan = PullScan {
@@ -816,7 +818,8 @@ mod tests {
             files: 512,
             largest: 16 * 1024,
             largest_basis: 16 * 1024,
-            outside_page_shape: false,
+            nested: false,
+            long_path: false,
         };
         let fresh = (512, 0);
         let schedule = |scan: &PullScan, files| scan.schedule(&config, 64, files, 512, true, false);
@@ -883,12 +886,16 @@ mod tests {
         );
         assert_eq!(schedule(&scan, (0, 70)), Ordinary);
         scan.largest_basis -= 1;
-        scan.outside_page_shape = true;
+        scan.nested = true;
+        assert_eq!(scan.schedule(&config, 64, (1, 511), 512, true, true), Pages);
+        scan.long_path = true;
+        assert_ne!(scan.schedule(&config, 64, (0, 512), 512, true, true), Pages);
+        scan.long_path = false;
         assert_eq!(
             scan.schedule(&config, 64, fresh, 512, true, true),
             CompactStart
         );
-        scan.outside_page_shape = false;
+        scan.nested = false;
         config.automatic_parallel = false;
         assert_eq!(
             scan.schedule(&config, 64, fresh, 512, true, false),

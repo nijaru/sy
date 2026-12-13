@@ -962,6 +962,33 @@ Pinned to CPUs 0 and 1 at zero delay, dense updates improved from 279 to
 160 ms (rsync 127 ms). The candidate still used more than four times rsync's
 CPU on the unrestricted zero-delay dense fixture.
 
+### File pages for nested PULL updates
+
+`pull-nested-edit` puts the `pull-dense` fixture under seven more directories.
+The 700 leaf directories still contain four 1 KiB updates each. Previously,
+one nested directory disabled all pages. The client now prepares and finalizes
+nested directories in dependency order and batches only the file transfers.
+
+Gentoo Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1. Medians in ms:
+**`26dc99b` / after / rsync 3.5.2**, six randomized release comparisons per
+delay. Each timed run used the pipe runner's reset and verification checks.
+
+| Added reply delay | Elapsed | Child CPU | Wins vs `26dc99b` |
+|---|---:|---:|---:|
+| 0 ms | 2,685 / 1,031 / 147 | 8,608 / 2,061 / 175 | 6/6 |
+| 2 ms | 2,734 / 1,213 / 158 | 8,288 / 2,328 / 177 | 6/6 |
+| 30 ms | 3,377 / 1,843 / 389 | 8,786 / 2,591 / 221 | 6/6 |
+
+Zero-delay results varied widely. The candidate ranged from 638 to 1,535 ms;
+an earlier four-run prototype comparison measured 744 / 550 / 129 ms. On CPUs
+0 and 1, zero-delay medians were 930 / 654 / 143 ms (5/5 wins). Both builds
+ran faster with fewer CPUs in that comparison. The nested workload remains
+substantially slower than rsync.
+
+A separate mixed tree under one extra directory, with 350 existing and 350
+new leaf directories, improved from 942 to 297 ms (5/5 wins; rsync 122 ms).
+Shallow and flat controls each split 3/5 against the previous build.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release
