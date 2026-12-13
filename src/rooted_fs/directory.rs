@@ -219,13 +219,18 @@ impl RootedFs {
                 return Err(changed());
             }
             self.verify_namespace_child(path.as_path(), file.as_raw_fd())?;
-            parent.verify(self, path.as_path())?;
             if preservation.basic_only() && unix_mode.is_none() && modified.is_none() {
                 // Empty basic finalization is observation work, not permission
                 // to mutate a directory or demand a full SOURCE data census.
+                parent.verify(self, path.as_path())?;
                 let _permit = self.admit_validated_observation_blocking(None)?;
                 return Ok(());
             }
+            // Mutation path: the parent was just verified by the sealed walk
+            // that opened it, and the post-admission verify below runs before
+            // any filesystem mutation. Only atomic admission sits between
+            // that walk and the verify, so a second pre-admission walk would
+            // repeat the same catalogue acquisition without new evidence.
             let timestamp_only = preservation.basic_only() && unix_mode.is_none();
 
             let _permit = self.admit_mutation_blocking()?;

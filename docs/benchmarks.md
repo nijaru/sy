@@ -539,6 +539,32 @@ time changed 507 → 490 ms against rsync's 343 ms. Absolute times on this
 loaded desktop vary widely between sessions; the pooled medians above are
 the comparison of record for this change.
 
+## Directory finalization on PUSH
+
+Role-split accounting (agent child and relay sampled separately from the
+client) put most dense-PUSH CPU in the agent, and handler timers located
+it in directory finalization: 700 finalization requests whose apply work
+averaged several milliseconds of wall time, almost all of it waiting on
+the single destination-catalogue mutex (measured waits of 340–860 µs per
+acquisition across thousands of acquisitions). The apply itself — stats,
+admission and one `futimens` — takes microseconds.
+
+Each finalization verified the sealed parent chain twice before mutating:
+once after opening the parent (which the sealed walk already verified)
+and again after admission, with only atomic admission between the two.
+The mutation path now keeps the post-admission verify and the
+post-apply verify; the observation-only path keeps its verify before
+observation admission. No filesystem operation was removed, only one
+catalogue acquisition and sealed walk per directory.
+
+Dense PUSH (700 one-KiB replacements), median of 20 interleaved
+rotations on Gentoo Btrfs: wall 240 → 227 ms (after won 13/20), total CPU
+1,083 → 1,034 ms, agent CPU 710 → 667 ms (12/20 each). Nine earlier
+paired rotations including rsync were neutral (223 → 217 ms against
+rsync's 99 ms). The remaining catalogue contention is unchanged: sealed
+reads still serialize on one mutex, which is the next target if a
+shared-read design can preserve the catalogue's failure semantics.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release
