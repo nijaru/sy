@@ -19,7 +19,7 @@ Scanned source files must be at most 16 KiB. Fresh copies require shared
 private staging. Plans with updates also limit scanned basis files to
 16 KiB and can use ordinary staging in each destination parent. Source paths
 longer than 1,024 bytes disable pages. Plans with directory work still require
-`DIRECTORY_PAGE`, but only shallow trees group independent sibling directories.
+`DIRECTORY_PAGE`. Only shallow trees group sibling creates.
 For nested updates the controller prepares directories in dependency order,
 fetches file pages after all parents are ready, then finalizes directories
 in postorder. Fresh nested copies keep the ordinary file window.
@@ -93,7 +93,11 @@ metadata against those destination identities. Sibling creates already
 serialize on the parent lock, so preparation uses one native writer while
 keeping the source requests in flight. Finalization retains parallel workers.
 Neither the early response nor the scan supplies the final timestamps.
-Deep trees keep the dependency-aware scalar path.
+Nested PULL updates prepare directories individually. During finalization,
+consecutive siblings with the same parent can share a page. The controller
+waits for unfinished descendants of every member before requesting metadata.
+Separate pages under the same parent can run concurrently. A lone directory
+uses the ordinary metadata request.
 
 ### PUSH publication
 

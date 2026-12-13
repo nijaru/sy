@@ -17,6 +17,7 @@ pub(super) enum DirectoryGrouping {
     Scalar,
     Chain,
     Siblings(usize),
+    NestedSiblings(usize),
 }
 
 impl DirectoryGrouping {
@@ -32,7 +33,7 @@ impl DirectoryGrouping {
         match self {
             Self::Scalar => 1,
             Self::Chain => crate::protocol::directory_chain::MAX_DIRECTORY_CHAIN,
-            Self::Siblings(size) => size,
+            Self::Siblings(size) | Self::NestedSiblings(size) => size,
         }
     }
 
@@ -43,6 +44,7 @@ impl DirectoryGrouping {
                 super::chain_path_fits(path, crate::protocol::directory_chain::MAX_CHAIN_PATH_BYTES)
             }
             Self::Siblings(_) => path.parent().is_none(),
+            Self::NestedSiblings(_) => true,
         }
     }
 
@@ -50,16 +52,22 @@ impl DirectoryGrouping {
         self.accepts(&item.path)
             && matches!(item.target, super::DirectoryTarget::Observed(_))
             && match self {
-                Self::Siblings(_) => item.preserve_source,
+                Self::Siblings(_) | Self::NestedSiblings(_) => item.preserve_source,
                 Self::Chain => item.unix_mode.is_none() && item.modified.is_some(),
                 Self::Scalar => false,
             }
     }
 
-    // The caller already checked both paths. Only a chain has an internal
-    // ordering dependency; sibling pages require a shallow sealed plan.
+    pub(super) fn is_page(self) -> bool {
+        matches!(self, Self::Siblings(_) | Self::NestedSiblings(_))
+    }
+
     pub(super) fn related(self, parent: &RelativePath, child: &RelativePath) -> bool {
-        matches!(self, Self::Siblings(_)) || child.as_path().parent() == Some(parent.as_path())
+        if self.is_page() {
+            parent.as_path().parent() == child.as_path().parent()
+        } else {
+            child.as_path().parent() == Some(parent.as_path())
+        }
     }
 }
 
@@ -71,6 +79,7 @@ pub(super) enum DirectoryJob<T> {
 
 pub(super) struct DirectorySlotKey {
     pub(super) path: RelativePath,
+    siblings: Vec<RelativePath>,
     bytes: usize,
     entries: usize,
 }
@@ -79,9 +88,35 @@ impl DirectorySlotKey {
     pub(super) fn new(metadata: &FinalizeMetadata) -> Self {
         Self {
             path: metadata.path.clone(),
+            siblings: Vec::new(),
             bytes: 3 * (path_bytes(&metadata.path) + path_bytes(&metadata.source_path)),
             entries: 1,
         }
+    }
+
+    pub(super) fn extend_finalize(&mut self, group: DirectoryGrouping, path: &RelativePath) {
+        match group {
+            // The shallowest chain member covers all earlier descendants.
+            DirectoryGrouping::Chain => self.path = path.clone(),
+            DirectoryGrouping::NestedSiblings(_) => self.siblings.push(path.clone()),
+            DirectoryGrouping::Siblings(_) => {}
+            DirectoryGrouping::Scalar => unreachable!(),
+        }
+    }
+
+    fn conflicts(&self, earlier: &Self) -> bool {
+        let path = self.path.as_path();
+        let previous = earlier.path.as_path();
+        // In reverse preorder only the later page can contain an ancestor.
+        // All earlier siblings share a parent, so one represents their ancestry.
+        path.starts_with(previous)
+            || previous.starts_with(path)
+            || (!self.siblings.is_empty()
+                && previous.parent() != path.parent()
+                && self
+                    .siblings
+                    .iter()
+                    .any(|p| previous.starts_with(p.as_path())))
     }
 }
 
@@ -122,7 +157,8 @@ impl<T: Send + 'static> DirectoryWindow<T> {
 
     pub(super) fn for_execution(width: usize, group: DirectoryGrouping) -> Self {
         let mut window = Self::new(width);
-        if let DirectoryGrouping::Siblings(records) = group {
+        if group.is_page() {
+            let records = group.limit();
             // A slot owns a page of independent siblings, not one chain.
             // Keep the path byte ceiling, but allow one full flight of records.
             window.lookahead = width.saturating_mul(records).min(2048);
@@ -217,14 +253,12 @@ impl<T: Send + 'static> DirectoryWindow<T> {
             if !matches!(self.slots[i].job, DirectoryJob::Waiting(_)) {
                 continue;
             }
-            let path = self.slots[i].key.path.as_path();
+            let key = &self.slots[i].key;
             // The source journal is preorder for preparation, reverse preorder
             // for finalization. A related earlier operation must finish first;
             // no unread operation can be a predecessor in either direction.
             if self.slots.iter().take(i).any(|earlier| {
-                !matches!(earlier.job, DirectoryJob::Done(_))
-                    && (path.starts_with(earlier.key.path.as_path())
-                        || earlier.key.path.as_path().starts_with(path))
+                !matches!(earlier.job, DirectoryJob::Done(_)) && key.conflicts(&earlier.key)
             }) {
                 continue;
             }
@@ -281,9 +315,80 @@ mod tests {
     fn key(path: &str) -> DirectorySlotKey {
         DirectorySlotKey {
             path: RelativePath::new(path).unwrap(),
+            siblings: Vec::new(),
             bytes: path.len(),
             entries: 1,
         }
+    }
+
+    #[test]
+    fn nested_pages_charge_every_member_and_wait_for_any_members_descendants() {
+        let group = DirectoryGrouping::NestedSiblings(2);
+        let mut window = DirectoryWindow::for_execution(1, group);
+        let mut page = key("a/z");
+        let path = RelativePath::new("a/y").unwrap();
+        let id = crate::engine::domain::EntryIdentity::from_bytes([1; 32]);
+        let next = FinalizeMetadata {
+            path: path.clone(),
+            source_path: path.clone(),
+            source_identity: id,
+            target: super::super::DirectoryTarget::Observed(id),
+            preserve_source: true,
+            unix_mode: None,
+            modified: None,
+        };
+        assert!(group.related(&page.path, &path));
+        assert!(!group.related(&page.path, &key("b/y").path));
+        assert!(!group.related(&page.path, &key("a").path));
+        window.bytes = LOOKAHEAD_BYTES - page.bytes - 1;
+        assert!(!window.extend_key(&mut page, &next));
+        window.bytes = 0;
+        assert!(window.extend_key(&mut page, &next));
+        page.extend_finalize(group, &path);
+        assert!(!window.extend_key(&mut page, &next));
+        assert!(page.conflicts(&key("a/y/child")));
+        assert!(page.conflicts(&key("a/z/child")));
+        assert!(!page.conflicts(&key("a/x/child")));
+        assert!(!page.conflicts(&key("a/x")));
+        assert!(key("a").conflicts(&page));
+        window.push(page, DirectoryJob::Done(()));
+        assert!(!window.has_room());
+        window.pop_done().unwrap();
+        assert!(window.has_room());
+        assert_eq!(window.bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_window_drains_an_admitted_page_without_starting_its_parent() {
+        let group = DirectoryGrouping::NestedSiblings(2);
+        let mut window = DirectoryWindow::for_execution(2, group);
+        let phase = DirectoryPhase::new(2);
+        let mut page = key("a/y");
+        page.extend_finalize(group, &key("a/x").path);
+        page.entries = 2;
+        let (release, wait) = oneshot::channel();
+        window.push(
+            page,
+            DirectoryJob::Waiting(Box::pin(async {
+                wait.await.unwrap();
+                Ok(())
+            })),
+        );
+        window.push(
+            key("a"),
+            DirectoryJob::Waiting(Box::pin(async {
+                panic!("parent finalized after cancellation")
+            })),
+        );
+        window.pump(&phase, || Ok(()), false).await.unwrap();
+        release.send(()).unwrap();
+        let cancelled = Err(ControllerError::Cancelled { removed_sources: 0 });
+        assert!(matches!(
+            window.drain(cancelled).await,
+            Err(ControllerError::Cancelled { .. })
+        ));
+        assert_eq!(window.completed(), 2);
+        phase.finish().await.unwrap();
     }
 
     #[test]

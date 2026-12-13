@@ -171,6 +171,103 @@ async fn directory_pages_recapture_after_children_and_stop_at_late_arrivals() {
 }
 
 #[tokio::test]
+async fn nested_finalize_pages_recapture_siblings_before_their_parent() {
+    use crate::protocol::{read_frame_or_eof, write_frame, FrameKind, ReadFrame};
+    use std::os::unix::fs::MetadataExt;
+    if !crate::resource::ProcessProfile::supports_wide_transfers() {
+        return;
+    }
+    for race in [false, true] {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        for n in 0..35 {
+            let path = format!("parent/d{n:02}");
+            for (root, bytes) in [(&source, "updated"), (&destination, "old")] {
+                let dir = root.path().join(&path);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("file"), bytes).unwrap();
+            }
+        }
+        let (reader, tx) = tokio::io::duplex(4096);
+        let (mut rx, writer) = tokio::io::duplex(4096);
+        let (mut forward, input) = tokio::io::duplex(4096);
+        let server = tokio::spawn(crate::remote::serve::serve_transport(
+            input,
+            tx,
+            Default::default(),
+        ));
+        let original = source.path().join("parent/d34");
+        let parent = destination.path().join("parent");
+        let relay = tokio::spawn(async move {
+            let mut files = false;
+            let mut phases = Vec::new();
+            while let ReadFrame::Frame(frame) = read_frame_or_eof(&mut rx).await.unwrap() {
+                match frame.kind() {
+                    FrameKind::FetchPage => {
+                        files = true;
+                        filetime::set_file_mtime(
+                            &original,
+                            filetime::FileTime::from_unix_time(123456, 0),
+                        )
+                        .unwrap();
+                    }
+                    FrameKind::FetchDirectoryPage => {
+                        assert!(files);
+                        assert_eq!(std::fs::read(parent.join("d34/file")).unwrap(), b"updated");
+                        if race && phases.is_empty() {
+                            std::fs::rename(parent.join("d32"), parent.join("moved")).unwrap();
+                            std::fs::create_dir(parent.join("d32")).unwrap();
+                        }
+                        phases.push(frame.kind());
+                    }
+                    FrameKind::Metadata if files => {
+                        assert_eq!(
+                            std::fs::metadata(parent.join("d34")).unwrap().mtime(),
+                            123456
+                        );
+                        phases.push(frame.kind());
+                    }
+                    _ => (),
+                }
+                if write_frame(&mut forward, &frame).await.is_err() {
+                    break;
+                }
+            }
+            phases
+        });
+        let (mut client, executor, plan) =
+            setup(reader, writer, &source, &destination, false).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            SyncController::new(executor, NonZeroUsize::MIN).execute(plan),
+        )
+        .await
+        .unwrap();
+        if race {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("d32") && error.contains("2 confirmed"),
+                "{error}"
+            );
+            let _ = client.shutdown().await;
+        } else {
+            assert_eq!(result.unwrap().finalized_metadata, 36);
+            client.finish().await.unwrap();
+        }
+        drop(client);
+        let phases = relay.await.unwrap();
+        let joined = server.await.unwrap();
+        use FrameKind::{FetchDirectoryPage as D, Metadata as M};
+        if race {
+            assert_eq!(phases, [D]);
+        } else {
+            joined.unwrap();
+            assert_eq!(phases, [D, D, M]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn nested_updates_page_files_between_ordered_directory_phases() {
     if !crate::resource::ProcessProfile::supports_wide_transfers() {
         return;

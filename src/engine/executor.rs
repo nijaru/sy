@@ -805,6 +805,14 @@ impl crate::engine::controller::SyncPlanExecutor for SyncExecutor {
         }
     }
 
+    fn nested_finalize_page_size(&self) -> Option<std::num::NonZeroUsize> {
+        if !self.directory_pages && matches!(self.endpoints, EndpointPair::Pull { .. }) {
+            self.file_page_size()
+        } else {
+            None
+        }
+    }
+
     fn file_page_size(&self) -> Option<std::num::NonZeroUsize> {
         self.page_workers
             .as_ref()

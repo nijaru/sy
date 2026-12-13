@@ -1369,6 +1369,11 @@ pub trait SyncPlanExecutor: Send + Sync + 'static {
     fn directory_page_size(&self) -> Option<NonZeroUsize> {
         None
     }
+    /// Finalization alone may group siblings below the root.
+    #[doc(hidden)]
+    fn nested_finalize_page_size(&self) -> Option<NonZeroUsize> {
+        None
+    }
     #[doc(hidden)]
     fn execute_directory_page(
         &self,
@@ -2115,10 +2120,13 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
         summary: &mut SyncSummary,
     ) -> Result<()> {
         let phase = crate::engine::directory::DirectoryPhase::new(self.max_in_flight.get());
-        let group = DirectoryGrouping::new(
-            self.executor.uses_finalize_chains(),
-            self.executor.directory_page_size(),
-        );
+        let group = match self.executor.nested_finalize_page_size() {
+            Some(size) => DirectoryGrouping::NestedSiblings(size.get()),
+            None => DirectoryGrouping::new(
+                self.executor.uses_finalize_chains(),
+                self.executor.directory_page_size(),
+            ),
+        };
         let mut window = DirectoryWindow::for_execution(self.max_in_flight.get(), group);
         let mut deferred = None;
         let result = async {
@@ -2155,9 +2163,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                             deferred = Some(next);
                             break;
                         }
-                        // An earlier sibling may block the shallowest member
-                        // even if it is unrelated to the deepest member.
-                        key.path = next.path.clone();
+                        key.extend_finalize(group, &next.path);
                         tail.push(next);
                     }
                 }
@@ -2172,7 +2178,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
                 } else {
                     DirectoryJob::Waiting(Box::pin(async move {
                         let items = std::iter::once(metadata).chain(tail).collect();
-                        if matches!(group, DirectoryGrouping::Siblings(_)) {
+                        if group.is_page() {
                             executor
                                 .execute_finalize_page(items)
                                 .await
