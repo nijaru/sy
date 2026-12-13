@@ -225,8 +225,7 @@ impl PullScan {
         pages: bool,
     ) -> PullSchedule {
         use sy::engine::action::whole_file_working_set;
-        // Count all scanned files, not just selected ones. Pages still require
-        // a fresh tree; small updates can use the adaptive leaf window too.
+        // Count selected transfers for pages, but bound file sizes across both scans.
         let small = whole_file_working_set(self.largest) == whole_file_working_set(0);
         let fresh_shape = creates >= 512 && creates == self.files && small;
         if !headroom
@@ -244,15 +243,17 @@ impl PullScan {
         {
             return PullSchedule::Ordinary;
         }
-        if pages && fresh_shape && !self.outside_page_shape {
-            return PullSchedule::Pages;
-        }
-        // A burst of private stage opens can cost more than the transfers on
-        // short links. Exclude large bases even when the source is tiny.
+        // Exclude large bases even when the source is tiny: these may need delta.
         let small_updates = self.files >= 512
             && creates < self.files
             && small
             && whole_file_working_set(self.largest_basis) == whole_file_working_set(0);
+        if pages
+            && !self.outside_page_shape
+            && (fresh_shape || (small_updates && creates + updates >= 512))
+        {
+            return PullSchedule::Pages;
+        }
         // A short burst can finish before the adaptive window takes its
         // first sample. On longer runs, extra fetch turns outweigh the
         // startup savings unless the first entry arrived very quickly.
@@ -629,13 +630,12 @@ async fn execute_bound(
         plan.operations(),
         remote.supports_wide_transfers() && sy::resource::ProcessProfile::supports_wide_transfers(),
         cfg!(unix)
-            && shared_staging
-            && plan.operations() == plan.planned_file_creates() + plan.planned_directory_creates()
-            && (plan.planned_directory_creates() == 0
-                || remote
-                    .binding()
-                    .capabilities
-                    .contains(sy::protocol::CapabilitySet::DIRECTORY_PAGE))
+            // Existing trees keep ordinary parent-local staging. Each page
+            // writer owns only one stage, regardless of request flight.
+            && (shared_staging || plan.planned_file_updates() > 0)
+            && plan.supports_file_pages(
+                remote.binding().capabilities.contains(sy::protocol::CapabilitySet::DIRECTORY_PAGE),
+            )
             && remote.binding().capabilities.contains(
                 sy::protocol::CapabilitySet::FETCH_PAGE | sy::protocol::CapabilitySet::BLAKE3,
             ),
@@ -855,6 +855,14 @@ mod tests {
         assert_eq!(schedule(&scan, (0, 70)), Ordinary);
         scan.first_entry_delay = Some(Duration::from_millis(1));
         assert_eq!(schedule(&scan, (0, 512)), CompactStart);
+        assert_eq!(
+            scan.schedule(&config, 64, (0, 512), 512, true, true),
+            PullSchedule::Pages
+        );
+        assert_eq!(
+            scan.schedule(&config, 64, (1, 510), 512, true, true),
+            CompactStart
+        );
         assert_eq!(schedule(&scan, fresh), CompactStart);
         assert_eq!(
             scan.schedule(&config, 64, fresh, 512, true, true),
@@ -869,6 +877,10 @@ mod tests {
             CompactStart
         );
         scan.largest_basis += 1;
+        assert_eq!(
+            scan.schedule(&config, 64, (0, 512), 512, true, true),
+            Ordinary
+        );
         assert_eq!(schedule(&scan, (0, 70)), Ordinary);
         scan.largest_basis -= 1;
         scan.outside_page_shape = true;

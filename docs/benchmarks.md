@@ -872,6 +872,36 @@ and three of six each with 129 and 512 edits. With all 2,800 files edited,
 the schedule was unchanged and timings varied: 625 → 700 ms at 1 ms
 (2/5 wins) and 632 → 604 ms at 2 ms (3/5).
 
+## Dense PULL updates
+
+`pull-dense` edits all 2,800 existing 1 KiB files in the 700-directory
+tree without changing their sizes. The client now groups eligible reads
+into [pages](bulk-execution.md#pull-capture) and stages each update against
+its planned destination identity. Limiting concurrent file transfers alone
+was less effective: at +2 ms a fixed width of 32 took 516 ms versus 602 ms
+for the previous automatic setting in a separate four-run diagnostic.
+
+Median elapsed ms, **`fa2f58e` / after / rsync 3.5.2**, seven interleaved
+release runs per delay on Gentoo Btrfs. The new build won all 28 pairs
+against `fa2f58e`. Rsync was still faster at every delay.
+
+| Added reply delay | Elapsed | Child CPU ms |
+|---|---:|---:|
+| 0 ms | 255 / 194 / 131 | 1565 / 794 / 150 |
+| 1 ms | 562 / 186 / 144 | 3652 / 733 / 159 |
+| 2 ms | 582 / 196 / 159 | 3793 / 687 / 170 |
+| 30 ms | 1339 / 408 / 351 | 6748 / 939 / 203 |
+
+At +2 ms with all processes pinned to CPUs 0 and 1, elapsed time fell
+from 626 to 280 ms (4/4 wins; rsync 148 ms). With 511 edits the scalar
+path stayed about even (320 → 312 ms). At 512 edits, pages cut elapsed
+time from 305 to 136 ms. A mix of 512 creates and 512 updates fell from
+416 to 131 ms. Both page cases won 5/5 pairs. These boundary checks also
+verified that `--no-perms` kept existing file modes.
+
+To repeat the dense comparison against rsync, run
+`scripts/benchmark_pipe.py --case pull-dense --iterations 7 --delay-ms 0 1 2 30 --output dense.json`.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

@@ -1,6 +1,7 @@
 # Bulk execution for one-way sync
 
-**Implemented for eligible fresh PUSH and PULL trees up to one directory level deep.**
+**Implemented for eligible fresh copies in both directions and dense PULL
+updates, up to one directory level deep.**
 The broader model below is a proposal, not a description of every transfer.
 The [architecture contract](architecture.md) applies to both paths.
 
@@ -9,12 +10,17 @@ The [architecture contract](architecture.md) applies to both paths.
 ### PULL capture
 
 With automatic parallelism and adequate headroom on both peers, a sealed
-plan of at least 512 ordinary file creates can use `FETCH_PAGE`. All scanned
-files must be creates no larger than 16 KiB, with shared private staging.
-The only other operations allowed are creates of top-level directories,
-which also require `DIRECTORY_PAGE`. Extended preservation, hardlinks,
-backups, deletion, compression, timeouts and rate limits keep their ordinary
-execution paths. An older peer needs no upgrade to keep using scalar fetches.
+plan with at least 512 file transfers can use `FETCH_PAGE`. Each journaled
+leaf must create or update a regular file. Unchanged leaves omitted from
+replay do not count toward the threshold. A single metadata-only leaf,
+respelling or type replacement keeps the plan on the scalar path.
+
+Scanned source files must be at most 16 KiB. Fresh copies require shared
+private staging. Plans with updates also limit scanned basis files to
+16 KiB and can use ordinary staging in each destination parent. Directory
+work requires `DIRECTORY_PAGE`. Extended preservation, hardlinks, backups,
+deletion, compression, timeouts and rate limits keep their ordinary execution
+paths. No protocol change is needed to fetch updates from a page-capable peer.
 
 Discovery still uses individual wire entries. The native source walker
 hands them to the agent in groups of at most 64, sending the first entry
@@ -44,12 +50,15 @@ descriptions, metadata and transport buffers. The agent charges one MiB per
 active page against its existing scheduler. Up to four native readers capture
 pages and release their slots before sending. Eight native file writers each stage
 one file at a time. They apply the planned metadata, check the staged digest
-and publish only to an absent name under normal admission. The controller
-retains each slot through native completion and collects per-file outcomes.
+and publish under normal admission. Creates require an absent name. Updates
+use the planned destination identity at stage creation and publication, just
+as scalar updates do. The controller retains each slot through native
+completion and collects per-file outcomes.
 The ACK releases the agent, not the controller slot, and says nothing about
 which files committed. Different pages can finish out of order.
 
-On native Linux filesystems, the first writer tests `O_TMPFILE` and
+For fresh creates with shared staging on native Linux filesystems, the
+first writer tests `O_TMPFILE` and
 `linkat(AT_EMPTY_PATH)` by giving its file a name inside the shared private
 staging directory. That file follows the ordinary named path. Once the test
 succeeds, writers can keep new files unnamed until publication. They verify

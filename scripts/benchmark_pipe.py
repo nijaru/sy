@@ -20,7 +20,7 @@ CASES = [
     (direction, operation)
     for direction in ("push", "pull")
     for operation in ("fresh", "flat", "unchanged", "edit", "large", "delta")
-] + [("pull", "delete"), ("pull", "checksum")]
+] + [("pull", "dense"), ("pull", "delete"), ("pull", "checksum")]
 
 
 def fixture(src, basis, operation):
@@ -61,9 +61,13 @@ def fixture(src, basis, operation):
         os.utime(directory, ns=(stamp, stamp))
     if operation != "fresh":
         shutil.copytree(src, basis, dirs_exist_ok=True)
-    if operation == "edit":
-        for i in range(0, 700, 10):
-            path = src / f"dir{i}" / "0"
+    if operation in ("edit", "dense"):
+        paths = (
+            src.glob("*/*")
+            if operation == "dense"
+            else (src / f"dir{i}" / "0" for i in range(0, 700, 10))
+        )
+        for path in paths:
             path.write_bytes(b"x" * 1024)
             advance_time(path)
 

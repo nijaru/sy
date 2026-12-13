@@ -817,6 +817,27 @@ async fn preflight_spools_source_backed_operations_in_order() {
 }
 
 #[tokio::test]
+async fn metadata_only_leaf_counts_as_an_update_but_disables_file_pages() {
+    let mut old = file("mode", 1, 1);
+    old.unix_mode = Some(0o600);
+    let plan = preflight_sync(
+        entries(vec![file("mode", 1, 1)]),
+        entries(vec![old]),
+        ComparisonPolicy {
+            preserve_permissions: true,
+            ..Default::default()
+        },
+        None,
+        crate::engine::namespace::NamespacePreflight::new(&TEST_NAMESPACE),
+        |_| true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.semantic_summary.files_updated, 1);
+    assert!(!plan.file_page_compatible);
+}
+
+#[tokio::test]
 async fn execution_only_plan_counts_unchanged_leaves_without_journaling_them() {
     let source = entries(vec![file("a", 1, 1), file("c", 3, 1)]);
     let destination = entries(vec![file("c", 3, 1)]);
@@ -837,6 +858,7 @@ async fn execution_only_plan_counts_unchanged_leaves_without_journaling_them() {
     .unwrap();
     assert_eq!(plan.operations(), 2);
     assert_eq!(plan.semantic_summary.files_skipped, 1);
+    assert!(plan.file_page_compatible);
     assert!(
         matches!(plan.reader.next().await.unwrap(), Some(SyncOp::Create { source, .. }) if source.path == path("a"))
     );
@@ -1527,6 +1549,7 @@ async fn preflight_allows_empty_directory_replacement_without_delete() {
     .await
     .unwrap();
     assert_eq!(plan.operations, 1);
+    assert!(!plan.file_page_compatible);
     assert!(plan.delete.is_none());
 }
 

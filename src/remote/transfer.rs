@@ -944,17 +944,15 @@ pub(super) async fn send_producer_item(
     Ok(())
 }
 
-/// Shared preparation for fresh PUSH and PULL literals. Hashing seals the stage.
+/// Shared preparation for PUSH and PULL page literals. Hashing seals the stage.
 #[cfg(unix)]
 pub(crate) fn prepare_literal(
-    root: &RootedFs,
-    path: &RelativePath,
+    mut stage: crate::rooted_fs::RootedStagedFile,
     metadata: crate::endpoint::transfer::ResolvedMetadata,
     bytes: &[u8],
     digest: &[u8; 32],
 ) -> Result<crate::rooted_fs::RootedStagedFile> {
     use std::io::Write;
-    let mut stage = root.begin_verified_create_blocking(path)?;
     let prepare = (|| -> Result<()> {
         stage.file_mut().write_all(bytes)?;
         stage.apply_preservation_blocking(metadata.unix_mode, metadata.modified, None, None)?;

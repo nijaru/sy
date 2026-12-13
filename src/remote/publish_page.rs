@@ -341,8 +341,7 @@ pub(super) async fn serve(
                     .admit()
                     .map_err(|_| RootedFsError::CommitCancelled)?;
                 let stage = super::transfer::prepare_literal(
-                    &worker,
-                    &record.path,
+                    worker.begin_verified_create_blocking(&record.path)?,
                     record.metadata,
                     record.bytes,
                     &record.digest,

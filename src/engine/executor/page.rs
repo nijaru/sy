@@ -73,12 +73,7 @@ impl SyncExecutor {
         let mut requests = Vec::with_capacity(items.len());
         for item in &items {
             item.action().validate()?;
-            let Action::TransferFile {
-                source,
-                destination: None,
-                ..
-            } = item.action()
-            else {
+            let Action::TransferFile { source, .. } = item.action() else {
                 return Err(
                     crate::error::SyncError::Config("invalid file page action".into()).into(),
                 );
@@ -121,6 +116,7 @@ impl SyncExecutor {
     ) -> Result<WorkResult> {
         let Action::TransferFile {
             destination_path,
+            destination,
             metadata,
             ..
         } = action
@@ -132,9 +128,20 @@ impl SyncExecutor {
             .admit()
             .map_err(|_| RootedFsError::CommitCancelled)?;
         let resolved = metadata.resolve(&capture.metadata)?;
+        let stage = match destination {
+            None => root.begin_verified_create_blocking(&destination_path)?,
+            Some(old) => {
+                let identity = old
+                    .identity
+                    .ok_or_else(|| FileError::MissingDestination(old.path))?;
+                root.begin_local_staged_file_blocking(
+                    &destination_path,
+                    crate::endpoint::ExpectedDestination::Unchanged(identity),
+                )?
+            }
+        };
         let stage = crate::remote::transfer::prepare_literal(
-            root,
-            &destination_path,
+            stage,
             resolved,
             &capture.bytes,
             &capture.summary.digest,

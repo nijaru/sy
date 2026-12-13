@@ -118,6 +118,8 @@ async fn directory_pages_recapture_after_children_and_stop_at_late_arrivals() {
             phases
         });
         let (mut client, executor, plan) = setup(reader, writer, &source, &destination).await;
+        assert!(!plan.supports_file_pages(false));
+        assert!(plan.supports_file_pages(true));
         let late = destination.path().join("d03");
         if race {
             std::fs::write(&late, b"late").unwrap();
@@ -165,15 +167,19 @@ async fn directory_pages_recapture_after_children_and_stop_at_late_arrivals() {
 }
 
 #[tokio::test]
-async fn fetch_page_drains_a_short_tail_and_preserves_a_late_arrival() {
+async fn fetch_page_checks_both_creates_and_updates_in_a_short_tail() {
     if !crate::resource::ProcessProfile::supports_wide_transfers() {
         return;
     }
-    for race in [false, true] {
+    for (update, race) in [(false, false), (false, true), (true, false), (true, true)] {
         let source = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
         for n in 0..35 {
             std::fs::write(source.path().join(format!("f{n:02}")), vec![n; 16384]).unwrap();
+        }
+        let late = destination.path().join("f33");
+        if update {
+            std::fs::write(&late, b"old").unwrap();
         }
         // A response is much larger than this pipe. Neither a short final page
         // nor a blocked writer may require another request to make progress.
@@ -186,9 +192,11 @@ async fn fetch_page_drains_a_short_tail_and_preserves_a_late_arrival() {
         ));
         let (reader, writer) = tokio::io::split(client);
         let (mut client, executor, plan) = setup(reader, writer, &source, &destination).await;
-        let late = destination.path().join("f33");
+        assert!(plan.supports_file_pages(false));
         if race {
-            std::fs::write(&late, b"late").unwrap();
+            let replacement = destination.path().join("replacement");
+            std::fs::write(&replacement, b"late").unwrap();
+            std::fs::rename(replacement, &late).unwrap();
         }
         let result = tokio::time::timeout(
             Duration::from_secs(15),
@@ -203,6 +211,7 @@ async fn fetch_page_drains_a_short_tail_and_preserves_a_late_arrival() {
             let _ = client.shutdown().await;
         } else {
             let summary = result.unwrap();
+            assert_eq!(summary.files_updated, u64::from(update));
             assert_eq!(summary.files_transferred, 35);
             assert_eq!(summary.literal_bytes, 35 * 16384);
             client.finish().await.unwrap();

@@ -194,6 +194,7 @@ pub struct SyncPlan {
     finalize: FinalizeJournalReader,
     semantic_summary: SyncSummary,
     has_directory_operations: bool,
+    file_page_compatible: bool,
     has_deep_directory_creates: bool,
     first_create: Option<RelativePath>,
     operations: u64,
@@ -298,6 +299,11 @@ impl SyncPlan {
     #[cfg(feature = "ssh")]
     pub(crate) const fn planned_file_updates(&self) -> u64 {
         self.semantic_summary.files_updated
+    }
+
+    #[cfg(feature = "ssh")]
+    pub(crate) const fn supports_file_pages(&self, directory_pages: bool) -> bool {
+        self.file_page_compatible && (!self.has_directory_operations || directory_pages)
     }
 
     pub(crate) const fn planned_directory_creates(&self) -> u64 {
@@ -666,6 +672,7 @@ where
     let mut operations = 0_u64;
     let mut semantic_summary = SyncSummary::default();
     let mut has_directory_operations = false;
+    let mut file_page_compatible = true;
     let mut has_deep_directory_creates = false;
     let mut first_create = None;
     let mut active_replaced_dir: Option<(RelativePath, u64)> = None;
@@ -1117,6 +1124,18 @@ where
         // Both names already participated in collision checking. Execution
         // needs neither the unchanged leaf nor a placeholder journal record.
         if retain_unchanged_leaves || operation.source().is_directory() || !is_unchanged {
+            // Page execution lowers every journaled leaf to a file transfer.
+            // Semantic counts alone also include metadata changes and respells.
+            if !operation.source().is_directory() {
+                file_page_compatible &= match &operation {
+                    SyncOp::Create { source, .. } => source.is_file(),
+                    SyncOp::Update {
+                        source,
+                        destination,
+                    } => source.is_file() && destination.is_file(),
+                    _ => false,
+                };
+            }
             journal.append(&operation).await?;
         }
     }
@@ -1161,6 +1180,7 @@ where
             finalize: finalize.seal().await?,
             semantic_summary,
             has_directory_operations,
+            file_page_compatible,
             has_deep_directory_creates,
             first_create,
             operations,
@@ -1722,6 +1742,7 @@ impl<E: SyncPlanExecutor> ControllerExecution<E> {
             semantic_summary,
             has_directory_operations,
             has_deep_directory_creates: _,
+            file_page_compatible: _,
             first_create,
             operations,
             delete,
