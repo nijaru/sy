@@ -104,7 +104,10 @@ const MAX_IDLE_DIRECTORIES: usize = 16;
 
 #[cfg(unix)]
 #[derive(Default)]
-pub(super) struct Pool(std::sync::Mutex<PoolState>);
+pub(super) struct Pool {
+    parent_only: bool,
+    state: std::sync::Mutex<PoolState>,
+}
 
 #[cfg(unix)]
 #[derive(Default)]
@@ -113,8 +116,6 @@ struct PoolState {
     shared_root: Option<SharedRootStaging>,
     #[cfg(target_os = "linux")]
     unnamed_supported: Option<bool>,
-    #[cfg(test)]
-    disable_shared_root: bool,
 }
 
 #[cfg(unix)]
@@ -193,7 +194,7 @@ impl SharedRootStaging {
 impl Pool {
     fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
         // The lock protects only PoolState moves, not filesystem operations.
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -233,6 +234,20 @@ impl RootedFs {
         self
     }
 
+    /// A single native writer can lend its private directory to the next
+    /// sibling. Never replace a session pool or require writes in the root.
+    pub(crate) fn sibling_staging(&self) -> Option<Self> {
+        if self.staging_pool.is_some() {
+            return None;
+        }
+        let mut root = self.clone();
+        root.staging_pool = Some(Arc::new(Pool {
+            parent_only: true,
+            ..Default::default()
+        }));
+        Some(root)
+    }
+
     /// A fresh file with no later group links, replacement or metadata setters.
     pub(crate) fn begin_verified_create_blocking(
         &self,
@@ -263,43 +278,40 @@ impl RootedFs {
         &self,
         relative: &Path,
         parent: &Arc<OwnedFd>,
-        pool: Option<&Arc<Pool>>,
-        allow_shared: bool,
+        expected: ExpectedDestination,
+        origin: StagingOrigin,
         mount: crate::fs_util::namespace::MountCapabilities,
     ) -> Result<CheckedOutStage> {
         let parent_stat = stat_fd(parent.as_raw_fd())?;
         let parent_is_setgid = parent_stat.st_mode & libc::S_ISGID != 0;
 
-        if allow_shared && self.verify_destination_address && !parent_is_setgid {
-            if let Some(shared_pool) = self.staging_pool.as_ref() {
+        let pool = self.staging_pool.as_ref().filter(|_| {
+            mount.enforces_private_permissions && matches!(origin, StagingOrigin::Created)
+        });
+        if let Some(shared_pool) = pool {
+            if !shared_pool.parent_only && self.verify_destination_address && !parent_is_setgid {
                 let root_stat = if Arc::ptr_eq(parent, &self.root_fd) {
                     parent_stat
                 } else {
                     stat_fd(self.root_fd.as_raw_fd())?
                 };
-                let root_mount = if Arc::ptr_eq(parent, &self.root_fd) {
-                    mount
-                } else {
-                    Self::destination_mount(self.root_fd.as_ref())?
-                };
-                // With no mount ID on Linux, only the same held root is a
-                // qualified sharing candidate (bind mounts can share st_dev).
-                let same_mount = mount.mount_id == root_mount.mount_id
-                    && (!cfg!(target_os = "linux")
-                        || mount.mount_id.is_some()
-                        || Arc::ptr_eq(parent, &self.root_fd));
-                let eligible = same_mount
-                    && parent_stat.st_dev == root_stat.st_dev
+                if parent_stat.st_dev == root_stat.st_dev
                     && parent_stat.st_gid == root_stat.st_gid
-                    && (root_stat.st_mode & libc::S_ISGID) == 0;
-                if eligible {
-                    let (existing, disabled) = {
-                        let state = shared_pool.lock();
-                        #[cfg(test)]
-                        let disabled = state.disable_shared_root;
-                        #[cfg(not(test))]
-                        let disabled = false;
-                        let existing = state.shared_root.as_ref().map(|shared| {
+                    && (root_stat.st_mode & libc::S_ISGID) == 0
+                {
+                    let root_mount = if Arc::ptr_eq(parent, &self.root_fd) {
+                        mount
+                    } else {
+                        Self::destination_mount(self.root_fd.as_ref())?
+                    };
+                    // With no mount ID on Linux, only the same held root is a
+                    // qualified sharing candidate (bind mounts can share st_dev).
+                    let same_mount = mount.mount_id == root_mount.mount_id
+                        && (!cfg!(target_os = "linux")
+                            || mount.mount_id.is_some()
+                            || Arc::ptr_eq(parent, &self.root_fd));
+                    if same_mount {
+                        let existing = shared_pool.lock().shared_root.as_ref().map(|shared| {
                             (
                                 shared.name.clone(),
                                 Arc::clone(&shared.directory),
@@ -308,9 +320,6 @@ impl RootedFs {
                                 shared.gid,
                             )
                         });
-                        (existing, disabled)
-                    };
-                    if !disabled {
                         if let Some((name, directory, dev, mount_id, gid)) = existing {
                             if dev == parent_stat.st_dev
                                 && mount_id == mount.mount_id
@@ -408,6 +417,19 @@ impl RootedFs {
             }
         }
 
+        // Only the page-owned pool lends a directory between updates. Keep
+        // deferred-unlink and provisional filesystems on single-use stages.
+        let pool = pool.filter(|pool| {
+            if pool.parent_only {
+                mount.class == crate::fs_util::namespace::MountClass::Native
+                    && matches!(
+                        expected,
+                        ExpectedDestination::Absent | ExpectedDestination::Unchanged(_)
+                    )
+            } else {
+                matches!(expected, ExpectedDestination::Absent)
+            }
+        });
         if let Some(pool) = pool {
             let (idle, evicted) = {
                 let mut state = pool.lock();
@@ -518,13 +540,58 @@ impl RootedFs {
 
 #[cfg(all(test, unix))]
 #[tokio::test]
+async fn sibling_updates_reuse_only_the_parent_stage_and_recheck_each_identity() {
+    use std::io::Write;
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = fixture.path().join("children");
+    std::fs::create_dir(&dir).unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(dir.join(name), b"old").unwrap();
+    }
+    let mut root = RootedFs::open(fixture.path().to_owned()).await.unwrap();
+    if RootedFs::destination_mount(root.root_fd.as_ref())
+        .unwrap()
+        .class
+        != crate::fs_util::namespace::MountClass::Native
+    {
+        return;
+    }
+    root.verify_destination_address = true;
+    let root = root.sibling_staging().unwrap();
+    assert!(root.sibling_staging().is_none());
+    let a = RelativePath::new("children/a").unwrap();
+    let b = RelativePath::new("children/b").unwrap();
+    let expected = |path| {
+        ExpectedDestination::Unchanged(root.path_identity_blocking(path).unwrap().unwrap().1)
+    };
+    let old_a = expected(&a);
+    let mut first = root.begin_local_staged_file_blocking(&a, old_a).unwrap();
+    let stage = dir.join(&first.namespace.staging_dir_name);
+    assert!(stage.is_dir());
+    first.file_mut().write_all(b"new").unwrap();
+    first.commit().unwrap();
+    let second = root
+        .begin_local_staged_file_blocking(&b, expected(&b))
+        .unwrap();
+    assert_eq!(stage, dir.join(&second.namespace.staging_dir_name));
+    second.abort().unwrap();
+    assert!(matches!(
+        root.begin_local_staged_file_blocking(&a, old_a),
+        Err(RootedFsError::DestinationChanged(_))
+    ));
+    root.drain_staging().await.unwrap();
+    assert!(!stage.exists());
+    assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"new");
+    assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"old");
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
 async fn a_full_pool_rotates_parents_and_does_not_remove_foreign_staging_names() {
     let fixture = tempfile::tempdir().unwrap();
     let mut root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
     root.verify_destination_address = true;
-    let pool = Arc::new(Pool::default());
-    pool.lock().disable_shared_root = true;
-    root.staging_pool = Some(pool);
+    let root = root.sibling_staging().unwrap();
     let stage = |i| {
         let relative = RelativePath::new(format!("d{i}/new")).unwrap();
         root.begin_staged_file_with_expectation_blocking(&relative, ExpectedDestination::Absent)

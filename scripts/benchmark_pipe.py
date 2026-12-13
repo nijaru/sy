@@ -20,7 +20,7 @@ CASES = [
     (direction, operation)
     for direction in ("push", "pull")
     for operation in ("fresh", "flat", "unchanged", "edit", "large", "delta")
-] + [("pull", "dense"), ("pull", "delete"), ("pull", "checksum")]
+] + [("pull", op) for op in ("dense", "flat-edit", "delete", "checksum")]
 
 
 def fixture(src, basis, operation):
@@ -45,9 +45,12 @@ def fixture(src, basis, operation):
                 f.write(b"z" * 65536)
             advance_time(path)
         return
-    if operation == "flat":
+    if operation in ("flat", "flat-edit"):
         for i in range(2800):
             (src / f"file{i}").write_bytes(bytes([i % 4]) * 1024)
+        if operation == "flat-edit":
+            shutil.copytree(src, basis, dirs_exist_ok=True)
+            edit_files(src.iterdir())
         return
     for i in range(700):
         directory = src / f"dir{i}"
@@ -67,9 +70,13 @@ def fixture(src, basis, operation):
             if operation == "dense"
             else (src / f"dir{i}" / "0" for i in range(0, 700, 10))
         )
-        for path in paths:
-            path.write_bytes(b"x" * 1024)
-            advance_time(path)
+        edit_files(paths)
+
+
+def edit_files(paths):
+    for path in paths:
+        path.write_bytes(b"x" * 1024)
+        advance_time(path)
 
 
 def advance_time(path):

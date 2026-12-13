@@ -70,14 +70,23 @@ impl SyncExecutor {
             return Err(ExecutionError::NativeDestinationRequired);
         };
         let root = destination.rooted().await?;
+        let mut parent = None;
+        let mut siblings = items.len() > 1;
         let mut requests = Vec::with_capacity(items.len());
         for item in &items {
             item.action().validate()?;
-            let Action::TransferFile { source, .. } = item.action() else {
+            let Action::TransferFile {
+                source,
+                destination_path,
+                ..
+            } = item.action()
+            else {
                 return Err(
                     crate::error::SyncError::Config("invalid file page action".into()).into(),
                 );
             };
+            let directory = destination_path.as_path().parent();
+            siblings &= *parent.get_or_insert(directory) == directory;
             requests.push(fetch_page::request(source).map_err(FileError::from)?);
         }
         let captures = fetch_page::fetch(&remote.sender(), remote.peer_platform(), &requests)
@@ -90,8 +99,16 @@ impl SyncExecutor {
             .acquire()
             .await
             .map_err(|_| RootedFsError::CommitCancelled)?;
+        // Drain only the page's own pool, not a fresh tree's session pool.
+        // Keep the writer permit until cleanup has joined, even on failure.
+        let cleanup = if siblings {
+            root.sibling_staging()
+        } else {
+            None
+        };
+        let root = cleanup.clone().unwrap_or(root);
         let executor = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let mut results = Vec::with_capacity(items.len());
             for (item, capture) in items.into_iter().zip(captures) {
                 let result = executor.apply_capture(&root, item.into_action(), capture);
@@ -104,8 +121,21 @@ impl SyncExecutor {
             }
             results
         })
-        .await
-        .map_err(|error| RootedFsError::Worker(error.to_string()).into())
+        .await;
+        let mut results = match result {
+            Ok(results) => results,
+            Err(error) => {
+                self.cancel_mutations();
+                vec![Err(RootedFsError::Worker(error.to_string()).into())]
+            }
+        };
+        if let Some(root) = cleanup {
+            if let Err(error) = root.drain_staging().await {
+                self.cancel_mutations();
+                results.push(Err(error.into()));
+            }
+        }
+        Ok(results)
     }
 
     fn apply_capture(

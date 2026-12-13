@@ -902,6 +902,37 @@ verified that `--no-perms` kept existing file modes.
 To repeat the dense comparison against rsync, run
 `scripts/benchmark_pipe.py --case pull-dense --iterations 7 --delay-ms 0 1 2 30 --output dense.json`.
 
+### Reusing staging directories for siblings
+
+On Gentoo Btrfs, reusing a private directory across a page helped when
+all its files had the same destination parent. Keeping several directories
+per page slowed the four-files-per-directory fixture from 211 to 284 ms in
+a separate six-pair trial, so mixed-parent pages keep single-use stages.
+
+Median elapsed ms, **`f655f36` / after / rsync 3.5.2**, six interleaved
+release runs per delay. Each run changed all 2,800 existing 1 KiB files.
+Wins are against `f655f36`.
+
+| Layout | Added reply delay | Elapsed | Wins |
+|---|---:|---:|---:|
+| Flat | 0 ms | 241 / 134 / 133 | 6/6 |
+| Flat | 2 ms | 228 / 135 / 157 | 6/6 |
+| Flat | 30 ms | 384 / 294 / 328 | 6/6 |
+| 28 directories × 100 files | 0 ms | 171 / 140 / 131 | 6/6 |
+| 28 directories × 100 files | 2 ms | 191 / 150 / 145 | 4/6 |
+| 28 directories × 100 files | 30 ms | 373 / 349 / 344 | 5/6 |
+
+The flat zero-delay comparison split 3/6 against rsync. Median child CPU
+was still 593 ms versus rsync's 144 ms. Pinned to CPUs 0 and 1, elapsed
+time fell from 207 to 159 ms (5/5 wins; rsync 127 ms). The 700-directory
+control stayed at 182 ms.
+
+A repeat with the runner's `--case pull-flat-edit` fixture (`file`-prefixed
+rather than numeric names) won another 18/18 pairs against `f655f36`.
+The medians were 201 / 145 / 126 ms at zero delay, 231 / 152 / 149 ms
+at +2 ms and 397 / 314 / 335 ms at +30 ms. Only the +30 ms median beat
+rsync in both flat runs.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

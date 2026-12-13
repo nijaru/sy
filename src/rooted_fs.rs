@@ -2220,14 +2220,8 @@ impl RootedFs {
         self.mount_policy
             .validate(mount, &self.root_path.join(relative))?;
         self.mount_policy.validate_name(mount, &destination_name)?;
-        let reusable = mount.enforces_private_permissions
-            && matches!(expected, ExpectedDestination::Absent)
-            && matches!(origin, StagingOrigin::Created);
-        let pool = self.staging_pool.as_ref().filter(|_| reusable);
-        let allow_shared =
-            mount.enforces_private_permissions && matches!(origin, StagingOrigin::Created);
         let checked =
-            self.checkout_staging_directory(relative, &parent_fd, pool, allow_shared, mount)?;
+            self.checkout_staging_directory(relative, &parent_fd, expected, origin, mount)?;
         Ok(RootedNamespaceTransaction {
             #[cfg(test)]
             publication_pause: None,

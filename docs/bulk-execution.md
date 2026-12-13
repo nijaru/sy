@@ -57,6 +57,14 @@ completion and collects per-file outcomes.
 The ACK releases the agent, not the controller slot, and says nothing about
 which files committed. Different pages can finish out of order.
 
+On a native filesystem, a writer handling siblings can reuse one private
+staging directory in their destination parent. Each file still gets a new
+exclusive stage and its own identity and digest checks. The writer drains
+its directory before releasing its slot, including on failure. Mixed-parent
+pages keep separate stages. Neither path requires writing to the sync root
+just to update files below it. A fresh tree's shared pool remains owned by
+the session, not by individual pages.
+
 For fresh creates with shared staging on native Linux filesystems, the
 first writer tests `O_TMPFILE` and
 `linkat(AT_EMPTY_PATH)` by giving its file a name inside the shared private
