@@ -224,30 +224,39 @@ fn delayed_empty_destination(delay: Option<std::time::Duration>) -> bool {
 fn push_schedule(
     config: &SyncConfig,
     baseline: usize,
-    file_creates: u64,
+    wide_work: u64,
     deep_creates: bool,
     empty_destination_delay: Option<std::time::Duration>,
+    turn_delay: Option<std::time::Duration>,
     capabilities: PushCapabilities,
 ) -> Result<PushSchedule> {
     let active_files = u32::try_from(baseline).map_err(|_| {
         SyncError::Config("parallel transfer count exceeds scheduler range".to_string())
     })?;
-    let delayed_auto = config.automatic_parallel
-        && delayed_empty_destination(empty_destination_delay)
-        && config.timeout.is_none()
+    let simple_exclusions = config.timeout.is_none()
         && config.backup.is_none()
         && !config.remove_source_files
         && !config.preserve.hardlinks
         && !config.preserve.xattrs
         && !config.preserve.acls
         && !config.preserve.flags;
+    let delayed_auto = config.automatic_parallel
+        && delayed_empty_destination(empty_destination_delay)
+        && simple_exclusions;
+    // A slow namespace-begin turn measures link latency for every shape,
+    // not just an empty destination. Widening the window then amortizes
+    // per-operation turns across directory and file work alike.
+    let wide_delayed = delayed_auto
+        || (config.automatic_parallel
+            && turn_delay.is_some_and(|delay| delay >= std::time::Duration::from_millis(20))
+            && simple_exclusions);
     let simple_tree = delayed_auto && !config.delete.is_enabled() && !config.preserve.permissions;
     // Chains are independent of file count, compression and bandwidth limits.
     let directory_chains = simple_tree && deep_creates && capabilities.directory_chains;
-    let budget = if delayed_auto
+    let budget = if wide_delayed
         && capabilities.wide_push
         && active_files >= 64
-        && file_creates >= 512
+        && wide_work >= 512
         && config.bwlimit.is_none()
         && compression_policy(config).is_none()
     {
@@ -355,7 +364,7 @@ async fn execute_bound(
         stop_scan.send_replace(true);
         remote.cancel_requests();
     };
-    let (plan, empty_destination_delay, page_shape, compact_candidate) = ssh_run
+    let (plan, empty_destination_delay, page_shape, compact_candidate, begin_turn_delay) = ssh_run
         .interrupt
         .during_preflight(stop_work, async {
             let overlap = sy::resource::ProcessProfile::current()
@@ -415,6 +424,7 @@ async fn execute_bound(
                     parents,
                     empty_destination_delay,
                     basis.compact_start(begin_elapsed),
+                    begin_elapsed,
                 ))
             };
             let mut page_shape = overlap;
@@ -449,6 +459,7 @@ async fn execute_bound(
                 parents,
                 empty_destination_delay,
                 compact_candidate,
+                begin_turn_delay,
             ) = old;
             let mut preflight = sy::engine::namespace::NamespacePreflight::new(namespace.as_ref())
                 .with_tree_spelling(allows_tree_spelling(config))
@@ -516,7 +527,13 @@ async fn execute_bound(
                     .map_err(map_controller_error)?;
             }
 
-            Ok((plan, empty_destination_delay, page_shape, compact_candidate))
+            Ok((
+                plan,
+                empty_destination_delay,
+                page_shape,
+                compact_candidate,
+                begin_turn_delay,
+            ))
         })
         .await?;
 
@@ -567,9 +584,10 @@ async fn execute_bound(
     } = push_schedule(
         config,
         remote.limit_file_window(config.file_window(true)),
-        plan.planned_file_creates(),
+        plan.planned_file_creates().max(plan.operations()),
         plan.has_deep_directory_creates(),
         empty_destination_delay,
+        Some(begin_turn_delay),
         PushCapabilities {
             wide_push: headroom && remote.supports_wide_push(),
             wide_file_window: headroom && remote.supports_wide_file_window(),
@@ -681,6 +699,7 @@ mod tests {
 
         let delay = Some(Duration::from_millis(30));
         let mut config = SyncConfig::test_default();
+        config.automatic_parallel = true;
         let schedule = |config: &SyncConfig, baseline, creates, delay, wide_file_window| {
             push_schedule(
                 config,
@@ -688,6 +707,7 @@ mod tests {
                 creates,
                 true,
                 delay,
+                None,
                 PushCapabilities {
                     wide_push: true,
                     wide_file_window,
@@ -696,6 +716,42 @@ mod tests {
             )
             .unwrap()
         };
+        // A slow begin turn widens existing-destination plans by operation
+        // count, without enabling the empty-destination-only chains.
+        let by_turn = |turn_delay: Duration, operations: u64, wide_file_window: bool| {
+            push_schedule(
+                &config,
+                64,
+                operations,
+                true,
+                None,
+                Some(turn_delay),
+                PushCapabilities {
+                    wide_push: true,
+                    wide_file_window,
+                    directory_chains: true,
+                },
+            )
+            .unwrap()
+        };
+        let widened = by_turn(Duration::from_millis(30), 700, false);
+        assert_eq!(widened.budget.active_files, 128);
+        assert_eq!(widened.budget.buffered_bytes, 32 << 20);
+        assert!(!widened.directory_chains);
+        assert_eq!(
+            by_turn(Duration::from_millis(30), 700, true)
+                .budget
+                .active_files,
+            128
+        );
+        assert_eq!(
+            by_turn(Duration::from_millis(30), 511, false).budget,
+            ResourceBudget::remote(64)
+        );
+        assert_eq!(
+            by_turn(Duration::from_millis(19), 700, false).budget,
+            ResourceBudget::remote(64)
+        );
         for automatic in [false, true] {
             config.automatic_parallel = automatic;
             let profile = schedule(&config, 64, 512, delay, false);

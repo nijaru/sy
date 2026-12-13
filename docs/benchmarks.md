@@ -730,6 +730,21 @@ this round (64-wide batches, plus 16-wide and zero-window variants;
 inconsistent CPU, so it was reverted uncommitted: capture cost is
 inherent identity revalidation, not RPC overhead.
 
+## Delay-aware PUSH window widening
+
+At +30 ms relay delay the sweep penalty is mostly serial turns, but
+transfer and directory waves still cost ~20 ms on sparse edit. The
+namespace-begin RPC duration now measures turn latency for every
+shape (previously the signal existed only for an empty destination);
+when it is at least 20 ms and the plan has at least 512 operations or
+file creates, the automatic scheduler widens from the 64 baseline to
+128 files (256 on the existing simple-tree path). Interleaved desktop
+rotations at +30 ms: edit 457 → 438 ms pooled medians (17/21 wins),
+unchanged 323 → 317 (12/21, neutral), fresh mixed (7/9 wins, worse
+median). At +0 ms there is no regression (edit 62–65 ms both arms).
+The remaining +30 ms gap is serial preflight turns (handshake,
+begin, qualify, seal), not window size.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release
