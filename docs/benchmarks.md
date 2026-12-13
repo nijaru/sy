@@ -1021,6 +1021,33 @@ The one-level `pull-dense` control went the other way: 159 to 201 ms (1/5
 wins), then 185 to 192 ms (5/15 wins) under load. The flat control stayed
 about even at 115 versus 114 ms. Recheck the shallow result on an idle host.
 
+### Batch nested PULL directory finalization
+
+`2733f4e` requests fresh metadata for up to 32 siblings at a time. On
+`pull-nested-edit`, 700 leaf requests become 22 pages. The seven ancestors
+still finalize one at a time. A transport test with 35 siblings and one
+parent observed two page requests followed by one ordinary metadata request.
+
+Gentoo Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1. Medians in ms for
+**`9e56f82` / `2733f4e` / rsync 3.5.2**. Each row used all six tool orders
+in randomized sequence, with uninstrumented release binaries. The pipe
+fixture checked the basis before each run and both trees and mtimes afterward.
+
+| PULL workload | Reply delay | Elapsed | Child CPU |
+|---|---:|---:|---:|
+| Nested edits | 0 ms | 238 / 190 / 128 | 827 / 717 / 154 |
+| Nested edits | 2 ms | 274 / 218 / 141 | 853 / 736 / 154 |
+| Nested edits | 30 ms | 865 / 532 / 354 | 815 / 711 / 166 |
+| Nested edits, CPUs 0 and 1 | 0 ms | 375 / 350 / 146 | 642 / 579 / 184 |
+| Shallow dense edits | 0 ms | 153 / 138 / 127 | 529 / 507 / 146 |
+| Flat edits | 0 ms | 114 / 112 / 125 | 439 / 440 / 131 |
+
+Batching won 17 of 18 unrestricted nested comparisons and all six two-CPU
+comparisons against `9e56f82`. The largest gain came at 30 ms, but nested
+edits still took about 1.5 times as long as rsync without CPU limits. The
+shallow and flat controls do not use nested pages. Their variation is not
+evidence of a batching gain.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release
