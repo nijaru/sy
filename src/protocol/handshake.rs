@@ -150,6 +150,9 @@ bitflags! {
         const DIRECTORY_PAGE = 1 << 30;
         const PUBLISH_PAGE = 1 << 31;
         const PUSH_DIRECTORY_PAGE = 1 << 32;
+        /// ServerHello only: native hash and ignore reads are bounded
+        /// independently of the number of outstanding PULL queries.
+        const BOUNDED_PREFLIGHT_READS = 1 << 33;
     }
 }
 

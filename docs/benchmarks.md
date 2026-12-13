@@ -785,6 +785,31 @@ At +0 ms on Btrfs, median child CPU time fell from 252 to 111 ms unchanged
 and 700 to 355 ms for edits. Without added delay, edits still took about
 twice as long as rsync on both filesystems.
 
+## PULL checksum and deletion previews
+
+PULL can now send up to 64 read-only preflight requests before waiting
+for the group to finish. Each endpoint admits at most 16 native reads at
+a time. The agent releases the read slot before sending the result or
+waiting for an acknowledgement. The client still applies decisions in
+plan order. A narrower file limit still applies. Older agents, constrained
+profiles and sessions with an idle timeout keep the previous window of
+at most 16. PUSH namespace requests are unchanged.
+
+Median elapsed ms, **before / after / rsync**, interleaved on Gentoo
+Btrfs against `831ab74` and rsync 3.5.2. The pipe tests used 129 matching
+files for checksum and one shared file plus 128 extras for deletion.
+Both previews checked the reported result and verified no files changed.
+
+| Preview | +0 ms (30 pairs) | +30 ms (9 pairs) |
+|---|---:|---:|
+| Checksum | 46.6 / 44.5 / 46.7 | 417 / 226 / 203 |
+| Deletion | 68.7 / 69.9 / 45.2 | 442 / 248 / 205 |
+
+Both previews beat the previous build in all nine delayed pairs. With no
+added delay, checksum won 21/30 pairs and deletion 12/30. Median child
+CPU time for deletion rose from 89 to 95 ms at +0 ms. The benefit comes
+primarily from fewer waits, not less filesystem work.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

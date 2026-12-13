@@ -565,6 +565,8 @@ async fn execute_bound(
                         let source_hash = remote.content_hash(&source).await.map_err(|error| {
                             ControllerError::backend("source content comparison", error)
                         })?;
+                        let sender = remote.sender();
+                        let _slot = sender.reserve_preflight_read().await;
                         let destination_hash = executor
                             .destination_content_hash(destination)
                             .await

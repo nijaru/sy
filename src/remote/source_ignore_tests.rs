@@ -44,6 +44,62 @@ async fn connect(
 }
 
 #[tokio::test]
+async fn pending_ignore_acks_do_not_hold_native_read_slots() {
+    let source = tempfile::tempdir().unwrap();
+    let (client, server) = connect(source.path(), Operation::Pull).await;
+    let sender = client.sender();
+    let request = WireSourceIgnoreRequest {
+        path: encode_relative_path(path("entry").as_path()).unwrap(),
+        is_directory: false,
+        respect_gitignore: false,
+    }
+    .encode()
+    .unwrap();
+    // Withhold every ACK until more than a full native window has replied.
+    let mut pending = Vec::new();
+    for _ in 0..17 {
+        let inbox = sender.open_stream().unwrap();
+        sender
+            .send(
+                Frame::new(
+                    FrameKind::SourceIgnoreRequest,
+                    FrameFlags::FINAL,
+                    inbox.stream_id(),
+                    request.clone(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        pending.push(inbox);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for inbox in &mut pending {
+            receive(inbox, FrameKind::SourceIgnoreResult).await.unwrap();
+        }
+    })
+    .await
+    .expect("native slots must be returned before ACK");
+    for inbox in pending {
+        sender
+            .send(
+                Frame::new(
+                    FrameKind::Ack,
+                    FrameFlags::empty(),
+                    inbox.stream_id(),
+                    bytes::Bytes::new(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    drop(sender);
+    drop(client);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn source_policy_reads_original_root_after_relocation_and_replacement() {
     let fixture = tempfile::tempdir().unwrap();
     let original = fixture.path().join("root");

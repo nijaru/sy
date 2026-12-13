@@ -43,6 +43,8 @@ pub struct ClientRemoteHandle {
     serial_file_window: bool,
     wide_push_window: bool,
     wide_file_window: bool,
+    #[cfg(feature = "ssh")]
+    bounded_preflight_reads: bool,
     capabilities: EndpointCapabilities,
     sender: RouterSender,
     binding: std::sync::Arc<ClientRootBinding>,
@@ -115,6 +117,11 @@ impl ClientRemoteSession {
                 .server
                 .capabilities
                 .contains(CapabilitySet::WIDE_FILE_WINDOW),
+            #[cfg(feature = "ssh")]
+            bounded_preflight_reads: self
+                .server
+                .capabilities
+                .contains(CapabilitySet::BOUNDED_PREFLIGHT_READS),
             capabilities: self.capabilities,
             sender: self.router.sender(),
             binding: std::sync::Arc::clone(&self.binding),
@@ -136,7 +143,16 @@ impl ClientRemoteHandle {
 
     #[cfg(feature = "ssh")]
     pub(crate) fn preflight_window(&self, files: std::num::NonZeroUsize) -> std::num::NonZeroUsize {
-        files.min(self.sender.preflight_window())
+        // Only read-only PULL comparisons get extra flight. Namespace
+        // batches and peers without native admission keep the old limit.
+        if self.bounded_preflight_reads
+            && self.supports_wide_transfers()
+            && crate::resource::ProcessProfile::supports_wide_transfers()
+        {
+            files.min(std::num::NonZeroUsize::new(64).unwrap())
+        } else {
+            files.min(self.sender.preflight_window())
+        }
     }
 
     pub(crate) const fn supports_wide_push(&self) -> bool {

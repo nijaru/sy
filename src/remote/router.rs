@@ -393,6 +393,8 @@ impl Capacity {
     }
 }
 
+const NATIVE_PREFLIGHT_READS: usize = 16;
+
 struct RouterInner {
     // This lock serializes registry/admission changes with terminal publication.
     streams: Mutex<HashMap<StreamId, StreamRoute>>,
@@ -407,6 +409,7 @@ struct RouterInner {
     signature_outbound: Semaphore,
     signature_batches_in_flight: AtomicU32,
     signature_builders: Arc<Semaphore>,
+    preflight_reads: Semaphore,
     signature_builder_window: u8,
     outbound: Capacity,
     outbound_completion: Capacity,
@@ -451,6 +454,16 @@ impl RouterSender {
     pub(super) fn has_wide_stream_budget(&self) -> bool {
         // Leave room for streams whose final acknowledgements are still in flight.
         self.inner.config.max_active_streams >= 2 * super::WIDE_PULL_FILES
+    }
+
+    /// Release the opener before waiting, and the native slot before
+    /// sending a result or waiting for its ACK. Neither consumes the other.
+    pub(crate) async fn reserve_preflight_read(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.inner
+            .preflight_reads
+            .acquire()
+            .await
+            .expect("preflight read slots are never closed")
     }
 
     pub(super) fn preflight_window(&self) -> std::num::NonZeroUsize {
@@ -1064,6 +1077,7 @@ impl FrameRouter {
             signature_batches_in_flight: AtomicU32::new(0),
             signature_builder_window,
             signature_builders: Arc::new(Semaphore::new(usize::from(signature_builder_window))),
+            preflight_reads: Semaphore::new(NATIVE_PREFLIGHT_READS),
             signature_outbound: Semaphore::new(usize::from(signature_credit) - server_credit),
             outbound: Capacity::new(
                 config.max_outbound_frames as usize,

@@ -3,6 +3,51 @@ use crate::remote::router::RouterConfig;
 use crate::rooted_fs::operand::SourceShape;
 use futures::TryStreamExt;
 
+#[cfg(feature = "ssh")]
+#[tokio::test]
+async fn pull_read_flight_respects_peer_admission_and_explicit_limits() {
+    use std::num::NonZeroUsize;
+    let root = tempfile::tempdir().unwrap();
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(server);
+    let server = tokio::spawn(crate::remote::serve::serve_transport(
+        read,
+        write,
+        Default::default(),
+    ));
+    let (read, write) = tokio::io::split(client);
+    let mut session = ClientRemoteSession::connect(
+        read,
+        write,
+        crate::remote::operand::SessionQuery::Source {
+            path: root.path(),
+            contents: true,
+            intent: Default::default(),
+        },
+        RouterConfig::default(),
+    )
+    .await
+    .unwrap();
+    let window = |session: &ClientRemoteSession, files| {
+        session
+            .request_handle()
+            .preflight_window(NonZeroUsize::new(files).unwrap())
+            .get()
+    };
+    let wide = crate::resource::ProcessProfile::supports_wide_transfers();
+    assert_eq!(window(&session, 128), if wide { 64 } else { 16 });
+    assert_eq!(window(&session, 2), 2);
+    assert_eq!(session.sender().preflight_window().get(), 16);
+    // An older wide-transfer agent doesn't bound native preflight reads.
+    session
+        .server
+        .capabilities
+        .remove(CapabilitySet::BOUNDED_PREFLIGHT_READS);
+    assert_eq!(window(&session, 128), 16);
+    drop(session);
+    server.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn acquisition_is_one_shared_acknowledged_epoch_for_all_handles() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {

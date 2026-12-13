@@ -80,6 +80,7 @@ impl SourceIgnoreHandler {
         let scopes = self.scopes.clone();
         // Server supervision retains this future through the blocking read;
         // disconnect does not silently detach admitted native work.
+        let slot = self.sender.reserve_preflight_read().await;
         let protected = tokio::task::spawn_blocking(move || -> Result<bool> {
             rooted.verify_source_root_path_blocking()?;
             let mut scopes = scopes.lock().map_err(|_| SourceIgnoreError::Poisoned)?;
@@ -107,6 +108,7 @@ impl SourceIgnoreHandler {
         })
         .await
         .map_err(|error| SourceIgnoreError::Worker(error.to_string()))??;
+        drop(slot);
         self.sender
             .send(Frame::new(
                 FrameKind::SourceIgnoreResult,

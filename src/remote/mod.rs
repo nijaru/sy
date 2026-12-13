@@ -229,7 +229,8 @@ where
         && crate::resource::ProcessProfile::supports_wide_transfers()
     {
         capabilities.insert(CapabilitySet::WIDE_PUSH_WINDOW);
-        capabilities.insert(CapabilitySet::WIDE_FILE_WINDOW);
+        capabilities
+            .insert(CapabilitySet::WIDE_FILE_WINDOW | CapabilitySet::BOUNDED_PREFLIGHT_READS);
     }
     if !capabilities.contains(CapabilitySet::WIDE_PUSH_WINDOW) {
         capabilities.remove(
@@ -560,7 +561,8 @@ fn negotiated_capabilities(client: &ClientHello, server: &ServerHello) -> Capabi
     capabilities.remove(
         CapabilitySet::SERIAL_FILE_WINDOW
             | CapabilitySet::WIDE_PUSH_WINDOW
-            | CapabilitySet::WIDE_FILE_WINDOW,
+            | CapabilitySet::WIDE_FILE_WINDOW
+            | CapabilitySet::BOUNDED_PREFLIGHT_READS,
     );
     // A common text codec does not translate POSIX UID/GID entries into
     // macOS UUID principals (or ordered allow/deny ACEs into POSIX policy).

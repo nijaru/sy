@@ -183,7 +183,10 @@ pub async fn serve_incoming_hash_rooted(
 
     let mut entry = Entry::file(path, expected_size, Timestamp::UNIX_EPOCH);
     entry.identity = Some(expected_identity);
-    let observed = fingerprint(rooted, entry, request.preservation()).await?;
+    let observed = {
+        let _slot = sender.reserve_preflight_read().await;
+        fingerprint(rooted, entry, request.preservation()).await?
+    };
     let result = WireHashResult::new(
         expected_size,
         *expected_identity.as_bytes(),
