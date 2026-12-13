@@ -755,6 +755,36 @@ desktop rotations at +30 ms: edit 658 → 504 ms (9/9 wins), unchanged
 493 → 389 (9/9), fresh 375 → 334 (6/9). At +0 ms, edit medians were
 175 → 158 (3/5) and unchanged 73 → 68 (4/5).
 
+## Skipping unchanged PULL work
+
+PULL now uses the same execution journal policy as PUSH. The planner still
+counts unchanged entries. It keeps clean directories for finalization only
+when descendant work requires it. Previews, hardlink reconstruction and
+extended metadata preservation still retain unchanged entries.
+
+On the 700-directory tree, a separate instrumented run counted 3,500 journal
+records and 700 directory finalizations before the change. An unchanged PULL
+now writes no operation records and finalizes no directories. With 70 edits,
+it writes 140 records and finalizes 70 directories. Client-opened streams
+fell from 701 to 1 and 771 to 141 respectively. Both builds reported the
+same skip counts.
+
+Median elapsed ms, **before / after / rsync**, nine interleaved rotations
+per cell. Gentoo, i9-13900KF, release builds against `0be0253`, rsync 3.5.2,
+process pipes with added reply delay. The uninstrumented candidate won all
+36 Btrfs pairs and 35 of 36 tmpfs pairs against the previous build.
+
+| Fixture | +0 ms | +30 ms |
+|---|---:|---:|
+| Btrfs unchanged | 91 / 66 / 77 | 393 / 158 / 310 |
+| Btrfs 70 edits | 201 / 160 / 82 | 530 / 357 / 349 |
+| tmpfs unchanged | 84 / 61 / 61 | 409 / 166 / 309 |
+| tmpfs 70 edits | 169 / 129 / 67 | 525 / 306 / 337 |
+
+At +0 ms on Btrfs, median child CPU time fell from 252 to 111 ms unchanged
+and 700 to 355 ms for edits. Without added delay, edits still took about
+twice as long as rsync on both filesystems.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

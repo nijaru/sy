@@ -535,7 +535,7 @@ async fn execute_bound(
                     .with_source_parents(parents)
                     .with_preflight_window(remote.preflight_window(max_in_flight))
                     .with_progress(reporter.planning_observer()),
-                plan_options(config, stop, false),
+                plan_options(config, stop, true),
                 preflight.with_new_parent_batch(batch_parents && !scan.outside_page_shape),
                 transfer_selection(config),
                 move |entry| {
@@ -855,6 +855,19 @@ mod tests {
         std::fs::write(source_root.path().join("new"), b"new").unwrap();
         std::fs::create_dir(source_root.path().join("sub")).unwrap();
         std::fs::write(source_root.path().join("sub/deep.txt"), b"deep").unwrap();
+        for root in [source_root.path(), destination_root.path()] {
+            let clean = root.join("clean");
+            std::fs::create_dir(&clean).unwrap();
+            let file = clean.join("keep");
+            std::fs::write(&file, b"keep").unwrap();
+            for path in [file, clean] {
+                filetime::set_file_mtime(
+                    path,
+                    filetime::FileTime::from_unix_time(1_600_000_000, 0),
+                )
+                .unwrap();
+            }
+        }
 
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (client_reader, client_writer) = tokio::io::split(client_io);
@@ -868,7 +881,8 @@ mod tests {
             let rooted = session.scan_handler_rooted().unwrap();
             let sender = session.sender();
             let peer = session.client().platform.os;
-            // Scan, two fetches, and observed directory preparation/final read.
+            // Scan, two fetches, and preparation/final read for sub only.
+            // The unchanged sibling must not need a metadata request.
             for _ in 0..5 {
                 match session.next_request().await.unwrap().unwrap() {
                     IncomingRequest::Scan(incoming) => {
@@ -912,23 +926,29 @@ mod tests {
         )
         .await
         .unwrap();
-        let config = supported_config();
-        let stats = execute_with_handle(
-            source_root.path(),
-            destination_root.path(),
-            session.request_handle(),
-            &config,
-            ScanOptions::default(),
+        let mut config = supported_config();
+        config.preserve.times = true;
+        let stats = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            execute_with_handle(
+                source_root.path(),
+                destination_root.path(),
+                session.request_handle(),
+                &config,
+                ScanOptions::default(),
+            ),
         )
         .await
+        .expect("PULL exceeded the five expected requests")
         .unwrap();
 
         server.await.unwrap();
+        assert_eq!(stats.files_skipped, 2);
         assert_eq!(stats.files_created, 2);
         assert_eq!(stats.bytes_transferred, 3 + 4);
         assert_eq!(
             std::fs::read_dir(destination_root.path()).unwrap().count(),
-            2
+            3
         );
         assert_eq!(
             std::fs::read(destination_root.path().join("new")).unwrap(),
