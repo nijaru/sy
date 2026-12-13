@@ -509,6 +509,36 @@ to 953 ms for 700 edits. rsync used 48 and 111 ms respectively. Individual
 file streams and directory metadata requests remain, and the delayed case
 keeps the ordinary file window.
 
+## Redundant destination-state walks on PUSH
+
+A disposable agent probe over the dense fixture (700 one-KiB replacements,
+640 sampled) attributed aggregate worker time per phase: stage preparation
+14.7 ms, population 16.2 ms and commit 30.3 ms. Three of the sealed
+root-relative destination walks cost 6.6 ms before staging, 5.5 ms at
+readiness and 6.4 ms at commit entry. The stage constructor already checks
+the scanned identity under its held parent, resolving exact own retirement
+records, and native publication rechecks identity, link count and parent
+binding after admission. The readiness walk is therefore skipped for
+whole-file replacements with no opened delta basis and no PULL binding;
+creates, COPY transfers and PULL keep it, as does the commit-entry check.
+
+Agent staging, hashing, publication and cleanup together are under a tenth
+of total CPU on this shape, so this does not close the gap to rsync. It
+removes only provably repeated work. Pooled interleaved rotations on
+Gentoo Btrfs (21 sparse-edit and 18 dense-edit pairs, zero added delay):
+
+| PUSH | sy `d00e411` wall/CPU | revised wall/CPU | rsync wall/CPU |
+|---|---:|---:|---:|
+| 70 edits | 87 / 261 ms | 74 / 211 ms | 95 / 69 ms |
+| 700 edits | 239 / 1068 ms | 240 / 1008 ms | 109 / 93 ms |
+
+The revised build won 15 of 21 sparse-edit pairs and 9 of 18 dense pairs;
+dense wall time is unchanged within noise, while median CPU fell in both
+shapes. With 30 ms peer-output delay over nine sparse-edit pairs, wall
+time changed 507 → 490 ms against rsync's 343 ms. Absolute times on this
+loaded desktop vary widely between sessions; the pooled medians above are
+the comparison of record for this change.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

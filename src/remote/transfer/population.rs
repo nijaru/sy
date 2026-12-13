@@ -98,7 +98,20 @@ impl PreparedReconstruction {
         }
         #[cfg(not(unix))]
         let _ = commit_here;
-        validate_destination_state(&self.rooted, &self.relative, self.destination)?;
+        // A whole-file replacement with no opened delta basis and no PULL
+        // binding was already checked against the scanned identity under the
+        // stage's held parent at preparation. Repeating the root-relative
+        // walk at readiness only delays FileReady; the commit-entry check
+        // below (`commit_here`) and the native publication checks still run
+        // before admission. Creates, COPY basis files and PULL keep the
+        // readiness recheck.
+        let skip_destination_recheck = !commit_here
+            && self.pull_basis.is_none()
+            && self.basis.is_none()
+            && self.destination.is_some();
+        if !skip_destination_recheck {
+            validate_destination_state(&self.rooted, &self.relative, self.destination)?;
+        }
         if let Some(basis) = self.basis.as_ref() {
             validate_basis(
                 &self.rooted,
@@ -256,10 +269,10 @@ pub(in crate::remote) fn prepare_reconstruction_with_stage_blocking(
     ) -> Result<RootedStagedFile>,
 ) -> Result<PreparedReconstruction> {
     // Replacements retain their observed destination and any COPY basis.
-    // The stage constructor checks a create's absence on its held parent.
-    if expectation.is_some() {
-        validate_destination_state(&rooted, relative, expectation)?;
-    }
+    // The stage constructor checks the expectation under its held parent:
+    // a create's absence, or the scanned identity resolved through exact
+    // own retirement records. A separate root-relative walk here would
+    // repeat that same check before the stage even exists.
     let expected = expectation.map_or(ExpectedDestination::Absent, |expected| {
         ExpectedDestination::Unchanged(EntryIdentity::from_bytes(expected.identity()))
     });
@@ -268,6 +281,11 @@ pub(in crate::remote) fn prepare_reconstruction_with_stage_blocking(
             if expectation.is_none() && path == relative.as_path() =>
         {
             RemoteTransferError::UnexpectedDestination { path }
+        }
+        RemoteTransferError::RootedFs(RootedFsError::DestinationChanged(path))
+            if expectation.is_some() && path == relative.as_path() =>
+        {
+            RemoteTransferError::DestinationChanged { path }
         }
         other => other,
     })?;

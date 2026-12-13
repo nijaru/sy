@@ -120,6 +120,12 @@ regular files at both the original and staged names. After admission the
 agent rechecks the parent, original identity and link count, and the staged
 file. Shared originals, groups and type changes still use the full checks.
 
+Destination-state validation for these replacements runs when the private
+stage is created, under its held parent, and again at commit entry and
+publication. A whole-file replacement with no opened delta basis does not
+repeat the root-relative walk at readiness; creates, COPY transfers and
+PULL reconstruction keep their readiness check.
+
 ### PUSH directories
 
 On peers that negotiate new-parent batching, the client can issue up to
