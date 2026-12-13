@@ -661,6 +661,51 @@ most. Client phase timers during this investigation attributed client
 CPU mostly to execution (source capture plus async machinery); capture
 segments are identity revalidation and were left intact.
 
+## Full sweep at `81886ad` and PULL scan overlap
+
+Median wall milliseconds over process pipes, five iterations per cell,
+Gentoo Btrfs desktop, sy at `81886ad` against rsync 3.5.2. The PUSH
+columns are the sweep build; PULL existing-destination shapes then got
+the overlap below.
+
+| Case | +0 ms sy/rsync | +30 ms sy/rsync |
+|---|---:|---:|
+| PUSH fresh (700 dirs) | 124 / 119 | 420 / 352 |
+| PUSH flat | 66 / 110 | 259 / 272 |
+| PUSH unchanged | 53 / 69 | 285 / 265 |
+| PUSH sparse edit | 59 / 75 | 468 / 330 |
+| PUSH large | 40 / 71 | 229 / 230 |
+| PUSH delta | 110 / 129 | 336 / 293 |
+| PULL fresh (700 dirs) | 160 / 101 | 385 / 345 |
+| PULL flat | 90 / 96 | 203 / 285 |
+| PULL unchanged | 98 / 61 | 516 / 263 |
+| PULL sparse edit | 172 / 55 | 618 / 296 |
+| PULL large | 32 / 43 | 180 / 310 |
+| PULL delta | 36 / 48 | 197 / 235 |
+| PULL delete preview | 67 / 44 | 439 / 198 |
+| PULL checksum preview | 34 / 45 | 387 / 194 |
+
+PUSH leads at zero delay in every shape except fresh (near par) and
+trails at +30 ms where planning turns serialize. Dense PUSH edits
+(700/700 dirs, separate driver) measured 112 ms against rsync's ~93 ms
+in this sweep.
+
+PULL against an existing destination serialized its local destination
+scan inside preflight after the remote source scan completed. It now
+captures the destination stream concurrently with the source scan (the
+PUSH overlap pattern), emitting the same destination-discovery progress
+from the capture observer. Interleaved rotations (9 pairs):
+
+| PULL | before | overlap | rsync |
+|---|---:|---:|---:|
+| unchanged | 86 | 77 (9/9 wins) | 56 |
+| sparse edit | 165 | 148 (7/9 wins) | 63 |
+| fresh | 109 | 112 (neutral) | 98 |
+
+Remaining PULL execute cost is per-directory metadata capture RPCs
+against the agent (700 for the wide fixture); those are the next
+target.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

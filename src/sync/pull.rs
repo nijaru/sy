@@ -366,7 +366,7 @@ async fn execute_bound(
             reporter.start(source_root, destination_root, &scope, config.diff_mode);
             // Pin local destination authority before admitting the remote producer.
             // Its complete scan never inherits source selection rules.
-            let (namespace, mut destination) = executor
+            let (namespace, destination) = executor
                 .destination_entries(destination_scan_request(config))
                 .await
                 .map_err(map_io)?;
@@ -394,35 +394,56 @@ async fn execute_bound(
                 Default::default()
             };
             let request_started = Instant::now();
-            let source_scan = remote
-                .scan_observed(
-                    source_scan_request(config, scan_options),
-                    selected,
-                    |entry| {
-                        // Time to first entry includes remote enumeration,
-                        // but excludes SSH startup and the rest of the scan.
-                        scan.first_entry_delay
-                            .get_or_insert_with(|| request_started.elapsed());
-                        // All directory jobs in a page must be independent. Leave
-                        // deeper trees on the dependency-aware scalar window.
-                        let path = entry.path.as_path();
-                        scan.outside_page_shape |= path.as_os_str().len() > 1024
-                            || path
-                                .components()
-                                .nth(if entry.is_directory() { 1 } else { 2 })
-                                .is_some();
-                        parents.observe_source_directory(entry);
-                        if entry.is_file() {
-                            scan.files += 1;
-                            scan.largest = scan.largest.max(entry.size);
-                        }
-                        progress(
-                            sy::engine::reconcile::PlanningPhase::SourceDiscovery,
+            // Capture the local destination stream concurrently with the
+            // remote source scan, mirroring PUSH overlap. Reconciliation
+            // then merges the captured destination against the live source
+            // stream instead of paying both scans serially.
+            let mut dest_progress = reporter.planning_observer();
+            let dest_capture = async {
+                let mut watched = stop.watch(destination);
+                let result = watched
+                    .capture(|entry| {
+                        dest_progress(
+                            sy::engine::reconcile::PlanningPhase::DestinationDiscovery,
                             entry.path.as_path(),
                         );
-                    },
-                )
-                .await;
+                    })
+                    .await;
+                (watched, result)
+            };
+            let source_scan_fut = async {
+                remote
+                    .scan_observed(
+                        source_scan_request(config, scan_options),
+                        selected,
+                        |entry| {
+                            // Time to first entry includes remote enumeration,
+                            // but excludes SSH startup and the rest of the scan.
+                            scan.first_entry_delay
+                                .get_or_insert_with(|| request_started.elapsed());
+                            // All directory jobs in a page must be independent. Leave
+                            // deeper trees on the dependency-aware scalar window.
+                            let path = entry.path.as_path();
+                            scan.outside_page_shape |= path.as_os_str().len() > 1024
+                                || path
+                                    .components()
+                                    .nth(if entry.is_directory() { 1 } else { 2 })
+                                    .is_some();
+                            parents.observe_source_directory(entry);
+                            if entry.is_file() {
+                                scan.files += 1;
+                                scan.largest = scan.largest.max(entry.size);
+                            }
+                            progress(
+                                sy::engine::reconcile::PlanningPhase::SourceDiscovery,
+                                entry.path.as_path(),
+                            );
+                        },
+                    )
+                    .await
+            };
+            let (source_scan, (mut destination, dest_result)) =
+                tokio::join!(source_scan_fut, dest_capture);
             let source = match source_scan {
                 Ok(source) => source,
                 Err(error) => {
@@ -440,6 +461,25 @@ async fn execute_bound(
                     return Err(map_controller_error(error));
                 }
             };
+
+            if let Err(error) = dest_result {
+                let operation: ControllerError = sy::engine::reconcile::EngineError::Endpoint {
+                    side: sy::engine::reconcile::Side::Destination,
+                    source: error,
+                }
+                .into();
+                let error = match destination.close().await {
+                    Ok(()) => operation,
+                    Err(source) => ControllerError::PreflightDrain {
+                        operation: Box::new(operation),
+                        drain: sy::engine::reconcile::EngineError::Endpoint {
+                            side: sy::engine::reconcile::Side::Destination,
+                            source,
+                        },
+                    },
+                };
+                return Err(map_controller_error(error));
+            }
 
             let mut source_filter = SourceFilterSelection::new(config.filter_engine.clone());
             let source = source.filter_map(move |entry| {
