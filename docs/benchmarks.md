@@ -732,40 +732,41 @@ inherent identity revalidation, not RPC overhead.
 
 ## Delay-aware PUSH window widening
 
-At +30 ms relay delay the sweep penalty is mostly serial turns, but
-transfer and directory waves still cost ~20 ms on sparse edit. The
-namespace-begin RPC duration now measures turn latency for every
-shape (previously the signal existed only for an empty destination);
+PUSH now uses the namespace-begin RPC duration as a latency estimate
+for every shape, not just empty destinations. For eligible plans,
 when it is at least 20 ms and the plan has at least 512 operations or
 file creates, the automatic scheduler widens from the 64 baseline to
 128 files (256 on the existing simple-tree path). Interleaved desktop
-rotations at +30 ms: edit 457 → 438 ms pooled medians (17/21 wins),
-unchanged 323 → 317 (12/21, neutral), fresh mixed (7/9 wins, worse
-median). At +0 ms there is no regression (edit 62–65 ms both arms).
-The remaining +30 ms gap is serial preflight turns (handshake,
-begin, qualify, seal), not window size.
+rotations at +30 ms: edit 457 → 434 ms pooled medians (17/21 wins),
+unchanged 325 → 323 (12/21, neutral), fresh mixed (7/9 wins, worse
+median). At +0 ms, edit medians were 65 → 62 ms. These comparisons
+don't isolate the cost of individual preflight requests.
 
 ## Delay-aware PULL window widening
 
 The PUSH begin-turn signal has a PULL analog: the source scan's
-first-entry delay. Previously the wide pull budget required a pure
-create shape (creates == scanned files, small working sets), so
+first-entry delay, which also includes remote enumeration. Previously
+only small files in a pure create plan qualified for the wide budget, so
 existing-destination shapes stayed at the 64-wide baseline. Now a
 delay of at least 20 ms with at least 512 planned operations also
 selects the wide budget; pages and compact start remain fresh-only,
 and the byte budget still bounds resident file data. Interleaved
 desktop rotations at +30 ms: edit 658 → 504 ms (9/9 wins), unchanged
-493 → 389 (9/9), fresh 375 → 334 (6/9). At +0 ms no regression
-(edit 175 → 158 median, 3/5; unchanged 73 → 68, 4/5). The remaining
-+30 ms gap to rsync is serial turns plus per-operation CPU.
+493 → 389 (9/9), fresh 375 → 334 (6/9). At +0 ms, edit medians were
+175 → 158 (3/5) and unchanged 73 → 68 (4/5).
 
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release
 features, Python 3.15.3, rsync 3.5.2-g83d74e46. Set `TMPDIR` to a writable
-scratch directory on the filesystem under test. Use a new output path.
+scratch directory on the filesystem under test. The pipe runner creates
+fixtures in Python's temporary directory, not beside the JSON output.
+On Linux, verify the mount before timing. Record tmpfs runs separately
+from disk-backed runs. Use a new output path.
 
 ```sh
+export TMPDIR=/var/tmp
+findmnt -T "$(python3 -c 'import tempfile; print(tempfile.gettempdir())')"
 cargo build --locked --release --bin sy
 python3 scripts/benchmark.py --iterations 5
 python3 scripts/benchmark_pipe.py --iterations 5 --delay-ms 0 30 --output pipe.json
