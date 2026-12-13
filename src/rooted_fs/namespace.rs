@@ -12,9 +12,10 @@ use crate::fs_util::namespace::{
 };
 use crate::scratch_index::ScratchIndex;
 use futures::future::BoxFuture;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, RwLock};
 
 const MAX_PATH: usize = 64 * 1024;
@@ -22,6 +23,33 @@ const MAX_RECORD: usize = MAX_PATH + 128;
 const RESIDENT_TAPE_LIMIT: usize = 1024 * 1024;
 type Key = [u8; 32];
 pub(super) type Shared = Arc<Mutex<Catalogue>>;
+
+/// In-memory copy of catalogue records for sealed, all-observed reads.
+///
+/// The catalogue mutex serializes every sealed read behind one lock;
+/// under hundreds of concurrent finalization/commit tasks the waits
+/// dominate. The mirror is maintained on each insert while the tape is
+/// resident and dropped (with fallback to locked reads) when the tape
+/// spills. Readers only use it when sealed and unpoisoned and only for
+/// all-observed chains, so creation-gate synchronization and exact
+/// locked-path errors are preserved for every other case.
+pub(super) struct Mirror {
+    map: RwLock<HashMap<Key, Record>>,
+    sealed: AtomicBool,
+    poisoned: AtomicBool,
+    enabled: AtomicBool,
+}
+
+impl Mirror {
+    fn new(enabled: bool) -> Self {
+        Self {
+            map: RwLock::new(HashMap::new()),
+            sealed: AtomicBool::new(false),
+            poisoned: AtomicBool::new(false),
+            enabled: AtomicBool::new(enabled),
+        }
+    }
+}
 
 // A bounded hint for planning only. Catalogue::seal rechecks original bindings
 // and profiles against native directories before any mutation is admitted.
@@ -326,6 +354,7 @@ pub(super) struct Catalogue {
     healthy: bool,
     sealed: bool,
     uniform: Option<DirectoryNamespace>,
+    mirror: Arc<Mirror>,
 }
 #[derive(Clone, Copy)]
 enum WalkCheck {
@@ -366,6 +395,7 @@ impl Catalogue {
                     && p.semantics.case != Folding::Unspecified
                     && p.semantics.normalization != Folding::Unspecified
             }),
+            mirror: Arc::new(Mirror::new(buffer_small)),
         };
         c.insert(key(Path::new("")), &root)?;
         Ok(c)
@@ -380,11 +410,16 @@ impl Catalogue {
             None => self.tape.metadata()?.len(),
         };
         if tape_len != self.end {
+            self.mirror.poisoned.store(true, Ordering::Relaxed);
             return Err(invalid());
         }
         let result = f(self);
         if result.is_ok() {
             self.healthy = true;
+        } else {
+            // A failed operation leaves `healthy` false permanently, which
+            // is exactly the mirror's terminal poison state.
+            self.mirror.poisoned.store(true, Ordering::Relaxed);
         }
         result
     }
@@ -454,6 +489,20 @@ impl Catalogue {
         self.index.set_bytes(ordinal(self.count), locator)?;
         self.end = next;
         self.count = count;
+        if self.mirror.enabled.load(Ordering::Relaxed) {
+            if self.tape_buffer.is_some() {
+                if let Ok(mut map) = self.mirror.map.write() {
+                    map.insert(k, r.clone());
+                }
+            } else {
+                // The tape spilled during this insert: stop mirroring and
+                // let readers fall back to the locked catalogue.
+                self.mirror.enabled.store(false, Ordering::Relaxed);
+                if let Ok(mut map) = self.mirror.map.write() {
+                    map.clear();
+                }
+            }
+        }
         Ok(())
     }
     fn collect_sealed_chain(&mut self, base: &Path, path: &Path) -> Result<(Record, Vec<Record>)> {
@@ -685,7 +734,7 @@ impl Catalogue {
         Ok(path)
     }
     fn seal(&mut self) -> Result<()> {
-        self.operation(|c| {
+        let result = self.operation(|c| {
             // A walk verifies every prefix, including predicted absences. Defer
             // it while consecutive records extend the same chain. Discovery
             // need not be ordered: finish the chain at any other transition.
@@ -717,7 +766,11 @@ impl Catalogue {
             c.walk(&path, false)?;
             c.sealed = true;
             Ok(())
-        })
+        });
+        if result.is_ok() {
+            self.mirror.sealed.store(true, Ordering::Relaxed);
+        }
+        result
     }
 }
 
@@ -1284,6 +1337,7 @@ fn walk_sealed_chain(
 fn poison_catalogue(owner: &Shared) {
     if let Ok(mut c) = owner.lock() {
         c.healthy = false;
+        c.mirror.poisoned.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1390,11 +1444,71 @@ impl RootedFs {
     /// The caller resolved the qualified parent once and verified its named
     /// child against this held FD. Require the child's own original profile
     /// without walking that same parent chain again.
+    /// Sealed all-observed chain from the mirror, matching
+    /// `Catalogue::collect_sealed_chain` record-for-record. `None` means
+    /// the caller must take the locked path (unsealed, disabled, any
+    /// predicted or missing step, or any inconsistency).
+    fn mirror_sealed_chain(
+        &self,
+        base: &Path,
+        path: &Path,
+    ) -> Option<Result<(Record, Vec<Record>)>> {
+        let mirror = self.destination_mirror.as_ref()?;
+        if mirror.poisoned.load(Ordering::Relaxed) {
+            return Some(Err(invalid()));
+        }
+        if !mirror.sealed.load(Ordering::Relaxed) || !mirror.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        bounded(base).ok()?;
+        bounded(path).ok()?;
+        bounded(&base.join(path)).ok()?;
+        let map = mirror.map.read().ok()?;
+        let mut prefix = base.to_path_buf();
+        let mut parent_key = key(base);
+        let base_record = map.get(&parent_key)?.clone();
+        base_record.observed?;
+        let mut steps = Vec::new();
+        for part in path.components() {
+            let Component::Normal(name) = part else {
+                return None;
+            };
+            prefix.push(name);
+            let k = key(&prefix);
+            let next = map.get(&k)?;
+            if next.parent != parent_key || next.name != name || next.observed.is_none() {
+                return None;
+            }
+            steps.push(next.clone());
+            parent_key = k;
+        }
+        Some(Ok((base_record, steps)))
+    }
+
+    /// Sealed observed child record from the mirror. `None` falls back to
+    /// the locked path.
+    fn mirror_child_record(&self, path: &Path) -> Option<Result<Record>> {
+        let mirror = self.destination_mirror.as_ref()?;
+        if !mirror.sealed.load(Ordering::Relaxed) || !mirror.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        if mirror.poisoned.load(Ordering::Relaxed) {
+            return Some(Err(invalid()));
+        }
+        let map = mirror.map.read().ok()?;
+        let record = map.get(&key(path))?.clone();
+        record.observed?;
+        Some(Ok(record))
+    }
+
     pub(super) fn verify_namespace_child(&self, path: &Path, child: RawFd) -> Result<()> {
         let Some(owner) = &self.destination_namespace else {
             return Ok(());
         };
         let path = self.namespace_prefix.join(path);
+        if let Some(record) = self.mirror_child_record(&path) {
+            return record?.verify(child, &path);
+        }
         let mut c = owner.lock().map_err(|_| invalid())?;
         if !c.sealed {
             return Ok(());
@@ -1504,8 +1618,10 @@ impl RootedFs {
             )?;
             c.operation(|c| c.walk(&prefix, true).map(|_| ()))?;
             self.namespace_prefix = PathBuf::new();
+            let mirror = Arc::clone(&c.mirror);
             let owner = Arc::new(Mutex::new(c));
             self.destination_namespace = Some(Arc::clone(&owner));
+            self.destination_mirror = Some(mirror);
             self.namespace_qualification_required = true;
             let planning_profiles = Arc::new(Mutex::new(Some(PlanningProfiles::default())));
             let mount_policy = self.mount_policy;
@@ -1537,6 +1653,16 @@ impl RootedFs {
     }
 
     pub(super) fn require_namespace_sealed(&self) -> Result<()> {
+        if self.destination_namespace.is_some() {
+            if let Some(mirror) = &self.destination_mirror {
+                if mirror.poisoned.load(Ordering::Relaxed) {
+                    return Err(invalid());
+                }
+                if mirror.sealed.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+            }
+        }
         if let Some(owner) = &self.destination_namespace {
             let c = owner.lock().map_err(|_| invalid())?;
             if !c.healthy {
@@ -1557,6 +1683,10 @@ impl RootedFs {
         let Some(owner) = &self.destination_namespace else {
             return Ok(false);
         };
+        if let Some(chain) = self.mirror_sealed_chain(&self.namespace_prefix, path) {
+            let (base, steps) = chain?;
+            return Ok(base.observed.is_some() && steps.iter().all(|step| step.observed.is_some()));
+        }
         let mut c = owner.lock().map_err(|_| invalid())?;
         c.operation(|c| {
             let (base, steps) = c.collect_sealed_chain(&self.namespace_prefix, path)?;
@@ -1650,15 +1780,18 @@ impl RootedFs {
         let Some(owner) = &self.destination_namespace else {
             return Ok(QualifiedDirectory::Unsealed);
         };
-        let (base_record, steps) = {
-            let mut c = owner.lock().map_err(|_| invalid())?;
-            if !c.healthy {
-                return Err(invalid());
+        let (base_record, steps) = match self.mirror_sealed_chain(&self.namespace_prefix, path) {
+            Some(chain) => chain?,
+            None => {
+                let mut c = owner.lock().map_err(|_| invalid())?;
+                if !c.healthy {
+                    return Err(invalid());
+                }
+                if !c.sealed {
+                    return Ok(QualifiedDirectory::Unsealed);
+                }
+                c.operation(|c| c.collect_sealed_chain(&self.namespace_prefix, path))?
             }
-            if !c.sealed {
-                return Ok(QualifiedDirectory::Unsealed);
-            }
-            c.operation(|c| c.collect_sealed_chain(&self.namespace_prefix, path))?
         };
         let directory = match walk_sealed_chain(
             &self.namespace_prefix,
@@ -1690,15 +1823,19 @@ impl RootedFs {
             self.verify_root_path_blocking()?;
         }
         if let Some(owner) = &self.destination_namespace {
-            let (base_record, steps) = {
-                let mut c = owner.lock().map_err(|_| invalid())?;
-                if !c.healthy {
-                    return Err(invalid());
+            let (base_record, steps) = match self.mirror_sealed_chain(&self.namespace_prefix, path)
+            {
+                Some(chain) => chain?,
+                None => {
+                    let mut c = owner.lock().map_err(|_| invalid())?;
+                    if !c.healthy {
+                        return Err(invalid());
+                    }
+                    if !c.sealed {
+                        return Ok(false); // Read-only scan before qualification.
+                    }
+                    c.operation(|c| c.collect_sealed_chain(&self.namespace_prefix, path))?
                 }
-                if !c.sealed {
-                    return Ok(false); // Read-only scan before qualification.
-                }
-                c.operation(|c| c.collect_sealed_chain(&self.namespace_prefix, path))?
             };
             if let Err(error) = walk_sealed_chain(
                 &self.namespace_prefix,

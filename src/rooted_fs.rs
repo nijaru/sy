@@ -367,6 +367,8 @@ pub struct RootedFs {
     // Clones retain their run's proof; beginning another run never rebinds them.
     #[cfg(unix)]
     destination_namespace: Option<namespace::Shared>,
+    #[cfg(unix)]
+    destination_mirror: Option<Arc<namespace::Mirror>>,
     namespace_qualification_required: bool,
     #[cfg(unix)]
     verify_destination_address: bool,
@@ -2045,6 +2047,7 @@ impl RootedFs {
             direct_source_address: false,
             source: Arc::default(),
             destination_namespace: None,
+            destination_mirror: None,
             namespace_qualification_required: false,
             namespace_prefix: PathBuf::new(),
             #[cfg(test)]

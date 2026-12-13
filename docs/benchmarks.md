@@ -565,6 +565,40 @@ rsync's 99 ms). The remaining catalogue contention is unchanged: sealed
 reads still serialize on one mutex, which is the next target if a
 shared-read design can preserve the catalogue's failure semantics.
 
+## Sealed catalogue mirror for PUSH reads
+
+The destination catalogue sits behind one mutex. Sealed reads — resolving
+and verifying parents, checking a finalized directory's own record, and
+requiring the seal before mutation — acquired it thousands of times per
+run and waited hundreds of microseconds under concurrent finalization
+and commit tasks. Records are immutable once inserted except for
+predicted-to-observed advances during directory creation, and the tape
+and index are already memory-resident for ordinary session agents.
+
+The catalogue now maintains an in-memory mirror of its records on every
+insert while the tape stays resident; when the tape spills, mirroring
+stops and reads fall back to the locked path. Sealed readers consult the
+mirror only for all-observed chains and only while the catalogue is
+sealed and unpoisoned (any failed operation poisons both). Predicted
+chains, missing records and every inconsistency still take the original
+locked path with its exact errors, and native walks outside the lock are
+unchanged.
+
+Pooled interleaved rotations on Gentoo Btrfs (21 dense pairs, zero added
+delay):
+
+| PUSH | sy `7fc9e6a` wall/CPU | revised wall/CPU | rsync wall/CPU |
+|---|---:|---:|---:|
+| 700 edits | 186 / 625 ms | 134 / 594 ms | 128 / 110 ms |
+| 700 fresh creates | 154 / 541 ms | 142 / 501 ms | 163 / 158 ms |
+
+The revised build won 19 of 21 dense pairs and 7 of 9 fresh pairs. Sparse
+edits were neutral (88 → 85 ms over nine pairs), as few directories need
+finalization there. Agent CPU on the dense shape fell from a 625 ms
+median to 529 ms in the split accounting of the first set. Dense wall
+time is now at parity with rsync in median, though total CPU remains
+several times higher.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release
