@@ -189,6 +189,7 @@ struct PullScan {
     first_entry_delay: Option<std::time::Duration>,
     files: u64,
     largest: u64,
+    largest_basis: u64,
     outside_page_shape: bool,
 }
 
@@ -224,12 +225,10 @@ impl PullScan {
         pages: bool,
     ) -> PullSchedule {
         use sy::engine::action::whole_file_working_set;
-        // Count all scanned files, not just selected ones. Equality with the
-        // sealed create count excludes updates with potentially large bases;
-        // that stricter shape still gates pages and compact start.
-        let fresh_shape = creates >= 512
-            && creates == self.files
-            && whole_file_working_set(self.largest) == whole_file_working_set(0);
+        // Count all scanned files, not just selected ones. Pages still require
+        // a fresh tree; small updates can use the adaptive leaf window too.
+        let small = whole_file_working_set(self.largest) == whole_file_working_set(0);
+        let fresh_shape = creates >= 512 && creates == self.files && small;
         if !headroom
             || !config.automatic_parallel
             || baseline < 64
@@ -248,8 +247,17 @@ impl PullScan {
         if pages && fresh_shape && !self.outside_page_shape {
             return PullSchedule::Pages;
         }
+        // A burst of private stage opens can cost more than the transfers on
+        // short links. Exclude large bases even when the source is tiny.
+        let small_updates = self.files >= 512
+            && creates < self.files
+            && small
+            && whole_file_working_set(self.largest_basis) == whole_file_working_set(0);
         match self.first_entry_delay {
-            Some(delay) if delay < std::time::Duration::from_millis(2) && fresh_shape => {
+            Some(delay)
+                if delay < std::time::Duration::from_millis(2)
+                    && ((fresh_shape && operations == creates) || small_updates) =>
+            {
                 PullSchedule::CompactStart
             }
             // A slow first entry measures link latency for every shape.
@@ -412,6 +420,9 @@ async fn execute_bound(
                 let mut watched = stop.watch(destination);
                 let result = watched
                     .capture(|entry| {
+                        if entry.is_file() {
+                            scan.largest_basis = scan.largest_basis.max(entry.size);
+                        }
                         dest_progress(
                             sy::engine::reconcile::PlanningPhase::DestinationDiscovery,
                             entry.path.as_path(),
@@ -631,10 +642,8 @@ async fn execute_bound(
     } else {
         max_in_flight
     };
-    // Only pure file-create plans showed a consistent short-link gain.
-    let compact =
-        schedule == PullSchedule::CompactStart && plan.operations() == plan.planned_file_creates();
-    let controller = SyncController::new(executor, max_in_flight).with_compact_start(compact);
+    let controller = SyncController::new(executor, max_in_flight)
+        .with_compact_start(schedule == PullSchedule::CompactStart);
     let summary: SyncSummary = controller
         .execute_until(plan, ssh_run.interrupt.controller_stop())
         .await
@@ -788,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn pull_tuning_requires_automatic_small_creates_and_headroom() {
+    fn pull_tuning_requires_automatic_admission_and_headroom() {
         use std::time::Duration;
         use PullSchedule::{CompactStart, Ordinary, Wide};
         let mut config = supported_config();
@@ -797,6 +806,7 @@ mod tests {
             first_entry_delay: Some(Duration::from_millis(20)),
             files: 512,
             largest: 16 * 1024,
+            largest_basis: 16 * 1024,
             outside_page_shape: false,
         };
         assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Wide);
@@ -829,6 +839,11 @@ mod tests {
             scan.schedule(&config, 64, 512, 512, true, true),
             PullSchedule::Pages
         );
+        assert_eq!(scan.schedule(&config, 64, 512, 513, true, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 0, 512, true, true), CompactStart);
+        scan.largest_basis += 1;
+        assert_eq!(scan.schedule(&config, 64, 0, 512, true, false), Ordinary);
+        scan.largest_basis -= 1;
         scan.outside_page_shape = true;
         assert_eq!(
             scan.schedule(&config, 64, 512, 512, true, true),

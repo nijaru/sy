@@ -810,6 +810,38 @@ added delay, checksum won 21/30 pairs and deletion 12/30. Median child
 CPU time for deletion rose from 89 to 95 ms at +0 ms. The benefit comes
 primarily from fewer waits, not less filesystem work.
 
+## Compact start for small PULL updates
+
+After unchanged work was removed, the 70-edit PULL still spent most of
+its execution time on files. In a separate seven-run profile on Btrfs,
+that phase took 77 ms at the automatic setting and 6 ms with `-j8`.
+The client had 107 versus 21 threads at the end of the phase. Restricting
+only stage creation did not reproduce the full gain in release comparisons.
+
+PULL now also uses its existing adaptive start for eligible updates with
+at least 512 scanned source files, no source or basis file over 16 KiB,
+and a first scan entry in under 2 ms. It starts with eight concurrent
+file operations and restores the normal window if a sample of 128 transfers
+takes over 20 ms. Directory scheduling and explicit worker limits are
+unchanged. First-entry time includes enumeration, so even a local pipe can
+miss the cutoff.
+
+Median elapsed ms, **`8537b73` / after / rsync 3.5.2**, interleaved Gentoo
+release runs. Wins compare the new build to the previous build.
+
+| PULL fixture | Reply delay | Elapsed | Wins |
+|---|---:|---:|---:|
+| Btrfs 70 edits | 0 ms | 168 / 77 / 80 | 20/21 |
+| Btrfs 70 edits | 1 ms | 176 / 176 / 96 | 7/21 |
+| Btrfs 70 edits | 30 ms | 348 / 343 / 350 | 4/9 |
+| tmpfs 70 edits | 0 ms | 120 / 73 / 63 | 8/9 |
+| Btrfs all 2,800 files edited | 0 ms | 709 / 297 / 131 | 7/7 |
+
+At zero delay on Btrfs, median child CPU time for 70 edits fell from 355
+to 177 ms, versus 73 ms for rsync. Elapsed time still varied from 53 to
+177 ms for the candidate, and from 216 to 754 ms for the dense edit.
+Neither delayed comparison showed a clear improvement.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release
