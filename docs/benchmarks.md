@@ -745,6 +745,20 @@ median). At +0 ms there is no regression (edit 62–65 ms both arms).
 The remaining +30 ms gap is serial preflight turns (handshake,
 begin, qualify, seal), not window size.
 
+## Delay-aware PULL window widening
+
+The PUSH begin-turn signal has a PULL analog: the source scan's
+first-entry delay. Previously the wide pull budget required a pure
+create shape (creates == scanned files, small working sets), so
+existing-destination shapes stayed at the 64-wide baseline. Now a
+delay of at least 20 ms with at least 512 planned operations also
+selects the wide budget; pages and compact start remain fresh-only,
+and the byte budget still bounds resident file data. Interleaved
+desktop rotations at +30 ms: edit 658 → 504 ms (9/9 wins), unchanged
+493 → 389 (9/9), fresh 375 → 334 (6/9). At +0 ms no regression
+(edit 175 → 158 median, 3/5; unchanged 73 → 68, 4/5). The remaining
++30 ms gap to rsync is serial turns plus per-operation CPU.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

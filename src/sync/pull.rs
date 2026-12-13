@@ -219,18 +219,20 @@ impl PullScan {
         config: &SyncConfig,
         baseline: usize,
         creates: u64,
+        operations: u64,
         headroom: bool,
         pages: bool,
     ) -> PullSchedule {
         use sy::engine::action::whole_file_working_set;
         // Count all scanned files, not just selected ones. Equality with the
-        // sealed create count excludes updates with potentially large bases.
+        // sealed create count excludes updates with potentially large bases;
+        // that stricter shape still gates pages and compact start.
+        let fresh_shape = creates >= 512
+            && creates == self.files
+            && whole_file_working_set(self.largest) == whole_file_working_set(0);
         if !headroom
             || !config.automatic_parallel
             || baseline < 64
-            || creates < 512
-            || creates != self.files
-            || whole_file_working_set(self.largest) != whole_file_working_set(0)
             || config.timeout.is_some()
             || config.bwlimit.is_some()
             || compression_policy(config).is_some()
@@ -243,17 +245,24 @@ impl PullScan {
         {
             return PullSchedule::Ordinary;
         }
-        if pages && !self.outside_page_shape {
+        if pages && fresh_shape && !self.outside_page_shape {
             return PullSchedule::Pages;
         }
         match self.first_entry_delay {
-            Some(delay) if delay < std::time::Duration::from_millis(2) => {
-                return PullSchedule::CompactStart
+            Some(delay) if delay < std::time::Duration::from_millis(2) && fresh_shape => {
+                PullSchedule::CompactStart
             }
-            Some(delay) if delay >= std::time::Duration::from_millis(20) => {}
-            _ => return PullSchedule::Ordinary,
+            // A slow first entry measures link latency for every shape.
+            // Widening amortizes fetch and directory turns across the
+            // plan; the byte budget still bounds resident file data.
+            Some(delay)
+                if delay >= std::time::Duration::from_millis(20)
+                    && (fresh_shape || operations >= 512) =>
+            {
+                PullSchedule::Wide
+            }
+            _ => PullSchedule::Ordinary,
         }
-        PullSchedule::Wide
     }
 }
 
@@ -595,6 +604,7 @@ async fn execute_bound(
         config,
         max_in_flight.get(),
         plan.planned_file_creates(),
+        plan.operations(),
         remote.supports_wide_transfers() && sy::resource::ProcessProfile::supports_wide_transfers(),
         cfg!(unix)
             && shared_staging
@@ -787,39 +797,52 @@ mod tests {
             largest: 16 * 1024,
             outside_page_shape: false,
         };
-        assert_eq!(scan.schedule(&config, 64, 512, true, false), Wide);
+        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Wide);
         for (shared, files, mib) in [(true, 256, 64), (false, 128, 32)] {
             let budget = wide_pull_budget(shared);
             assert_eq!(budget.active_files, files);
             assert_eq!(budget.buffered_bytes, mib << 20);
         }
-        assert_eq!(scan.schedule(&config, 64, 512, false, false), Ordinary);
-        assert_eq!(scan.schedule(&config, 1, 512, true, false), Ordinary);
-        assert_eq!(scan.schedule(&config, 64, 511, true, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, 512, false, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 1, 512, 512, true, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 511, 511, true, false), Ordinary);
+        // On a slow link, a large existing-destination plan also widens;
+        // the byte budget, not the create shape, bounds resident data.
         scan.files += 1;
-        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Wide);
         scan.files -= 1;
         scan.largest += 1;
-        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Wide);
         scan.largest -= 1;
         scan.first_entry_delay = Some(Duration::from_millis(19));
-        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Ordinary);
         scan.first_entry_delay = Some(Duration::from_millis(2));
-        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Ordinary);
         scan.first_entry_delay = Some(Duration::from_millis(1));
-        assert_eq!(scan.schedule(&config, 64, 512, true, false), CompactStart);
         assert_eq!(
-            scan.schedule(&config, 64, 512, true, true),
+            scan.schedule(&config, 64, 512, 512, true, false),
+            CompactStart
+        );
+        assert_eq!(
+            scan.schedule(&config, 64, 512, 512, true, true),
             PullSchedule::Pages
         );
         scan.outside_page_shape = true;
-        assert_eq!(scan.schedule(&config, 64, 512, true, true), CompactStart);
+        assert_eq!(
+            scan.schedule(&config, 64, 512, 512, true, true),
+            CompactStart
+        );
         scan.outside_page_shape = false;
         config.automatic_parallel = false;
-        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Ordinary);
         config.automatic_parallel = true;
         config.preserve.hardlinks = true;
-        assert_eq!(scan.schedule(&config, 64, 512, true, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 512, 512, true, false), Ordinary);
+        config.preserve.hardlinks = false;
+        scan.first_entry_delay = Some(Duration::from_millis(20));
+        scan.files = 2800;
+        assert_eq!(scan.schedule(&config, 64, 70, 511, true, false), Ordinary);
+        assert_eq!(scan.schedule(&config, 64, 70, 512, true, false), Wide);
     }
 
     /// The full pull pipeline over an in-memory duplex: remote scan + whole-
