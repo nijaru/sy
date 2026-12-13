@@ -706,6 +706,30 @@ Remaining PULL execute cost is per-directory metadata capture RPCs
 against the agent (700 for the wide fixture); those are the next
 target.
 
+## CPU-constrained PULL (2 cores)
+
+Same wide fixture with both processes pinned to two cores via
+`taskset -c 0,1` (wrapper binaries; the agent inherits the pin through
+the bench shim). Nine interleaved rotations:
+
+| PULL, 2 cores | sy | rsync |
+|---|---:|---:|
+| unchanged | 94 ms / 145 ms CPU | 54 ms / 36 ms CPU |
+| sparse edit | 159 ms / 173 ms CPU | 55 ms / 38 ms CPU |
+
+sy's wall time is within ~10% of its unconstrained medians and total
+CPU falls sharply (edit: ~709 ms unconstrained vs 173 ms pinned), so
+the wide default windows do not collapse on small machines. No
+core-count-adaptive window change was made; the remaining gap on
+these shapes is per-operation CPU work (capture, prepare, finalize
+machinery), not scheduling.
+
+A batched directory-capture RPC was also implemented and measured
+this round (64-wide batches, plus 16-wide and zero-window variants;
+9–15 interleaved pairs each). Pooled results were ~50% wins with
+inconsistent CPU, so it was reverted uncommitted: capture cost is
+inherent identity revalidation, not RPC overhead.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release
