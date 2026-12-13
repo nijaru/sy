@@ -629,6 +629,38 @@ Total CPU was unchanged in median on the dense shape (734 vs 736 ms)
 while agent CPU fell from 463 to 439 ms in the first set's split
 accounting. The win is planning-phase latency, not transfer work.
 
+## Mirror-backed seal and scan profiles on PUSH
+
+Agent timers put the seal's tape record iteration at ~4 ms of its ~9 ms
+(700 native walks at ~7 µs each remain), and scan-profile serving paid a
+catalogue lock plus a tape read per directory. Both now use the
+in-memory mirror when it is enabled and healthy:
+
+- Seal snapshots mirror records into path order after rechecking every
+  consistency property the tape loop checks implicitly (parent chains
+  resolve within bounds, `key(path)` matches). Any inconsistency falls
+  back to the tape iteration unchanged; native walks and poison
+  semantics are identical either way.
+- `original_scan_profiles_blocking` answers from the mirror for observed
+  records (scan-time discovery inserted them before profiles are
+  requested), falling back to the locked path on any miss, a sealed
+  catalogue, or tape spill.
+
+Interleaved rotations on Gentoo Btrfs, median wall milliseconds:
+
+| PUSH | sy `d74a796` | revised | wins |
+|---|---:|---:|---:|
+| 700 edits (12 pairs) | 154 | 129 | 7/12 |
+| 70 edits (15 pairs) | 72 | 74 | 5/15 |
+| unchanged (9 pairs) | 59 | 62 | 4/9 |
+
+Dense total CPU fell 755 → 623 ms with agent CPU 467 → 384 ms. The
+sparse shapes are within noise of neutral; the gain is planning-phase
+and scan-serving work on the agent, which the dense shape exercises
+most. Client phase timers during this investigation attributed client
+CPU mostly to execution (source capture plus async machinery); capture
+segments are identity revalidation and were left intact.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

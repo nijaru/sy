@@ -734,8 +734,82 @@ impl Catalogue {
         }
         Ok(path)
     }
+    /// Snapshot the mirror as seal-ready `(key, record, path)` entries in
+    /// path order, or `None` to keep the tape iteration. Every consistency
+    /// check the tape loop performs implicitly (parent chains resolve in
+    /// bounds, `key(path)` matches) is rechecked here before any walk, so
+    /// a plan that exists walks exactly the paths the tape loop would.
+    /// Native binding verification stays in `walk` either way.
+    fn seal_mirror_plan(&self) -> Option<Vec<(Key, Record, PathBuf)>> {
+        if !self.mirror.enabled.load(Ordering::Relaxed)
+            || self.mirror.poisoned.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let map = self.mirror.map.read().ok()?;
+        if u64::try_from(map.len()).ok() != Some(self.count) {
+            return None;
+        }
+        let root = key(Path::new(""));
+        let mut entries = Vec::with_capacity(map.len());
+        for (k, record) in map.iter() {
+            let mut names = Vec::new();
+            let mut bytes = 0usize;
+            let mut cur_key = *k;
+            let mut cur = record;
+            while cur_key != root {
+                bytes = bytes
+                    .checked_add(cur.name.as_bytes().len() + 1)
+                    .filter(|n| *n <= MAX_PATH)?;
+                if cur.name.is_empty() {
+                    return None;
+                }
+                names.push(cur.name.clone());
+                cur_key = cur.parent;
+                cur = map.get(&cur_key)?;
+            }
+            let mut path = PathBuf::new();
+            for name in names.into_iter().rev() {
+                path.push(name);
+            }
+            if key(&path) != *k {
+                return None;
+            }
+            entries.push((*k, record.clone(), path));
+        }
+        entries.sort_by(|a, b| a.2.cmp(&b.2));
+        Some(entries)
+    }
+
     fn seal(&mut self) -> Result<()> {
+        let plan = self.seal_mirror_plan();
         let result = self.operation(|c| {
+            if let Some(entries) = &plan {
+                // Path order puts each parent immediately before its
+                // subtree, so the same deferred-tip grouping applies.
+                let mut path = PathBuf::new();
+                let mut tip = None;
+                for (k, record, record_path) in entries {
+                    if tip == Some(record.parent) {
+                        if record.name.is_empty() {
+                            return Err(invalid());
+                        }
+                        path.push(&record.name);
+                        if path.as_os_str().as_bytes().len() >= MAX_PATH {
+                            return Err(invalid());
+                        }
+                    } else {
+                        if tip.is_some() {
+                            c.walk(&path, false)?;
+                        }
+                        path = record_path.clone();
+                    }
+                    tip = Some(*k);
+                }
+                c.walk(&path, false)?;
+                c.sealed = true;
+                return Ok(());
+            }
             // A walk verifies every prefix, including predicted absences. Defer
             // it while consecutive records extend the same chain. Discovery
             // need not be ordered: finish the chain at any other transition.
@@ -1633,23 +1707,56 @@ impl RootedFs {
         &self,
         directories: &[RelativePath],
     ) -> Result<Vec<crate::protocol::WireParentProfile>> {
+        let paths: Vec<PathBuf> = std::iter::once(self.namespace_prefix.clone())
+            .chain(
+                directories
+                    .iter()
+                    .map(|path| self.namespace_prefix.join(path.as_path())),
+            )
+            .collect();
+        // Scan-time discovery inserted these observed records before the
+        // profile trailer is requested, so the mirror can usually answer
+        // without the catalogue lock. A sealed or poisoned catalogue and
+        // any miss keep the locked path and its exact errors.
+        if let Some(mirror) = &self.destination_mirror {
+            if mirror.enabled.load(Ordering::Relaxed)
+                && !mirror.poisoned.load(Ordering::Relaxed)
+                && !mirror.sealed.load(Ordering::Relaxed)
+            {
+                if let Ok(map) = mirror.map.read() {
+                    let mut profiles = Vec::with_capacity(paths.len());
+                    let mut hit = true;
+                    for path in &paths {
+                        match map.get(&key(path)).filter(|r| r.observed.is_some()) {
+                            Some(record) => profiles.push((
+                                record.profile.semantics.into(),
+                                record.profile.mount.into(),
+                            )),
+                            None => {
+                                hit = false;
+                                break;
+                            }
+                        }
+                    }
+                    if hit {
+                        return Ok(profiles);
+                    }
+                }
+            }
+        }
         let owner = self.destination_namespace.as_ref().ok_or_else(invalid)?;
         let mut catalogue = owner.lock().map_err(|_| invalid())?;
         catalogue.operation(|c| {
             if c.sealed {
                 return Err(RootedFsError::NamespaceCatalogueTerminal);
             }
-            std::iter::once(self.namespace_prefix.clone())
-                .chain(
-                    directories
-                        .iter()
-                        .map(|path| self.namespace_prefix.join(path.as_path())),
-                )
+            paths
+                .iter()
                 .map(|path| {
                     let record = c
-                        .get(key(&path))?
+                        .get(key(path))?
                         .filter(|record| record.observed.is_some())
-                        .ok_or(RootedFsError::NamespaceUnqualified(path))?;
+                        .ok_or_else(|| RootedFsError::NamespaceUnqualified(path.clone()))?;
                     Ok((record.profile.semantics.into(), record.profile.mount.into()))
                 })
                 .collect()
