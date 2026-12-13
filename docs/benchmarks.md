@@ -989,6 +989,38 @@ A separate mixed tree under one extra directory, with 350 existing and 350
 new leaf directories, improved from 942 to 297 ms (5/5 wins; rsync 122 ms).
 Shallow and flat controls each split 3/5 against the previous build.
 
+### Open prepared parents directly on PULL updates
+
+On `bfcd08f`, two instrumented `pull-nested-edit` runs spent 621–656 ms in
+file transfers, 1 ms preparing directories and 13–16 ms finalizing them.
+Although the controller had already prepared every parent, each update took
+the directory-creation lock and rechecked every prefix before opening the
+parent again. In a separate run that step accounted for 2,258 of 2,312 ms
+summed across workers opening staging transactions, including overlapping
+waits. File pages now open the sealed parent without requesting creation.
+They still verify the root path and check the planned destination identity
+at staging and publication.
+
+Gentoo Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1. Medians in ms from
+six randomized release comparisons per delay without instrumentation:
+**`bfcd08f` / after / rsync 3.5.2**. All 18 comparisons beat `bfcd08f`.
+
+| Added reply delay | Elapsed | Child CPU |
+|---|---:|---:|
+| 0 ms | 1,032 / 319 / 130 | 1,978 / 1,315 / 157 |
+| 2 ms | 800 / 255 / 147 | 1,457 / 880 / 162 |
+| 30 ms | 1,443 / 927 / 380 | 1,837 / 1,189 / 201 |
+
+Other builds ran during parts of the sweep. Treat these times as provisional
+and compare within each row, not across delays. A zero-delay repeat measured
+886 / 254 / 160 ms (6/6 wins). Pinned to CPUs 0 and 1 at zero delay, elapsed
+time fell from 665 to 389 ms (5/5 wins; rsync 150 ms).
+
+At four directory levels, elapsed time fell from 252 to 191 ms (5/5 wins).
+The one-level `pull-dense` control went the other way: 159 to 201 ms (1/5
+wins), then 185 to 192 ms (5/15 wins) under load. The flat control stayed
+about even at 115 versus 114 ms. Recheck the shallow result on an idle host.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

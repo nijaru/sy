@@ -59,8 +59,10 @@ writers for creates, or six if the plan includes updates. Each writer stages
 one file at a time, applies the planned metadata, checks the staged digest
 and publishes under normal admission. Creates require an absent name. Updates
 use the planned destination identity at stage creation and publication, just
-as scalar updates do. The controller retains each slot through native
-completion and collects per-file outcomes.
+as scalar updates do. File pages open the prepared parent directly. A missing
+or replaced parent fails the transfer; a leaf never creates ancestors.
+The controller retains each slot through native completion and collects
+per-file outcomes.
 The ACK releases the agent, not the controller slot, and says nothing about
 which files committed. Different pages can finish out of order.
 

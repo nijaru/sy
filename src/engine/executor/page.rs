@@ -164,7 +164,10 @@ impl SyncExecutor {
                 let identity = old
                     .identity
                     .ok_or_else(|| FileError::MissingDestination(old.path))?;
-                root.begin_local_staged_file_blocking(
+                // Directory preparation has drained. Open the sealed parent once;
+                // an update must not enter the recursive mkdir path or recreate it.
+                root.verify_root_path_blocking()?;
+                root.begin_staged_file_with_expectation_blocking(
                     &destination_path,
                     crate::endpoint::ExpectedDestination::Unchanged(identity),
                 )?
