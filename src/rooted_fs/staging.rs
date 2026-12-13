@@ -192,6 +192,15 @@ impl SharedRootStaging {
 
 #[cfg(unix)]
 impl Pool {
+    fn idle_limit(&self) -> usize {
+        // A page writer only lends its directory to consecutive siblings.
+        if self.parent_only {
+            1
+        } else {
+            MAX_IDLE_DIRECTORIES
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
         // The lock protects only PoolState moves, not filesystem operations.
         self.state
@@ -441,7 +450,7 @@ impl RootedFs {
                     Some(slot) => (Some(idle.remove(slot)), None),
                     // A copy can traverse far more directories than fit in the
                     // pool. Let the new working set displace old idle stages.
-                    None if idle.len() == MAX_IDLE_DIRECTORIES => (None, Some(idle.remove(0))),
+                    None if idle.len() == pool.idle_limit() => (None, Some(idle.remove(0))),
                     None => (None, None),
                 }
             };
@@ -579,8 +588,16 @@ async fn sibling_updates_reuse_only_the_parent_stage_and_recheck_each_identity()
         root.begin_local_staged_file_blocking(&a, old_a),
         Err(RootedFsError::DestinationChanged(_))
     ));
+    let other = RelativePath::new("other").unwrap();
+    let next = root
+        .begin_local_staged_file_blocking(&other, ExpectedDestination::Absent)
+        .unwrap();
+    assert!(
+        !stage.exists(),
+        "changing parents must retire the previous stage"
+    );
+    next.abort().unwrap();
     root.drain_staging().await.unwrap();
-    assert!(!stage.exists());
     assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"new");
     assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"old");
 }
@@ -590,8 +607,8 @@ async fn sibling_updates_reuse_only_the_parent_stage_and_recheck_each_identity()
 async fn a_full_pool_rotates_parents_and_does_not_remove_foreign_staging_names() {
     let fixture = tempfile::tempdir().unwrap();
     let mut root = RootedFs::open(fixture.path().to_path_buf()).await.unwrap();
-    root.verify_destination_address = true;
-    let root = root.sibling_staging().unwrap();
+    // Exercise the session pool's parent-local fallback, not the one-slot page pool.
+    root.staging_pool = Some(Arc::default());
     let stage = |i| {
         let relative = RelativePath::new(format!("d{i}/new")).unwrap();
         root.begin_staged_file_with_expectation_blocking(&relative, ExpectedDestination::Absent)
@@ -788,7 +805,7 @@ impl RootedNamespaceTransaction {
                 .expect("reusable stage requires a pool");
             let mut state = pool.lock();
             let idle = &mut state.idle;
-            if idle.len() < MAX_IDLE_DIRECTORIES {
+            if idle.len() < pool.idle_limit() {
                 idle.push(IdleDirectory {
                     parent: Arc::clone(&self.parent_fd),
                     destination: self.destination_path.clone(),

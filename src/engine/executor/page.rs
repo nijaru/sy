@@ -71,7 +71,7 @@ impl SyncExecutor {
         };
         let root = destination.rooted().await?;
         let mut parent = None;
-        let mut siblings = items.len() > 1;
+        let mut has_siblings = false;
         let mut requests = Vec::with_capacity(items.len());
         for item in &items {
             item.action().validate()?;
@@ -86,7 +86,7 @@ impl SyncExecutor {
                 );
             };
             let directory = destination_path.as_path().parent();
-            siblings &= *parent.get_or_insert(directory) == directory;
+            has_siblings |= parent.replace(directory) == Some(directory);
             requests.push(fetch_page::request(source).map_err(FileError::from)?);
         }
         let captures = fetch_page::fetch(&remote.sender(), remote.peer_platform(), &requests)
@@ -101,7 +101,7 @@ impl SyncExecutor {
             .map_err(|_| RootedFsError::CommitCancelled)?;
         // Drain only the page's own pool, not a fresh tree's session pool.
         // Keep the writer permit until cleanup has joined, even on failure.
-        let cleanup = if siblings {
+        let cleanup = if has_siblings {
             root.sibling_staging()
         } else {
             None

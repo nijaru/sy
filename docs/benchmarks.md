@@ -907,7 +907,7 @@ To repeat the dense comparison against rsync, run
 On Gentoo Btrfs, reusing a private directory across a page helped when
 all its files had the same destination parent. Keeping several directories
 per page slowed the four-files-per-directory fixture from 211 to 284 ms in
-a separate six-pair trial, so mixed-parent pages keep single-use stages.
+a separate six-pair trial, so `50f1005` kept single-use stages on mixed-parent pages.
 
 Median elapsed ms, **`f655f36` / after / rsync 3.5.2**, six interleaved
 release runs per delay. Each run changed all 2,800 existing 1 KiB files.
@@ -932,6 +932,35 @@ rather than numeric names) won another 18/18 pairs against `f655f36`.
 The medians were 201 / 145 / 126 ms at zero delay, 231 / 152 / 149 ms
 at +2 ms and 397 / 314 / 335 ms at +30 ms. Only the +30 ms median beat
 rsync in both flat runs.
+
+### One staging directory at a time on mixed PULL pages
+
+On `pull-dense`, thread CPU timers around 2,800 updates showed that staging
+and publication cost more than preparing the data. In one run, opening stages
+took 112 ms of CPU, preparation took 31 ms and commit took 252 ms. A separate
+instrumented run attributed 209 ms of 340 ms in commit to replacement renames.
+Serializing publication made elapsed time worse. Instead, the client now uses
+six writers for plans with updates and reuses one private directory at a time
+per writer. Changing parents retires the previous directory.
+
+Gentoo Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1. Six interleaved release
+runs per delay without instrumentation, using the pipe runner's fixtures and
+checks. Medians in ms: **`50f1005` / after / rsync 3.5.2**. Wins compare elapsed
+time against `50f1005`.
+
+| Fixture | Added reply delay | Elapsed | Child CPU | Wins |
+|---|---:|---:|---:|---:|
+| `pull-dense` | 0 ms | 190 / 165 / 132 | 702 / 648 / 150 | 5/6 |
+| `pull-dense` | 2 ms | 208 / 172 / 156 | 732 / 611 / 167 | 6/6 |
+| `pull-dense` | 30 ms | 389 / 360 / 352 | 905 / 771 / 201 | 6/6 |
+| `pull-flat-edit` | 0 ms | 128 / 118 / 133 | 543 / 477 / 140 | 4/6 |
+| `pull-flat-edit` | 2 ms | 146 / 143 / 142 | 596 / 602 / 136 | 3/6 |
+| `pull-flat-edit` | 30 ms | 318 / 302 / 333 | 850 / 776 / 173 | 5/6 |
+
+Pinned to CPUs 0 and 1 at zero delay, dense updates improved from 279 to
+233 ms (5/5 wins; rsync 136 ms). Flat updates were about even at 159 versus
+160 ms (rsync 127 ms). The candidate still used more than four times rsync's
+CPU on the unrestricted zero-delay dense fixture.
 
 ## Reproduce
 

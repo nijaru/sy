@@ -162,8 +162,10 @@ impl SyncExecutor {
     }
 
     #[cfg(feature = "ssh")]
-    pub(crate) fn with_fetch_pages(mut self) -> Self {
-        self.page_workers = Some(tokio::sync::Semaphore::new(8));
+    pub(crate) fn with_fetch_pages(mut self, updates: bool) -> Self {
+        // Replacement renames contend well before the fetch window fills.
+        let writers = if updates { 6 } else { 8 };
+        self.page_workers = Some(tokio::sync::Semaphore::new(writers));
         self
     }
 

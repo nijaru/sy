@@ -48,22 +48,23 @@ missing record fails the run; the client does not retry the page as scalar work.
 At most 2,048 records and 32 MiB of literal data can be in flight, plus bounded
 descriptions, metadata and transport buffers. The agent charges one MiB per
 active page against its existing scheduler. Up to four native readers capture
-pages and release their slots before sending. Eight native file writers each stage
-one file at a time. They apply the planned metadata, check the staged digest
-and publish under normal admission. Creates require an absent name. Updates
+pages and release their slots before sending. The client uses up to eight native
+writers for creates, or six if the plan includes updates. Each writer stages
+one file at a time, applies the planned metadata, checks the staged digest
+and publishes under normal admission. Creates require an absent name. Updates
 use the planned destination identity at stage creation and publication, just
 as scalar updates do. The controller retains each slot through native
 completion and collects per-file outcomes.
 The ACK releases the agent, not the controller slot, and says nothing about
 which files committed. Different pages can finish out of order.
 
-On a native filesystem, a writer handling siblings can reuse one private
-staging directory in their destination parent. Each file still gets a new
-exclusive stage and its own identity and digest checks. The writer drains
-its directory before releasing its slot, including on failure. Mixed-parent
-pages keep separate stages. Neither path requires writing to the sync root
-just to update files below it. A fresh tree's shared pool remains owned by
-the session, not by individual pages.
+On a native filesystem, consecutive siblings can reuse one private staging
+directory in their destination parent, even when a page spans several parents.
+The writer retires the previous directory when it switches parents and drains
+the last one before releasing its slot, including on failure. Each file still
+gets a new exclusive stage and its own identity and digest checks. Updating
+files below the sync root does not require write access to the root itself.
+The session still owns the shared pool for a fresh tree.
 
 For fresh creates with shared staging on native Linux filesystems, the
 first writer tests `O_TMPFILE` and

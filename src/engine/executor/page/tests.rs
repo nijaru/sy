@@ -33,8 +33,7 @@ async fn setup(
             destination: destination.path().to_owned().into(),
         },
         Scheduler::new(Default::default()).unwrap(),
-    )
-    .with_fetch_pages();
+    );
     let request = ScanRequest {
         metadata: EntryMetadataRequest {
             identity: true,
@@ -60,7 +59,11 @@ async fn setup(
     .await
     .unwrap();
 
-    (client, executor, plan)
+    (
+        client,
+        executor.with_fetch_pages(plan.planned_file_updates() > 0),
+        plan,
+    )
 }
 
 #[tokio::test]

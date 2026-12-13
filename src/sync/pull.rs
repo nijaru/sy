@@ -642,7 +642,7 @@ async fn execute_bound(
     );
     let max_in_flight = if schedule == PullSchedule::Pages {
         // 64 pages of at most 32 × 16 KiB, independent of native writers.
-        executor = executor.with_fetch_pages();
+        executor = executor.with_fetch_pages(plan.planned_file_updates() > 0);
         NonZeroUsize::new(crate::protocol::fetch_page::FLIGHT).unwrap()
     } else if schedule == PullSchedule::Wide {
         let budget = wide_pull_budget(shared_staging);
