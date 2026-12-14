@@ -24,6 +24,7 @@ options:
       --delete-excluded  delete even filter-excluded entries
       --max-delete=N     refuse to delete more than N entries
       --no-delta         never use delta transfer for large files
+  -z, --compress       compress file data on remote transfers
       --exclude=PATTERN   exclude matching paths (first match wins)
       --include=PATTERN   include matching paths (first match wins)
   -h, --help           show this help
@@ -78,6 +79,7 @@ fn run() -> Result<ExitCode, String> {
             "-v" | "--verbose" => options.verbose = true,
             "-l" | "--links" => {}
             "-u" | "--update" => options.update_only = true,
+            "-z" | "--compress" => options.compress = true,
             "-I" | "--ignore-times" => options.ignore_times = true,
             "--size-only" => options.size_only = true,
             "--delete" => options.delete = true,
@@ -154,7 +156,7 @@ fn run() -> Result<ExitCode, String> {
             other
                 if other.starts_with('-')
                     && other.len() > 1
-                    && other[1..].chars().all(|c| "atpnvluhIHX".contains(c)) =>
+                    && other[1..].chars().all(|c| "atpnvluhIHXz".contains(c)) =>
             {
                 for flag in other[1..].chars() {
                     match flag {
@@ -166,6 +168,7 @@ fn run() -> Result<ExitCode, String> {
                         'p' => options.preserve_permissions = true,
                         'H' => options.preserve_hardlinks = true,
                         'X' => options.preserve_xattrs = true,
+                        'z' => options.compress = true,
                         'n' => options.dry_run = true,
                         'v' => options.verbose = true,
                         'l' => {}

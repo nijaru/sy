@@ -38,6 +38,7 @@ struct WireOptions {
     preserve_hardlinks: bool,
     preserve_xattrs: bool,
     delta: bool,
+    compress: bool,
     ignore_existing: bool,
     existing_only: bool,
     update_only: bool,
@@ -65,6 +66,7 @@ impl From<&Options> for WireOptions {
             preserve_hardlinks: options.preserve_hardlinks,
             preserve_xattrs: options.preserve_xattrs,
             delta: options.delta,
+            compress: options.compress,
             ignore_existing: options.ignore_existing,
             existing_only: options.existing_only,
             update_only: options.update_only,
@@ -95,6 +97,7 @@ impl From<&WireOptions> for Options {
             preserve_hardlinks: options.preserve_hardlinks,
             preserve_xattrs: options.preserve_xattrs,
             delta: options.delta,
+            compress: options.compress,
             verbose: false,
             ignore_existing: options.ignore_existing,
             existing_only: options.existing_only,
@@ -210,6 +213,7 @@ enum Message {
     FileStart {
         identity: [u8; 32],
         size: u64,
+        compressed: bool,
     },
     Chunk {
         data: Vec<u8>,
@@ -326,6 +330,7 @@ struct RemoteInput<R: Read, W: Write> {
     position: usize,
     end: Option<([u8; 32], [u8; 32])>,
     hasher: blake3::Hasher,
+    compressed: bool,
 }
 
 impl<R: Read, W: Write> SourceInput for RemoteInput<R, W> {
@@ -346,8 +351,15 @@ impl<R: Read, W: Write> SourceInput for RemoteInput<R, W> {
             })?;
             match message {
                 Message::Chunk { data } => {
-                    self.hasher.update(&data);
-                    self.pending = data;
+                    let raw = if self.compressed {
+                        zstd::decode_all(&data[..]).map_err(|error| {
+                            SyncError::at(&self.rel, format!("cannot decompress chunk: {error}"))
+                        })?
+                    } else {
+                        data
+                    };
+                    self.hasher.update(&raw);
+                    self.pending = raw;
                     self.position = 0;
                 }
                 Message::FileEnd { identity, hash } => {
@@ -486,7 +498,11 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             rel,
         )?;
         match self.recv(rel)? {
-            Message::FileStart { identity, size } => {
+            Message::FileStart {
+                identity,
+                size,
+                compressed,
+            } => {
                 if size != observed.size {
                     return Err(SyncError::at(rel, "source file size changed before read"));
                 }
@@ -506,6 +522,7 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
                     position: 0,
                     end: None,
                     hasher: blake3::Hasher::new(),
+                    compressed,
                 }))
             }
             Message::FileError { message } => Err(SyncError::at(rel, message)),
@@ -629,6 +646,7 @@ fn stream_file<R: Read, W: Write>(
     rel: &Path,
     expected_identity: Option<[u8; 32]>,
     expected_size: u64,
+    compress: bool,
 ) -> io::Result<()> {
     let path = root.join(rel);
     let mut file = match std::fs::OpenOptions::new()
@@ -657,7 +675,11 @@ fn stream_file<R: Read, W: Write>(
             message: "source file changed before read".into(),
         });
     }
-    io.write_message(&Message::FileStart { identity, size })?;
+    io.write_message(&Message::FileStart {
+        identity,
+        size,
+        compressed: compress,
+    })?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -666,9 +688,19 @@ fn stream_file<R: Read, W: Write>(
             Ok(count) => {
                 let chunk = &buffer[..count];
                 hasher.update(chunk);
-                io.write_message(&Message::Chunk {
-                    data: chunk.to_vec(),
-                })?;
+                let payload = if compress {
+                    match zstd::encode_all(chunk, 3) {
+                        Ok(encoded) => encoded,
+                        Err(error) => {
+                            return io.write_message(&Message::FileError {
+                                message: format!("cannot compress chunk: {error}"),
+                            });
+                        }
+                    }
+                } else {
+                    chunk.to_vec()
+                };
+                io.write_message(&Message::Chunk { data: payload })?;
             }
             Err(error) => {
                 return io.write_message(&Message::FileError {
@@ -785,6 +817,7 @@ fn serve_loop<R: Read, W: Write>(
     io: &mut FrameIo<R, W>,
     root: &Path,
     preserve_xattrs: bool,
+    compress: bool,
 ) -> io::Result<Option<Message>> {
     loop {
         let message = match io.read_message() {
@@ -810,7 +843,7 @@ fn serve_loop<R: Read, W: Write>(
                 rel,
                 identity,
                 size,
-            } => stream_file(io, root, &path_from_bytes(&rel), identity, size)?,
+            } => stream_file(io, root, &path_from_bytes(&rel), identity, size, compress)?,
             Message::SendSignature {
                 rel,
                 identity,
@@ -917,7 +950,12 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
                 }
             }
             io.write_message(&Message::HelloOk)?;
-            serve_loop(&mut io, &root_path, options.preserve_xattrs)?;
+            serve_loop(
+                &mut io,
+                &root_path,
+                options.preserve_xattrs,
+                options.compress,
+            )?;
             Ok(())
         }
         DIRECTION_PUSH => {
@@ -1058,9 +1096,10 @@ pub fn run_push(
     }
     let source = source_root.to_path_buf();
     let preserve_xattrs = options.preserve_xattrs;
+    let compress = options.compress;
     let responder = std::thread::spawn(move || -> Result<Option<Message>, String> {
         let mut io = io;
-        serve_loop(&mut io, &source, preserve_xattrs).map_err(|error| error.to_string())
+        serve_loop(&mut io, &source, preserve_xattrs, compress).map_err(|error| error.to_string())
     });
     let joined = responder.join();
     finish_child(&mut child);

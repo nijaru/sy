@@ -668,3 +668,38 @@ fn remote_delta_pull_and_push() {
     assert_eq!(fs::read(remote_dst.join("big.bin")).unwrap(), edited);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn remote_compression_round_trip() {
+    let base = tree("compress");
+    let shim = ssh_shim(&base);
+    // Highly compressible payload, below the delta threshold.
+    let payload = vec![0u8; 512 * 1024];
+    let remote_src = base.join("remote-src");
+    let dst = base.join("dst");
+    write(&remote_src.join("zeros.bin"), "");
+    fs::write(remote_src.join("zeros.bin"), &payload).unwrap();
+    let pull_operand = format!("fakehost:{}/", remote_src.display());
+    let out = run_with_shim(&shim, &["-z", &pull_operand, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(dst.join("zeros.bin")).unwrap(), payload);
+
+    let local_src = base.join("local-src");
+    let remote_dst = base.join("remote-dst");
+    write(&local_src.join("zeros.bin"), "");
+    fs::write(local_src.join("zeros.bin"), &payload).unwrap();
+    let push_operand = format!("fakehost:{}", remote_dst.display());
+    let contents = contents_arg(&local_src);
+    let out = run_with_shim(&shim, &["-z", &contents, &push_operand]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(remote_dst.join("zeros.bin")).unwrap(), payload);
+    let _ = fs::remove_dir_all(&base);
+}
