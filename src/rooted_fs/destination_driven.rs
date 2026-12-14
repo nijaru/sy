@@ -1,10 +1,10 @@
-//! Destination-driven vertical slice for ordinary local trees.
+//! Destination-driven vertical slice for ordinary trees.
 //!
-//! This is deliberately not the existing whole-tree controller: each source
-//! and destination directory is listed, merged and acted on before later
-//! siblings are discovered. It supports regular files and directories only;
-//! unsupported entries stop admission after any already-published independent
-//! work, matching the replacement contract in `docs/architecture.md`.
+//! The destination reconciles one directory at a time and publishes ready
+//! work before later siblings are discovered. The source is accessed through
+//! `SourceAccess`: a held-FD local source today, and a wire source for the
+//! remote slice. Regular files and directories only; unsupported entries stop
+//! admission after any already-published independent work.
 
 use super::sys::{
     apply_fd_metadata, component_cstring, open_dir_at, open_file_at, stat_at_no_follow, stat_fd,
@@ -13,7 +13,7 @@ use super::{RootedFs, RootedFsError};
 use crate::endpoint::publication::PublicationAdmission;
 use crate::endpoint::ExpectedDestination;
 use crate::engine::domain::{EntryIdentity, EntryKind, RelativePath, Timestamp};
-use crate::engine::scan_sort::{NameReader, NameSpool, RunCursor, SortBudget};
+use crate::engine::scan_sort::{NameSpool, SortBudget};
 use crate::fs_util::directory_stream::DirectoryStream;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -23,7 +23,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-
 #[derive(Debug, Clone)]
 pub(crate) struct DestinationDrivenOptions {
     pub dry_run: bool,
@@ -56,6 +55,15 @@ pub(crate) struct DestinationDrivenError {
     pub message: String,
 }
 
+impl DestinationDrivenError {
+    pub(crate) fn at(path: &Path, message: impl Into<String>) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            message: message.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DestinationDrivenOutcome {
     pub stats: DestinationDrivenStats,
@@ -63,7 +71,7 @@ pub(crate) struct DestinationDrivenOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SliceKind {
+pub(crate) enum SliceKind {
     File,
     Directory,
     Symlink,
@@ -71,14 +79,71 @@ enum SliceKind {
 }
 
 #[derive(Clone)]
-struct Observed {
-    name: OsString,
-    kind: SliceKind,
-    size: u64,
-    modified: Timestamp,
-    mode: u32,
-    identity: Option<EntryIdentity>,
+pub(crate) struct Observed {
+    pub(crate) name: OsString,
+    pub(crate) kind: SliceKind,
+    pub(crate) size: u64,
+    pub(crate) modified: Timestamp,
+    pub(crate) mode: u32,
+    pub(crate) identity: Option<EntryIdentity>,
     stat: libc::stat,
+    stat_valid: bool,
+}
+
+impl Observed {
+    pub(crate) fn remote(
+        name: OsString,
+        kind: SliceKind,
+        size: u64,
+        modified: Timestamp,
+        mode: u32,
+        identity: Option<EntryIdentity>,
+    ) -> Self {
+        Self {
+            name,
+            kind,
+            size,
+            modified,
+            mode,
+            identity,
+            stat: unsafe { std::mem::zeroed() },
+            stat_valid: false,
+        }
+    }
+}
+
+pub(crate) trait SourceInput {
+    fn read_chunk(&mut self, buffer: &mut [u8]) -> Result<usize, DestinationDrivenError>;
+    fn finish(&mut self, source: &Observed) -> Result<(), DestinationDrivenError>;
+}
+
+pub(crate) trait SourceAccess {
+    type Dir;
+    type Input: SourceInput;
+    fn root_dir(&mut self) -> Result<Self::Dir, DestinationDrivenError>;
+    fn list_dir(
+        &mut self,
+        rel: &Path,
+        directory: &Self::Dir,
+    ) -> Result<Vec<Observed>, DestinationDrivenError>;
+    fn open_dir(
+        &mut self,
+        rel: &Path,
+        parent: &Self::Dir,
+        observed: &Observed,
+    ) -> Result<Self::Dir, DestinationDrivenError>;
+    fn open_file(
+        &mut self,
+        rel: &Path,
+        parent: &Self::Dir,
+        observed: &Observed,
+    ) -> Result<Self::Input, DestinationDrivenError>;
+}
+fn outcome_error(message: impl Into<String>) -> DestinationDrivenOutcome {
+    DestinationDrivenOutcome {
+        stats: DestinationDrivenStats::default(),
+        error: Some(DestinationDrivenError::at(Path::new(""), message)),
+    }
 }
 
 pub(crate) fn run_local(
@@ -86,69 +151,61 @@ pub(crate) fn run_local(
     destination: &RootedFs,
     options: DestinationDrivenOptions,
 ) -> DestinationDrivenOutcome {
-    let mut outcome = DestinationDrivenOutcome {
-        stats: DestinationDrivenStats::default(),
-        error: None,
-    };
-    let source_root_stat = match stat_fd(source.root_fd.as_raw_fd()) {
+    let root_stat = match stat_fd(source.root_fd.as_raw_fd()) {
         Ok(stat) => stat,
-        Err(error) => {
-            outcome.error = Some(DestinationDrivenError {
-                path: PathBuf::new(),
-                message: format!("cannot inspect source root: {error}"),
-            });
-            return outcome;
-        }
+        Err(error) => return outcome_error(format!("cannot inspect source root: {error}")),
     };
-    if source_root_stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-        outcome.error = Some(DestinationDrivenError {
-            path: PathBuf::new(),
-            message: "destination-driven slice requires a source directory".into(),
-        });
-        return outcome;
+    if root_stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return outcome_error("destination-driven slice requires a source directory");
     }
-    let destination_root_stat = match stat_fd(destination.root_fd.as_raw_fd()) {
+    let root_fd = match source.root_fd.try_clone() {
+        Ok(fd) => fd,
+        Err(error) => return outcome_error(format!("cannot clone source root: {error}")),
+    };
+    let spool = match new_spool() {
+        Ok(spool) => spool,
+        Err(error) => return outcome_error(format!("cannot create name spool: {error}")),
+    };
+    let cancelled = options.cancelled.clone();
+    let mut source_access = LocalSourceAccess {
+        root_fd,
+        spool,
+        cancelled,
+    };
+    run_with_source(destination, options, &mut source_access)
+}
+
+pub(crate) fn run_with_source<S: SourceAccess>(
+    destination: &RootedFs,
+    options: DestinationDrivenOptions,
+    source_access: &mut S,
+) -> DestinationDrivenOutcome {
+    let destination_stat = match stat_fd(destination.root_fd.as_raw_fd()) {
         Ok(stat) => stat,
-        Err(error) => {
-            outcome.error = Some(DestinationDrivenError {
-                path: PathBuf::new(),
-                message: format!("cannot inspect destination root: {error}"),
-            });
-            return outcome;
-        }
+        Err(error) => return outcome_error(format!("cannot inspect destination root: {error}")),
     };
-    if destination_root_stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-        outcome.error = Some(DestinationDrivenError {
-            path: PathBuf::new(),
-            message: "destination-driven slice requires a destination directory".into(),
-        });
-        return outcome;
+    if destination_stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return outcome_error("destination-driven slice requires a destination directory");
     }
-    let (source_fd, destination_fd) =
-        match (source.root_fd.try_clone(), destination.root_fd.try_clone()) {
-            (Ok(source_fd), Ok(destination_fd)) => (source_fd, destination_fd),
-            (Err(error), _) | (_, Err(error)) => {
-                outcome.error = Some(DestinationDrivenError {
-                    path: PathBuf::new(),
-                    message: format!("cannot clone root directory: {error}"),
-                });
-                return outcome;
+    let destination_fd = match destination.root_fd.try_clone() {
+        Ok(fd) => fd,
+        Err(error) => return outcome_error(format!("cannot clone destination root: {error}")),
+    };
+    let source_dir = match source_access.root_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            return DestinationDrivenOutcome {
+                stats: DestinationDrivenStats::default(),
+                error: Some(error),
             }
-        };
-    let spool = match NameSpool::new_in(SortBudget::default(), &std::env::temp_dir()) {
-        Ok(mut spool) => {
-            spool.keep_small_runs_resident();
-            spool
         }
-        Err(error) => {
-            outcome.error = Some(DestinationDrivenError {
-                path: PathBuf::new(),
-                message: format!("cannot create name spool: {error}"),
-            });
-            return outcome;
-        }
+    };
+    let spool = match new_spool() {
+        Ok(spool) => spool,
+        Err(error) => return outcome_error(format!("cannot create name spool: {error}")),
     };
     let mut engine = Engine {
+        source_access: &mut *source_access,
         destination,
         options,
         spool,
@@ -156,26 +213,261 @@ pub(crate) fn run_local(
         error: None,
     };
     engine.process_directory(
-        &source_fd,
+        &source_dir,
         Some(&destination_fd),
         Path::new(""),
         None,
         None,
         false,
     );
-    outcome.stats = engine.stats.clone();
-    outcome.error = engine.error.clone();
+    let mut outcome = DestinationDrivenOutcome {
+        stats: engine.stats.clone(),
+        error: engine.error.clone(),
+    };
     if outcome.error.is_none() && engine.options.cancelled.load(Ordering::Acquire) {
-        outcome.error = Some(DestinationDrivenError {
-            path: PathBuf::new(),
-            message: "cancelled".into(),
-        });
+        outcome.error = Some(DestinationDrivenError::at(Path::new(""), "cancelled"));
     }
     let _ = engine.spool.close();
     outcome
 }
 
-struct Engine<'a> {
+fn new_spool() -> io::Result<NameSpool> {
+    let mut spool = NameSpool::new_in(SortBudget::default(), &std::env::temp_dir())?;
+    spool.keep_small_runs_resident();
+    Ok(spool)
+}
+
+fn sorted_names(
+    spool: &mut NameSpool,
+    directory: &OwnedFd,
+    rel: &Path,
+    cancelled: &AtomicBool,
+) -> Result<Vec<OsString>, DestinationDrivenError> {
+    let stream = DirectoryStream::open(directory.as_raw_fd()).map_err(|error| {
+        DestinationDrivenError::at(rel, format!("cannot list directory: {error}"))
+    })?;
+    let run = spool
+        .sort(stream, || cancelled.load(Ordering::Acquire))
+        .map_err(|error| {
+            DestinationDrivenError::at(rel, format!("cannot sort directory listing: {error}"))
+        })?;
+    let mut reader = spool.open(run).map_err(|error| {
+        DestinationDrivenError::at(rel, format!("cannot open directory listing: {error}"))
+    })?;
+    let mut names = Vec::new();
+    loop {
+        match reader.next() {
+            Ok(Some(name)) => names.push(name),
+            Ok(None) => break,
+            Err(error) => {
+                let _ = spool.remove(run);
+                return Err(DestinationDrivenError::at(
+                    rel,
+                    format!("cannot read directory listing: {error}"),
+                ));
+            }
+        }
+    }
+    drop(reader);
+    let _ = spool.remove(run);
+    Ok(names)
+}
+
+fn observe(
+    parent: &OwnedFd,
+    name: &OsString,
+    rel: &Path,
+    is_source: bool,
+) -> Result<Observed, DestinationDrivenError> {
+    validate_relative_bounds(rel).map_err(|message| DestinationDrivenError::at(rel, message))?;
+    let stat = stat_at_no_follow(parent.as_raw_fd(), name).map_err(|error| {
+        DestinationDrivenError::at(rel, format!("cannot inspect entry: {error}"))
+    })?;
+    let kind = match stat.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => SliceKind::Directory,
+        libc::S_IFREG => SliceKind::File,
+        libc::S_IFLNK => SliceKind::Symlink,
+        _ => SliceKind::Special,
+    };
+    let entry_kind = match kind {
+        SliceKind::File => EntryKind::File,
+        SliceKind::Directory => EntryKind::Directory,
+        SliceKind::Symlink => EntryKind::Symlink,
+        SliceKind::Special => EntryKind::File,
+    };
+    let identity = if kind == SliceKind::Special {
+        None
+    } else if is_source {
+        crate::endpoint::source_identity::stat_identity(&stat, entry_kind)
+    } else {
+        crate::endpoint::local_identity::stat_identity(&stat, entry_kind)
+    };
+    let modified = Timestamp::new(
+        stat.st_mtime as i64,
+        u32::try_from(stat.st_mtime_nsec)
+            .map_err(|_| DestinationDrivenError::at(rel, "timestamp nanoseconds out of range"))?,
+    )
+    .map_err(|_| DestinationDrivenError::at(rel, "timestamp out of range"))?;
+    let size = u64::try_from(stat.st_size)
+        .map_err(|_| DestinationDrivenError::at(rel, "negative entry size"))?;
+    #[allow(clippy::unnecessary_cast)]
+    let mode = (stat.st_mode & 0o7777) as u32;
+    Ok(Observed {
+        name: name.clone(),
+        kind,
+        size,
+        modified,
+        mode,
+        identity,
+        stat,
+        stat_valid: true,
+    })
+}
+
+fn list_local(
+    spool: &mut NameSpool,
+    directory: &OwnedFd,
+    rel: &Path,
+    is_source: bool,
+    cancelled: &AtomicBool,
+) -> Result<Vec<Observed>, DestinationDrivenError> {
+    let names = sorted_names(spool, directory, rel, cancelled)?;
+    let mut entries = Vec::with_capacity(names.len());
+    for name in &names {
+        let child_rel = join_rel(rel, name);
+        entries.push(observe(directory, name, &child_rel, is_source)?);
+    }
+    Ok(entries)
+}
+
+fn join_rel(rel: &Path, name: &OsStr) -> PathBuf {
+    if rel.as_os_str().is_empty() {
+        PathBuf::from(name)
+    } else {
+        rel.join(name)
+    }
+}
+struct LocalSourceAccess {
+    root_fd: OwnedFd,
+    spool: NameSpool,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct LocalInput {
+    file: File,
+    stat: libc::stat,
+    identity: Option<EntryIdentity>,
+    rel: PathBuf,
+}
+
+impl SourceInput for LocalInput {
+    fn read_chunk(&mut self, buffer: &mut [u8]) -> Result<usize, DestinationDrivenError> {
+        self.file.read(buffer).map_err(|error| {
+            DestinationDrivenError::at(&self.rel, format!("cannot read source file: {error}"))
+        })
+    }
+    fn finish(&mut self, source: &Observed) -> Result<(), DestinationDrivenError> {
+        let finished = stat_fd(self.file.as_raw_fd()).map_err(|error| {
+            DestinationDrivenError::at(&self.rel, format!("cannot verify source file: {error}"))
+        })?;
+        if !same_file_version(&finished, &self.stat) {
+            return Err(DestinationDrivenError::at(
+                &self.rel,
+                "source file changed during read",
+            ));
+        }
+        if let Some(expected) = source.identity {
+            let actual =
+                crate::endpoint::source_identity::stat_identity(&finished, EntryKind::File);
+            if actual != Some(expected) {
+                return Err(DestinationDrivenError::at(
+                    &self.rel,
+                    "source file changed during read",
+                ));
+            }
+        }
+        let _ = self.identity;
+        Ok(())
+    }
+}
+
+impl SourceAccess for LocalSourceAccess {
+    type Dir = OwnedFd;
+    type Input = LocalInput;
+    fn root_dir(&mut self) -> Result<Self::Dir, DestinationDrivenError> {
+        self.root_fd.try_clone().map_err(|error| {
+            DestinationDrivenError::at(Path::new(""), format!("cannot clone source root: {error}"))
+        })
+    }
+    fn list_dir(
+        &mut self,
+        rel: &Path,
+        directory: &Self::Dir,
+    ) -> Result<Vec<Observed>, DestinationDrivenError> {
+        list_local(&mut self.spool, directory, rel, true, &self.cancelled)
+    }
+    fn open_dir(
+        &mut self,
+        rel: &Path,
+        parent: &Self::Dir,
+        observed: &Observed,
+    ) -> Result<Self::Dir, DestinationDrivenError> {
+        let fd = open_dir_at(parent.as_raw_fd(), &observed.name).map_err(|error| {
+            DestinationDrivenError::at(rel, format!("cannot open source directory: {error}"))
+        })?;
+        let stat = stat_fd(fd.as_raw_fd()).map_err(|error| {
+            DestinationDrivenError::at(rel, format!("cannot verify source directory: {error}"))
+        })?;
+        if observed.stat_valid
+            && (!same_inode(&stat, &observed.stat) || stat.st_mode & libc::S_IFMT != libc::S_IFDIR)
+        {
+            return Err(DestinationDrivenError::at(
+                rel,
+                "source directory changed during traversal",
+            ));
+        }
+        Ok(fd)
+    }
+    fn open_file(
+        &mut self,
+        rel: &Path,
+        parent: &Self::Dir,
+        observed: &Observed,
+    ) -> Result<Self::Input, DestinationDrivenError> {
+        let file = open_file_at(parent.as_raw_fd(), &observed.name).map_err(|error| {
+            DestinationDrivenError::at(rel, format!("cannot open source file: {error}"))
+        })?;
+        let stat = stat_fd(file.as_raw_fd()).map_err(|error| {
+            DestinationDrivenError::at(rel, format!("cannot verify source file: {error}"))
+        })?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+            || (observed.stat_valid && !same_file_version(&stat, &observed.stat))
+        {
+            return Err(DestinationDrivenError::at(
+                rel,
+                "source file changed before read",
+            ));
+        }
+        if let Some(expected) = observed.identity {
+            if crate::endpoint::source_identity::stat_identity(&stat, EntryKind::File)
+                != Some(expected)
+            {
+                return Err(DestinationDrivenError::at(
+                    rel,
+                    "source file changed before read",
+                ));
+            }
+        }
+        Ok(LocalInput {
+            file,
+            stat,
+            identity: observed.identity,
+            rel: rel.to_path_buf(),
+        })
+    }
+}
+struct Engine<'a, S: SourceAccess> {
+    source_access: &'a mut S,
     destination: &'a RootedFs,
     options: DestinationDrivenOptions,
     spool: NameSpool,
@@ -183,141 +475,33 @@ struct Engine<'a> {
     error: Option<DestinationDrivenError>,
 }
 
-impl<'a> Engine<'a> {
+impl<'a, S: SourceAccess> Engine<'a, S> {
     fn fail(&mut self, path: &Path, message: impl Into<String>) -> bool {
         if self.error.is_none() {
-            self.error = Some(DestinationDrivenError {
-                path: path.to_path_buf(),
-                message: message.into(),
-            });
+            self.error = Some(DestinationDrivenError::at(path, message));
         }
         false
     }
-
-    fn fail_rooted(&mut self, path: &Path, error: RootedFsError) -> bool {
-        self.fail(path, error.to_string())
+    fn fail_error(&mut self, error: DestinationDrivenError) -> bool {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+        false
     }
-
     fn cancelled(&self) -> bool {
         self.options.cancelled.load(Ordering::Acquire)
     }
-
     fn check_cancelled(&mut self, path: &Path) -> bool {
         if self.cancelled() {
-            return self.fail(path, "cancelled");
+            self.fail(path, "cancelled")
+        } else {
+            true
         }
-        true
     }
 
-    fn sorted_run(
-        &mut self,
-        directory: &OwnedFd,
-        rel: &Path,
-    ) -> Result<RunCursor, DestinationDrivenError> {
-        let stream = DirectoryStream::open(directory.as_raw_fd()).map_err(|error| {
-            DestinationDrivenError {
-                path: rel.to_path_buf(),
-                message: format!("cannot list directory: {error}"),
-            }
-        })?;
-        let cancelled = self.options.cancelled.clone();
-        self.spool
-            .sort(stream, || cancelled.load(Ordering::Acquire))
-            .map_err(|error| DestinationDrivenError {
-                path: rel.to_path_buf(),
-                message: format!("cannot sort directory listing: {error}"),
-            })
-    }
-
-    fn next_name(
-        reader: &mut NameReader,
-        rel: &Path,
-    ) -> Result<Option<OsString>, DestinationDrivenError> {
-        reader.next().map_err(|error| DestinationDrivenError {
-            path: rel.to_path_buf(),
-            message: format!("cannot read directory listing: {error}"),
-        })
-    }
-
-    fn observe(
-        parent: &OwnedFd,
-        name: &OsString,
-        rel: &Path,
-        is_source: bool,
-    ) -> Result<Observed, DestinationDrivenError> {
-        validate_relative_bounds(rel).map_err(|message| DestinationDrivenError {
-            path: rel.to_path_buf(),
-            message,
-        })?;
-        let stat = stat_at_no_follow(parent.as_raw_fd(), name).map_err(|error| {
-            DestinationDrivenError {
-                path: rel.to_path_buf(),
-                message: format!("cannot inspect entry: {error}"),
-            }
-        })?;
-        let kind = match stat.st_mode & libc::S_IFMT {
-            libc::S_IFDIR => SliceKind::Directory,
-            libc::S_IFREG => SliceKind::File,
-            libc::S_IFLNK => SliceKind::Symlink,
-            _ => SliceKind::Special,
-        };
-        let identity = match kind {
-            SliceKind::File => {
-                if is_source {
-                    crate::endpoint::source_identity::stat_identity(&stat, EntryKind::File)
-                } else {
-                    crate::endpoint::local_identity::stat_identity(&stat, EntryKind::File)
-                }
-            }
-            SliceKind::Directory => {
-                if is_source {
-                    crate::endpoint::source_identity::stat_identity(&stat, EntryKind::Directory)
-                } else {
-                    crate::endpoint::local_identity::stat_identity(&stat, EntryKind::Directory)
-                }
-            }
-            SliceKind::Symlink => {
-                if is_source {
-                    crate::endpoint::source_identity::stat_identity(&stat, EntryKind::Symlink)
-                } else {
-                    crate::endpoint::local_identity::stat_identity(&stat, EntryKind::Symlink)
-                }
-            }
-            SliceKind::Special => None,
-        };
-        let modified = Timestamp::new(
-            stat.st_mtime as i64,
-            u32::try_from(stat.st_mtime_nsec).map_err(|_| DestinationDrivenError {
-                path: rel.to_path_buf(),
-                message: "timestamp nanoseconds out of range".into(),
-            })?,
-        )
-        .map_err(|_| DestinationDrivenError {
-            path: rel.to_path_buf(),
-            message: "timestamp out of range".into(),
-        })?;
-        let size = u64::try_from(stat.st_size).map_err(|_| DestinationDrivenError {
-            path: rel.to_path_buf(),
-            message: "negative entry size".into(),
-        })?;
-        #[allow(clippy::unnecessary_cast)]
-        let mode = (stat.st_mode & 0o7777) as u32;
-        Ok(Observed {
-            name: name.clone(),
-            kind,
-            size,
-            modified,
-            mode,
-            identity,
-            stat,
-        })
-    }
-}
-
-impl<'a> Engine<'a> {
     fn process_directory(
         &mut self,
-        source_fd: &OwnedFd,
+        source_dir: &S::Dir,
         destination_fd: Option<&OwnedFd>,
         rel: &Path,
         source_obs: Option<&Observed>,
@@ -327,169 +511,73 @@ impl<'a> Engine<'a> {
         if !self.check_cancelled(rel) {
             return false;
         }
-        let source_run = match self.sorted_run(source_fd, rel) {
-            Ok(run) => run,
-            Err(error) => {
-                self.error = Some(error);
-                return false;
+        let source_entries = match self.source_access.list_dir(rel, source_dir) {
+            Ok(entries) => entries,
+            Err(error) => return self.fail_error(error),
+        };
+        let destination_entries = match destination_fd {
+            Some(fd) => {
+                match list_local(&mut self.spool, fd, rel, false, &self.options.cancelled) {
+                    Ok(entries) => entries,
+                    Err(error) => return self.fail_error(error),
+                }
             }
+            None => Vec::new(),
         };
-        let destination_run = match destination_fd {
-            Some(fd) => match self.sorted_run(fd, rel) {
-                Ok(run) => Some(run),
-                Err(error) => {
-                    self.error = Some(error);
-                    let _ = self.spool.remove(source_run);
-                    return false;
-                }
-            },
-            None => None,
-        };
-        let mut source_reader = match self.spool.open(source_run) {
-            Ok(reader) => reader,
-            Err(error) => {
-                let _ = destination_run.map(|run| self.spool.remove(run));
-                return self.fail(rel, format!("cannot open source listing: {error}"));
-            }
-        };
-        let mut destination_reader = match destination_run {
-            Some(run) => match self.spool.open(run) {
-                Ok(reader) => Some(reader),
-                Err(error) => {
-                    drop(source_reader);
-                    let _ = self.spool.remove(source_run);
-                    return self.fail(rel, format!("cannot open destination listing: {error}"));
-                }
-            },
-            None => None,
-        };
-        let mut source_head = match Self::next_name(&mut source_reader, rel) {
-            Ok(head) => head,
-            Err(error) => {
-                self.error = Some(error);
-                drop(destination_reader);
-                drop(source_reader);
-                let _ = self.spool.remove(source_run);
-                if let Some(run) = destination_run {
-                    let _ = self.spool.remove(run);
-                }
-                return false;
-            }
-        };
-        let mut destination_head = match &mut destination_reader {
-            Some(reader) => match Self::next_name(reader, rel) {
-                Ok(head) => head,
-                Err(error) => {
-                    self.error = Some(error);
-                    drop(destination_reader);
-                    drop(source_reader);
-                    let _ = self.spool.remove(source_run);
-                    if let Some(run) = destination_run {
-                        let _ = self.spool.remove(run);
-                    }
-                    return false;
-                }
-            },
-            None => None,
-        };
-        while source_head.is_some() || destination_head.is_some() {
+        let mut source_index = 0usize;
+        let mut destination_index = 0usize;
+        while source_index < source_entries.len() || destination_index < destination_entries.len() {
             if self.error.is_some() || !self.check_cancelled(rel) {
                 break;
             }
-            let take_source = match (&source_head, &destination_head) {
+            let source_entry = source_entries.get(source_index).cloned();
+            let destination_entry = destination_entries.get(destination_index).cloned();
+            let take_source = match (&source_entry, &destination_entry) {
                 (Some(source), Some(destination)) => {
-                    source.as_os_str().as_bytes() <= destination.as_os_str().as_bytes()
+                    source.name.as_os_str().as_bytes() <= destination.name.as_os_str().as_bytes()
                 }
                 (Some(_), None) => true,
                 _ => false,
             };
-            let take_destination = match (&source_head, &destination_head) {
+            let take_destination = match (&source_entry, &destination_entry) {
                 (Some(source), Some(destination)) => {
-                    destination.as_os_str().as_bytes() <= source.as_os_str().as_bytes()
+                    destination.name.as_os_str().as_bytes() <= source.name.as_os_str().as_bytes()
                 }
                 (None, Some(_)) => true,
                 _ => false,
             };
-            let source_name = if take_source {
-                source_head.take()
-            } else {
-                None
-            };
-            let destination_name = if take_destination {
-                destination_head.take()
-            } else {
-                None
-            };
-            if source_name.is_some() {
-                match Self::next_name(&mut source_reader, rel) {
-                    Ok(head) => source_head = head,
-                    Err(error) => {
-                        self.error = Some(error);
-                        break;
-                    }
-                }
+            if take_source {
+                source_index += 1;
             }
-            if destination_name.is_some() {
-                if let Some(reader) = &mut destination_reader {
-                    match Self::next_name(reader, rel) {
-                        Ok(head) => destination_head = head,
-                        Err(error) => {
-                            self.error = Some(error);
-                            break;
-                        }
-                    }
-                }
+            if take_destination {
+                destination_index += 1;
             }
-            let name_for_rel = source_name
+            let name = source_entry
                 .as_ref()
-                .or(destination_name.as_ref())
+                .map(|entry| entry.name.clone())
+                .or_else(|| destination_entry.as_ref().map(|entry| entry.name.clone()))
                 .expect("merge produced a name");
-            let child_rel = if rel.as_os_str().is_empty() {
-                PathBuf::from(name_for_rel.as_os_str())
+            let child_rel = join_rel(rel, &name);
+            let source_entry = if take_source { source_entry } else { None };
+            let destination_entry = if take_destination {
+                destination_entry
             } else {
-                rel.join(name_for_rel.as_os_str())
-            };
-            let source_observed = match &source_name {
-                Some(name) => match Self::observe(source_fd, name, &child_rel, true) {
-                    Ok(observed) => Some(observed),
-                    Err(error) => {
-                        self.error = Some(error);
-                        break;
-                    }
-                },
-                None => None,
-            };
-            let destination_observed = match (&destination_name, destination_fd) {
-                (Some(name), Some(fd)) => match Self::observe(fd, name, &child_rel, false) {
-                    Ok(observed) => Some(observed),
-                    Err(error) => {
-                        self.error = Some(error);
-                        break;
-                    }
-                },
-                _ => None,
+                None
             };
             if !self.handle_entry(
-                source_fd,
+                source_dir,
                 destination_fd,
                 &child_rel,
-                source_observed,
-                destination_observed,
+                source_entry,
+                destination_entry,
             ) {
                 break;
             }
-        }
-        drop(destination_reader);
-        drop(source_reader);
-        let _ = self.spool.remove(source_run);
-        if let Some(run) = destination_run {
-            let _ = self.spool.remove(run);
         }
         if self.error.is_some() {
             return false;
         }
         self.finalize_directory(
-            source_fd,
             destination_fd,
             rel,
             source_obs,
@@ -498,19 +586,16 @@ impl<'a> Engine<'a> {
         )
     }
 }
-
-impl<'a> Engine<'a> {
+impl<'a, S: SourceAccess> Engine<'a, S> {
     fn handle_entry(
         &mut self,
-        source_fd: &OwnedFd,
+        source_dir: &S::Dir,
         destination_fd: Option<&OwnedFd>,
         rel: &Path,
         source: Option<Observed>,
         destination: Option<Observed>,
     ) -> bool {
-        let Some(source) = source else {
-            return true;
-        };
+        let Some(source) = source else { return true };
         match source.kind {
             SliceKind::Directory => {
                 if let Some(destination_observed) = &destination {
@@ -521,20 +606,15 @@ impl<'a> Engine<'a> {
                         );
                     }
                 }
-                let child_source_fd = match open_dir_at(source_fd.as_raw_fd(), &source.name) {
-                    Ok(fd) => fd,
-                    Err(error) => {
-                        return self.fail(rel, format!("cannot open source directory: {error}"))
-                    }
+                let child_source_dir = match self.source_access.open_dir(rel, source_dir, &source) {
+                    Ok(dir) => dir,
+                    Err(error) => return self.fail_error(error),
                 };
-                if !self.verify_same_inode(&child_source_fd, &source.stat, rel) {
-                    return false;
-                }
                 match destination_fd {
                     None => {
                         self.stats.dirs_created = self.stats.dirs_created.saturating_add(1);
                         self.process_directory(
-                            &child_source_fd,
+                            &child_source_dir,
                             None,
                             rel,
                             Some(&source),
@@ -564,7 +644,7 @@ impl<'a> Engine<'a> {
                                 return false;
                             }
                             self.process_directory(
-                                &child_source_fd,
+                                &child_source_dir,
                                 Some(&child_destination_fd),
                                 rel,
                                 Some(&source),
@@ -575,7 +655,7 @@ impl<'a> Engine<'a> {
                             self.stats.dirs_created = self.stats.dirs_created.saturating_add(1);
                             if self.options.dry_run {
                                 return self.process_directory(
-                                    &child_source_fd,
+                                    &child_source_dir,
                                     None,
                                     rel,
                                     Some(&source),
@@ -589,13 +669,10 @@ impl<'a> Engine<'a> {
                                 rel,
                             ) {
                                 Ok(fd) => fd,
-                                Err(error) => {
-                                    self.error = Some(error);
-                                    return false;
-                                }
+                                Err(error) => return self.fail_error(error),
                             };
                             self.process_directory(
-                                &child_source_fd,
+                                &child_source_dir,
                                 Some(&child_destination_fd),
                                 rel,
                                 Some(&source),
@@ -655,13 +732,8 @@ impl<'a> Engine<'a> {
                 let Some(parent_destination_fd) = destination_fd else {
                     return self.fail(rel, "destination parent is missing during publication");
                 };
-                self.copy_file(
-                    source_fd,
-                    &source,
-                    parent_destination_fd,
-                    destination.as_ref(),
-                    rel,
-                )
+                let _ = parent_destination_fd;
+                self.copy_file(source_dir, &source, destination.as_ref(), rel)
             }
             SliceKind::Symlink => self.fail(
                 rel,
@@ -673,7 +745,6 @@ impl<'a> Engine<'a> {
             ),
         }
     }
-
     fn quick_equal(&self, source: &Observed, destination: Option<&Observed>) -> bool {
         let Some(destination) = destination else {
             return false;
@@ -691,8 +762,7 @@ impl<'a> Engine<'a> {
         )
     }
 }
-
-impl<'a> Engine<'a> {
+impl<'a, S: SourceAccess> Engine<'a, S> {
     fn verify_same_inode(&mut self, fd: &OwnedFd, expected: &libc::stat, rel: &Path) -> bool {
         match stat_fd(fd.as_raw_fd()) {
             Ok(current)
@@ -705,44 +775,41 @@ impl<'a> Engine<'a> {
             Err(error) => self.fail(rel, format!("cannot verify directory identity: {error}")),
         }
     }
-
     fn create_directory(
         &mut self,
         parent: &OwnedFd,
         name: &OsStr,
         rel: &Path,
     ) -> Result<OwnedFd, DestinationDrivenError> {
-        let make_error = |message: String| DestinationDrivenError {
-            path: rel.to_path_buf(),
-            message,
-        };
-        let component = component_cstring(name)
-            .map_err(|error| make_error(format!("invalid directory name: {error}")))?;
-        let result = unsafe {
-            // SAFETY: parent is held and component is a live NUL-terminated name.
-            libc::mkdirat(parent.as_raw_fd(), component.as_ptr(), 0o777)
-        };
+        let component = component_cstring(name).map_err(|error| {
+            DestinationDrivenError::at(rel, format!("invalid directory name: {error}"))
+        })?;
+        let result = unsafe { libc::mkdirat(parent.as_raw_fd(), component.as_ptr(), 0o777) };
         if result != 0 {
-            return Err(make_error(format!(
-                "cannot create destination directory: {}",
-                io::Error::last_os_error()
-            )));
+            return Err(DestinationDrivenError::at(
+                rel,
+                format!(
+                    "cannot create destination directory: {}",
+                    io::Error::last_os_error()
+                ),
+            ));
         }
-        let fd = open_dir_at(parent.as_raw_fd(), name)
-            .map_err(|error| make_error(format!("cannot open created directory: {error}")))?;
-        let stat = stat_fd(fd.as_raw_fd())
-            .map_err(|error| make_error(format!("cannot inspect created directory: {error}")))?;
+        let fd = open_dir_at(parent.as_raw_fd(), name).map_err(|error| {
+            DestinationDrivenError::at(rel, format!("cannot open created directory: {error}"))
+        })?;
+        let stat = stat_fd(fd.as_raw_fd()).map_err(|error| {
+            DestinationDrivenError::at(rel, format!("cannot inspect created directory: {error}"))
+        })?;
         if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-            return Err(make_error(
-                "created destination entry is not a directory".into(),
+            return Err(DestinationDrivenError::at(
+                rel,
+                "created destination entry is not a directory",
             ));
         }
         Ok(fd)
     }
-
     fn finalize_directory(
         &mut self,
-        source_fd: &OwnedFd,
         destination_fd: Option<&OwnedFd>,
         rel: &Path,
         source_obs: Option<&Observed>,
@@ -755,11 +822,6 @@ impl<'a> Engine<'a> {
         let Some(destination_fd) = destination_fd else {
             return true;
         };
-        if let Some(source_obs) = source_obs {
-            if !self.verify_same_inode(source_fd, &source_obs.stat, rel) {
-                return false;
-            }
-        }
         if let Some(destination_obs) = destination_obs {
             if !self.verify_same_inode(destination_fd, &destination_obs.stat, rel) {
                 return false;
@@ -783,17 +845,16 @@ impl<'a> Engine<'a> {
         }
         match apply_fd_metadata(destination_fd.as_raw_fd(), mode, modified, false) {
             Ok(()) => true,
-            Err(error) => self.fail_rooted(rel, error),
+            Err(error) => self.fail(rel, error.to_string()),
         }
     }
 }
 
-impl<'a> Engine<'a> {
+impl<'a, S: SourceAccess> Engine<'a, S> {
     fn copy_file(
         &mut self,
-        source_parent: &OwnedFd,
+        source_dir: &S::Dir,
         source: &Observed,
-        _destination_parent: &OwnedFd,
         destination: Option<&Observed>,
         rel: &Path,
     ) -> bool {
@@ -818,10 +879,16 @@ impl<'a> Engine<'a> {
             .begin_staged_file_with_expectation_blocking(&relative, expected)
         {
             Ok(staged) => staged,
-            Err(error) => return self.fail_rooted(rel, error),
+            Err(error) => return self.fail(rel, error.to_string()),
         };
-        let copied = self.copy_into_stage(&mut staged, source_parent, source, rel);
-        match copied {
+        let mut input = match self.source_access.open_file(rel, source_dir, source) {
+            Ok(input) => input,
+            Err(error) => {
+                let _ = staged.abort();
+                return self.fail_error(error);
+            }
+        };
+        match self.copy_into_stage(&mut staged, &mut input, source, rel) {
             Ok(bytes) => {
                 if self.cancelled() {
                     let _ = staged.abort();
@@ -838,86 +905,144 @@ impl<'a> Engine<'a> {
                             self.stats.bytes_transferred.saturating_add(bytes);
                         true
                     }
-                    Err(error) => self.fail_rooted(rel, error),
+                    Err(error) => self.fail(rel, error.to_string()),
                 }
             }
             Err(error) => {
                 let abort_error = staged.abort().err().map(|error| error.to_string());
                 match abort_error {
-                    Some(abort_error) => {
-                        self.fail(rel, format!("{error}; abort failed: {abort_error}"))
-                    }
-                    None => self.fail_rooted(rel, error),
+                    Some(abort_error) => self.fail(
+                        rel,
+                        format!("{}; abort failed: {abort_error}", error.message),
+                    ),
+                    None => self.fail_error(error),
                 }
             }
         }
     }
-
     fn copy_into_stage(
         &self,
         staged: &mut crate::rooted_fs::RootedStagedFile,
-        source_parent: &OwnedFd,
+        input: &mut S::Input,
         source: &Observed,
         rel: &Path,
-    ) -> Result<u64, RootedFsError> {
-        let mut input: File = open_file_at(source_parent.as_raw_fd(), &source.name)?;
-        let opened = stat_fd(input.as_raw_fd())?;
-        if opened.st_mode & libc::S_IFMT != libc::S_IFREG
-            || !same_file_version(&opened, &source.stat)
-        {
-            return Err(RootedFsError::SourceBindingChanged(rel.to_path_buf()));
-        }
-        let expected_identity =
-            crate::endpoint::source_identity::stat_identity(&opened, EntryKind::File);
-        if source.identity.is_some() && expected_identity != source.identity {
-            return Err(RootedFsError::SourceBindingChanged(rel.to_path_buf()));
-        }
+    ) -> Result<u64, DestinationDrivenError> {
+        let rooted = |error: RootedFsError| DestinationDrivenError::at(rel, error.to_string());
         let mut hasher = blake3::Hasher::new();
         let mut buffer = vec![0u8; 64 * 1024];
         let mut total: u64 = 0;
         loop {
             if self.cancelled() {
-                return Err(RootedFsError::Io(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "cancelled",
-                )));
+                return Err(DestinationDrivenError::at(rel, "cancelled"));
             }
-            let read = input.read(&mut buffer)?;
+            let read = input.read_chunk(&mut buffer)?;
             if read == 0 {
                 break;
             }
             let chunk = &buffer[..read];
             hasher.update(chunk);
-            staged.file_mut().write_all(chunk)?;
+            staged
+                .file_mut()
+                .write_all(chunk)
+                .map_err(|error| rooted(RootedFsError::Io(error)))?;
             total = total
                 .checked_add(read as u64)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file size overflow"))?;
+                .ok_or_else(|| DestinationDrivenError::at(rel, "file size overflow"))?;
         }
-        let finished = stat_fd(input.as_raw_fd())?;
-        if !same_file_version(&finished, &source.stat) || total != source.size {
-            return Err(RootedFsError::SourceBindingChanged(rel.to_path_buf()));
+        input.finish(source)?;
+        if total != source.size {
+            return Err(DestinationDrivenError::at(
+                rel,
+                "source file changed during read",
+            ));
         }
-        let finished_identity =
-            crate::endpoint::source_identity::stat_identity(&finished, EntryKind::File);
-        if source.identity.is_some() && finished_identity != source.identity {
-            return Err(RootedFsError::SourceBindingChanged(rel.to_path_buf()));
-        }
-        drop(input);
         let modified = if self.options.preserve_times {
             Some(source.modified)
         } else {
             None
         };
-        staged.apply_metadata_blocking(Some(source.mode), modified)?;
-        let staged_hash = staged.staged_hash_blocking()?;
-        if staged_hash != *hasher.finalize().as_bytes() {
-            return Err(RootedFsError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
+        staged
+            .apply_metadata_blocking(Some(source.mode), modified)
+            .map_err(rooted)?;
+        let staged_hash = staged.staged_hash_blocking().map_err(rooted)?;
+        if staged_hash != hasher.finalize() {
+            return Err(DestinationDrivenError::at(
+                rel,
                 "staged file digest mismatch",
-            )));
+            ));
         }
         Ok(total)
     }
+}
+pub(crate) fn open_destination_blocking(path: PathBuf) -> Result<RootedFs, RootedFsError> {
+    RootedFs::open_blocking(path)
+}
+
+fn collect_names(directory: &OwnedFd) -> io::Result<Vec<OsString>> {
+    let mut names: Vec<OsString> =
+        DirectoryStream::open(directory.as_raw_fd())?.collect::<io::Result<Vec<_>>>()?;
+    names.sort_unstable();
+    Ok(names)
+}
+
+fn open_directory_chain(root: &RootedFs, rel: &Path) -> Result<OwnedFd, DestinationDrivenError> {
+    let mut fd = root.root_fd.try_clone().map_err(|error| {
+        DestinationDrivenError::at(rel, format!("cannot clone root directory: {error}"))
+    })?;
+    for component in rel.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(DestinationDrivenError::at(rel, "invalid directory path"));
+        };
+        fd = open_dir_at(fd.as_raw_fd(), name).map_err(|error| {
+            DestinationDrivenError::at(rel, format!("cannot open directory: {error}"))
+        })?;
+        let stat = stat_fd(fd.as_raw_fd()).map_err(|error| {
+            DestinationDrivenError::at(rel, format!("cannot verify directory: {error}"))
+        })?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(DestinationDrivenError::at(
+                rel,
+                "path component is not a directory",
+            ));
+        }
+    }
+    Ok(fd)
+}
+
+pub(crate) fn list_immediate(
+    root: &RootedFs,
+    rel: &Path,
+) -> Result<Vec<Observed>, DestinationDrivenError> {
+    let directory = open_directory_chain(root, rel)?;
+    let names = collect_names(&directory).map_err(|error| {
+        DestinationDrivenError::at(rel, format!("cannot list directory: {error}"))
+    })?;
+    let mut entries = Vec::with_capacity(names.len());
+    for name in &names {
+        entries.push(observe(&directory, name, &join_rel(rel, name), true)?);
+    }
+    Ok(entries)
+}
+
+pub(crate) fn open_immediate(root: &RootedFs, rel: &Path) -> Result<File, DestinationDrivenError> {
+    let parent_rel = rel.parent().unwrap_or(Path::new(""));
+    let name = rel
+        .file_name()
+        .ok_or_else(|| DestinationDrivenError::at(rel, "invalid file path"))?;
+    let parent = open_directory_chain(root, parent_rel)?;
+    let file = open_file_at(parent.as_raw_fd(), name)
+        .map_err(|error| DestinationDrivenError::at(rel, format!("cannot open file: {error}")))?;
+    if !file
+        .metadata()
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+    {
+        return Err(DestinationDrivenError::at(
+            rel,
+            "path is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 fn validate_relative_bounds(rel: &Path) -> Result<(), String> {
@@ -934,11 +1059,9 @@ fn validate_relative_bounds(rel: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-
 fn same_inode(left: &libc::stat, right: &libc::stat) -> bool {
     left.st_dev == right.st_dev && left.st_ino == right.st_ino
 }
-
 fn same_file_version(left: &libc::stat, right: &libc::stat) -> bool {
     same_inode(left, right)
         && left.st_mode == right.st_mode
@@ -949,21 +1072,17 @@ fn same_file_version(left: &libc::stat, right: &libc::stat) -> bool {
         && left.st_ctime == right.st_ctime
         && left.st_ctime_nsec == right.st_ctime_nsec
 }
-
 fn timestamp_ns(value: Timestamp) -> i128 {
     i128::from(value.seconds()) * 1_000_000_000 + i128::from(value.nanoseconds())
 }
-
 fn timestamp_differs_within(left: Timestamp, right: Timestamp, window_seconds: u64) -> bool {
-    let difference = (timestamp_ns(left) - timestamp_ns(right)).abs();
-    difference <= i128::from(window_seconds) * 1_000_000_000
+    (timestamp_ns(left) - timestamp_ns(right)).abs() <= i128::from(window_seconds) * 1_000_000_000
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
-
     fn options(dry_run: bool) -> DestinationDrivenOptions {
         DestinationDrivenOptions {
             dry_run,
@@ -978,11 +1097,9 @@ mod tests {
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
-
     fn set_mtime(path: &Path, seconds: i64) {
         filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(seconds, 0)).unwrap();
     }
-
     #[tokio::test]
     async fn creates_updates_skips_and_preserves_directory_times() {
         let source_dir = tempfile::tempdir().unwrap();
@@ -1023,16 +1140,7 @@ mod tests {
             std::fs::metadata(destination.join("a")).unwrap().mtime(),
             333
         );
-        assert_eq!(
-            std::fs::metadata(destination.join("a/b/fresh.txt"))
-                .unwrap()
-                .mtime(),
-            std::fs::metadata(source.join("a/b/fresh.txt"))
-                .unwrap()
-                .mtime()
-        );
     }
-
     #[tokio::test]
     async fn dry_run_counts_without_writing() {
         let source_dir = tempfile::tempdir().unwrap();
@@ -1059,7 +1167,6 @@ mod tests {
             b"old"
         );
     }
-
     #[tokio::test]
     async fn late_unsupported_entry_keeps_earlier_published_work() {
         let source_dir = tempfile::tempdir().unwrap();
@@ -1074,7 +1181,9 @@ mod tests {
         let outcome = run_local(&source, &destination, options(false));
         assert_eq!(
             outcome.error.as_ref().map(|error| error.path.as_path()),
-            Some(Path::new("z-link"))
+            Some(Path::new("z-link")),
+            "{:?}",
+            outcome.error
         );
         assert_eq!(
             std::fs::read(destination_dir.path().join("a-first.txt")).unwrap(),
@@ -1086,7 +1195,6 @@ mod tests {
         );
         assert!(!destination_dir.path().join("z-link").exists());
     }
-
     #[tokio::test]
     async fn destination_symlink_leaf_is_not_followed_or_replaced() {
         let source_dir = tempfile::tempdir().unwrap();

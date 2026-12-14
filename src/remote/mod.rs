@@ -5,6 +5,8 @@ pub mod bsdflags;
 mod capabilities_tests;
 mod data;
 pub(crate) mod delta_pull;
+#[cfg(unix)]
+pub mod destination_slice;
 pub mod fetch;
 pub(crate) mod fetch_page;
 pub(crate) mod group;

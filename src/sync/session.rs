@@ -184,6 +184,14 @@ impl SyncSession {
         self.config.validate_execution_options()?;
         let strategy = self.select_strategy();
         tracing::info!(?strategy, "selected sync strategy");
+        #[cfg(unix)]
+        if destination_driven_requested() {
+            match strategy {
+                SyncStrategy::StreamingPull => return self.destination_driven_pull().await,
+                SyncStrategy::StreamingPush => return self.destination_driven_push().await,
+                _ => {}
+            }
+        }
         match strategy {
             SyncStrategy::DirectLocal => self.direct_local().await,
             SyncStrategy::StreamingPush => self.streaming_push().await,
@@ -276,12 +284,8 @@ impl SyncSession {
     }
 
     #[cfg(unix)]
-    async fn destination_driven_local(
-        &self,
-        source: sy::endpoint::source_root::SourceRoot,
-    ) -> Result<SyncStats> {
+    fn validate_destination_driven(&self) -> Result<()> {
         use crate::cli::SymlinkMode;
-        let started = Instant::now();
         if self.scope != SyncScope::Tree {
             return Err(SyncError::Config(
                 "destination-driven slice currently supports directory trees only".into(),
@@ -327,6 +331,63 @@ impl SyncSession {
         if self.config.dirs || self.scan_options.dirs_only {
             return Err(unsupported("--dirs-only"));
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn destination_driven_options(
+        &self,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> sy::rooted_fs::destination_driven::DestinationDrivenOptions {
+        sy::rooted_fs::destination_driven::DestinationDrivenOptions {
+            dry_run: self.config.dry_run,
+            preserve_times: self.config.preserve.times,
+            preserve_permissions: self.config.preserve.permissions,
+            ignore_times: self.config.comparison.ignore_times,
+            size_only: self.config.comparison.size_only,
+            modify_window: self.config.comparison.modify_window,
+            ignore_existing: self.config.comparison.ignore_existing,
+            existing_only: self.config.existing,
+            update_only: self.config.comparison.update_only,
+            cancelled,
+        }
+    }
+
+    #[cfg(unix)]
+    fn destination_driven_stats(
+        outcome: sy::rooted_fs::destination_driven::DestinationDrivenOutcome,
+        started: Instant,
+    ) -> Result<SyncStats> {
+        let stats = SyncStats {
+            files_scanned: outcome.stats.files_scanned,
+            files_created: outcome.stats.files_created,
+            files_updated: outcome.stats.files_updated,
+            files_skipped: outcome.stats.files_skipped,
+            bytes_transferred: outcome.stats.bytes_transferred,
+            bytes_would_add: outcome.stats.bytes_would_add,
+            bytes_would_change: outcome.stats.bytes_would_change,
+            dirs_created: outcome.stats.dirs_created,
+            duration: started.elapsed(),
+            ..SyncStats::default()
+        };
+        if let Some(error) = outcome.error {
+            let message = if error.path.as_os_str().is_empty() {
+                error.message
+            } else {
+                format!("{}: {}", error.path.display(), error.message)
+            };
+            return Err(SyncError::Io(std::io::Error::other(message)));
+        }
+        Ok(stats)
+    }
+
+    #[cfg(unix)]
+    async fn destination_driven_local(
+        &self,
+        source: sy::endpoint::source_root::SourceRoot,
+    ) -> Result<SyncStats> {
+        let started = Instant::now();
+        self.validate_destination_driven()?;
         source
             .validate()
             .await
@@ -357,18 +418,7 @@ impl SyncSession {
         let cancelled = source_rooted
             .source_run_cancellation()
             .map_err(sy::endpoint::local::map_source_rooted_fs_error)?;
-        let options = sy::rooted_fs::destination_driven::DestinationDrivenOptions {
-            dry_run: self.config.dry_run,
-            preserve_times: self.config.preserve.times,
-            preserve_permissions: self.config.preserve.permissions,
-            ignore_times: self.config.comparison.ignore_times,
-            size_only: self.config.comparison.size_only,
-            modify_window: self.config.comparison.modify_window,
-            ignore_existing: self.config.comparison.ignore_existing,
-            existing_only: self.config.existing,
-            update_only: self.config.comparison.update_only,
-            cancelled,
-        };
+        let options = self.destination_driven_options(cancelled);
         let outcome = tokio::task::spawn_blocking(move || {
             sy::rooted_fs::destination_driven::run_local(
                 &source_rooted,
@@ -378,27 +428,117 @@ impl SyncSession {
         })
         .await
         .map_err(|error| SyncError::Io(std::io::Error::other(error)))?;
-        let stats = SyncStats {
-            files_scanned: outcome.stats.files_scanned,
-            files_created: outcome.stats.files_created,
-            files_updated: outcome.stats.files_updated,
-            files_skipped: outcome.stats.files_skipped,
-            bytes_transferred: outcome.stats.bytes_transferred,
-            bytes_would_add: outcome.stats.bytes_would_add,
-            bytes_would_change: outcome.stats.bytes_would_change,
-            dirs_created: outcome.stats.dirs_created,
-            duration: started.elapsed(),
-            ..SyncStats::default()
-        };
-        if let Some(error) = outcome.error {
-            let message = if error.path.as_os_str().is_empty() {
-                error.message
-            } else {
-                format!("{}: {}", error.path.display(), error.message)
-            };
-            return Err(SyncError::Io(std::io::Error::other(message)));
+        Self::destination_driven_stats(outcome, started)
+    }
+
+    #[cfg(unix)]
+    async fn destination_driven_pull(&self) -> Result<SyncStats> {
+        let started = Instant::now();
+        self.validate_destination_driven()?;
+        if !self.source_contents {
+            return Err(SyncError::Config("destination-driven remote slice requires a contents source operand (trailing slash)".into()));
         }
-        Ok(stats)
+        let EndpointPair::Ssh {
+            host,
+            user,
+            operand,
+        } = &self.source
+        else {
+            return Err(SyncError::Config(
+                "destination-driven pull requires an SSH source".into(),
+            ));
+        };
+        let binding = super::selected::bind_destination(self.dest.path(), None)
+            .await
+            .map_err(sy::endpoint::local::map_rooted_fs_error)?;
+        let destination_rooted = binding
+            .acquire_local()
+            .await
+            .map_err(super::policy::map_io)?;
+        let alias = host.clone();
+        let user = user.clone();
+        let remote_root = operand.clone();
+        let options = self.destination_driven_options(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        ));
+        let connect_timeout = self.config.contimeout;
+        let outcome = tokio::task::spawn_blocking(move || {
+            sy::remote::destination_slice::run_pull_blocking(
+                &alias,
+                &user,
+                connect_timeout,
+                &remote_root,
+                &destination_rooted,
+                options,
+            )
+        })
+        .await
+        .map_err(|error| SyncError::Io(std::io::Error::other(error)))?;
+        Self::destination_driven_stats(outcome, started)
+    }
+
+    #[cfg(unix)]
+    async fn destination_driven_push(&self) -> Result<SyncStats> {
+        let mut owner = self.local_source.lock().await;
+        let (source, attempt) = self.acquire_local_source(&mut owner).await?;
+        let result = self.destination_driven_push_acquired(source.clone()).await;
+        if result.is_err() {
+            let _ = source.retire_failed_run(false).await;
+        }
+        attempt.finish();
+        result
+    }
+
+    #[cfg(unix)]
+    async fn destination_driven_push_acquired(
+        &self,
+        source: sy::endpoint::source_root::SourceRoot,
+    ) -> Result<SyncStats> {
+        use std::os::unix::ffi::OsStrExt;
+        let started = Instant::now();
+        self.validate_destination_driven()?;
+        if !self.source_contents {
+            return Err(SyncError::Config("destination-driven remote slice requires a contents source operand (trailing slash)".into()));
+        }
+        let EndpointPair::Ssh {
+            host,
+            user,
+            operand,
+        } = &self.dest
+        else {
+            return Err(SyncError::Config(
+                "destination-driven push requires an SSH destination".into(),
+            ));
+        };
+        if !operand.as_os_str().as_bytes().ends_with(b"/") {
+            return Err(SyncError::Config("destination-driven remote slice requires a contents destination operand (trailing slash)".into()));
+        }
+        source
+            .validate()
+            .await
+            .map_err(sy::endpoint::local::map_source_rooted_fs_error)?;
+        let source_rooted = source.rooted();
+        let cancelled = source_rooted
+            .source_run_cancellation()
+            .map_err(sy::endpoint::local::map_source_rooted_fs_error)?;
+        let alias = host.clone();
+        let user = user.clone();
+        let remote_root = operand.clone();
+        let options = self.destination_driven_options(cancelled);
+        let connect_timeout = self.config.contimeout;
+        let outcome = tokio::task::spawn_blocking(move || {
+            sy::remote::destination_slice::run_push_blocking(
+                &alias,
+                &user,
+                connect_timeout,
+                &remote_root,
+                &source_rooted,
+                options,
+            )
+        })
+        .await
+        .map_err(|error| SyncError::Io(std::io::Error::other(error)))?;
+        Self::destination_driven_stats(outcome, started)
     }
 
     /// Verify local source and destination trees through the same strict,

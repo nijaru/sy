@@ -36,7 +36,28 @@ async fn main_async() {
     // in SessionOpen; it is deliberately not accepted as an argv pathname.
     let mut raw_args = std::env::args_os();
     let _program = raw_args.next();
-    if raw_args.next().as_deref() == Some(std::ffi::OsStr::new("__serve")) {
+    let first_arg = raw_args.next();
+    #[cfg(unix)]
+    if first_arg.as_deref() == Some(std::ffi::OsStr::new("__destination_serve")) {
+        if raw_args.next().is_some() {
+            eprintln!("Error: __destination_serve does not accept command-line arguments");
+            std::process::exit(2);
+        }
+        let result =
+            tokio::task::spawn_blocking(sy::remote::destination_slice::run_stdio_blocking).await;
+        match result {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => {
+                eprintln!("Error: {error}");
+                std::process::exit(1);
+            }
+            Err(error) => {
+                eprintln!("Error: destination slice agent failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if first_arg.as_deref() == Some(std::ffi::OsStr::new("__serve")) {
         if raw_args.next().is_some() {
             eprintln!("Error: __serve does not accept command-line arguments");
             std::process::exit(2);
