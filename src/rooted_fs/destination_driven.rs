@@ -169,6 +169,7 @@ pub(crate) trait SourceAccess {
         }
         Ok(data)
     }
+    fn prefetch_files(&mut self, _files: &[(PathBuf, Observed)]) {}
 }
 fn outcome_error(message: impl Into<String>) -> DestinationDrivenOutcome {
     DestinationDrivenOutcome {
@@ -824,6 +825,54 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
         let previous_dir_entry_count = self.dir_entry_count;
         let own_dir_entry_count = source_entries.len();
         self.dir_entry_count = own_dir_entry_count;
+        if !self.options.dry_run {
+            let mut candidates: Vec<(PathBuf, Observed)> = Vec::new();
+            let mut destination_pointer = 0usize;
+            for source in &source_entries {
+                while destination_pointer < destination_entries.len()
+                    && destination_entries[destination_pointer]
+                        .name
+                        .as_os_str()
+                        .as_bytes()
+                        < source.name.as_os_str().as_bytes()
+                {
+                    destination_pointer += 1;
+                }
+                let destination = destination_entries
+                    .get(destination_pointer)
+                    .filter(|destination| destination.name == source.name);
+                if source.kind != SliceKind::File || source.size > BATCH_MAX_FILE_BYTES {
+                    continue;
+                }
+                if self.options.existing_only && destination.is_none() {
+                    continue;
+                }
+                if self.options.ignore_existing && destination.is_some() {
+                    continue;
+                }
+                if self.options.update_only {
+                    if let Some(destination) = destination {
+                        if destination.modified > source.modified {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(destination) = destination {
+                    if destination.kind != SliceKind::File {
+                        continue;
+                    }
+                    let mode_differs =
+                        self.options.preserve_permissions && destination.mode != source.mode;
+                    if !mode_differs && self.quick_equal(source, Some(destination)) {
+                        continue;
+                    }
+                }
+                candidates.push((join_rel(rel, &source.name), source.clone()));
+            }
+            if !candidates.is_empty() {
+                self.source_access.prefetch_files(&candidates);
+            }
+        }
         let mut source_index = 0usize;
         let mut destination_index = 0usize;
         while source_index < source_entries.len() || destination_index < destination_entries.len() {
