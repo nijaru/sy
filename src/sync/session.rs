@@ -451,10 +451,11 @@ impl SyncSession {
         let binding = super::selected::bind_destination(self.dest.path(), None)
             .await
             .map_err(sy::endpoint::local::map_rooted_fs_error)?;
-        let destination_rooted = binding
+        let mut destination_rooted = binding
             .acquire_local()
             .await
             .map_err(super::policy::map_io)?;
+        sy::rooted_fs::destination_driven::enable_shared_staging(&mut destination_rooted);
         let alias = host.clone();
         let user = user.clone();
         let remote_root = operand.clone();

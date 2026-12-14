@@ -974,6 +974,11 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
         Ok(total)
     }
 }
+pub(crate) fn enable_shared_staging(root: &mut RootedFs) {
+    root.verify_destination_address = true;
+    root.staging_pool = Some(Arc::default());
+}
+
 pub(crate) fn open_destination_blocking(path: PathBuf) -> Result<RootedFs, RootedFsError> {
     RootedFs::open_blocking(path)
 }

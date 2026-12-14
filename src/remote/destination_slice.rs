@@ -658,7 +658,7 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
             Ok(())
         }
         DIRECTION_PUSH => {
-            let destination = match open_destination_blocking(root_path) {
+            let mut destination = match open_destination_blocking(root_path) {
                 Ok(root) => root,
                 Err(error) => {
                     io.write_message(&Message::Error {
@@ -667,6 +667,7 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
                     return Ok(());
                 }
             };
+            crate::rooted_fs::destination_driven::enable_shared_staging(&mut destination);
             io.write_message(&Message::HelloOk)?;
             let mut access = RemoteSourceAccess::new(io.reader, io.writer);
             let outcome = run_with_source(&destination, options, &mut access);
