@@ -1629,8 +1629,8 @@ fn weak_of(window: &[u8]) -> u32 {
     // dependency chain is four times shorter.
     const BASE4: u32 = 257u32.wrapping_pow(4);
     let mut hash: u32 = 0;
-    let mut chunks = window.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = window.as_chunks::<4>();
+    for chunk in chunks {
         let combined = (chunk[0] as u32)
             .wrapping_mul(257u32.wrapping_pow(3))
             .wrapping_add((chunk[1] as u32).wrapping_mul(257 * 257))
@@ -1638,7 +1638,7 @@ fn weak_of(window: &[u8]) -> u32 {
             .wrapping_add(chunk[3] as u32);
         hash = hash.wrapping_mul(BASE4).wrapping_add(combined);
     }
-    for &byte in chunks.remainder() {
+    for &byte in remainder {
         hash = hash.wrapping_mul(257).wrapping_add(byte as u32);
     }
     hash
@@ -1665,16 +1665,16 @@ pub(crate) fn strong_fast(window: &[u8]) -> u64 {
         0x9ce4_8422_2325_cbf2,
         0x2325_cbf2_9ce4_8422,
     ];
-    let mut chunks = window.chunks_exact(32);
-    for group in &mut chunks {
-        for (lane, slot) in lanes.iter_mut().zip(group.chunks_exact(8)) {
-            *lane ^= u64::from_le_bytes(slot.try_into().expect("8 bytes"));
+    let (groups, remainder) = window.as_chunks::<32>();
+    for group in groups {
+        for (lane, slot) in lanes.iter_mut().zip(group.as_chunks::<8>().0) {
+            *lane ^= u64::from_le_bytes(*slot);
             *lane = lane.wrapping_mul(PRIME);
         }
     }
     let mut hash =
         lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(34) ^ lanes[3].rotate_left(51);
-    for chunk in chunks.remainder().chunks(8) {
+    for chunk in remainder.chunks(8) {
         let mut bytes = [0u8; 8];
         bytes[..chunk.len()].copy_from_slice(chunk);
         hash ^= u64::from_le_bytes(bytes);
@@ -1841,7 +1841,7 @@ fn delta_write(
                 let mut buffer = vec![0u8; 64 * 1024];
                 while remaining > 0 {
                     let want = remaining.min(buffer.len() as u64) as usize;
-                    let read = (&mut *dest).read(&mut buffer[..want]).map_err(|error| {
+                    let read = dest.read(&mut buffer[..want]).map_err(|error| {
                         SyncError::at(rel, format!("delta write failed: {error}"))
                     })?;
                     if read == 0 {
