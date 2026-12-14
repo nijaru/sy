@@ -204,7 +204,7 @@ impl From<&StatsWire> for Stats {
 struct SigEntryWire {
     weak: u32,
     offset: u64,
-    strong: [u8; 32],
+    strong: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -579,7 +579,7 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             return None;
         }
         let block = delta_block_size(dest_len);
-        let signature = match build_signature_map(&mut dest, block, rel) {
+        let signature = match build_signature_map(&mut dest, block, rel, true) {
             Ok(signature) => signature,
             Err(error) => return Some(Err(error)),
         };
@@ -842,7 +842,7 @@ fn serve_delta<R: Read, W: Write>(
             .or_default()
             .push((entry.offset, entry.strong));
     }
-    let ops = scan_delta_ops(&data, block_size as usize, &signature);
+    let ops = scan_delta_ops(&data, block_size as usize, &signature, true);
     for op in ops {
         match op {
             DeltaOp::Data { start, len } => {

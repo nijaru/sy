@@ -69,7 +69,12 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
   Remote PULL over a pipe shim (nested-edit, interleaved with local):
   129 ms/133 cpu vs 85/85 local — still ahead of the rsync-local
   143 ms reference and the old engine's ~190 ms remote nested-edit.
-  Deep-tree gates remain.
+  Deep-tree gate (60 levels, warm copy, edit all): sy 8 ms vs
+  rsync 55 ms. Large-file local delta (64 MiB, 100 scattered edits):
+  sy ~100 ms vs rsync ~80 ms — the one measured local regression;
+  signature building and the extra destination pass cost more
+  than the bytes saved on local disk (whole-file copy is 17 ms).
+  Delta still pays over slow media and remotely.
 
 ## Parity gates
 
