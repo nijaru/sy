@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -28,6 +28,7 @@ pub struct Options {
     pub preserve_permissions: bool,
     pub preserve_hardlinks: bool,
     pub preserve_xattrs: bool,
+    pub delta: bool,
     pub verbose: bool,
     pub ignore_existing: bool,
     pub existing_only: bool,
@@ -56,6 +57,7 @@ impl Default for Options {
             preserve_permissions: false,
             preserve_hardlinks: false,
             preserve_xattrs: false,
+            delta: true,
             verbose: false,
             ignore_existing: false,
             existing_only: false,
@@ -193,6 +195,8 @@ pub fn metadata_identity(meta: &fs::Metadata) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+pub const DELTA_MIN_BYTES: u64 = 1024 * 1024;
+
 pub trait SourceInput {
     fn read_chunk(&mut self, buffer: &mut [u8]) -> Result<usize, SyncError>;
     fn finish(&mut self, observed: &Observed) -> Result<(), SyncError>;
@@ -206,6 +210,15 @@ pub trait SourceAccess {
         observed: &Observed,
     ) -> Result<Box<dyn SourceInput>, SyncError>;
     fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError>;
+    fn try_delta(
+        &mut self,
+        _rel: &Path,
+        _observed: &Observed,
+        _dest_path: &Path,
+        _stage: &mut File,
+    ) -> Option<Result<u64, SyncError>> {
+        None
+    }
 }
 
 pub fn read_xattrs(path: &Path) -> Vec<(OsString, Vec<u8>)> {
@@ -354,6 +367,53 @@ impl SourceAccess for LocalAccess {
             modified: meta.modified().ok(),
             rel: rel.to_path_buf(),
         }))
+    }
+    fn try_delta(
+        &mut self,
+        rel: &Path,
+        observed: &Observed,
+        dest_path: &Path,
+        stage: &mut File,
+    ) -> Option<Result<u64, SyncError>> {
+        let mut dest = File::open(dest_path).ok()?;
+        let dest_meta = dest.metadata().ok()?;
+        if !dest_meta.is_file() || dest_meta.len() == 0 {
+            return None;
+        }
+        let source_path = self.root.join(rel);
+        let mut source_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&source_path)
+            .ok()?;
+        let before = source_file.metadata().ok()?;
+        if before.len() != observed.size || observed.size > 256 * 1024 * 1024 {
+            return None;
+        }
+        let mut source_data = Vec::with_capacity(observed.size as usize);
+        if source_file.read_to_end(&mut source_data).is_err() {
+            return None;
+        }
+        let after = match source_file.metadata() {
+            Ok(meta) => meta,
+            Err(_) => {
+                return Some(Err(SyncError::at(rel, "source file changed during read")));
+            }
+        };
+        if after.dev() != before.dev()
+            || after.ino() != before.ino()
+            || after.len() != before.len()
+            || after.modified().ok() != before.modified().ok()
+        {
+            return Some(Err(SyncError::at(rel, "source file changed during read")));
+        }
+        Some(delta_write(
+            &mut dest,
+            dest_meta.len(),
+            &source_data,
+            stage,
+            rel,
+        ))
     }
     fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError> {
         fs::read_link(self.root.join(rel))
@@ -810,7 +870,6 @@ impl<'a> Engine<'a> {
         dest_path: &Path,
         source: &Observed,
     ) -> Result<u64, SyncError> {
-        let mut input = self.access.open_file(rel, source)?;
         let dest_dir = dest_path.parent().unwrap_or(Path::new("."));
         let pid = std::process::id();
         let (mut stage, stage_path) = loop {
@@ -832,44 +891,55 @@ impl<'a> Engine<'a> {
                 }
             }
         };
-        let result = (|| -> Result<u64, SyncError> {
-            let mut buffer = vec![0u8; 64 * 1024];
-            let mut total: u64 = 0;
-            loop {
-                let read = input.read_chunk(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                stage.write_all(&buffer[..read]).map_err(|error| {
-                    SyncError::at(rel, format!("cannot write staging file: {error}"))
-                })?;
-                total = total.saturating_add(read as u64);
-                if total > source.size {
-                    return Err(SyncError::at(rel, "source file grew during read"));
-                }
+        let delta_result = if self.options.delta && source.size >= DELTA_MIN_BYTES {
+            self.access.try_delta(rel, source, dest_path, &mut stage)
+        } else {
+            None
+        };
+        let result = match delta_result {
+            Some(result) => result,
+            None => {
+                let mut input = self.access.open_file(rel, source)?;
+                (|| -> Result<u64, SyncError> {
+                    let mut buffer = vec![0u8; 64 * 1024];
+                    let mut total: u64 = 0;
+                    loop {
+                        let read = input.read_chunk(&mut buffer)?;
+                        if read == 0 {
+                            break;
+                        }
+                        stage.write_all(&buffer[..read]).map_err(|error| {
+                            SyncError::at(rel, format!("cannot write staging file: {error}"))
+                        })?;
+                        total = total.saturating_add(read as u64);
+                        if total > source.size {
+                            return Err(SyncError::at(rel, "source file grew during read"));
+                        }
+                    }
+                    stage.flush().map_err(|error| {
+                        SyncError::at(rel, format!("cannot flush staging file: {error}"))
+                    })?;
+                    if total != source.size {
+                        return Err(SyncError::at(rel, "source file changed during read"));
+                    }
+                    input.finish(source)?;
+                    Ok(total)
+                })()
             }
-            stage.flush().map_err(|error| {
-                SyncError::at(rel, format!("cannot flush staging file: {error}"))
-            })?;
-            if total != source.size {
-                return Err(SyncError::at(rel, "source file changed during read"));
-            }
-            input.finish(source)?;
-            if self.options.preserve_permissions {
-                let _ = stage.set_permissions(fs::Permissions::from_mode(source.mode));
-            }
-            if self.options.preserve_times {
-                let _ = futimens_fd(stage.as_raw_fd(), source.modified());
-            }
-            if self.options.preserve_xattrs {
-                for (name, value) in &source.xattrs {
-                    let _ = xattr::set(&stage_path, name, value);
-                }
-            }
-            Ok(total)
-        })();
+        };
         match result {
             Ok(bytes) => {
+                if self.options.preserve_permissions {
+                    let _ = stage.set_permissions(fs::Permissions::from_mode(source.mode));
+                }
+                if self.options.preserve_times {
+                    let _ = futimens_fd(stage.as_raw_fd(), source.modified());
+                }
+                if self.options.preserve_xattrs {
+                    for (name, value) in &source.xattrs {
+                        let _ = xattr::set(&stage_path, name, value);
+                    }
+                }
                 drop(stage);
                 fs::rename(&stage_path, dest_path).map_err(|error| {
                     SyncError::at(rel, format!("cannot publish staged file: {error}"))
@@ -1200,5 +1270,157 @@ fn utimensat(path: &Path, time: SystemTime) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+enum DeltaOp {
+    Copy { offset: u64, len: u64 },
+    Data { start: usize, len: usize },
+}
+
+fn weak_of(window: &[u8]) -> u32 {
+    let mut hash: u32 = 0;
+    for &byte in window {
+        hash = hash.wrapping_mul(257).wrapping_add(byte as u32);
+    }
+    hash
+}
+
+fn delta_block_size(dest_len: u64) -> usize {
+    let mut block = 1024usize;
+    while (block as u64) * (block as u64) < dest_len && block < 64 * 1024 {
+        block *= 2;
+    }
+    block
+}
+
+fn delta_write(
+    dest: &mut File,
+    dest_len: u64,
+    source: &[u8],
+    stage: &mut File,
+    rel: &Path,
+) -> Result<u64, SyncError> {
+    let block = delta_block_size(dest_len);
+    let mut signature: HashMap<u32, Vec<(u64, [u8; 32])>> = HashMap::new();
+    dest.seek(SeekFrom::Start(0))
+        .map_err(|error| SyncError::at(rel, format!("delta seek failed: {error}")))?;
+    let mut buffer = vec![0u8; block];
+    let mut offset: u64 = 0;
+    loop {
+        let mut filled = 0usize;
+        while filled < block {
+            match dest.read(&mut buffer[filled..]) {
+                Ok(0) => break,
+                Ok(count) => filled += count,
+                Err(error) => {
+                    return Err(SyncError::at(rel, format!("delta read failed: {error}")));
+                }
+            }
+        }
+        if filled < block {
+            break;
+        }
+        let weak = weak_of(&buffer);
+        let strong = *blake3::hash(&buffer).as_bytes();
+        signature.entry(weak).or_default().push((offset, strong));
+        offset += block as u64;
+    }
+
+    let mut ops: Vec<DeltaOp> = Vec::new();
+    let mut literal_start = 0usize;
+    let mut index = 0usize;
+    if source.len() >= block {
+        let mut factor: u32 = 1;
+        for _ in 1..block {
+            factor = factor.wrapping_mul(257);
+        }
+        let mut weak = weak_of(&source[..block]);
+        while index + block <= source.len() {
+            let matched = signature.get(&weak).and_then(|candidates| {
+                let strong = *blake3::hash(&source[index..index + block]).as_bytes();
+                candidates
+                    .iter()
+                    .find(|(_, candidate)| *candidate == strong)
+                    .map(|(candidate_offset, _)| *candidate_offset)
+            });
+            if let Some(candidate_offset) = matched {
+                if literal_start < index {
+                    ops.push(DeltaOp::Data {
+                        start: literal_start,
+                        len: index - literal_start,
+                    });
+                }
+                ops.push(DeltaOp::Copy {
+                    offset: candidate_offset,
+                    len: block as u64,
+                });
+                index += block;
+                literal_start = index;
+                if index + block <= source.len() {
+                    weak = weak_of(&source[index..index + block]);
+                }
+            } else {
+                if index + block >= source.len() {
+                    break;
+                }
+                weak = weak
+                    .wrapping_sub((source[index] as u32).wrapping_mul(factor))
+                    .wrapping_mul(257)
+                    .wrapping_add(source[index + block] as u32);
+                index += 1;
+            }
+        }
+    }
+    if literal_start < source.len() {
+        ops.push(DeltaOp::Data {
+            start: literal_start,
+            len: source.len() - literal_start,
+        });
+    }
+
+    let mut total: u64 = 0;
+    for op in ops {
+        match op {
+            DeltaOp::Copy { offset, len } => {
+                dest.seek(SeekFrom::Start(offset))
+                    .map_err(|error| SyncError::at(rel, format!("delta seek failed: {error}")))?;
+                let copied = io::copy(&mut Read::take(&mut *dest, len), &mut *stage)
+                    .map_err(|error| SyncError::at(rel, format!("delta write failed: {error}")))?;
+                if copied != len {
+                    return Err(SyncError::at(rel, "delta copy range changed size"));
+                }
+                total = total.saturating_add(len);
+            }
+            DeltaOp::Data { start, len } => {
+                stage
+                    .write_all(&source[start..start + len])
+                    .map_err(|error| SyncError::at(rel, format!("delta write failed: {error}")))?;
+                total = total.saturating_add(len as u64);
+            }
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_weak_matches_direct_computation() {
+        let data: Vec<u8> = (0..=255u16).map(|value| value as u8).collect();
+        let block = 64usize;
+        let factor = (1..block).fold(1u32, |acc, _| acc.wrapping_mul(257));
+        let mut weak = weak_of(&data[..block]);
+        for index in 0..data.len() - block {
+            assert_eq!(weak, weak_of(&data[index..index + block]), "at {index}");
+            if index + block < data.len() {
+                weak = weak
+                    .wrapping_sub((data[index] as u32).wrapping_mul(factor))
+                    .wrapping_mul(257)
+                    .wrapping_add(data[index + block] as u32);
+            }
+        }
     }
 }

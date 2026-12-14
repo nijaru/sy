@@ -23,6 +23,7 @@ options:
       --delete           remove destination-only entries (mirror)
       --delete-excluded  delete even filter-excluded entries
       --max-delete=N     refuse to delete more than N entries
+      --no-delta         never use delta transfer for large files
       --exclude=PATTERN   exclude matching paths (first match wins)
       --include=PATTERN   include matching paths (first match wins)
   -h, --help           show this help
@@ -80,6 +81,7 @@ fn run() -> Result<ExitCode, String> {
             "-I" | "--ignore-times" => options.ignore_times = true,
             "--size-only" => options.size_only = true,
             "--delete" => options.delete = true,
+            "--no-delta" => options.delta = false,
             "--delete-excluded" => options.delete_excluded = true,
             "--max-delete" => {
                 let value = raw_args

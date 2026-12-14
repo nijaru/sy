@@ -562,3 +562,54 @@ fn xattrs_preserved_with_flag() {
     assert_eq!(xattr::get(dst2.join("a.txt"), "user.sytest").unwrap(), None);
     let _ = fs::remove_dir_all(&base);
 }
+
+fn large_bytes(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i * 31 + seed as usize) % 256) as u8)
+        .collect()
+}
+
+#[test]
+fn delta_update_large_file() {
+    let base = tree("delta");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let original = large_bytes(7, 2 * 1024 * 1024);
+    write(&src.join("big.bin"), "");
+    fs::write(src.join("big.bin"), &original).unwrap();
+    let contents = contents_arg(&src);
+    let first = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(fs::read(dst.join("big.bin")).unwrap(), original);
+
+    // Same-size edits in the middle exercise the delta matcher.
+    let mut edited = original.clone();
+    for byte in &mut edited[800_000..900_000] {
+        *byte ^= 0xA5;
+    }
+    fs::write(src.join("big.bin"), &edited).unwrap();
+    let second = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        second.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(fs::read(dst.join("big.bin")).unwrap(), edited);
+
+    // Growth beyond the old size also round-trips.
+    let mut grown = edited.clone();
+    grown.extend(large_bytes(99, 100_000));
+    fs::write(src.join("big.bin"), &grown).unwrap();
+    let third = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        third.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&third.stderr)
+    );
+    assert_eq!(fs::read(dst.join("big.bin")).unwrap(), grown);
+    let _ = fs::remove_dir_all(&base);
+}
