@@ -1,10 +1,10 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use sy::engine::{sync, FilterRule, Options};
-use sy::wire::{run_pull, run_push, RemoteOperand};
+use sy::engine::{FilterRule, Options};
+use sy::wire::{run_pull, run_pull_file, run_push, RemoteOperand};
 
-const USAGE: &str = "usage: sy [options] SOURCE[/] DEST
+const USAGE: &str = "usage: sy [options] SOURCE... DEST
 options:
   -a, --archive        preserve times and permissions
   -t, --times          preserve modification times
@@ -222,47 +222,123 @@ fn run() -> Result<ExitCode, String> {
             _ => positional.push(arg),
         }
     }
-    if positional.len() != 2 {
-        return Err("expected exactly SOURCE and DEST\n".to_string() + USAGE.trim_end());
+    if positional.len() < 2 {
+        return Err("expected at least SOURCE and DEST\n".to_string() + USAGE.trim_end());
     }
-    let source_operand = parse_operand(&positional[0])?;
-    let dest_operand = parse_operand(&positional[1])?;
-    let contents = match &source_operand {
-        Operand::Local(_) => positional[0]
-            .to_str()
-            .is_some_and(|text| text.ends_with('/')),
-        Operand::Remote(remote) => remote.path.ends_with('/'),
-    };
-    let outcome = match (source_operand, dest_operand) {
-        (Operand::Local(source), Operand::Local(destination)) => {
-            sync(&source, &destination, contents, options)
-        }
-        (Operand::Remote(source), Operand::Local(destination)) => {
-            let dest_root = if contents {
-                destination
+    let (source_raws, dest_tail) = positional.split_at(positional.len() - 1);
+    let dest_raw = &dest_tail[0];
+    let dest_operand = parse_operand(dest_raw)?;
+    let mut source_operands: Vec<Operand> = Vec::with_capacity(source_raws.len());
+    for raw in source_raws {
+        source_operands.push(parse_operand(raw)?);
+    }
+    let outcome = match dest_operand {
+        Operand::Local(destination) => {
+            if source_operands
+                .iter()
+                .all(|operand| matches!(operand, Operand::Local(_)))
+            {
+                let mut sources: Vec<PathBuf> = Vec::new();
+                let mut contents_flags: Vec<bool> = Vec::new();
+                for (operand, raw) in source_operands.iter().zip(source_raws.iter()) {
+                    if let Operand::Local(path) = operand {
+                        sources.push(path.clone());
+                        contents_flags.push(raw.to_str().is_some_and(|text| text.ends_with('/')));
+                    }
+                }
+                sy::engine::sync_many(&sources, &contents_flags, &destination, &options)
+            } else if source_operands.len() == 1 && matches!(source_operands[0], Operand::Remote(_))
+            {
+                let Operand::Remote(source) = &source_operands[0] else {
+                    unreachable!()
+                };
+                if source.path.ends_with('/') {
+                    run_pull(source, &destination, options)
+                } else {
+                    match std::fs::symlink_metadata(&destination) {
+                        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                            run_pull_file(source, &destination, None, options)
+                        }
+                        _ => {
+                            let name = destination
+                                .file_name()
+                                .ok_or_else(|| "destination has no final component".to_string())?
+                                .to_os_string();
+                            let parent = destination
+                                .parent()
+                                .map(|parent| parent.to_path_buf())
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            run_pull_file(source, &parent, Some(name), options)
+                        }
+                    }
+                }
             } else {
-                let name = remote_file_name(&source.path)
-                    .ok_or_else(|| "remote source has no final component".to_string())?;
-                destination.join(name)
-            };
-            run_pull(&source, &dest_root, options)
+                return Err("multiple sources with a remote operand are not supported".to_string());
+            }
         }
-        (Operand::Local(source), Operand::Remote(destination)) => {
-            let dest_root = if contents {
-                PathBuf::from(&destination.path)
-            } else {
-                let name = source
-                    .file_name()
-                    .ok_or_else(|| "local source has no final component".to_string())?;
-                PathBuf::from(&destination.path).join(name)
-            };
-            run_push(&source, &destination, &dest_root, options)
-        }
-        (Operand::Remote(_), Operand::Remote(_)) => {
-            return Err(
-                "both operands are remote; copying between two remote hosts is not supported"
-                    .to_string(),
-            );
+        Operand::Remote(destination) => {
+            if source_operands.len() != 1 {
+                return Err("multiple sources with a remote operand are not supported".to_string());
+            }
+            match &source_operands[0] {
+                Operand::Remote(_) => {
+                    return Err(
+                        "both operands are remote; copying between two remote hosts is not supported"
+                            .to_string(),
+                    );
+                }
+                Operand::Local(source) => {
+                    let contents = source_raws[0]
+                        .to_str()
+                        .is_some_and(|text| text.ends_with('/'));
+                    let is_dir = std::fs::symlink_metadata(source)
+                        .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if is_dir {
+                        let dest_root = if contents {
+                            PathBuf::from(&destination.path)
+                        } else {
+                            let name = source
+                                .file_name()
+                                .ok_or_else(|| "local source has no final component".to_string())?;
+                            PathBuf::from(&destination.path).join(name)
+                        };
+                        run_push(source, &destination, &dest_root, options, None)
+                    } else {
+                        let file_name = source
+                            .file_name()
+                            .ok_or_else(|| "local source has no final component".to_string())?
+                            .to_os_string();
+                        let serve_root = source
+                            .parent()
+                            .map(|parent| parent.to_path_buf())
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        let (dest_root, dest_name) = if destination.path.ends_with('/') {
+                            (PathBuf::from(&destination.path), None)
+                        } else {
+                            let dest_path = PathBuf::from(&destination.path);
+                            let name = dest_path
+                                .file_name()
+                                .ok_or_else(|| {
+                                    "remote destination has no final component".to_string()
+                                })?
+                                .to_os_string();
+                            let parent = dest_path
+                                .parent()
+                                .map(|parent| parent.to_path_buf())
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            (parent, Some(name))
+                        };
+                        run_push(
+                            &serve_root,
+                            &destination,
+                            &dest_root,
+                            options,
+                            Some((file_name, dest_name)),
+                        )
+                    }
+                }
+            }
         }
     };
     let stats = &outcome.stats;
@@ -318,10 +394,4 @@ fn parse_operand(raw: &OsString) -> Result<Operand, String> {
         user,
         path: path.to_string(),
     }))
-}
-
-fn remote_file_name(path: &str) -> Option<OsString> {
-    PathBuf::from(path.trim_end_matches('/'))
-        .file_name()
-        .map(|name| name.to_os_string())
 }

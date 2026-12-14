@@ -838,3 +838,91 @@ fn remove_source_files_remote() {
     assert!(!local_src.join("a.txt").exists());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn multiple_local_sources() {
+    let base = tree("multi");
+    let src1 = base.join("src1");
+    let src2 = base.join("src2");
+    let dst = base.join("dst");
+    write(&src1.join("a.txt"), "a");
+    write(&src2.join("b.txt"), "b");
+    write(&src2.join("c.txt"), "c");
+    let out = run(&[
+        &(src1.to_string_lossy().to_string() + "/"),
+        &src2.to_string_lossy(),
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "a");
+    assert_eq!(fs::read_to_string(dst.join("src2/b.txt")).unwrap(), "b");
+    assert_eq!(fs::read_to_string(dst.join("src2/c.txt")).unwrap(), "c");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn single_file_to_new_dest_path_and_into_dir() {
+    let base = tree("single-file");
+    let src = base.join("file.txt");
+    write(&src, "data");
+    let new_dest = base.join("out/newname.txt");
+    let out = run(&[&src.to_string_lossy(), &new_dest.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&new_dest).unwrap(), "data");
+
+    let dir_dest = base.join("dir-dest");
+    fs::create_dir_all(&dir_dest).unwrap();
+    let out = run(&[&src.to_string_lossy(), &dir_dest.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir_dest.join("file.txt")).unwrap(),
+        "data"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn remote_single_file_pull_and_push() {
+    let base = tree("remote-file");
+    let shim = ssh_shim(&base);
+    let remote_src = base.join("remote-src");
+    let dst = base.join("dst");
+    write(&remote_src.join("file.txt"), "pulled-file");
+    fs::create_dir_all(&dst).unwrap();
+    let operand = format!("fakehost:{}", remote_src.join("file.txt").display());
+    let out = run_with_shim(&shim, &[&operand, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("file.txt")).unwrap(),
+        "pulled-file"
+    );
+
+    let local_src = base.join("local-file.txt");
+    write(&local_src, "pushed-file");
+    let remote_dst = base.join("remote-out/pushed-name.txt");
+    let operand = format!("fakehost:{}", remote_dst.display());
+    let out = run_with_shim(&shim, &[&local_src.to_string_lossy(), &operand]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&remote_dst).unwrap(), "pushed-file");
+    let _ = fs::remove_dir_all(&base);
+}

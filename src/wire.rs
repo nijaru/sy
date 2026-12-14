@@ -8,8 +8,8 @@
 
 use crate::engine::{
     build_signature_map, delta_block_size, list_immediate, metadata_identity, run_remote,
-    scan_delta_ops, DeltaOp, DeltaSignature, FilterRule, Kind, Observed, Options, Outcome,
-    SourceAccess, SourceInput, Stats, SyncError,
+    run_remote_path, run_single_file, scan_delta_ops, DeltaOp, DeltaSignature, FilterRule, Kind,
+    Observed, Options, Outcome, SourceAccess, SourceInput, Stats, SyncError,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -217,6 +217,8 @@ enum Message {
         direction: u8,
         root: Vec<u8>,
         options: WireOptions,
+        single_file: Option<Vec<u8>>,
+        dest_file_name: Option<Vec<u8>>,
     },
     HelloOk,
     Error {
@@ -980,6 +982,8 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
         direction,
         root,
         options,
+        single_file,
+        dest_file_name,
     } = hello
     else {
         io.write_message(&Message::Error {
@@ -1024,7 +1028,20 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
         DIRECTION_PUSH => {
             io.write_message(&Message::HelloOk)?;
             let mut access = RemoteAccess::new(io.reader, io.writer);
-            let outcome = run_remote(&mut access, &root_path, None, options);
+            let outcome = match single_file {
+                Some(name_bytes) => {
+                    let name = OsString::from_vec(name_bytes);
+                    let dest_name = dest_file_name.map(OsString::from_vec);
+                    run_single_file(
+                        &mut access,
+                        &root_path,
+                        &name,
+                        dest_name.as_deref(),
+                        options,
+                    )
+                }
+                None => run_remote(&mut access, &root_path, None, options),
+            };
             let _ = access.send(&outcome_message(&outcome), Path::new(""));
             Ok(())
         }
@@ -1068,12 +1085,17 @@ fn hello_io<R: Read, W: Write>(
     direction: u8,
     root: &Path,
     options: &Options,
+    single: Option<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)>,
 ) -> Result<(), SyncError> {
     io.write_message(&Message::Hello {
         version: VERSION,
         direction,
         root: path_bytes(root),
         options: WireOptions::from(options),
+        single_file: single.map(|(name, _)| name.as_bytes().to_vec()),
+        dest_file_name: single
+            .and_then(|(_, dest_name)| dest_name)
+            .map(|name| name.as_bytes().to_vec()),
     })
     .map_err(|error| SyncError::at(Path::new(""), format!("cannot send wire hello: {error}")))?;
     match io.read_message() {
@@ -1112,7 +1134,13 @@ pub fn run_pull(operand: &RemoteOperand, dest_root: &Path, options: Options) -> 
         reader: stdout,
         writer: stdin,
     };
-    if let Err(error) = hello_io(&mut io, DIRECTION_PULL, Path::new(&operand.path), &options) {
+    if let Err(error) = hello_io(
+        &mut io,
+        DIRECTION_PULL,
+        Path::new(&operand.path),
+        &options,
+        None,
+    ) {
         finish_child(&mut child);
         return Outcome {
             stats: Stats::default(),
@@ -1127,11 +1155,90 @@ pub fn run_pull(operand: &RemoteOperand, dest_root: &Path, options: Options) -> 
     outcome
 }
 
+pub fn run_pull_file(
+    operand: &RemoteOperand,
+    dest_root: &Path,
+    dest_name: Option<OsString>,
+    options: Options,
+) -> Outcome {
+    let operand_path = Path::new(&operand.path);
+    let Some(file_name) = operand_path.file_name() else {
+        return error_outcome("remote source has no final component");
+    };
+    let file_name = file_name.to_os_string();
+    let parent = operand_path
+        .parent()
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut child = match spawn_ssh(operand) {
+        Ok(child) => child,
+        Err(error) => {
+            return Outcome {
+                stats: Stats::default(),
+                error: Some(error),
+            };
+        }
+    };
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        finish_child(&mut child);
+        return error_outcome("ssh pipes unavailable");
+    };
+    let mut io = FrameIo {
+        reader: stdout,
+        writer: stdin,
+    };
+    if let Err(error) = hello_io(&mut io, DIRECTION_PULL, &parent, &options, None) {
+        finish_child(&mut child);
+        return Outcome {
+            stats: Stats::default(),
+            error: Some(error),
+        };
+    }
+    let mut access = RemoteAccess::new(io.reader, io.writer);
+    let outcome = match access.list_dir(Path::new("")) {
+        Ok(entries) => match entries.iter().find(|entry| entry.name == file_name) {
+            Some(observed) if observed.kind == Kind::Directory => {
+                let observed = observed.clone();
+                run_remote_path(
+                    &mut access,
+                    dest_root,
+                    Path::new(&file_name),
+                    Some(observed),
+                    options,
+                )
+            }
+            Some(_) => run_single_file(
+                &mut access,
+                dest_root,
+                &file_name,
+                dest_name.as_deref(),
+                options,
+            ),
+            None => Outcome {
+                stats: Stats::default(),
+                error: Some(SyncError::at(
+                    Path::new(&file_name),
+                    "remote source entry not found",
+                )),
+            },
+        },
+        Err(error) => Outcome {
+            stats: Stats::default(),
+            error: Some(error),
+        },
+    };
+    let _ = access.send(&Message::Close, Path::new(""));
+    drop(access);
+    finish_child(&mut child);
+    outcome
+}
+
 pub fn run_push(
     source_root: &Path,
     operand: &RemoteOperand,
     dest_root: &Path,
     options: Options,
+    single: Option<(OsString, Option<OsString>)>,
 ) -> Outcome {
     let mut child = match spawn_ssh(operand) {
         Ok(child) => child,
@@ -1150,7 +1257,10 @@ pub fn run_push(
         reader: stdout,
         writer: stdin,
     };
-    if let Err(error) = hello_io(&mut io, DIRECTION_PUSH, dest_root, &options) {
+    let single_arg = single
+        .as_ref()
+        .map(|(name, dest_name)| (name.as_os_str(), dest_name.as_deref()));
+    if let Err(error) = hello_io(&mut io, DIRECTION_PUSH, dest_root, &options, single_arg) {
         finish_child(&mut child);
         return Outcome {
             stats: Stats::default(),

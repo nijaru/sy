@@ -10,7 +10,7 @@
 //! `docs/clean-slate.md` for the milestone plan.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -504,6 +504,28 @@ fn run_with_source(
     root_observed: Option<Observed>,
     options: Options,
 ) -> Outcome {
+    run_with_source_at(access, dest_root, Path::new(""), root_observed, options)
+}
+
+/// Run the engine starting at `rel` inside the source (used for
+/// directory operands without a trailing slash over the wire).
+pub fn run_remote_path(
+    access: &mut dyn SourceAccess,
+    dest_root: &Path,
+    rel: &Path,
+    source_observed: Option<Observed>,
+    options: Options,
+) -> Outcome {
+    run_with_source_at(access, dest_root, rel, source_observed, options)
+}
+
+fn run_with_source_at(
+    access: &mut dyn SourceAccess,
+    dest_root: &Path,
+    rel: &Path,
+    root_observed: Option<Observed>,
+    options: Options,
+) -> Outcome {
     let mut engine = Engine {
         access,
         options,
@@ -513,39 +535,15 @@ fn run_with_source(
         hardlinks: HashMap::new(),
         dest_root: dest_root.to_path_buf(),
     };
-    match fs::symlink_metadata(dest_root) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            engine.fail(
-                dest_root,
-                "destination root is a symlink; refusing to follow it",
-            );
-            return engine.outcome();
-        }
-        Ok(meta) if !meta.is_dir() => {
-            engine.fail(dest_root, "destination root exists and is not a directory");
-            return engine.outcome();
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if !engine.options.dry_run {
-                if let Err(error) = fs::create_dir_all(dest_root) {
-                    engine.fail_io(dest_root, "cannot create destination root", &error);
-                    return engine.outcome();
-                }
-            }
-            engine.stats.dirs_created = engine.stats.dirs_created.saturating_add(1);
-        }
-        Err(error) => {
-            engine.fail_io(dest_root, "cannot inspect destination root", &error);
-            return engine.outcome();
-        }
+    if !engine.ensure_dest_root(dest_root) {
+        return engine.outcome();
     }
     let dest_root_observed = fs::symlink_metadata(dest_root)
         .map(|meta| Observed::from_metadata(OsString::new(), &meta))
         .ok();
     if engine.options.delete {
         if let Some(max) = engine.options.max_delete {
-            match engine.count_deletable(Path::new(""), dest_root, true) {
+            match engine.count_deletable(rel, dest_root, true) {
                 Ok((count, _)) if count > max => {
                     engine.fail(dest_root, "maximum number of deletions exceeded");
                     return engine.outcome();
@@ -559,12 +557,177 @@ fn run_with_source(
         }
     }
     engine.process_directory(
-        Path::new(""),
+        rel,
         dest_root,
         root_observed.as_ref(),
         dest_root_observed.as_ref(),
     );
     engine.outcome()
+}
+
+/// Synchronize one named source entry (file or symlink) found at
+/// the root of `access` into local `dest_root`, optionally under a
+/// different destination name.
+pub fn run_single_file(
+    access: &mut dyn SourceAccess,
+    dest_root: &Path,
+    file_name: &OsStr,
+    dest_name: Option<&OsStr>,
+    options: Options,
+) -> Outcome {
+    let rel = Path::new(file_name);
+    let entries = match access.list_dir(Path::new("")) {
+        Ok(entries) => entries,
+        Err(error) => return error_outcome(error),
+    };
+    let Some(source_obs) = entries
+        .iter()
+        .find(|entry| entry.name == file_name)
+        .cloned()
+    else {
+        return error_outcome(SyncError::at(rel, "source entry not found"));
+    };
+    run_single_file_with_obs(access, dest_root, file_name, dest_name, source_obs, options)
+}
+
+fn run_single_file_with_obs(
+    access: &mut dyn SourceAccess,
+    dest_root: &Path,
+    file_name: &OsStr,
+    dest_name: Option<&OsStr>,
+    source_obs: Observed,
+    options: Options,
+) -> Outcome {
+    let mut engine = Engine {
+        access,
+        options,
+        stats: Stats::default(),
+        error: None,
+        stage_counter: AtomicU64::new(0),
+        hardlinks: HashMap::new(),
+        dest_root: dest_root.to_path_buf(),
+    };
+    if !engine.ensure_dest_root(dest_root) {
+        return engine.outcome();
+    }
+    let rel = Path::new(file_name);
+    if engine.excluded(rel, false) {
+        engine.stats.files_skipped = engine.stats.files_skipped.saturating_add(1);
+        return engine.outcome();
+    }
+    let dest_path = dest_root.join(dest_name.unwrap_or(file_name));
+    let dest_obs = fs::symlink_metadata(&dest_path)
+        .map(|meta| Observed::from_metadata(OsString::new(), &meta))
+        .ok();
+    match source_obs.kind {
+        Kind::File => {
+            engine.handle_file(rel, &dest_path, &source_obs, dest_obs.as_ref());
+        }
+        Kind::Symlink => {
+            engine.handle_symlink(rel, &dest_path, dest_obs.as_ref());
+        }
+        Kind::Directory => {
+            engine.fail(rel, "source entry is a directory");
+        }
+        Kind::Special => {
+            engine.fail(rel, "special file entries are not supported by this build");
+        }
+    }
+    engine.outcome()
+}
+
+fn error_outcome(error: SyncError) -> Outcome {
+    Outcome {
+        stats: Stats::default(),
+        error: Some(error),
+    }
+}
+
+/// Local single-file sync: copy `source` (a file or symlink) into
+/// directory `dest_dir`, under `dest_name` when given.
+pub fn sync_file(
+    source: &Path,
+    dest_dir: &Path,
+    dest_name: Option<&OsStr>,
+    options: Options,
+) -> Outcome {
+    let Some(file_name) = source.file_name() else {
+        return error_outcome(SyncError::at(source, "source has no final component"));
+    };
+    let parent = source.parent().unwrap_or(Path::new("."));
+    let mut access = LocalAccess::new(parent, options.preserve_xattrs);
+    run_single_file(&mut access, dest_dir, file_name, dest_name, options)
+}
+
+/// Local multi-source sync: each directory source follows its own
+/// trailing-slash `contents` flag; each file/symlink source lands
+/// in `dest` (as the destination file itself when it is the only
+/// source and `dest` is not an existing directory).
+pub fn sync_many(
+    sources: &[PathBuf],
+    contents: &[bool],
+    dest: &Path,
+    options: &Options,
+) -> Outcome {
+    let mut merged = Outcome {
+        stats: Stats::default(),
+        error: None,
+    };
+    for (index, source) in sources.iter().enumerate() {
+        let meta = fs::symlink_metadata(source);
+        let is_dir = meta
+            .as_ref()
+            .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            .unwrap_or(false);
+        let outcome = if is_dir {
+            sync(
+                source,
+                dest,
+                contents.get(index).copied().unwrap_or(false),
+                options.clone(),
+            )
+        } else {
+            let dest_name = single_file_dest_name(dest, sources.len() == 1);
+            let (dest_dir, dest_name) = match &dest_name {
+                Some(name) => (
+                    dest.parent().unwrap_or(Path::new(".")),
+                    Some(name.as_os_str()),
+                ),
+                None => (dest, None),
+            };
+            sync_file(source, dest_dir, dest_name, options.clone())
+        };
+        add_stats(&mut merged.stats, &outcome.stats);
+        if let Some(error) = outcome.error {
+            merged.error = Some(error);
+            break;
+        }
+    }
+    merged
+}
+
+fn single_file_dest_name(dest: &Path, sole_source: bool) -> Option<OsString> {
+    if !sole_source {
+        return None;
+    }
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => None,
+        _ => dest.file_name().map(|name| name.to_os_string()),
+    }
+}
+
+fn add_stats(into: &mut Stats, other: &Stats) {
+    into.files_scanned = into.files_scanned.saturating_add(other.files_scanned);
+    into.files_created = into.files_created.saturating_add(other.files_created);
+    into.files_updated = into.files_updated.saturating_add(other.files_updated);
+    into.files_skipped = into.files_skipped.saturating_add(other.files_skipped);
+    into.entries_deleted = into.entries_deleted.saturating_add(other.entries_deleted);
+    into.backups = into.backups.saturating_add(other.backups);
+    into.sources_removed = into.sources_removed.saturating_add(other.sources_removed);
+    into.dirs_created = into.dirs_created.saturating_add(other.dirs_created);
+    into.bytes_transferred = into
+        .bytes_transferred
+        .saturating_add(other.bytes_transferred);
 }
 
 struct Engine<'a> {
@@ -636,6 +799,28 @@ impl<'a> Engine<'a> {
             self.fail(path, "cancelled")
         } else {
             true
+        }
+    }
+    fn ensure_dest_root(&mut self, dest_root: &Path) -> bool {
+        match fs::symlink_metadata(dest_root) {
+            Ok(meta) if meta.file_type().is_symlink() => self.fail(
+                dest_root,
+                "destination root is a symlink; refusing to follow it",
+            ),
+            Ok(meta) if !meta.is_dir() => {
+                self.fail(dest_root, "destination root exists and is not a directory")
+            }
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !self.options.dry_run {
+                    if let Err(error) = fs::create_dir_all(dest_root) {
+                        return self.fail_io(dest_root, "cannot create destination root", &error);
+                    }
+                }
+                self.stats.dirs_created = self.stats.dirs_created.saturating_add(1);
+                true
+            }
+            Err(error) => self.fail_io(dest_root, "cannot inspect destination root", &error),
         }
     }
     fn excluded(&self, rel: &Path, is_dir: bool) -> bool {
