@@ -45,6 +45,10 @@ pub struct Arguments {
     #[usage(display_order = 40, short = 'X', long)]
     pub xattrs: bool,
 
+    /// Preserve POSIX ACLs (access and default)
+    #[usage(display_order = 45, short = 'A', long = "acls")]
+    pub acls: bool,
+
     /// Report what would change; write nothing
     #[usage(display_order = 50, short = 'n', long = "dry-run")]
     pub dry_run: bool,

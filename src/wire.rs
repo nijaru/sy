@@ -37,6 +37,7 @@ struct WireOptions {
     preserve_permissions: bool,
     preserve_hardlinks: bool,
     preserve_xattrs: bool,
+    preserve_acls: bool,
     delta: bool,
     compress: bool,
     backup: bool,
@@ -69,6 +70,7 @@ impl From<&Options> for WireOptions {
             preserve_permissions: options.preserve_permissions,
             preserve_hardlinks: options.preserve_hardlinks,
             preserve_xattrs: options.preserve_xattrs,
+            preserve_acls: options.preserve_acls,
             delta: options.delta,
             compress: options.compress,
             backup: options.backup,
@@ -107,6 +109,7 @@ impl From<&WireOptions> for Options {
             preserve_permissions: options.preserve_permissions,
             preserve_hardlinks: options.preserve_hardlinks,
             preserve_xattrs: options.preserve_xattrs,
+            preserve_acls: options.preserve_acls,
             delta: options.delta,
             compress: options.compress,
             backup: options.backup,
@@ -863,6 +866,7 @@ fn serve_loop<R: Read, W: Write>(
     io: &mut FrameIo<R, W>,
     root: &Path,
     preserve_xattrs: bool,
+    preserve_acls: bool,
     compress: bool,
 ) -> io::Result<Option<Message>> {
     loop {
@@ -874,7 +878,7 @@ fn serve_loop<R: Read, W: Write>(
         match message {
             Message::ListDir { rel } => {
                 let rel_path = path_from_bytes(&rel);
-                match list_immediate(root, &rel_path, preserve_xattrs) {
+                match list_immediate(root, &rel_path, preserve_xattrs, preserve_acls) {
                     Ok(entries) => io.write_message(&Message::Listing {
                         entries: entries.iter().map(entry_to_wire).collect(),
                         error: None,
@@ -1021,6 +1025,7 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
                 &mut io,
                 &root_path,
                 options.preserve_xattrs,
+                options.preserve_acls,
                 options.compress,
             )?;
             Ok(())
@@ -1269,10 +1274,12 @@ pub fn run_push(
     }
     let source = source_root.to_path_buf();
     let preserve_xattrs = options.preserve_xattrs;
+    let preserve_acls = options.preserve_acls;
     let compress = options.compress;
     let responder = std::thread::spawn(move || -> Result<Option<Message>, String> {
         let mut io = io;
-        serve_loop(&mut io, &source, preserve_xattrs, compress).map_err(|error| error.to_string())
+        serve_loop(&mut io, &source, preserve_xattrs, preserve_acls, compress)
+            .map_err(|error| error.to_string())
     });
     let joined = responder.join();
     finish_child(&mut child);

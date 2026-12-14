@@ -59,7 +59,9 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
 - **M3 (in progress):** mirror deletion (`--delete`,
   `--delete-excluded`, `--max-delete` zero-writes gate), hardlink
   groups (`-H`), xattrs (`-X`), backups (`-b`, `--backup-dir`,
-  `--suffix`), and `--remove-source-files` are in. Remaining: ACLs.
+  `--suffix`), `--remove-source-files`, and ACLs (`-A`, via the
+  `system.posix_acl_*` pseudo-xattrs; verified on Linux) are in.
+  M3 remaining: held-FD traversal hardening.
 - **M4 (early local evidence):** `scripts/clean-slate-bench.py` on an
   idle desktop, `-a`, medians of six interleaved runs: nested-edit
   sy 81 ms/80 cpu vs rsync 143/127; flat-edit 77/76 vs 131/100;

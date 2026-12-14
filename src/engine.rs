@@ -28,6 +28,7 @@ pub struct Options {
     pub preserve_permissions: bool,
     pub preserve_hardlinks: bool,
     pub preserve_xattrs: bool,
+    pub preserve_acls: bool,
     pub delta: bool,
     pub compress: bool,
     pub backup: bool,
@@ -62,6 +63,7 @@ impl Default for Options {
             preserve_permissions: false,
             preserve_hardlinks: false,
             preserve_xattrs: false,
+            preserve_acls: false,
             delta: true,
             compress: false,
             backup: false,
@@ -248,10 +250,46 @@ pub fn read_xattrs(path: &Path) -> Vec<(OsString, Vec<u8>)> {
     out
 }
 
+/// POSIX ACLs ride as the `system.posix_acl_*` pseudo-xattrs on
+/// Linux. Other platforms either expose no such names (reads fail
+/// and are skipped) or use a different store this build does not
+/// translate.
+pub const ACL_XATTR_NAMES: [&str; 2] = ["system.posix_acl_access", "system.posix_acl_default"];
+
+pub fn read_acls(path: &Path) -> Vec<(OsString, Vec<u8>)> {
+    let mut out = Vec::new();
+    for name in ACL_XATTR_NAMES {
+        if let Ok(Some(value)) = xattr::get(path, name) {
+            out.push((OsString::from(name), value));
+        }
+    }
+    out
+}
+
+fn read_xattrs_and_acls(
+    path: &Path,
+    preserve_xattrs: bool,
+    preserve_acls: bool,
+) -> Vec<(OsString, Vec<u8>)> {
+    let mut out = Vec::new();
+    if preserve_xattrs {
+        out.extend(read_xattrs(path));
+    }
+    if preserve_acls {
+        for (name, value) in read_acls(path) {
+            if !out.iter().any(|(existing, _)| existing == &name) {
+                out.push((name, value));
+            }
+        }
+    }
+    out
+}
+
 pub fn list_immediate(
     root: &Path,
     rel: &Path,
     preserve_xattrs: bool,
+    preserve_acls: bool,
 ) -> Result<Vec<Observed>, SyncError> {
     let dir = root.join(rel);
     let read = fs::read_dir(&dir)
@@ -270,8 +308,10 @@ pub fn list_immediate(
             )
         })?;
         let mut observed = Observed::from_metadata(entry.file_name(), &meta);
-        if preserve_xattrs && matches!(observed.kind, Kind::File | Kind::Directory) {
-            observed.xattrs = read_xattrs(&entry.path());
+        if (preserve_xattrs || preserve_acls)
+            && matches!(observed.kind, Kind::File | Kind::Directory)
+        {
+            observed.xattrs = read_xattrs_and_acls(&entry.path(), preserve_xattrs, preserve_acls);
         }
         entries.push(observed);
     }
@@ -307,13 +347,19 @@ fn list_local(dir: &Path, rel: &Path) -> Result<Vec<Observed>, SyncError> {
 pub struct LocalAccess {
     root: PathBuf,
     preserve_xattrs: bool,
+    preserve_acls: bool,
 }
 
 impl LocalAccess {
     pub fn new(root: &Path, preserve_xattrs: bool) -> Self {
+        Self::with_acls(root, preserve_xattrs, false)
+    }
+
+    pub fn with_acls(root: &Path, preserve_xattrs: bool, preserve_acls: bool) -> Self {
         Self {
             root: root.to_path_buf(),
             preserve_xattrs,
+            preserve_acls,
         }
     }
 }
@@ -358,7 +404,7 @@ impl SourceInput for LocalInput {
 
 impl SourceAccess for LocalAccess {
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
-        list_immediate(&self.root, rel, self.preserve_xattrs)
+        list_immediate(&self.root, rel, self.preserve_xattrs, self.preserve_acls)
     }
     fn open_file(
         &mut self,
@@ -480,9 +526,13 @@ pub fn sync(source: &Path, destination: &Path, contents: bool, options: Options)
         engine.fail(source, "source root is not a directory");
         return engine.outcome();
     }
-    let root_observed = Observed::from_metadata(OsString::new(), &source_meta);
+    let mut root_observed = Observed::from_metadata(OsString::new(), &source_meta);
+    if options.preserve_xattrs || options.preserve_acls {
+        root_observed.xattrs =
+            read_xattrs_and_acls(source, options.preserve_xattrs, options.preserve_acls);
+    }
     drop(engine);
-    let mut access = LocalAccess::new(source, options.preserve_xattrs);
+    let mut access = LocalAccess::with_acls(source, options.preserve_xattrs, options.preserve_acls);
     run_with_source(&mut access, &root_destination, Some(root_observed), options)
 }
 
@@ -655,7 +705,7 @@ pub fn sync_file(
         return error_outcome(SyncError::at(source, "source has no final component"));
     };
     let parent = source.parent().unwrap_or(Path::new("."));
-    let mut access = LocalAccess::new(parent, options.preserve_xattrs);
+    let mut access = LocalAccess::with_acls(parent, options.preserve_xattrs, options.preserve_acls);
     run_single_file(&mut access, dest_dir, file_name, dest_name, options)
 }
 
@@ -1208,7 +1258,7 @@ impl<'a> Engine<'a> {
                 if self.options.preserve_times {
                     let _ = futimens_fd(stage.as_raw_fd(), source.modified());
                 }
-                if self.options.preserve_xattrs {
+                if self.options.preserve_xattrs || self.options.preserve_acls {
                     for (name, value) in &source.xattrs {
                         let _ = xattr::set(&stage_path, name, value);
                     }
@@ -1442,7 +1492,7 @@ impl<'a> Engine<'a> {
                 return self.fail_io(rel, "cannot apply directory permissions", &error);
             }
         }
-        if self.options.preserve_xattrs {
+        if self.options.preserve_xattrs || self.options.preserve_acls {
             for (name, value) in &source.xattrs {
                 let _ = xattr::set(dest_dir, name, value);
             }

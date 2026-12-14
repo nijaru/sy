@@ -27,6 +27,7 @@ fn run() -> Result<ExitCode, String> {
         preserve_permissions: args.archive || args.perms,
         preserve_hardlinks: args.hard_links,
         preserve_xattrs: args.xattrs,
+        preserve_acls: args.acls,
         dry_run: args.dry_run,
         verbose: args.verbose,
         update_only: args.update,

@@ -926,3 +926,67 @@ fn remote_single_file_pull_and_push() {
     assert_eq!(fs::read_to_string(&remote_dst).unwrap(), "pushed-file");
     let _ = fs::remove_dir_all(&base);
 }
+
+fn acl_probe(path: &std::path::Path) -> bool {
+    // Only platforms exposing POSIX ACLs as system.posix_acl_*
+    // pseudo-xattrs can carry them through this build; elsewhere
+    // (e.g. macOS ACL store) the test is a no-op.
+    let set = std::process::Command::new("setfacl")
+        .args(["-m", "u:nobody:r--"])
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !matches!(set, Ok(status) if status.success()) {
+        return false;
+    }
+    matches!(xattr::get(path, "system.posix_acl_access"), Ok(Some(_)))
+}
+
+fn acl_has_nobody(path: &std::path::Path) -> bool {
+    let out = std::process::Command::new("getfacl").arg(path).output();
+    matches!(out, Ok(out) if String::from_utf8_lossy(&out.stdout).contains("nobody"))
+}
+
+#[test]
+fn acls_preserved_local_and_remote() {
+    let base = tree("acls");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let file = src.join("acl.txt");
+    write(&file, "acl-data");
+    if !acl_probe(&file) {
+        let _ = fs::remove_dir_all(&base);
+        return;
+    }
+    let contents = contents_arg(&src);
+    let out = run(&["-A", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        acl_has_nobody(&dst.join("acl.txt")),
+        "local ACL not preserved"
+    );
+
+    let shim = ssh_shim(&base);
+    let remote_src = base.join("remote-src");
+    let file = remote_src.join("acl.txt");
+    write(&file, "acl-data");
+    assert!(acl_probe(&file));
+    let remote_dst = base.join("remote-dst");
+    let operand = format!("fakehost:{}/", remote_src.display());
+    let out = run_with_shim(&shim, &["-A", &operand, &remote_dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        acl_has_nobody(&remote_dst.join("acl.txt")),
+        "remote ACL not preserved"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
