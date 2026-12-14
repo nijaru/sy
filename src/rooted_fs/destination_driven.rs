@@ -252,6 +252,7 @@ pub(crate) fn run_with_source<S: SourceAccess>(
         submitted: 0,
         received: 0,
         pending_finalize: Vec::new(),
+        dir_entry_count: 0,
     };
     engine.process_directory(
         &source_dir,
@@ -680,6 +681,7 @@ struct Engine<'a, S: SourceAccess> {
     submitted: usize,
     received: usize,
     pending_finalize: Vec<PendingFinalize>,
+    dir_entry_count: usize,
 }
 
 impl<'a, S: SourceAccess> Engine<'a, S> {
@@ -705,21 +707,24 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
             true
         }
     }
+    fn record_result(&mut self, outcome: Result<(bool, u64), DestinationDrivenError>) -> bool {
+        match outcome {
+            Ok((created, bytes)) => {
+                if created {
+                    self.stats.files_created = self.stats.files_created.saturating_add(1);
+                } else {
+                    self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+                }
+                self.stats.bytes_transferred = self.stats.bytes_transferred.saturating_add(bytes);
+                true
+            }
+            Err(error) => self.fail_error(error),
+        }
+    }
     fn submit_job(&mut self, mut job: BatchJob) -> bool {
         let Some(pool) = self.pool.as_ref() else {
-            return match copy_job(self.destination, self.options.preserve_times, &job) {
-                Ok((created, bytes)) => {
-                    if created {
-                        self.stats.files_created = self.stats.files_created.saturating_add(1);
-                    } else {
-                        self.stats.files_updated = self.stats.files_updated.saturating_add(1);
-                    }
-                    self.stats.bytes_transferred =
-                        self.stats.bytes_transferred.saturating_add(bytes);
-                    true
-                }
-                Err(error) => self.fail_error(error),
-            };
+            let outcome = copy_job(self.destination, self.options.preserve_times, &job);
+            return self.record_result(outcome);
         };
         let sender = pool.sender.as_ref().expect("pool sender").clone();
         let results = Arc::clone(&pool.results);
@@ -762,22 +767,7 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
             match next {
                 Ok(result) => {
                     self.received = self.received.saturating_add(1);
-                    match result.outcome {
-                        Ok((created, bytes)) => {
-                            if created {
-                                self.stats.files_created =
-                                    self.stats.files_created.saturating_add(1);
-                            } else {
-                                self.stats.files_updated =
-                                    self.stats.files_updated.saturating_add(1);
-                            }
-                            self.stats.bytes_transferred =
-                                self.stats.bytes_transferred.saturating_add(bytes);
-                        }
-                        Err(error) => {
-                            let _ = self.fail_error(error);
-                        }
-                    }
+                    let _ = self.record_result(result.outcome);
                 }
                 Err(_) => return self.fail(Path::new(""), "publication worker pool closed"),
             }
@@ -831,6 +821,8 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
             }
             None => Vec::new(),
         };
+        let previous_dir_entry_count = self.dir_entry_count;
+        self.dir_entry_count = source_entries.len();
         let mut source_index = 0usize;
         let mut destination_index = 0usize;
         while source_index < source_entries.len() || destination_index < destination_entries.len() {
@@ -881,6 +873,7 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
                 break;
             }
         }
+        self.dir_entry_count = previous_dir_entry_count;
         if self.error.is_some() {
             return false;
         }
@@ -1057,13 +1050,22 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
                         return self.fail(rel, "cancelled");
                     }
                     match self.source_access.read_file_bytes(rel, source_dir, &source) {
-                        Ok(data) => self.submit_job(BatchJob {
-                            id: 0,
-                            rel: rel.to_path_buf(),
-                            source,
-                            destination,
-                            data,
-                        }),
+                        Ok(data) => {
+                            let job = BatchJob {
+                                id: 0,
+                                rel: rel.to_path_buf(),
+                                source,
+                                destination,
+                                data,
+                            };
+                            if self.dir_entry_count >= 32 {
+                                self.submit_job(job)
+                            } else {
+                                let outcome =
+                                    copy_job(self.destination, self.options.preserve_times, &job);
+                                self.record_result(outcome)
+                            }
+                        }
                         Err(error) => self.fail_error(error),
                     }
                 } else {
