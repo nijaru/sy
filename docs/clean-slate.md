@@ -50,8 +50,10 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
   (`sy __serve` agent, external OpenSSH connector) with whole-file
   streaming and digest verification. Delta transfer and compression
   for large files remain.
-- **M3:** metadata completeness (xattrs/ACLs), hardlink groups,
-  backups, mirror deletion with `--max-delete`, `--remove-source-files`.
+- **M3 (in progress):** mirror deletion is in (`--delete`,
+  `--delete-excluded`, `--max-delete` with a zero-writes pre-count
+  gate). Remaining: metadata completeness (xattrs/ACLs), hardlink
+  groups, backups, `--remove-source-files`.
 - **M4:** performance gates against rsync on flat/shallow/nested/deep
   ordinary trees (see [benchmarks.md](benchmarks.md)); retire any
   remaining compatibility shims.

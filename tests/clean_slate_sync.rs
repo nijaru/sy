@@ -395,3 +395,111 @@ fn both_operands_remote_rejected() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("both operands are remote"));
 }
+
+#[test]
+fn delete_mirrors_destination_only_entries() {
+    let base = tree("delete");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("keep.txt"), "new");
+    write(&dst.join("keep.txt"), "old");
+    write(&dst.join("extra.txt"), "x");
+    write(&dst.join("extra-dir/inner.txt"), "y");
+    let contents = contents_arg(&src);
+    let out = run(&["--delete", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("keep.txt")).unwrap(), "new");
+    assert!(!dst.join("extra.txt").exists());
+    assert!(!dst.join("extra-dir").exists());
+    assert!(
+        stdout(&out).contains("3 deleted"),
+        "stdout: {}",
+        stdout(&out)
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn delete_dry_run_counts_without_removing() {
+    let base = tree("delete-dry");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "a");
+    write(&dst.join("extra.txt"), "x");
+    let contents = contents_arg(&src);
+    let out = run(&["-n", "--delete", &contents, &dst.to_string_lossy()]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("1 deleted"),
+        "stdout: {}",
+        stdout(&out)
+    );
+    assert!(dst.join("extra.txt").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn delete_protects_excluded_entries_unless_delete_excluded() {
+    let base = tree("delete-excl");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "a");
+    write(&dst.join("keep.log"), "log");
+    let contents = contents_arg(&src);
+    let out = run(&[
+        "--delete",
+        "--exclude",
+        "*.log",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dst.join("keep.log").exists());
+    let out = run(&[
+        "--delete",
+        "--delete-excluded",
+        "--exclude",
+        "*.log",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dst.join("keep.log").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn max_delete_exceeded_writes_nothing() {
+    let base = tree("max-delete");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "new");
+    write(&dst.join("a.txt"), "old");
+    write(&dst.join("extra1.txt"), "1");
+    write(&dst.join("extra2.txt"), "2");
+    let contents = contents_arg(&src);
+    let out = run(&[
+        "--delete",
+        "--max-delete=1",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("maximum number of deletions"));
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+    assert!(dst.join("extra1.txt").exists());
+    assert!(dst.join("extra2.txt").exists());
+    let _ = fs::remove_dir_all(&base);
+}

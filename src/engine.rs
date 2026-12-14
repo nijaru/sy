@@ -9,6 +9,7 @@
 //! but keeps already-published independent work. See
 //! `docs/clean-slate.md` for the milestone plan.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -32,6 +33,9 @@ pub struct Options {
     pub size_only: bool,
     pub ignore_times: bool,
     pub modify_window_seconds: u64,
+    pub delete: bool,
+    pub delete_excluded: bool,
+    pub max_delete: Option<u64>,
     pub rules: Vec<FilterRule>,
     pub cancelled: Arc<AtomicBool>,
 }
@@ -55,6 +59,9 @@ impl Default for Options {
             size_only: false,
             ignore_times: false,
             modify_window_seconds: 0,
+            delete: false,
+            delete_excluded: false,
+            max_delete: None,
             rules: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -67,6 +74,7 @@ pub struct Stats {
     pub files_created: u64,
     pub files_updated: u64,
     pub files_skipped: u64,
+    pub entries_deleted: u64,
     pub dirs_created: u64,
     pub bytes_transferred: u64,
 }
@@ -415,6 +423,21 @@ fn run_with_source(
     let dest_root_observed = fs::symlink_metadata(dest_root)
         .map(|meta| Observed::from_metadata(OsString::new(), &meta))
         .ok();
+    if engine.options.delete {
+        if let Some(max) = engine.options.max_delete {
+            match engine.count_deletable(Path::new(""), dest_root, true) {
+                Ok((count, _)) if count > max => {
+                    engine.fail(dest_root, "maximum number of deletions exceeded");
+                    return engine.outcome();
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    engine.fail_error(error);
+                    return engine.outcome();
+                }
+            }
+        }
+    }
     engine.process_directory(
         Path::new(""),
         dest_root,
@@ -520,6 +543,7 @@ impl<'a> Engine<'a> {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
+        let mut dest_only: Vec<Observed> = Vec::new();
         let mut source_index = 0usize;
         let mut dest_index = 0usize;
         while source_index < source_entries.len() || dest_index < dest_entries.len() {
@@ -545,7 +569,9 @@ impl<'a> Engine<'a> {
                 dest_index += 1;
             }
             let Some(source) = source_entry.filter(|_| take_source) else {
-                // Destination-only entry: no deletion in this milestone.
+                if let Some(dest) = dest_entry {
+                    dest_only.push(dest.clone());
+                }
                 continue;
             };
             let dest = dest_entry.filter(|_| take_dest);
@@ -565,6 +591,18 @@ impl<'a> Engine<'a> {
             };
             if !handled {
                 break;
+            }
+        }
+        if self.error.is_some() {
+            return false;
+        }
+        if self.options.delete {
+            for entry in &dest_only {
+                let child_rel = rel.join(&entry.name);
+                let dest_path = dest_dir.join(&entry.name);
+                if !self.delete_entry(&child_rel, &dest_path, entry) {
+                    break;
+                }
             }
         }
         if self.error.is_some() {
@@ -807,6 +845,111 @@ impl<'a> Engine<'a> {
             );
         }
         true
+    }
+
+    fn record_deletion(&mut self, rel: &Path) -> bool {
+        if let Some(max) = self.options.max_delete {
+            if self.stats.entries_deleted >= max {
+                return self.fail(rel, "maximum number of deletions exceeded");
+            }
+        }
+        self.stats.entries_deleted = self.stats.entries_deleted.saturating_add(1);
+        true
+    }
+
+    fn delete_entry(&mut self, rel: &Path, path: &Path, entry: &Observed) -> bool {
+        if self.excluded(rel, entry.kind == Kind::Directory) && !self.options.delete_excluded {
+            return true;
+        }
+        match entry.kind {
+            Kind::Directory => {
+                let children = match list_local(path, rel) {
+                    Ok(children) => children,
+                    Err(error) => return self.fail_error(error),
+                };
+                let mut all_removed = true;
+                for child in &children {
+                    let child_rel = rel.join(&child.name);
+                    let before = self.stats.entries_deleted;
+                    if !self.delete_entry(&child_rel, &path.join(&child.name), child) {
+                        return false;
+                    }
+                    if self.stats.entries_deleted == before {
+                        all_removed = false;
+                    }
+                }
+                if all_removed {
+                    if !self.options.dry_run {
+                        if let Err(error) = fs::remove_dir(path) {
+                            return self.fail_io(
+                                rel,
+                                "cannot remove destination directory",
+                                &error,
+                            );
+                        }
+                    }
+                    if !self.record_deletion(rel) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => {
+                if !self.options.dry_run {
+                    if let Err(error) = fs::remove_file(path) {
+                        return self.fail_io(rel, "cannot remove destination entry", &error);
+                    }
+                }
+                self.record_deletion(rel)
+            }
+        }
+    }
+
+    fn count_deletable(
+        &mut self,
+        rel: &Path,
+        dest_dir: &Path,
+        source_present: bool,
+    ) -> Result<(u64, bool), SyncError> {
+        let source_names: HashSet<OsString> = if source_present {
+            self.access
+                .list_dir(rel)?
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let dest_entries = list_local(dest_dir, rel)?;
+        let mut total: u64 = 0;
+        let mut all = true;
+        for dest in &dest_entries {
+            let child_rel = rel.join(&dest.name);
+            if self.excluded(&child_rel, dest.kind == Kind::Directory)
+                && !self.options.delete_excluded
+            {
+                all = false;
+                continue;
+            }
+            if dest.kind == Kind::Directory {
+                let matched = source_names.contains(&dest.name);
+                let (count, full) =
+                    self.count_deletable(&child_rel, &dest_dir.join(&dest.name), matched)?;
+                total = total.saturating_add(count);
+                if matched {
+                    if !full {
+                        all = false;
+                    }
+                } else if full {
+                    total = total.saturating_add(1);
+                } else {
+                    all = false;
+                }
+            } else if !source_names.contains(&dest.name) {
+                total = total.saturating_add(1);
+            }
+        }
+        Ok((total, all))
     }
 
     fn finalize_directory(

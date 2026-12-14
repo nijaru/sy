@@ -7,8 +7,8 @@
 //! agent against a local source served over the same channel (PUSH).
 
 use crate::engine::{
-    list_immediate, metadata_identity, run_remote, Kind, Observed, Options, Outcome, SourceAccess,
-    SourceInput, Stats, SyncError,
+    list_immediate, metadata_identity, run_remote, FilterRule, Kind, Observed, Options, Outcome,
+    SourceAccess, SourceInput, Stats, SyncError,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -38,6 +38,16 @@ struct WireOptions {
     size_only: bool,
     ignore_times: bool,
     modify_window_seconds: u64,
+    delete: bool,
+    delete_excluded: bool,
+    max_delete: Option<u64>,
+    rules: Vec<RuleWire>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RuleWire {
+    include: bool,
+    pattern: String,
 }
 
 impl From<&Options> for WireOptions {
@@ -52,6 +62,17 @@ impl From<&Options> for WireOptions {
             size_only: options.size_only,
             ignore_times: options.ignore_times,
             modify_window_seconds: options.modify_window_seconds,
+            delete: options.delete,
+            delete_excluded: options.delete_excluded,
+            max_delete: options.max_delete,
+            rules: options
+                .rules
+                .iter()
+                .map(|rule| RuleWire {
+                    include: rule.include,
+                    pattern: rule.pattern.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -69,7 +90,17 @@ impl From<&WireOptions> for Options {
             size_only: options.size_only,
             ignore_times: options.ignore_times,
             modify_window_seconds: options.modify_window_seconds,
-            rules: Vec::new(),
+            delete: options.delete,
+            delete_excluded: options.delete_excluded,
+            max_delete: options.max_delete,
+            rules: options
+                .rules
+                .iter()
+                .map(|rule| FilterRule {
+                    include: rule.include,
+                    pattern: rule.pattern.clone(),
+                })
+                .collect(),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -92,6 +123,7 @@ struct StatsWire {
     files_created: u64,
     files_updated: u64,
     files_skipped: u64,
+    entries_deleted: u64,
     dirs_created: u64,
     bytes_transferred: u64,
 }
@@ -103,6 +135,7 @@ impl From<&Stats> for StatsWire {
             files_created: stats.files_created,
             files_updated: stats.files_updated,
             files_skipped: stats.files_skipped,
+            entries_deleted: stats.entries_deleted,
             dirs_created: stats.dirs_created,
             bytes_transferred: stats.bytes_transferred,
         }
@@ -116,6 +149,7 @@ impl From<&StatsWire> for Stats {
             files_created: stats.files_created,
             files_updated: stats.files_updated,
             files_skipped: stats.files_skipped,
+            entries_deleted: stats.entries_deleted,
             dirs_created: stats.dirs_created,
             bytes_transferred: stats.bytes_transferred,
         }

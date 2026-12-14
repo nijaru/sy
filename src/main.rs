@@ -18,6 +18,9 @@ options:
       --ignore-existing   never overwrite existing files
       --existing-only  never create new files
       --modify-window=SEC  tolerate timestamps within SEC seconds
+      --delete           remove destination-only entries (mirror)
+      --delete-excluded  delete even filter-excluded entries
+      --max-delete=N     refuse to delete more than N entries
       --exclude=PATTERN   exclude matching paths (first match wins)
       --include=PATTERN   include matching paths (first match wins)
   -h, --help           show this help
@@ -72,6 +75,28 @@ fn run() -> Result<ExitCode, String> {
             "-u" | "--update" => options.update_only = true,
             "-I" | "--ignore-times" => options.ignore_times = true,
             "--size-only" => options.size_only = true,
+            "--delete" => options.delete = true,
+            "--delete-excluded" => options.delete_excluded = true,
+            "--max-delete" => {
+                let value = raw_args
+                    .get(arg_index)
+                    .cloned()
+                    .ok_or_else(|| "option --max-delete requires a value".to_string())?;
+                arg_index += 1;
+                options.max_delete = Some(
+                    value
+                        .to_str()
+                        .and_then(|text| text.parse().ok())
+                        .ok_or_else(|| "invalid --max-delete value".to_string())?,
+                );
+            }
+            other if other.strip_prefix("--max-delete=").is_some() => {
+                options.max_delete = Some(
+                    other["--max-delete=".len()..]
+                        .parse()
+                        .map_err(|_| "invalid --max-delete value".to_string())?,
+                );
+            }
             "--ignore-existing" => options.ignore_existing = true,
             "--existing-only" => options.existing_only = true,
             "--exclude" | "--include" => {
@@ -197,10 +222,11 @@ fn run() -> Result<ExitCode, String> {
     };
     let stats = &outcome.stats;
     println!(
-        "{} created, {} updated, {} skipped, {} dirs, {} bytes",
+        "{} created, {} updated, {} skipped, {} deleted, {} dirs, {} bytes",
         stats.files_created,
         stats.files_updated,
         stats.files_skipped,
+        stats.entries_deleted,
         stats.dirs_created,
         stats.bytes_transferred
     );
