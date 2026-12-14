@@ -703,3 +703,57 @@ fn remote_compression_round_trip() {
     assert_eq!(fs::read(remote_dst.join("zeros.bin")).unwrap(), payload);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn backup_suffix_keeps_replaced_file() {
+    let base = tree("backup-suffix");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "new");
+    write(&dst.join("a.txt"), "old");
+    let contents = contents_arg(&src);
+    let out = run(&["-b", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(dst.join("a.txt~")).unwrap(), "old");
+    assert!(
+        stdout(&out).contains("1 backups"),
+        "stdout: {}",
+        stdout(&out)
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn backup_dir_collects_updated_and_deleted() {
+    let base = tree("backup-dir");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "new");
+    write(&dst.join("a.txt"), "old");
+    write(&dst.join("extra.txt"), "gone");
+    let contents = contents_arg(&src);
+    let out = run(&[
+        "--delete",
+        "--backup-dir=backup",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "new");
+    assert!(!dst.join("extra.txt").exists());
+    assert_eq!(fs::read_to_string(dst.join("backup/a.txt")).unwrap(), "old");
+    assert_eq!(
+        fs::read_to_string(dst.join("backup/extra.txt")).unwrap(),
+        "gone"
+    );
+    let _ = fs::remove_dir_all(&base);
+}

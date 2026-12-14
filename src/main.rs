@@ -24,6 +24,9 @@ options:
       --delete-excluded  delete even filter-excluded entries
       --max-delete=N     refuse to delete more than N entries
       --no-delta         never use delta transfer for large files
+  -b, --backup         back up replaced or deleted files
+      --backup-dir=DIR   put backups under DIR (relative to DEST)
+      --suffix=SUFFIX    backup suffix (default: tilde)
   -z, --compress       compress file data on remote transfers
       --exclude=PATTERN   exclude matching paths (first match wins)
       --include=PATTERN   include matching paths (first match wins)
@@ -80,6 +83,34 @@ fn run() -> Result<ExitCode, String> {
             "-l" | "--links" => {}
             "-u" | "--update" => options.update_only = true,
             "-z" | "--compress" => options.compress = true,
+            "-b" | "--backup" => options.backup = true,
+            "--backup-dir" => {
+                options.backup = true;
+                let value = raw_args
+                    .get(arg_index)
+                    .cloned()
+                    .ok_or_else(|| "option --backup-dir requires a value".to_string())?;
+                arg_index += 1;
+                options.backup_dir = Some(PathBuf::from(value));
+            }
+            other if other.strip_prefix("--backup-dir=").is_some() => {
+                options.backup = true;
+                options.backup_dir = Some(PathBuf::from(&other["--backup-dir=".len()..]));
+            }
+            other if other.strip_prefix("--suffix=").is_some() => {
+                options.backup_suffix = other["--suffix=".len()..].to_string();
+            }
+            "--suffix" => {
+                let value = raw_args
+                    .get(arg_index)
+                    .cloned()
+                    .ok_or_else(|| "option --suffix requires a value".to_string())?;
+                arg_index += 1;
+                options.backup_suffix = value
+                    .to_str()
+                    .ok_or_else(|| "invalid --suffix value".to_string())?
+                    .to_string();
+            }
             "-I" | "--ignore-times" => options.ignore_times = true,
             "--size-only" => options.size_only = true,
             "--delete" => options.delete = true,
@@ -156,7 +187,7 @@ fn run() -> Result<ExitCode, String> {
             other
                 if other.starts_with('-')
                     && other.len() > 1
-                    && other[1..].chars().all(|c| "atpnvluhIHXz".contains(c)) =>
+                    && other[1..].chars().all(|c| "atpnvluhIHXzb".contains(c)) =>
             {
                 for flag in other[1..].chars() {
                     match flag {
@@ -169,6 +200,7 @@ fn run() -> Result<ExitCode, String> {
                         'H' => options.preserve_hardlinks = true,
                         'X' => options.preserve_xattrs = true,
                         'z' => options.compress = true,
+                        'b' => options.backup = true,
                         'n' => options.dry_run = true,
                         'v' => options.verbose = true,
                         'l' => {}
@@ -233,11 +265,12 @@ fn run() -> Result<ExitCode, String> {
     };
     let stats = &outcome.stats;
     println!(
-        "{} created, {} updated, {} skipped, {} deleted, {} dirs, {} bytes",
+        "{} created, {} updated, {} skipped, {} deleted, {} backups, {} dirs, {} bytes",
         stats.files_created,
         stats.files_updated,
         stats.files_skipped,
         stats.entries_deleted,
+        stats.backups,
         stats.dirs_created,
         stats.bytes_transferred
     );

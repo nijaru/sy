@@ -53,10 +53,10 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
   the old destination file) works locally and remotely — the
   receiver sends block signatures, the sender scans and streams
   literal/copy ops — behind `--no-delta`. Compression remains.
-- **M3 (in progress):** mirror deletion is in (`--delete`,
-  `--delete-excluded`, `--max-delete` with a zero-writes pre-count
-  gate). Remaining: metadata completeness (xattrs/ACLs), hardlink
-  groups, backups, `--remove-source-files`.
+- **M3 (in progress):** mirror deletion (`--delete`,
+  `--delete-excluded`, `--max-delete` zero-writes gate), hardlink
+  groups (`-H`), xattrs (`-X`), and backups (`-b`, `--backup-dir`,
+  `--suffix`) are in. Remaining: ACLs, `--remove-source-files`.
 - **M4 (early local evidence):** `scripts/clean-slate-bench.py` on an
   idle desktop, `-a`, medians of six interleaved runs: nested-edit
   sy 81 ms/80 cpu vs rsync 143/127; flat-edit 77/76 vs 131/100;

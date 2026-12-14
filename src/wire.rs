@@ -39,6 +39,9 @@ struct WireOptions {
     preserve_xattrs: bool,
     delta: bool,
     compress: bool,
+    backup: bool,
+    backup_dir: Option<Vec<u8>>,
+    backup_suffix: String,
     ignore_existing: bool,
     existing_only: bool,
     update_only: bool,
@@ -67,6 +70,12 @@ impl From<&Options> for WireOptions {
             preserve_xattrs: options.preserve_xattrs,
             delta: options.delta,
             compress: options.compress,
+            backup: options.backup,
+            backup_dir: options
+                .backup_dir
+                .as_ref()
+                .map(|path| path.as_os_str().as_bytes().to_vec()),
+            backup_suffix: options.backup_suffix.clone(),
             ignore_existing: options.ignore_existing,
             existing_only: options.existing_only,
             update_only: options.update_only,
@@ -98,6 +107,12 @@ impl From<&WireOptions> for Options {
             preserve_xattrs: options.preserve_xattrs,
             delta: options.delta,
             compress: options.compress,
+            backup: options.backup,
+            backup_dir: options
+                .backup_dir
+                .as_ref()
+                .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes.clone()))),
+            backup_suffix: options.backup_suffix.clone(),
             verbose: false,
             ignore_existing: options.ignore_existing,
             existing_only: options.existing_only,
@@ -141,6 +156,7 @@ struct StatsWire {
     files_updated: u64,
     files_skipped: u64,
     entries_deleted: u64,
+    backups: u64,
     dirs_created: u64,
     bytes_transferred: u64,
 }
@@ -153,6 +169,7 @@ impl From<&Stats> for StatsWire {
             files_updated: stats.files_updated,
             files_skipped: stats.files_skipped,
             entries_deleted: stats.entries_deleted,
+            backups: stats.backups,
             dirs_created: stats.dirs_created,
             bytes_transferred: stats.bytes_transferred,
         }
@@ -167,6 +184,7 @@ impl From<&StatsWire> for Stats {
             files_updated: stats.files_updated,
             files_skipped: stats.files_skipped,
             entries_deleted: stats.entries_deleted,
+            backups: stats.backups,
             dirs_created: stats.dirs_created,
             bytes_transferred: stats.bytes_transferred,
         }

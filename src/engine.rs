@@ -30,6 +30,9 @@ pub struct Options {
     pub preserve_xattrs: bool,
     pub delta: bool,
     pub compress: bool,
+    pub backup: bool,
+    pub backup_dir: Option<PathBuf>,
+    pub backup_suffix: String,
     pub verbose: bool,
     pub ignore_existing: bool,
     pub existing_only: bool,
@@ -60,6 +63,9 @@ impl Default for Options {
             preserve_xattrs: false,
             delta: true,
             compress: false,
+            backup: false,
+            backup_dir: None,
+            backup_suffix: "~".to_string(),
             verbose: false,
             ignore_existing: false,
             existing_only: false,
@@ -83,6 +89,7 @@ pub struct Stats {
     pub files_updated: u64,
     pub files_skipped: u64,
     pub entries_deleted: u64,
+    pub backups: u64,
     pub dirs_created: u64,
     pub bytes_transferred: u64,
 }
@@ -485,6 +492,7 @@ fn run_with_source(
         error: None,
         stage_counter: AtomicU64::new(0),
         hardlinks: HashMap::new(),
+        dest_root: dest_root.to_path_buf(),
     };
     match fs::symlink_metadata(dest_root) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -547,6 +555,7 @@ struct Engine<'a> {
     error: Option<SyncError>,
     stage_counter: AtomicU64,
     hardlinks: HashMap<[u8; 32], PathBuf>,
+    dest_root: PathBuf,
 }
 
 impl<'a> Engine<'a> {
@@ -579,6 +588,7 @@ impl<'a> Engine<'a> {
             error: None,
             stage_counter: AtomicU64::new(0),
             hardlinks: HashMap::new(),
+            dest_root: PathBuf::new(),
         }
     }
     fn outcome(self) -> Outcome {
@@ -832,6 +842,38 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn backup_target(&self, rel: &Path, dest_path: &Path) -> PathBuf {
+        if let Some(dir) = &self.options.backup_dir {
+            let root = if dir.is_absolute() {
+                dir.clone()
+            } else {
+                self.dest_root.join(dir)
+            };
+            root.join(rel)
+        } else {
+            let mut target = dest_path.as_os_str().to_os_string();
+            target.push(&self.options.backup_suffix);
+            PathBuf::from(target)
+        }
+    }
+
+    fn move_to_backup(&mut self, rel: &Path, dest_path: &Path) -> Result<(), SyncError> {
+        let target = self.backup_target(rel, dest_path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                SyncError::at(rel, format!("cannot create backup directory: {error}"))
+            })?;
+        }
+        fs::rename(dest_path, &target).map_err(|error| {
+            SyncError::at(
+                rel,
+                format!("cannot move destination entry to backup: {error}"),
+            )
+        })?;
+        self.stats.backups = self.stats.backups.saturating_add(1);
+        Ok(())
+    }
+
     fn note_hardlink(&mut self, source: &Observed, dest_path: &Path) {
         if !self.options.preserve_hardlinks || source.nlink <= 1 {
             return;
@@ -860,6 +902,13 @@ impl<'a> Engine<'a> {
                 }
             }
         };
+        if self.options.backup {
+            if let Ok(meta) = fs::symlink_metadata(dest_path) {
+                if meta.is_file() {
+                    self.move_to_backup(rel, dest_path)?;
+                }
+            }
+        }
         fs::rename(&stage_path, dest_path).map_err(|error| {
             let _ = fs::remove_file(&stage_path);
             SyncError::at(rel, format!("cannot publish staged hardlink: {error}"))
@@ -943,6 +992,13 @@ impl<'a> Engine<'a> {
                     }
                 }
                 drop(stage);
+                if self.options.backup {
+                    if let Ok(meta) = fs::symlink_metadata(dest_path) {
+                        if meta.is_file() {
+                            self.move_to_backup(rel, dest_path)?;
+                        }
+                    }
+                }
                 fs::rename(&stage_path, dest_path).map_err(|error| {
                     SyncError::at(rel, format!("cannot publish staged file: {error}"))
                 })?;
@@ -1069,7 +1125,11 @@ impl<'a> Engine<'a> {
             }
             _ => {
                 if !self.options.dry_run {
-                    if let Err(error) = fs::remove_file(path) {
+                    if self.options.backup {
+                        if let Err(error) = self.move_to_backup(rel, path) {
+                            return self.fail_error(error);
+                        }
+                    } else if let Err(error) = fs::remove_file(path) {
                         return self.fail_io(rel, "cannot remove destination entry", &error);
                     }
                 }
