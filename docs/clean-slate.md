@@ -45,8 +45,11 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
   (`--ignore-existing`, `--existing-only`, `-u`, `--size-only`,
   `-I`, `--modify-window`) are in; CLI parity tail (usage-rs
   help/man/completions, selection operands) remains.
-- **M2:** remote PUSH/PULL over continuous streams, including delta
-  transfer and compression for large files.
+- **M2 (in progress):** the engine now runs over a `SourceAccess`
+  trait; PULL and PUSH work over one framed wire connection
+  (`sy __serve` agent, external OpenSSH connector) with whole-file
+  streaming and digest verification. Delta transfer and compression
+  for large files remain.
 - **M3:** metadata completeness (xattrs/ACLs), hardlink groups,
   backups, mirror deletion with `--max-delete`, `--remove-source-files`.
 - **M4:** performance gates against rsync on flat/shallow/nested/deep

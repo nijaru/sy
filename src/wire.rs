@@ -1,0 +1,797 @@
+//! Remote transport for the clean-slate engine.
+//!
+//! One framed postcard channel over stdio/SSH carries directory
+//! listings, file streams, symlink targets, and the final outcome.
+//! The destination side always runs the shared engine; this module
+//! adapts a remote source into it (PULL) or runs the engine on the
+//! agent against a local source served over the same channel (PUSH).
+
+use crate::engine::{
+    list_immediate, metadata_identity, run_remote, Kind, Observed, Options, Outcome, SourceAccess,
+    SourceInput, Stats, SyncError,
+};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+const VERSION: u32 = 1;
+const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
+const DIRECTION_PULL: u8 = 0;
+const DIRECTION_PUSH: u8 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireOptions {
+    dry_run: bool,
+    preserve_times: bool,
+    preserve_permissions: bool,
+    ignore_existing: bool,
+    existing_only: bool,
+    update_only: bool,
+    size_only: bool,
+    ignore_times: bool,
+    modify_window_seconds: u64,
+}
+
+impl From<&Options> for WireOptions {
+    fn from(options: &Options) -> Self {
+        Self {
+            dry_run: options.dry_run,
+            preserve_times: options.preserve_times,
+            preserve_permissions: options.preserve_permissions,
+            ignore_existing: options.ignore_existing,
+            existing_only: options.existing_only,
+            update_only: options.update_only,
+            size_only: options.size_only,
+            ignore_times: options.ignore_times,
+            modify_window_seconds: options.modify_window_seconds,
+        }
+    }
+}
+
+impl From<&WireOptions> for Options {
+    fn from(options: &WireOptions) -> Self {
+        Self {
+            dry_run: options.dry_run,
+            preserve_times: options.preserve_times,
+            preserve_permissions: options.preserve_permissions,
+            verbose: false,
+            ignore_existing: options.ignore_existing,
+            existing_only: options.existing_only,
+            update_only: options.update_only,
+            size_only: options.size_only,
+            ignore_times: options.ignore_times,
+            modify_window_seconds: options.modify_window_seconds,
+            rules: Vec::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EntryWire {
+    name: Vec<u8>,
+    kind: u8,
+    size: u64,
+    modified_seconds: i64,
+    modified_nanoseconds: u32,
+    mode: u32,
+    identity: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StatsWire {
+    files_scanned: u64,
+    files_created: u64,
+    files_updated: u64,
+    files_skipped: u64,
+    dirs_created: u64,
+    bytes_transferred: u64,
+}
+
+impl From<&Stats> for StatsWire {
+    fn from(stats: &Stats) -> Self {
+        Self {
+            files_scanned: stats.files_scanned,
+            files_created: stats.files_created,
+            files_updated: stats.files_updated,
+            files_skipped: stats.files_skipped,
+            dirs_created: stats.dirs_created,
+            bytes_transferred: stats.bytes_transferred,
+        }
+    }
+}
+
+impl From<&StatsWire> for Stats {
+    fn from(stats: &StatsWire) -> Self {
+        Self {
+            files_scanned: stats.files_scanned,
+            files_created: stats.files_created,
+            files_updated: stats.files_updated,
+            files_skipped: stats.files_skipped,
+            dirs_created: stats.dirs_created,
+            bytes_transferred: stats.bytes_transferred,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ErrorWire {
+    path: Vec<u8>,
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum Message {
+    Hello {
+        version: u32,
+        direction: u8,
+        root: Vec<u8>,
+        options: WireOptions,
+    },
+    HelloOk,
+    Error {
+        message: String,
+    },
+    ListDir {
+        rel: Vec<u8>,
+    },
+    Listing {
+        entries: Vec<EntryWire>,
+        error: Option<String>,
+    },
+    GetFile {
+        rel: Vec<u8>,
+        identity: Option<[u8; 32]>,
+        size: u64,
+    },
+    FileStart {
+        identity: [u8; 32],
+        size: u64,
+    },
+    Chunk {
+        data: Vec<u8>,
+    },
+    FileEnd {
+        identity: [u8; 32],
+        hash: [u8; 32],
+    },
+    FileError {
+        message: String,
+    },
+    ReadLink {
+        rel: Vec<u8>,
+    },
+    LinkTarget {
+        target: Vec<u8>,
+    },
+    Outcome {
+        stats: StatsWire,
+        error: Option<ErrorWire>,
+    },
+    Close,
+}
+
+struct FrameIo<R: Read, W: Write> {
+    reader: R,
+    writer: W,
+}
+
+impl<R: Read, W: Write> FrameIo<R, W> {
+    fn read_message(&mut self) -> io::Result<Message> {
+        let mut header = [0u8; 4];
+        self.reader.read_exact(&mut header)?;
+        let len = u32::from_le_bytes(header);
+        if len > MAX_FRAME_BYTES {
+            return Err(invalid_data("wire frame too large"));
+        }
+        let mut payload = vec![0u8; len as usize];
+        self.reader.read_exact(&mut payload)?;
+        postcard::from_bytes(&payload)
+            .map_err(|error| invalid_data(format!("invalid wire frame: {error}")))
+    }
+    fn write_message(&mut self, message: &Message) -> io::Result<()> {
+        let payload = postcard::to_allocvec(message)
+            .map_err(|error| invalid_data(format!("cannot encode wire frame: {error}")))?;
+        if payload.len() > MAX_FRAME_BYTES as usize {
+            return Err(invalid_data("wire frame too large"));
+        }
+        self.writer
+            .write_all(&(payload.len() as u32).to_le_bytes())?;
+        self.writer.write_all(&payload)?;
+        self.writer.flush()
+    }
+}
+
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.as_os_str().as_bytes().to_vec()
+}
+
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(OsString::from_vec(bytes.to_vec()))
+}
+
+struct RemoteAccess<R: Read, W: Write> {
+    io: Rc<RefCell<FrameIo<R, W>>>,
+}
+
+impl<R: Read, W: Write> RemoteAccess<R, W> {
+    fn new(reader: R, writer: W) -> Self {
+        Self {
+            io: Rc::new(RefCell::new(FrameIo { reader, writer })),
+        }
+    }
+    fn send(&self, message: &Message, rel: &Path) -> Result<(), SyncError> {
+        self.io
+            .borrow_mut()
+            .write_message(message)
+            .map_err(|error| SyncError::at(rel, format!("cannot send wire request: {error}")))
+    }
+    fn recv(&self, rel: &Path) -> Result<Message, SyncError> {
+        self.io
+            .borrow_mut()
+            .read_message()
+            .map_err(|error| SyncError::at(rel, format!("cannot read wire reply: {error}")))
+    }
+}
+
+struct RemoteInput<R: Read, W: Write> {
+    io: Rc<RefCell<FrameIo<R, W>>>,
+    rel: PathBuf,
+    start_identity: [u8; 32],
+    pending: Vec<u8>,
+    position: usize,
+    end: Option<([u8; 32], [u8; 32])>,
+    hasher: blake3::Hasher,
+}
+
+impl<R: Read, W: Write> SourceInput for RemoteInput<R, W> {
+    fn read_chunk(&mut self, buffer: &mut [u8]) -> Result<usize, SyncError> {
+        loop {
+            if self.position < self.pending.len() {
+                let count = (self.pending.len() - self.position).min(buffer.len());
+                buffer[..count]
+                    .copy_from_slice(&self.pending[self.position..self.position + count]);
+                self.position += count;
+                return Ok(count);
+            }
+            if self.end.is_some() {
+                return Ok(0);
+            }
+            let message = self.io.borrow_mut().read_message().map_err(|error| {
+                SyncError::at(&self.rel, format!("cannot read file chunk: {error}"))
+            })?;
+            match message {
+                Message::Chunk { data } => {
+                    self.hasher.update(&data);
+                    self.pending = data;
+                    self.position = 0;
+                }
+                Message::FileEnd { identity, hash } => {
+                    self.end = Some((identity, hash));
+                    return Ok(0);
+                }
+                Message::FileError { message } => {
+                    return Err(SyncError::at(&self.rel, message));
+                }
+                other => {
+                    return Err(SyncError::at(
+                        &self.rel,
+                        format!("unexpected wire message: {other:?}"),
+                    ));
+                }
+            }
+        }
+    }
+    fn finish(&mut self, observed: &Observed) -> Result<(), SyncError> {
+        let Some((identity, hash)) = self.end else {
+            return Err(SyncError::at(
+                &self.rel,
+                "source file stream ended without completion",
+            ));
+        };
+        if identity != self.start_identity {
+            return Err(SyncError::at(
+                &self.rel,
+                "source file identity changed during read",
+            ));
+        }
+        if let Some(expected) = observed.identity {
+            if expected != identity {
+                return Err(SyncError::at(
+                    &self.rel,
+                    "source file identity changed during read",
+                ));
+            }
+        }
+        if hash != *self.hasher.finalize().as_bytes() {
+            return Err(SyncError::at(&self.rel, "source file digest mismatch"));
+        }
+        Ok(())
+    }
+}
+
+fn entry_from_wire(entry: EntryWire, rel: &Path) -> Result<Observed, SyncError> {
+    let kind = match entry.kind {
+        0 => Kind::File,
+        1 => Kind::Directory,
+        2 => Kind::Symlink,
+        _ => Kind::Special,
+    };
+    let name = OsString::from_vec(entry.name);
+    if name.as_os_str().as_bytes().contains(&0) || name.as_os_str().as_bytes().contains(&b'/') {
+        return Err(SyncError::at(rel, "invalid name in listing"));
+    }
+    Ok(Observed {
+        name,
+        kind,
+        size: entry.size,
+        modified_seconds: entry.modified_seconds,
+        modified_nanoseconds: entry.modified_nanoseconds,
+        mode: entry.mode,
+        identity: entry.identity,
+    })
+}
+
+fn entry_to_wire(observed: &Observed) -> EntryWire {
+    let kind = match observed.kind {
+        Kind::File => 0,
+        Kind::Directory => 1,
+        Kind::Symlink => 2,
+        Kind::Special => 3,
+    };
+    EntryWire {
+        name: observed.name.as_os_str().as_bytes().to_vec(),
+        kind,
+        size: observed.size,
+        modified_seconds: observed.modified_seconds,
+        modified_nanoseconds: observed.modified_nanoseconds,
+        mode: observed.mode,
+        identity: observed.identity,
+    }
+}
+
+impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> {
+    fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
+        self.send(
+            &Message::ListDir {
+                rel: path_bytes(rel),
+            },
+            rel,
+        )?;
+        match self.recv(rel)? {
+            Message::Listing { entries, error } => {
+                if let Some(message) = error {
+                    return Err(SyncError::at(rel, message));
+                }
+                let mut observed = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    observed.push(entry_from_wire(entry, rel)?);
+                }
+                observed.sort_by(|l, r| l.name.as_bytes().cmp(r.name.as_bytes()));
+                Ok(observed)
+            }
+            other => Err(SyncError::at(
+                rel,
+                format!("unexpected wire message: {other:?}"),
+            )),
+        }
+    }
+    fn open_file(
+        &mut self,
+        rel: &Path,
+        observed: &Observed,
+    ) -> Result<Box<dyn SourceInput>, SyncError> {
+        self.send(
+            &Message::GetFile {
+                rel: path_bytes(rel),
+                identity: observed.identity,
+                size: observed.size,
+            },
+            rel,
+        )?;
+        match self.recv(rel)? {
+            Message::FileStart { identity, size } => {
+                if size != observed.size {
+                    return Err(SyncError::at(rel, "source file size changed before read"));
+                }
+                if let Some(expected) = observed.identity {
+                    if expected != identity {
+                        return Err(SyncError::at(
+                            rel,
+                            "source file identity changed before read",
+                        ));
+                    }
+                }
+                Ok(Box::new(RemoteInput {
+                    io: Rc::clone(&self.io),
+                    rel: rel.to_path_buf(),
+                    start_identity: identity,
+                    pending: Vec::new(),
+                    position: 0,
+                    end: None,
+                    hasher: blake3::Hasher::new(),
+                }))
+            }
+            Message::FileError { message } => Err(SyncError::at(rel, message)),
+            other => Err(SyncError::at(
+                rel,
+                format!("unexpected wire message: {other:?}"),
+            )),
+        }
+    }
+    fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError> {
+        self.send(
+            &Message::ReadLink {
+                rel: path_bytes(rel),
+            },
+            rel,
+        )?;
+        match self.recv(rel)? {
+            Message::LinkTarget { target } => Ok(path_from_bytes(&target)),
+            Message::FileError { message } => Err(SyncError::at(rel, message)),
+            other => Err(SyncError::at(
+                rel,
+                format!("unexpected wire message: {other:?}"),
+            )),
+        }
+    }
+}
+
+fn stream_file<R: Read, W: Write>(
+    io: &mut FrameIo<R, W>,
+    root: &Path,
+    rel: &Path,
+    expected_identity: Option<[u8; 32]>,
+    expected_size: u64,
+) -> io::Result<()> {
+    let path = root.join(rel);
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            return io.write_message(&Message::FileError {
+                message: format!("cannot open source file: {error}"),
+            });
+        }
+    };
+    let snapshot = match file.metadata() {
+        Ok(meta) => (metadata_identity(&meta), meta.len()),
+        Err(error) => {
+            return io.write_message(&Message::FileError {
+                message: format!("cannot inspect source file: {error}"),
+            });
+        }
+    };
+    let (identity, size) = snapshot;
+    if size != expected_size || expected_identity.is_some_and(|expected| expected != identity) {
+        return io.write_message(&Message::FileError {
+            message: "source file changed before read".into(),
+        });
+    }
+    io.write_message(&Message::FileStart { identity, size })?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                let chunk = &buffer[..count];
+                hasher.update(chunk);
+                io.write_message(&Message::Chunk {
+                    data: chunk.to_vec(),
+                })?;
+            }
+            Err(error) => {
+                return io.write_message(&Message::FileError {
+                    message: format!("cannot read source file: {error}"),
+                });
+            }
+        }
+    }
+    let finished = match file.metadata() {
+        Ok(meta) => (metadata_identity(&meta), meta.len()),
+        Err(error) => {
+            return io.write_message(&Message::FileError {
+                message: format!("cannot re-inspect source file: {error}"),
+            });
+        }
+    };
+    if finished != (identity, size) {
+        return io.write_message(&Message::FileError {
+            message: "source file changed during read".into(),
+        });
+    }
+    io.write_message(&Message::FileEnd {
+        identity,
+        hash: *hasher.finalize().as_bytes(),
+    })
+}
+
+fn serve_loop<R: Read, W: Write>(
+    io: &mut FrameIo<R, W>,
+    root: &Path,
+) -> io::Result<Option<Message>> {
+    loop {
+        let message = match io.read_message() {
+            Ok(message) => message,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match message {
+            Message::ListDir { rel } => {
+                let rel_path = path_from_bytes(&rel);
+                match list_immediate(root, &rel_path) {
+                    Ok(entries) => io.write_message(&Message::Listing {
+                        entries: entries.iter().map(entry_to_wire).collect(),
+                        error: None,
+                    })?,
+                    Err(error) => io.write_message(&Message::Listing {
+                        entries: Vec::new(),
+                        error: Some(error.message),
+                    })?,
+                }
+            }
+            Message::GetFile {
+                rel,
+                identity,
+                size,
+            } => stream_file(io, root, &path_from_bytes(&rel), identity, size)?,
+            Message::ReadLink { rel } => {
+                let rel_path = path_from_bytes(&rel);
+                match std::fs::read_link(root.join(&rel_path)) {
+                    Ok(target) => io.write_message(&Message::LinkTarget {
+                        target: path_bytes(&target),
+                    })?,
+                    Err(error) => io.write_message(&Message::FileError {
+                        message: format!("cannot read symlink target: {error}"),
+                    })?,
+                }
+            }
+            Message::Close => return Ok(None),
+            outcome @ Message::Outcome { .. } => return Ok(Some(outcome)),
+            _ => return Err(invalid_data("unexpected wire request")),
+        }
+    }
+}
+
+fn outcome_message(outcome: &Outcome) -> Message {
+    Message::Outcome {
+        stats: StatsWire::from(&outcome.stats),
+        error: outcome.error.as_ref().map(|error| ErrorWire {
+            path: path_bytes(&error.path),
+            message: error.message.clone(),
+        }),
+    }
+}
+
+fn outcome_from_wire(stats: StatsWire, error: Option<ErrorWire>) -> Outcome {
+    Outcome {
+        stats: Stats::from(&stats),
+        error: error.map(|error| SyncError {
+            path: path_from_bytes(&error.path),
+            message: error.message,
+        }),
+    }
+}
+
+fn error_outcome(message: impl Into<String>) -> Outcome {
+    Outcome {
+        stats: Stats::default(),
+        error: Some(SyncError::at(Path::new(""), message)),
+    }
+}
+
+pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut io = FrameIo {
+        reader: stdin.lock(),
+        writer: stdout.lock(),
+    };
+    let hello = io.read_message()?;
+    let Message::Hello {
+        version,
+        direction,
+        root,
+        options,
+    } = hello
+    else {
+        io.write_message(&Message::Error {
+            message: "expected wire hello".into(),
+        })?;
+        return Ok(());
+    };
+    if version != VERSION {
+        io.write_message(&Message::Error {
+            message: format!("unsupported wire version {version}"),
+        })?;
+        return Ok(());
+    }
+    let root_path = path_from_bytes(&root);
+    let options = Options::from(&options);
+    match direction {
+        DIRECTION_PULL => {
+            match std::fs::symlink_metadata(&root_path) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    io.write_message(&Message::Error {
+                        message: "source root is not a directory".into(),
+                    })?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    io.write_message(&Message::Error {
+                        message: format!("cannot inspect source root: {error}"),
+                    })?;
+                    return Ok(());
+                }
+            }
+            io.write_message(&Message::HelloOk)?;
+            serve_loop(&mut io, &root_path)?;
+            Ok(())
+        }
+        DIRECTION_PUSH => {
+            io.write_message(&Message::HelloOk)?;
+            let mut access = RemoteAccess::new(io.reader, io.writer);
+            let outcome = run_remote(&mut access, &root_path, None, options);
+            let _ = access.send(&outcome_message(&outcome), Path::new(""));
+            Ok(())
+        }
+        _ => {
+            io.write_message(&Message::Error {
+                message: "unknown wire direction".into(),
+            })?;
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteOperand {
+    pub alias: String,
+    pub user: Option<String>,
+    pub path: String,
+}
+
+fn spawn_ssh(operand: &RemoteOperand) -> Result<Child, SyncError> {
+    let mut args: Vec<OsString> = vec![OsString::from("-T")];
+    if let Some(user) = &operand.user {
+        args.push(OsString::from("-l"));
+        args.push(OsString::from(user));
+    }
+    args.push(OsString::from("--"));
+    args.push(OsString::from(&operand.alias));
+    args.push(OsString::from("sy"));
+    args.push(OsString::from("__serve"));
+    Command::new("ssh")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|error| SyncError::at(Path::new(""), format!("cannot start ssh: {error}")))
+}
+
+fn hello_io<R: Read, W: Write>(
+    io: &mut FrameIo<R, W>,
+    direction: u8,
+    root: &Path,
+    options: &Options,
+) -> Result<(), SyncError> {
+    io.write_message(&Message::Hello {
+        version: VERSION,
+        direction,
+        root: path_bytes(root),
+        options: WireOptions::from(options),
+    })
+    .map_err(|error| SyncError::at(Path::new(""), format!("cannot send wire hello: {error}")))?;
+    match io.read_message() {
+        Ok(Message::HelloOk) => Ok(()),
+        Ok(Message::Error { message }) => Err(SyncError::at(Path::new(""), message)),
+        Ok(other) => Err(SyncError::at(
+            Path::new(""),
+            format!("unexpected wire hello reply: {other:?}"),
+        )),
+        Err(error) => Err(SyncError::at(
+            Path::new(""),
+            format!("cannot read wire hello reply: {error}"),
+        )),
+    }
+}
+
+fn finish_child(child: &mut Child) {
+    let _ = child.wait();
+}
+
+pub fn run_pull(operand: &RemoteOperand, dest_root: &Path, options: Options) -> Outcome {
+    let mut child = match spawn_ssh(operand) {
+        Ok(child) => child,
+        Err(error) => {
+            return Outcome {
+                stats: Stats::default(),
+                error: Some(error),
+            };
+        }
+    };
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        finish_child(&mut child);
+        return error_outcome("ssh pipes unavailable");
+    };
+    let mut io = FrameIo {
+        reader: stdout,
+        writer: stdin,
+    };
+    if let Err(error) = hello_io(&mut io, DIRECTION_PULL, Path::new(&operand.path), &options) {
+        finish_child(&mut child);
+        return Outcome {
+            stats: Stats::default(),
+            error: Some(error),
+        };
+    }
+    let mut access = RemoteAccess::new(io.reader, io.writer);
+    let outcome = run_remote(&mut access, dest_root, None, options);
+    let _ = access.send(&Message::Close, Path::new(""));
+    drop(access);
+    finish_child(&mut child);
+    outcome
+}
+
+pub fn run_push(
+    source_root: &Path,
+    operand: &RemoteOperand,
+    dest_root: &Path,
+    options: Options,
+) -> Outcome {
+    let mut child = match spawn_ssh(operand) {
+        Ok(child) => child,
+        Err(error) => {
+            return Outcome {
+                stats: Stats::default(),
+                error: Some(error),
+            };
+        }
+    };
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        finish_child(&mut child);
+        return error_outcome("ssh pipes unavailable");
+    };
+    let mut io = FrameIo {
+        reader: stdout,
+        writer: stdin,
+    };
+    if let Err(error) = hello_io(&mut io, DIRECTION_PUSH, dest_root, &options) {
+        finish_child(&mut child);
+        return Outcome {
+            stats: Stats::default(),
+            error: Some(error),
+        };
+    }
+    let source = source_root.to_path_buf();
+    let responder = std::thread::spawn(move || -> Result<Option<Message>, String> {
+        let mut io = io;
+        serve_loop(&mut io, &source).map_err(|error| error.to_string())
+    });
+    let joined = responder.join();
+    finish_child(&mut child);
+    match joined {
+        Ok(Ok(Some(Message::Outcome { stats, error }))) => outcome_from_wire(stats, error),
+        Ok(Ok(_)) => error_outcome("push agent ended without an outcome"),
+        Ok(Err(message)) => error_outcome(message),
+        Err(_) => error_outcome("wire responder panicked"),
+    }
+}

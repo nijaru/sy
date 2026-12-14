@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use sy::engine::{sync, FilterRule, Options};
+use sy::wire::{run_pull, run_push, RemoteOperand};
 
 const USAGE: &str = "usage: sy [options] SOURCE[/] DEST
 options:
@@ -22,6 +23,7 @@ options:
   -h, --help           show this help
 With a trailing slash on SOURCE, its contents are copied into DEST;
 otherwise DEST gains a child named after SOURCE.
+One operand may be remote: [user@]host:path
 ";
 
 fn main() -> ExitCode {
@@ -39,6 +41,11 @@ fn run() -> Result<ExitCode, String> {
     let mut positional: Vec<OsString> = Vec::new();
     let mut only_positional = false;
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if raw_args.first().and_then(|arg| arg.to_str()) == Some("__serve") {
+        return sy::wire::run_stdio_blocking()
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|error| error.to_string());
+    }
     let mut arg_index = 0usize;
     while arg_index < raw_args.len() {
         let arg = raw_args[arg_index].clone();
@@ -148,11 +155,46 @@ fn run() -> Result<ExitCode, String> {
     if positional.len() != 2 {
         return Err("expected exactly SOURCE and DEST\n".to_string() + USAGE.trim_end());
     }
-    let source_raw = positional[0].clone();
-    let source = PathBuf::from(&source_raw);
-    let destination = PathBuf::from(&positional[1]);
-    let contents = source_raw.to_str().is_some_and(|text| text.ends_with('/'));
-    let outcome = sync(&source, &destination, contents, options);
+    let source_operand = parse_operand(&positional[0])?;
+    let dest_operand = parse_operand(&positional[1])?;
+    let contents = match &source_operand {
+        Operand::Local(_) => positional[0]
+            .to_str()
+            .is_some_and(|text| text.ends_with('/')),
+        Operand::Remote(remote) => remote.path.ends_with('/'),
+    };
+    let outcome = match (source_operand, dest_operand) {
+        (Operand::Local(source), Operand::Local(destination)) => {
+            sync(&source, &destination, contents, options)
+        }
+        (Operand::Remote(source), Operand::Local(destination)) => {
+            let dest_root = if contents {
+                destination
+            } else {
+                let name = remote_file_name(&source.path)
+                    .ok_or_else(|| "remote source has no final component".to_string())?;
+                destination.join(name)
+            };
+            run_pull(&source, &dest_root, options)
+        }
+        (Operand::Local(source), Operand::Remote(destination)) => {
+            let dest_root = if contents {
+                PathBuf::from(&destination.path)
+            } else {
+                let name = source
+                    .file_name()
+                    .ok_or_else(|| "local source has no final component".to_string())?;
+                PathBuf::from(&destination.path).join(name)
+            };
+            run_push(&source, &destination, &dest_root, options)
+        }
+        (Operand::Remote(_), Operand::Remote(_)) => {
+            return Err(
+                "both operands are remote; copying between two remote hosts is not supported"
+                    .to_string(),
+            );
+        }
+    };
     let stats = &outcome.stats;
     println!(
         "{} created, {} updated, {} skipped, {} dirs, {} bytes",
@@ -169,4 +211,44 @@ fn run() -> Result<ExitCode, String> {
         }
         None => Ok(ExitCode::SUCCESS),
     }
+}
+
+enum Operand {
+    Local(PathBuf),
+    Remote(RemoteOperand),
+}
+
+fn parse_operand(raw: &OsString) -> Result<Operand, String> {
+    let Some(text) = raw.to_str() else {
+        return Ok(Operand::Local(PathBuf::from(raw)));
+    };
+    let Some(colon) = text.find(':') else {
+        return Ok(Operand::Local(PathBuf::from(raw)));
+    };
+    let head = &text[..colon];
+    if head.is_empty() || head.contains('/') {
+        return Ok(Operand::Local(PathBuf::from(raw)));
+    }
+    let path = &text[colon + 1..];
+    if path.is_empty() {
+        return Err(format!("remote operand '{text}' has no path after ':'"));
+    }
+    let (user, alias) = match head.split_once('@') {
+        Some((user, alias)) => (Some(user.to_string()), alias.to_string()),
+        None => (None, head.to_string()),
+    };
+    if alias.is_empty() {
+        return Err(format!("remote operand '{text}' has no host"));
+    }
+    Ok(Operand::Remote(RemoteOperand {
+        alias,
+        user,
+        path: path.to_string(),
+    }))
+}
+
+fn remote_file_name(path: &str) -> Option<OsString> {
+    PathBuf::from(path.trim_end_matches('/'))
+        .file_name()
+        .map(|name| name.to_os_string())
 }

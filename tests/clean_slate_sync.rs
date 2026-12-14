@@ -317,3 +317,81 @@ fn existing_only_creates_nothing_new() {
     assert!(!dst.join("a.txt").exists());
     let _ = fs::remove_dir_all(&base);
 }
+
+fn ssh_shim(base: &Path) -> PathBuf {
+    let bin = base.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("ssh");
+    fs::write(&script, "#!/bin/sh\nexec \"$SY_BIN\" __serve\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn run_with_shim(shim: &Path, args: &[&str]) -> Output {
+    let path_env = format!(
+        "{}:{}",
+        shim.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    Command::new(env!("CARGO_BIN_EXE_sy"))
+        .args(args)
+        .env("SY_BIN", env!("CARGO_BIN_EXE_sy"))
+        .env("PATH", path_env)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn remote_pull_over_pipe() {
+    let base = tree("pull");
+    let shim = ssh_shim(&base);
+    let remote_src = base.join("remote-src");
+    let dst = base.join("dst");
+    write(&remote_src.join("a.txt"), "pulled");
+    write(&remote_src.join("sub/b.txt"), "nested");
+    std::os::unix::fs::symlink("a.txt", remote_src.join("link")).unwrap();
+    let operand = format!("fakehost:{}/", remote_src.display());
+    let out = run_with_shim(&shim, &["-a", &operand, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "pulled");
+    assert_eq!(fs::read_to_string(dst.join("sub/b.txt")).unwrap(), "nested");
+    assert_eq!(fs::read_link(dst.join("link")).unwrap(), Path::new("a.txt"));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn remote_push_over_pipe() {
+    let base = tree("push");
+    let shim = ssh_shim(&base);
+    let src = base.join("src");
+    let remote_dst = base.join("remote-dst");
+    write(&src.join("a.txt"), "pushed");
+    write(&src.join("sub/b.txt"), "nested");
+    let operand = format!("fakehost:{}", remote_dst.display());
+    let out = run_with_shim(&shim, &["-a", &contents_arg(&src), &operand]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(remote_dst.join("a.txt")).unwrap(),
+        "pushed"
+    );
+    assert_eq!(
+        fs::read_to_string(remote_dst.join("sub/b.txt")).unwrap(),
+        "nested"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn both_operands_remote_rejected() {
+    let out = run(&["a:/x/", "b:/y"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("both operands are remote"));
+}
