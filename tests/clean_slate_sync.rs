@@ -533,3 +533,32 @@ fn hardlinks_preserved_with_flag() {
     assert_ne!(ino_a2, ino_b2);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn xattrs_preserved_with_flag() {
+    let base = tree("xattrs");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "data");
+    xattr::set(src.join("a.txt"), "user.sytest", b"payload").unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["-X", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        xattr::get(dst.join("a.txt"), "user.sytest")
+            .unwrap()
+            .as_deref(),
+        Some(b"payload".as_slice())
+    );
+
+    // Without -X no attributes are copied.
+    let dst2 = base.join("dst2");
+    let out = run(&[&contents, &dst2.to_string_lossy()]);
+    assert!(out.status.success());
+    assert_eq!(xattr::get(dst2.join("a.txt"), "user.sytest").unwrap(), None);
+    let _ = fs::remove_dir_all(&base);
+}

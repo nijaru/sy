@@ -27,6 +27,7 @@ pub struct Options {
     pub preserve_times: bool,
     pub preserve_permissions: bool,
     pub preserve_hardlinks: bool,
+    pub preserve_xattrs: bool,
     pub verbose: bool,
     pub ignore_existing: bool,
     pub existing_only: bool,
@@ -54,6 +55,7 @@ impl Default for Options {
             preserve_times: false,
             preserve_permissions: false,
             preserve_hardlinks: false,
+            preserve_xattrs: false,
             verbose: false,
             ignore_existing: false,
             existing_only: false,
@@ -125,6 +127,7 @@ pub struct Observed {
     pub modified_nanoseconds: u32,
     pub mode: u32,
     pub nlink: u64,
+    pub xattrs: Vec<(OsString, Vec<u8>)>,
     pub identity: Option<[u8; 32]>,
 }
 
@@ -152,6 +155,7 @@ impl Observed {
             modified_nanoseconds: nanos,
             mode: meta.mode(),
             nlink: meta.nlink(),
+            xattrs: Vec::new(),
             identity: Some(metadata_identity(meta)),
         }
     }
@@ -204,7 +208,23 @@ pub trait SourceAccess {
     fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError>;
 }
 
-pub fn list_immediate(root: &Path, rel: &Path) -> Result<Vec<Observed>, SyncError> {
+pub fn read_xattrs(path: &Path) -> Vec<(OsString, Vec<u8>)> {
+    let mut out = Vec::new();
+    if let Ok(names) = xattr::list(path) {
+        for name in names {
+            if let Ok(Some(value)) = xattr::get(path, &name) {
+                out.push((name, value));
+            }
+        }
+    }
+    out
+}
+
+pub fn list_immediate(
+    root: &Path,
+    rel: &Path,
+    preserve_xattrs: bool,
+) -> Result<Vec<Observed>, SyncError> {
     let dir = root.join(rel);
     let read = fs::read_dir(&dir)
         .map_err(|error| SyncError::at(rel, format!("cannot list directory: {error}")))?;
@@ -221,7 +241,11 @@ pub fn list_immediate(root: &Path, rel: &Path) -> Result<Vec<Observed>, SyncErro
                 ),
             )
         })?;
-        entries.push(Observed::from_metadata(entry.file_name(), &meta));
+        let mut observed = Observed::from_metadata(entry.file_name(), &meta);
+        if preserve_xattrs && matches!(observed.kind, Kind::File | Kind::Directory) {
+            observed.xattrs = read_xattrs(&entry.path());
+        }
+        entries.push(observed);
     }
     entries.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
     Ok(entries)
@@ -254,12 +278,14 @@ fn list_local(dir: &Path, rel: &Path) -> Result<Vec<Observed>, SyncError> {
 
 pub struct LocalAccess {
     root: PathBuf,
+    preserve_xattrs: bool,
 }
 
 impl LocalAccess {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: &Path, preserve_xattrs: bool) -> Self {
         Self {
             root: root.to_path_buf(),
+            preserve_xattrs,
         }
     }
 }
@@ -304,7 +330,7 @@ impl SourceInput for LocalInput {
 
 impl SourceAccess for LocalAccess {
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
-        list_immediate(&self.root, rel)
+        list_immediate(&self.root, rel, self.preserve_xattrs)
     }
     fn open_file(
         &mut self,
@@ -368,7 +394,7 @@ pub fn sync(source: &Path, destination: &Path, contents: bool, options: Options)
     }
     let root_observed = Observed::from_metadata(OsString::new(), &source_meta);
     drop(engine);
-    let mut access = LocalAccess::new(source);
+    let mut access = LocalAccess::new(source, options.preserve_xattrs);
     run_with_source(&mut access, &root_destination, Some(root_observed), options)
 }
 
@@ -835,6 +861,11 @@ impl<'a> Engine<'a> {
             if self.options.preserve_times {
                 let _ = futimens_fd(stage.as_raw_fd(), source.modified());
             }
+            if self.options.preserve_xattrs {
+                for (name, value) in &source.xattrs {
+                    let _ = xattr::set(&stage_path, name, value);
+                }
+            }
             Ok(total)
         })();
         match result {
@@ -1047,6 +1078,11 @@ impl<'a> Engine<'a> {
                 fs::set_permissions(dest_dir, fs::Permissions::from_mode(source.mode))
             {
                 return self.fail_io(rel, "cannot apply directory permissions", &error);
+            }
+        }
+        if self.options.preserve_xattrs {
+            for (name, value) in &source.xattrs {
+                let _ = xattr::set(dest_dir, name, value);
             }
         }
         if self.options.preserve_times {

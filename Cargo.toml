@@ -104,6 +104,7 @@ exacl = { version = "0.12", optional = true }
 
 
 [dev-dependencies]
+xattr = "1"
 criterion = "0.5"
 rayon = "1.10" # Dataset generator only.
 # Codec challenger in compress_bench; production uses zstd only.

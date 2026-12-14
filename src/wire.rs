@@ -33,6 +33,7 @@ struct WireOptions {
     preserve_times: bool,
     preserve_permissions: bool,
     preserve_hardlinks: bool,
+    preserve_xattrs: bool,
     ignore_existing: bool,
     existing_only: bool,
     update_only: bool,
@@ -58,6 +59,7 @@ impl From<&Options> for WireOptions {
             preserve_times: options.preserve_times,
             preserve_permissions: options.preserve_permissions,
             preserve_hardlinks: options.preserve_hardlinks,
+            preserve_xattrs: options.preserve_xattrs,
             ignore_existing: options.ignore_existing,
             existing_only: options.existing_only,
             update_only: options.update_only,
@@ -86,6 +88,7 @@ impl From<&WireOptions> for Options {
             preserve_times: options.preserve_times,
             preserve_permissions: options.preserve_permissions,
             preserve_hardlinks: options.preserve_hardlinks,
+            preserve_xattrs: options.preserve_xattrs,
             verbose: false,
             ignore_existing: options.ignore_existing,
             existing_only: options.existing_only,
@@ -118,6 +121,7 @@ struct EntryWire {
     modified_nanoseconds: u32,
     mode: u32,
     nlink: u64,
+    xattrs: Vec<(Vec<u8>, Vec<u8>)>,
     identity: Option<[u8; 32]>,
 }
 
@@ -379,6 +383,11 @@ fn entry_from_wire(entry: EntryWire, rel: &Path) -> Result<Observed, SyncError> 
         modified_nanoseconds: entry.modified_nanoseconds,
         mode: entry.mode,
         nlink: entry.nlink,
+        xattrs: entry
+            .xattrs
+            .into_iter()
+            .map(|(name, value)| (OsString::from_vec(name), value))
+            .collect(),
         identity: entry.identity,
     })
 }
@@ -398,6 +407,11 @@ fn entry_to_wire(observed: &Observed) -> EntryWire {
         modified_nanoseconds: observed.modified_nanoseconds,
         mode: observed.mode,
         nlink: observed.nlink,
+        xattrs: observed
+            .xattrs
+            .iter()
+            .map(|(name, value)| (name.as_os_str().as_bytes().to_vec(), value.clone()))
+            .collect(),
         identity: observed.identity,
     }
 }
@@ -565,6 +579,7 @@ fn stream_file<R: Read, W: Write>(
 fn serve_loop<R: Read, W: Write>(
     io: &mut FrameIo<R, W>,
     root: &Path,
+    preserve_xattrs: bool,
 ) -> io::Result<Option<Message>> {
     loop {
         let message = match io.read_message() {
@@ -575,7 +590,7 @@ fn serve_loop<R: Read, W: Write>(
         match message {
             Message::ListDir { rel } => {
                 let rel_path = path_from_bytes(&rel);
-                match list_immediate(root, &rel_path) {
+                match list_immediate(root, &rel_path, preserve_xattrs) {
                     Ok(entries) => io.write_message(&Message::Listing {
                         entries: entries.iter().map(entry_to_wire).collect(),
                         error: None,
@@ -682,7 +697,7 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
                 }
             }
             io.write_message(&Message::HelloOk)?;
-            serve_loop(&mut io, &root_path)?;
+            serve_loop(&mut io, &root_path, options.preserve_xattrs)?;
             Ok(())
         }
         DIRECTION_PUSH => {
@@ -822,9 +837,10 @@ pub fn run_push(
         };
     }
     let source = source_root.to_path_buf();
+    let preserve_xattrs = options.preserve_xattrs;
     let responder = std::thread::spawn(move || -> Result<Option<Message>, String> {
         let mut io = io;
-        serve_loop(&mut io, &source).map_err(|error| error.to_string())
+        serve_loop(&mut io, &source, preserve_xattrs).map_err(|error| error.to_string())
     });
     let joined = responder.join();
     finish_child(&mut child);
