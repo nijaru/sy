@@ -32,8 +32,10 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
 - `src/wire.rs` (M2) — continuous credit-controlled streams
   (listings, requests, data, results) over one framed connection;
   `sy __serve` is the remote agent. No per-operation RPC lifecycle.
-- `src/cli.rs` (M1) — usage-rs facade, generated help/man/completions,
-  profiles and configuration, matching the documented CLI surface.
+- `src/cli.rs` — usage-rs derive facade; generated help, KDL spec,
+  shell completions, and the manpage (`examples/man-gen.rs`, needs
+  the `usage` CLI on PATH). Filter ordering is re-derived from argv
+  in `main` to keep first-match-wins across include/exclude.
 
 ## Milestones
 
@@ -43,8 +45,9 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
 - **M1 (in progress):** filters (`--include`/`--exclude`, first match
   wins), symlinks copied as symlinks, and skip rules
   (`--ignore-existing`, `--existing-only`, `-u`, `--size-only`,
-  `-I`, `--modify-window`) are in; CLI parity tail (usage-rs
-  help/man/completions, selection operands) remains.
+  `-I`, `--modify-window`), file operands, multiple sources, and
+  the usage-rs CLI facade are in. M1 remaining: profile/config
+  parity from the old CLI (deferred; clean-slate has none).
 - **M2 (in progress):** the engine now runs over a `SourceAccess`
   trait; PULL and PUSH work over one framed wire connection
   (`sy __serve` agent, external OpenSSH connector) with whole-file

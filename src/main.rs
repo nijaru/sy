@@ -4,39 +4,6 @@ use std::process::ExitCode;
 use sy::engine::{FilterRule, Options};
 use sy::wire::{run_pull, run_pull_file, run_push, RemoteOperand};
 
-const USAGE: &str = "usage: sy [options] SOURCE... DEST
-options:
-  -a, --archive        preserve times and permissions
-  -t, --times          preserve modification times
-  -p, --perms          preserve permissions
-  -H, --hard-links     preserve hardlink groups
-  -X, --xattrs         preserve extended attributes
-  -n, --dry-run        report what would change, write nothing
-  -v, --verbose        print each published file
-  -l, --links          copy symlinks as symlinks (the default)
-  -u, --update         skip files newer at the destination
-  -I, --ignore-times   compare by size only
-      --size-only      skip files of equal size
-      --ignore-existing   never overwrite existing files
-      --existing-only  never create new files
-      --modify-window=SEC  tolerate timestamps within SEC seconds
-      --delete           remove destination-only entries (mirror)
-      --delete-excluded  delete even filter-excluded entries
-      --max-delete=N     refuse to delete more than N entries
-      --no-delta         never use delta transfer for large files
-  -b, --backup         back up replaced or deleted files
-      --backup-dir=DIR   put backups under DIR (relative to DEST)
-      --suffix=SUFFIX    backup suffix (default: tilde)
-      --remove-source-files  delete each source file after it is sent
-  -z, --compress       compress file data on remote transfers
-      --exclude=PATTERN   exclude matching paths (first match wins)
-      --include=PATTERN   include matching paths (first match wins)
-  -h, --help           show this help
-With a trailing slash on SOURCE, its contents are copied into DEST;
-otherwise DEST gains a child named after SOURCE.
-One operand may be remote: [user@]host:path
-";
-
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -48,189 +15,56 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode, String> {
-    let mut options = Options::default();
-    let mut positional: Vec<OsString> = Vec::new();
-    let mut only_positional = false;
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if raw_args.first().and_then(|arg| arg.to_str()) == Some("__serve") {
         return sy::wire::run_stdio_blocking()
             .map(|()| ExitCode::SUCCESS)
             .map_err(|error| error.to_string());
     }
-    let mut arg_index = 0usize;
-    while arg_index < raw_args.len() {
-        let arg = raw_args[arg_index].clone();
-        arg_index += 1;
-        if only_positional {
-            positional.push(arg);
-            continue;
-        }
-        let Some(text) = arg.to_str() else {
-            positional.push(arg);
-            continue;
-        };
-        match text {
-            "--" => only_positional = true,
-            "-a" | "--archive" => {
-                options.preserve_times = true;
-                options.preserve_permissions = true;
-            }
-            "-t" | "--times" => options.preserve_times = true,
-            "-p" | "--perms" | "--permissions" => options.preserve_permissions = true,
-            "-H" | "--hard-links" => options.preserve_hardlinks = true,
-            "-X" | "--xattrs" => options.preserve_xattrs = true,
-            "-n" | "--dry-run" => options.dry_run = true,
-            "-v" | "--verbose" => options.verbose = true,
-            "-l" | "--links" => {}
-            "-u" | "--update" => options.update_only = true,
-            "-z" | "--compress" => options.compress = true,
-            "-b" | "--backup" => options.backup = true,
-            "--backup-dir" => {
-                options.backup = true;
-                let value = raw_args
-                    .get(arg_index)
-                    .cloned()
-                    .ok_or_else(|| "option --backup-dir requires a value".to_string())?;
-                arg_index += 1;
-                options.backup_dir = Some(PathBuf::from(value));
-            }
-            other if other.strip_prefix("--backup-dir=").is_some() => {
-                options.backup = true;
-                options.backup_dir = Some(PathBuf::from(&other["--backup-dir=".len()..]));
-            }
-            other if other.strip_prefix("--suffix=").is_some() => {
-                options.backup_suffix = other["--suffix=".len()..].to_string();
-            }
-            "--suffix" => {
-                let value = raw_args
-                    .get(arg_index)
-                    .cloned()
-                    .ok_or_else(|| "option --suffix requires a value".to_string())?;
-                arg_index += 1;
-                options.backup_suffix = value
-                    .to_str()
-                    .ok_or_else(|| "invalid --suffix value".to_string())?
-                    .to_string();
-            }
-            "-I" | "--ignore-times" => options.ignore_times = true,
-            "--size-only" => options.size_only = true,
-            "--delete" => options.delete = true,
-            "--remove-source-files" => options.remove_source_files = true,
-            "--no-delta" => options.delta = false,
-            "--delete-excluded" => options.delete_excluded = true,
-            "--max-delete" => {
-                let value = raw_args
-                    .get(arg_index)
-                    .cloned()
-                    .ok_or_else(|| "option --max-delete requires a value".to_string())?;
-                arg_index += 1;
-                options.max_delete = Some(
-                    value
-                        .to_str()
-                        .and_then(|text| text.parse().ok())
-                        .ok_or_else(|| "invalid --max-delete value".to_string())?,
-                );
-            }
-            other if other.strip_prefix("--max-delete=").is_some() => {
-                options.max_delete = Some(
-                    other["--max-delete=".len()..]
-                        .parse()
-                        .map_err(|_| "invalid --max-delete value".to_string())?,
-                );
-            }
-            "--ignore-existing" => options.ignore_existing = true,
-            "--existing-only" => options.existing_only = true,
-            "--exclude" | "--include" => {
-                let include = text == "--include";
-                let value = raw_args
-                    .get(arg_index)
-                    .cloned()
-                    .ok_or_else(|| format!("option {text} requires a value"))?;
-                arg_index += 1;
-                let pattern = value
-                    .to_str()
-                    .ok_or_else(|| "filter pattern is not valid UTF-8".to_string())?
-                    .to_string();
-                options.rules.push(FilterRule { include, pattern });
-            }
-            "--modify-window" => {
-                let value = raw_args
-                    .get(arg_index)
-                    .cloned()
-                    .ok_or_else(|| "option --modify-window requires a value".to_string())?;
-                arg_index += 1;
-                options.modify_window_seconds =
-                    value
-                        .to_str()
-                        .and_then(|text| text.parse().ok())
-                        .ok_or_else(|| "invalid --modify-window value".to_string())?;
-            }
-            other if other.strip_prefix("--exclude=").is_some() => {
-                options.rules.push(FilterRule {
-                    include: false,
-                    pattern: other["--exclude=".len()..].to_string(),
-                });
-            }
-            other if other.strip_prefix("--include=").is_some() => {
-                options.rules.push(FilterRule {
-                    include: true,
-                    pattern: other["--include=".len()..].to_string(),
-                });
-            }
-            other if other.strip_prefix("--modify-window=").is_some() => {
-                options.modify_window_seconds = other["--modify-window=".len()..]
-                    .parse()
-                    .map_err(|_| "invalid --modify-window value".to_string())?;
-            }
-            "-h" | "--help" => {
-                print!("{USAGE}");
-                return Ok(ExitCode::SUCCESS);
-            }
-            other
-                if other.starts_with('-')
-                    && other.len() > 1
-                    && other[1..].chars().all(|c| "atpnvluhIHXzb".contains(c)) =>
-            {
-                for flag in other[1..].chars() {
-                    match flag {
-                        'a' => {
-                            options.preserve_times = true;
-                            options.preserve_permissions = true;
-                        }
-                        't' => options.preserve_times = true,
-                        'p' => options.preserve_permissions = true,
-                        'H' => options.preserve_hardlinks = true,
-                        'X' => options.preserve_xattrs = true,
-                        'z' => options.compress = true,
-                        'b' => options.backup = true,
-                        'n' => options.dry_run = true,
-                        'v' => options.verbose = true,
-                        'l' => {}
-                        'u' => options.update_only = true,
-                        'I' => options.ignore_times = true,
-                        'h' => {
-                            print!("{USAGE}");
-                            return Ok(ExitCode::SUCCESS);
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-            }
-            other if other.starts_with('-') && other.len() > 1 => {
-                return Err(format!("unknown option: {other}"));
-            }
-            _ => positional.push(arg),
-        }
+    let args = sy::cli::Arguments::parse();
+    let mut options = Options {
+        preserve_times: args.archive || args.times,
+        preserve_permissions: args.archive || args.perms,
+        preserve_hardlinks: args.hard_links,
+        preserve_xattrs: args.xattrs,
+        dry_run: args.dry_run,
+        verbose: args.verbose,
+        update_only: args.update,
+        compress: args.compress,
+        backup: args.backup || args.backup_dir.is_some(),
+        backup_dir: args.backup_dir,
+        ignore_times: args.ignore_times,
+        size_only: args.size_only,
+        ignore_existing: args.ignore_existing,
+        existing_only: args.existing_only,
+        delete: args.delete,
+        delete_excluded: args.delete_excluded,
+        max_delete: args.max_delete,
+        delta: !args.no_delta,
+        remove_source_files: args.remove_source_files,
+        ..Options::default()
+    };
+    if let Some(suffix) = args.suffix {
+        options.backup_suffix = suffix;
     }
+    if let Some(window) = args.modify_window {
+        options.modify_window_seconds = window;
+    }
+    options.rules = ordered_filter_rules(&raw_args)?;
+    let positional: Vec<OsString> = args
+        .operands
+        .iter()
+        .map(|path| path.as_os_str().to_os_string())
+        .collect();
     if positional.len() < 2 {
-        return Err("expected at least SOURCE and DEST\n".to_string() + USAGE.trim_end());
+        return Err("expected at least SOURCE and DEST".to_string());
     }
     let (source_raws, dest_tail) = positional.split_at(positional.len() - 1);
     let dest_raw = &dest_tail[0];
-    let dest_operand = parse_operand(dest_raw)?;
+    let dest_operand = parse_operand(std::path::Path::new(dest_raw))?;
     let mut source_operands: Vec<Operand> = Vec::with_capacity(source_raws.len());
     for raw in source_raws {
-        source_operands.push(parse_operand(raw)?);
+        source_operands.push(parse_operand(std::path::Path::new(raw))?);
     }
     let outcome = match dest_operand {
         Operand::Local(destination) => {
@@ -367,7 +201,59 @@ enum Operand {
     Remote(RemoteOperand),
 }
 
-fn parse_operand(raw: &OsString) -> Result<Operand, String> {
+/// Re-derive filter rules in argv order: first match wins across
+/// `--include` and `--exclude`, which two independent vectors
+/// cannot express.
+fn ordered_filter_rules(raw_args: &[OsString]) -> Result<Vec<FilterRule>, String> {
+    const VALUE_OPTIONS: [&str; 4] = [
+        "--backup-dir",
+        "--suffix",
+        "--max-delete",
+        "--modify-window",
+    ];
+    let mut rules = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let Some(text) = raw_args[index].to_str() else {
+            index += 1;
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if text == "--exclude" || text == "--include" {
+            let value = raw_args
+                .get(index + 1)
+                .and_then(|value| value.to_str())
+                .ok_or_else(|| "filter pattern is not valid UTF-8".to_string())?;
+            rules.push(FilterRule {
+                include: text == "--include",
+                pattern: value.to_string(),
+            });
+            index += 2;
+            continue;
+        }
+        if VALUE_OPTIONS.contains(&text) {
+            index += 2;
+            continue;
+        }
+        if let Some(pattern) = text.strip_prefix("--exclude=") {
+            rules.push(FilterRule {
+                include: false,
+                pattern: pattern.to_string(),
+            });
+        } else if let Some(pattern) = text.strip_prefix("--include=") {
+            rules.push(FilterRule {
+                include: true,
+                pattern: pattern.to_string(),
+            });
+        }
+        index += 1;
+    }
+    Ok(rules)
+}
+
+fn parse_operand(raw: &std::path::Path) -> Result<Operand, String> {
     let Some(text) = raw.to_str() else {
         return Ok(Operand::Local(PathBuf::from(raw)));
     };

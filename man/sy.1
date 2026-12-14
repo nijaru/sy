@@ -2,235 +2,86 @@
 .SH NAME
 sy \- Fast file synchronization in Rust
 .SH SYNOPSIS
-\fBsy\fR [OPTIONS] [<SOURCE>] [<DESTINATION>]
+\fBsy\fR [OPTIONS] [<OPERANDS>] ...
 .SH DESCRIPTION
-Fast file synchronization in Rust. SSH requires private protocol v5.0 on both peers.
+Fast one\-way file synchronization. With a trailing slash on a source directory, its contents are copied into the destination; otherwise the destination gains a child named after the source. One operand may be remote: [user@]host:path
 .PP
 .SH OPTIONS
 .TP
 \fB\-a, \-\-archive\fR
-Archive mode: recurse and preserve permissions, times, and symlinks (\-rlpt)
-
-Copies all files by default, including .git directories. Owner, group, and device preservation are unsupported.
-
-Add \-X (xattrs), \-A (ACLs), and \-H (hardlinks) separately.
+Archive mode: preserve permissions and times (\-pt)
 .TP
-\fB\-n, \-\-dry\-run\fR
-Show changes without applying them (dry\-run)
+\fB\-t, \-\-times\fR
+Preserve modification times
 .TP
-\fB\-\-diff\fR
-Show file sizes and byte changes (requires \-\-dry\-run)
-.TP
-\fB\-\-delete\fR
-Delete files in destination not present in source
-.TP
-\fB\-\-dirs\fR
-Transfer directories without recursing (like rsync \-d)
-.TP
-\fB\-j, \-\-parallel\fR \fI<PARALLEL>\fR
-Cap parallel file transfers; resource limits may lower this
-.RS
-\fIDefault: \fR10
-.RE
-.TP
-\fB\-\-max\-delete\fR \fI<MAX_DELETE>\fR
-Maximum deletions allowed
-\- Absolute count: \-\-max\-delete=1000
-\- Percentage: \-\-max\-delete=50%
-\- 0 refuses any deletion; unlimited removes the ceiling
-.RS
-\fIDefault: \fR50%
-.RE
-.TP
-\fB\-\-force\-delete\fR
-Bypass the delete safety threshold except for an explicit zero count
-.TP
-\fB\-\-remove\-source\-files\fR
-Remove source files after successful transfer (like mv)
-.TP
-\fB\-p, \-\-preserve\-permissions\fR
+\fB\-p, \-\-perms\fR
 Preserve permissions
 .TP
-\fB\-t, \-\-preserve\-times\fR
-Preserve modification times (default except for size\-only or relaxed quick checks)
+\fB\-H, \-\-hard\-links\fR
+Preserve hardlink groups
 .TP
-\fB\-\-links\fR \fI<LINKS>\fR
-Symlink handling mode (preserve, follow, skip). Within a source tree, follow accepts only regular\-file targets and rejects directory symlinks.
-.RS
-\fIDefault: \fRpreserve
-.RE
+\fB\-X, \-\-xattrs\fR
+Preserve extended attributes
 .TP
-\fB\-L, \-\-copy\-links\fR
-Follow symlinks to regular files within the source tree (shortcut for \-\-links=follow). Directory symlinks inside the tree are rejected.
-.TP
-\fB\-X, \-\-preserve\-xattrs\fR
-Preserve extended attributes (xattrs)
-.TP
-\fB\-H, \-\-preserve\-hardlinks\fR
-Preserve hard links (treat multiple links to the same file as one copy)
-.TP
-\fB\-A, \-\-preserve\-acls\fR
-Preserve access control lists (ACLs)
-.TP
-\fB\-F, \-\-preserve\-flags\fR
-Preserve BSD file flags (macOS only: hidden, immutable, nodump, etc.; refused on other platforms)
-.TP
-\fB\-\-no\-perms\fR
-Disable permission preservation (\-a or \-p)
-.TP
-\fB\-\-no\-times\fR
-Do not preserve modification times, even with \-a or \-t
-.TP
-\fB\-l\fR
-Preserve symlinks as symlinks (the default)
-.TP
-\fB\-\-no\-links\fR
-Skip symlinks, overriding symlink preservation or following
-.TP
-\fB\-\-assume\-exclusive\-destination\fR
-Assert exclusive control of all access to the destination mount for the entire run.
-
-This operator assertion admits mounts that cannot enforce private POSIX staging, such as removable FAT32/exFAT or fixed\-mode NTFS\-3G. Applies to local copies and SSH pushes and pulls. The destination mount is qualified during both preview and apply.
-.TP
-\fB\-\-modify\-window\fR \fI<SECS>\fR
-Allow this many seconds of mtime difference in the size\-plus\-mtime quick check
-.RS
-\fIDefault: \fR0
-.RE
-.TP
-\fB\-u, \-\-update\fR
-Skip regular files if the destination is a newer regular file
-.TP
-\fB\-\-existing\fR
-Don't create new files on destination, only update existing
-.TP
-\fB\-\-ignore\-existing\fR
-Skip files that already exist in destination (rsync \-\-ignore\-existing)
-.TP
-\fB\-\-ignore\-times\fR
-Ignore size and modification times, always transfer files (rsync \-\-ignore\-times)
-.TP
-\fB\-\-size\-only\fR
-Only compare file size, skip mtime checks (rsync \-\-size\-only)
-.TP
-\fB\-c, \-\-checksum\fR
-Always compare checksums instead of size+mtime (slow but thorough, rsync \-\-checksum)
-.TP
-\fB\-\-verify\fR \fI<VERIFY>\fR
-Verify file integrity with staged BLAKE3 hashing
-
-Modes:
-\- after: Verify staged content before committing each file
-\- only: Audit local file integrity without modifying anything
-\- no: Disable verification
-.RS
-\fIDefault: \fRno
-.RE
-.TP
-\fB\-\-exclude\fR \fI<EXCLUDE>\fR
-Exclude files matching pattern (repeatable; e.g., "*.log", "node_modules", "target/")
-.TP
-\fB\-\-include\fR \fI<INCLUDE>\fR
-Include files matching pattern (repeatable; evaluated before \-\-exclude; use \-\-filter for mixed order)
-.TP
-\fB\-\-filter\fR \fI<FILTER>\fR
-Include and exclude filter rules (repeatable; first match wins)
-Examples:
-\- "+ *.rs": include Rust files
-\- "\- *.log": exclude log files
-\- "\- target/*": exclude target contents
-\- "!": clear the current rule list
-.TP
-\fB\-\-exclude\-from\fR \fI<EXCLUDE_FROM>\fR
-Read exclude patterns from file (one pattern per line)
-.TP
-\fB\-\-include\-from\fR \fI<INCLUDE_FROM>\fR
-Read include patterns from file (one pattern per line)
-.TP
-\fB\-\-exclude\-template\fR \fI<EXCLUDE_TEMPLATE>\fR
-Apply exclude template from config templates dir (repeatable; e.g., "rust", "node", "python")
-.TP
-\fB\-\-gitignore\fR
-Filter files using .gitignore and .ignore rules (opt\-in)
-.TP
-\fB\-\-exclude\-vcs\fR
-Exclude version control directories (.git, .svn, .hg, .bzr)
-.TP
-\fB\-\-min\-size\fR \fI<MIN_SIZE>\fR
-Minimum file size to sync (e.g., "1MB", "500KB")
-.TP
-\fB\-\-max\-size\fR \fI<MAX_SIZE>\fR
-Maximum file size to sync (e.g., "100MB", "1GB")
-.TP
-\fB\-b, \-\-backup\fR
-Make backups of existing destination files
-.TP
-\fB\-\-backup\-mode\fR \fI<MODE>\fR
-Backup naming (simple or numbered, defaults to simple when backups are enabled)
-.TP
-\fB\-\-backup\-dir\fR \fI<BACKUP_DIR>\fR
-Directory to store backup files (default: same as destination)
-.TP
-\fB\-\-suffix\fR \fI<SUFFIX>\fR
-Suffix for simple backups
-.RS
-\fIDefault: \fR~
-.RE
-.TP
-\fB\-z, \-\-compress\fR \fI<COMPRESS>\fR
-Compression mode for transfers
-\- auto: Content\-based detection with sampling (default when enabled)
-\- extension: Legacy alias for auto (content sampling)
-\- always: Always compress (override detection)
-\- never: Never compress (override detection)
-
-\-z (no value) enables auto compression
-\-\-compress=MODE for explicit control
-.RS
-\fIDefault: \fRnever
-.RE
-.TP
-\fB\-\-bwlimit\fR \fI<BWLIMIT>\fR
-Bandwidth limit in bytes per second (e.g., "1MB", "500KB")
-.TP
-\fB\-\-timeout\fR \fI<TIMEOUT>\fR
-I/O timeout in seconds (for SSH connections)
-.TP
-\fB\-\-contimeout\fR \fI<CONTIMEOUT>\fR
-Connection timeout in seconds (for SSH connections)
+\fB\-n, \-\-dry\-run\fR
+Report what would change; write nothing
 .TP
 \fB\-v, \-\-verbose\fR
-Verbosity level (can be repeated: \-v, \-vv, \-vvv)
+Print each published file
 .TP
-\fB\-q, \-\-quiet\fR
-Quiet mode (only show errors)
+\fB\-l, \-\-links\fR
+Copy symlinks as symlinks (the default)
 .TP
-\fB\-i, \-\-itemize\-changes\fR
-Show what changed for each file (like rsync \-i)
+\fB\-u, \-\-update\fR
+Skip files that are newer at the destination
 .TP
-\fB\-\-stats\fR
-Show file transfer statistics after sync completes
+\fB\-z, \-\-compress\fR
+Compress file data on remote transfers
 .TP
-\fB\-\-perf\fR
-Show detailed performance summary at the end
+\fB\-b, \-\-backup\fR
+Back up replaced or deleted files
 .TP
-\fB\-\-human\-readable\fR
-Show file sizes in human\-readable units (default; accepted for rsync compatibility)
+\fB\-\-backup\-dir\fR \fI<BACKUP_DIR>\fR
+Put backups under DIR (relative to DEST); implies \-\-backup
 .TP
-\fB\-\-json\fR
-Output JSON (newline\-delimited JSON for scripting)
+\fB\-\-suffix\fR \fI<SUFFIX>\fR
+Backup suffix (default: tilde)
 .TP
-\fB\-\-profile\fR \fI<PROFILE>\fR
-Use named profile from config file
+\fB\-I, \-\-ignore\-times\fR
+Compare by size only (like \-\-size\-only plus relaxed times)
 .TP
-\fB\-\-list\-profiles\fR
-List all available profiles
+\fB\-\-size\-only\fR
+Skip files of equal size
 .TP
-\fB\-\-show\-profile\fR \fI<SHOW_PROFILE>\fR
-Show details of a specific profile
+\fB\-\-ignore\-existing\fR
+Never overwrite existing files
 .TP
-\fB\-r\fR
-Recursive (no\-op: sy is always recursive, for rsync compatibility)
+\fB\-\-existing\-only\fR
+Never create new files
+.TP
+\fB\-\-modify\-window\fR \fI<MODIFY_WINDOW>\fR
+Tolerate timestamps within SEC seconds
+.TP
+\fB\-\-delete\fR
+Remove destination\-only entries (mirror)
+.TP
+\fB\-\-delete\-excluded\fR
+Delete even filter\-excluded entries
+.TP
+\fB\-\-max\-delete\fR \fI<MAX_DELETE>\fR
+Refuse to delete more than N entries
+.TP
+\fB\-\-no\-delta\fR
+Never use delta transfer for large files
+.TP
+\fB\-\-remove\-source\-files\fR
+Delete each source file after it is sent
+.TP
+\fB\-\-exclude\fR \fI<EXCLUDE>\fR
+Exclude matching paths (first match wins; repeatable)
+.TP
+\fB\-\-include\fR \fI<INCLUDE>\fR
+Include matching paths (first match wins; repeatable)
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -239,62 +90,5 @@ Print help
 Print version
 .SH ARGUMENTS
 .TP
-\fB<SOURCE>\fR
-Source path (local: /path or remote: user@host:/path); optional with \-\-profile
-.TP
-\fB<DESTINATION>\fR
-Destination path (local: /path or remote: user@host:/path); optional with \-\-profile
-.SH EXAMPLES
-\fBBasic sync\fR
-.PP
-.RS 4
-sy /source /destination
-.RE
-.PP
-\fBPreview changes without applying\fR
-.PP
-.RS 4
-sy /source /destination \-\-dry\-run
-.RE
-.PP
-\fBMirror mode (delete extra destination files)\fR
-.PP
-.RS 4
-sy /source /destination \-\-delete
-.RE
-.PP
-\fBParallel transfers (20 workers)\fR
-.PP
-.RS 4
-sy /source /destination \-j 20
-.RE
-.PP
-\fBSync single file\fR
-.PP
-.RS 4
-sy /path/to/file.txt /dest/file.txt
-.RE
-.PP
-\fBRemote sync (SSH push)\fR
-.PP
-.RS 4
-sy /local user@host:/remote
-.RE
-.PP
-\fBRemote sync (SSH pull)\fR
-.PP
-.RS 4
-sy user@host:/remote /local
-.RE
-.PP
-\fBQuiet mode (only errors)\fR
-.PP
-.RS 4
-sy /source /destination \-\-quiet
-.RE
-.PP
-\fBVerify staged integrity before commit\fR
-.PP
-.RS 4
-sy /source /destination \-\-verify=after
-.RE
+\fB<OPERANDS>\fR
+Source and destination operands: SOURCE... DEST. The last operand is the destination; all preceding ones are sources.
