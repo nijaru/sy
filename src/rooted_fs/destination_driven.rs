@@ -138,6 +138,37 @@ pub(crate) trait SourceAccess {
         parent: &Self::Dir,
         observed: &Observed,
     ) -> Result<Self::Input, DestinationDrivenError>;
+    fn read_file_bytes(
+        &mut self,
+        rel: &Path,
+        parent: &Self::Dir,
+        observed: &Observed,
+    ) -> Result<Vec<u8>, DestinationDrivenError> {
+        let mut input = self.open_file(rel, parent, observed)?;
+        let mut data = Vec::with_capacity(usize::try_from(observed.size).unwrap_or(0));
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = input.read_chunk(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..read]);
+            if data.len() as u64 > observed.size {
+                return Err(DestinationDrivenError::at(
+                    rel,
+                    "source file grew during read",
+                ));
+            }
+        }
+        input.finish(observed)?;
+        if data.len() as u64 != observed.size {
+            return Err(DestinationDrivenError::at(
+                rel,
+                "source file changed during read",
+            ));
+        }
+        Ok(data)
+    }
 }
 fn outcome_error(message: impl Into<String>) -> DestinationDrivenOutcome {
     DestinationDrivenOutcome {
@@ -204,6 +235,11 @@ pub(crate) fn run_with_source<S: SourceAccess>(
         Ok(spool) => spool,
         Err(error) => return outcome_error(format!("cannot create name spool: {error}")),
     };
+    let pool = JobPool::new(
+        destination.clone(),
+        options.preserve_times,
+        options.cancelled.clone(),
+    );
     let mut engine = Engine {
         source_access: &mut *source_access,
         destination,
@@ -211,6 +247,8 @@ pub(crate) fn run_with_source<S: SourceAccess>(
         spool,
         stats: DestinationDrivenStats::default(),
         error: None,
+        pool: Some(pool),
+        next_job_id: 0,
     };
     engine.process_directory(
         &source_dir,
@@ -474,6 +512,151 @@ impl SourceAccess for LocalSourceAccess {
         })
     }
 }
+const BATCH_MAX_FILE_BYTES: u64 = 1024 * 1024;
+const BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+struct BatchJob {
+    id: u64,
+    rel: PathBuf,
+    source: Observed,
+    destination: Option<Observed>,
+    data: Vec<u8>,
+}
+
+struct JobResult {
+    #[allow(dead_code)]
+    id: u64,
+    outcome: Result<(bool, u64), DestinationDrivenError>,
+}
+
+struct JobPool {
+    sender: Option<std::sync::mpsc::SyncSender<BatchJob>>,
+    results: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<JobResult>>>,
+    stop: Arc<AtomicBool>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl JobPool {
+    fn new(destination: RootedFs, preserve_times: bool, cancelled: Arc<AtomicBool>) -> Self {
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 6);
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<BatchJob>(16);
+        let receiver = Arc::new(std::sync::Mutex::new(receiver));
+        let (result_sender, results) = std::sync::mpsc::channel::<JobResult>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for _ in 0..worker_count {
+            let receiver = Arc::clone(&receiver);
+            let result_sender = result_sender.clone();
+            let stop = Arc::clone(&stop);
+            let cancelled = Arc::clone(&cancelled);
+            let destination = destination.clone();
+            workers.push(std::thread::spawn(move || loop {
+                let job = {
+                    let lock = receiver.lock().unwrap();
+                    lock.recv()
+                };
+                let Ok(job) = job else { break };
+                let id = job.id;
+                let outcome = if stop.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
+                    Err(DestinationDrivenError::at(&job.rel, "cancelled"))
+                } else {
+                    let outcome = copy_job(&destination, preserve_times, &job);
+                    if outcome.is_err() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    outcome
+                };
+                if result_sender.send(JobResult { id, outcome }).is_err() {
+                    break;
+                }
+            }));
+        }
+        drop(result_sender);
+        Self {
+            sender: Some(sender),
+            results: Arc::new(std::sync::Mutex::new(results)),
+            stop,
+            workers,
+        }
+    }
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for JobPool {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.sender.take();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn copy_job(
+    destination: &RootedFs,
+    preserve_times: bool,
+    job: &BatchJob,
+) -> Result<(bool, u64), DestinationDrivenError> {
+    let rel = &job.rel;
+    let relative = RelativePath::new(rel.clone()).map_err(|error| {
+        DestinationDrivenError::at(rel, format!("invalid destination path: {error}"))
+    })?;
+    let expected = match &job.destination {
+        None => ExpectedDestination::Absent,
+        Some(observed) => match observed.identity {
+            Some(identity) => ExpectedDestination::Unchanged(identity),
+            None => {
+                return Err(DestinationDrivenError::at(
+                    rel,
+                    "destination file has no identity for staged replacement",
+                ))
+            }
+        },
+    };
+    let mut staged = destination
+        .begin_staged_file_with_expectation_blocking(&relative, expected)
+        .map_err(|error| DestinationDrivenError::at(rel, error.to_string()))?;
+    let prepare = (|| -> Result<(), DestinationDrivenError> {
+        staged
+            .file_mut()
+            .write_all(&job.data)
+            .map_err(|error| DestinationDrivenError::at(rel, error.to_string()))?;
+        let modified = if preserve_times {
+            Some(job.source.modified)
+        } else {
+            None
+        };
+        staged
+            .apply_metadata_blocking(Some(job.source.mode), modified)
+            .map_err(|error| DestinationDrivenError::at(rel, error.to_string()))?;
+        let staged_hash = staged
+            .staged_hash_blocking()
+            .map_err(|error| DestinationDrivenError::at(rel, error.to_string()))?;
+        if staged_hash != blake3::hash(&job.data) {
+            return Err(DestinationDrivenError::at(
+                rel,
+                "staged file digest mismatch",
+            ));
+        }
+        Ok(())
+    })();
+    match prepare {
+        Ok(()) => match staged.commit_finalized_blocking(&PublicationAdmission::default()) {
+            Ok(_) => Ok((job.destination.is_none(), job.data.len() as u64)),
+            Err(error) => Err(DestinationDrivenError::at(rel, error.to_string())),
+        },
+        Err(error) => {
+            let _ = staged.abort();
+            Err(error)
+        }
+    }
+}
+
 struct Engine<'a, S: SourceAccess> {
     source_access: &'a mut S,
     destination: &'a RootedFs,
@@ -481,6 +664,8 @@ struct Engine<'a, S: SourceAccess> {
     spool: NameSpool,
     stats: DestinationDrivenStats,
     error: Option<DestinationDrivenError>,
+    pool: Option<JobPool>,
+    next_job_id: u64,
 }
 
 impl<'a, S: SourceAccess> Engine<'a, S> {
@@ -505,6 +690,67 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
         } else {
             true
         }
+    }
+    fn submit_batch(&mut self, mut jobs: Vec<BatchJob>) -> bool {
+        if jobs.is_empty() {
+            return true;
+        }
+        let Some(pool) = self.pool.as_ref() else {
+            for job in &jobs {
+                match copy_job(self.destination, self.options.preserve_times, job) {
+                    Ok((created, bytes)) => {
+                        if created {
+                            self.stats.files_created = self.stats.files_created.saturating_add(1);
+                        } else {
+                            self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+                        }
+                        self.stats.bytes_transferred =
+                            self.stats.bytes_transferred.saturating_add(bytes);
+                    }
+                    Err(error) => return self.fail_error(error),
+                }
+            }
+            return true;
+        };
+        let expected = jobs.len();
+        for job in &mut jobs {
+            job.id = self.next_job_id;
+            self.next_job_id = self.next_job_id.saturating_add(1);
+        }
+        let sender = pool.sender.as_ref().expect("pool sender").clone();
+        let results = Arc::clone(&pool.results);
+        for job in jobs {
+            if sender.send(job).is_err() {
+                return self.fail(Path::new(""), "publication worker pool closed");
+            }
+        }
+        let mut received = 0usize;
+        while received < expected {
+            let next = { results.lock().unwrap().recv() };
+            match next {
+                Ok(result) => {
+                    received += 1;
+                    match result.outcome {
+                        Ok((created, bytes)) => {
+                            if created {
+                                self.stats.files_created =
+                                    self.stats.files_created.saturating_add(1);
+                            } else {
+                                self.stats.files_updated =
+                                    self.stats.files_updated.saturating_add(1);
+                            }
+                            self.stats.bytes_transferred =
+                                self.stats.bytes_transferred.saturating_add(bytes);
+                        }
+                        Err(error) => {
+                            let _ = self.fail_error(error);
+                        }
+                    }
+                }
+                Err(_) => return self.fail(Path::new(""), "publication worker pool closed"),
+            }
+        }
+        self.error.is_none()
     }
 
     fn process_directory(
@@ -532,6 +778,8 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
             }
             None => Vec::new(),
         };
+        let mut batch: Vec<BatchJob> = Vec::new();
+        let mut batch_bytes = 0usize;
         let mut source_index = 0usize;
         let mut destination_index = 0usize;
         while source_index < source_entries.len() || destination_index < destination_entries.len() {
@@ -578,11 +826,22 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
                 &child_rel,
                 source_entry,
                 destination_entry,
+                &mut batch,
+                &mut batch_bytes,
             ) {
                 break;
             }
+            if batch_bytes >= BATCH_MAX_BYTES {
+                let jobs = std::mem::take(&mut batch);
+                batch_bytes = 0;
+                if !self.submit_batch(jobs) {
+                    break;
+                }
+            }
         }
-        if self.error.is_some() {
+        let jobs = std::mem::take(&mut batch);
+        let submitted = self.submit_batch(jobs);
+        if self.error.is_some() || !submitted {
             return false;
         }
         self.finalize_directory(
@@ -595,6 +854,10 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
     }
 }
 impl<'a, S: SourceAccess> Engine<'a, S> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "directory merge context plus the pending batch"
+    )]
     fn handle_entry(
         &mut self,
         source_dir: &S::Dir,
@@ -602,6 +865,8 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
         rel: &Path,
         source: Option<Observed>,
         destination: Option<Observed>,
+        batch: &mut Vec<BatchJob>,
+        batch_bytes: &mut usize,
     ) -> bool {
         let Some(source) = source else { return true };
         match source.kind {
@@ -737,11 +1002,30 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
                     }
                     return true;
                 }
-                let Some(parent_destination_fd) = destination_fd else {
+                let Some(_parent_destination_fd) = destination_fd else {
                     return self.fail(rel, "destination parent is missing during publication");
                 };
-                let _ = parent_destination_fd;
-                self.copy_file(source_dir, &source, destination.as_ref(), rel)
+                if source.size <= BATCH_MAX_FILE_BYTES {
+                    if self.pool.as_ref().is_some_and(|pool| pool.stopped()) {
+                        return self.fail(rel, "cancelled");
+                    }
+                    match self.source_access.read_file_bytes(rel, source_dir, &source) {
+                        Ok(data) => {
+                            *batch_bytes += data.len();
+                            batch.push(BatchJob {
+                                id: 0,
+                                rel: rel.to_path_buf(),
+                                source,
+                                destination,
+                                data,
+                            });
+                            true
+                        }
+                        Err(error) => self.fail_error(error),
+                    }
+                } else {
+                    self.copy_file(source_dir, &source, destination.as_ref(), rel)
+                }
             }
             SliceKind::Symlink => self.fail(
                 rel,
