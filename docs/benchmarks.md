@@ -1048,6 +1048,35 @@ edits still took about 1.5 times as long as rsync without CPU limits. The
 shallow and flat controls do not use nested pages. Their variation is not
 evidence of a batching gain.
 
+### Rejected: keeping destination ancestors open across PULL updates
+
+A prototype reused up to 32 directory descriptors per active nested page
+writer. It checked each held directory by name through its parent at staging,
+publication and cleanup, including when retiring an idle staging directory.
+It kept the per-file destination checks. This avoided opening each ancestor
+again but still required a name lookup for every edge on each verification.
+
+Gentoo Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1. Median elapsed ms on
+`pull-nested-edit`, all six tool orders per row, uninstrumented release builds.
+The baseline is `2967cd6`. An earlier run overlapped heavy disk reads and is
+excluded.
+
+| Added reply delay | Baseline | Pins | rsync 3.5.2 | Pins faster than baseline |
+|---|---:|---:|---:|---:|
+| 0 ms | 216 | 247 | 137 | 1/6 |
+| 2 ms | 239 | 289 | 158 | 1/6 |
+| 30 ms | 627 | 668 | 391 | 0/6 |
+| 0 ms, CPUs 0 and 1 | 343 | 320 | 142 | 6/6 |
+
+Two more unrestricted zero-delay runs measured 200 → 244 and 210 → 240 ms
+(2/12 wins combined). On two CPUs, child CPU fell from 582 to 531 ms, but
+without affinity limits it rose from 788 to 824 ms in the first row.
+Reusing the catalogue's verified filesystem profile also lost 5/6 zero-delay
+comparisons. With that change and four writers instead of six, child CPU
+fell from 803 to 683 ms but elapsed time rose from 208 to 240 ms. Keep the
+ordinary parent walks for file updates. These runs do not isolate the cause
+of the slowdown.
+
 ## Reproduce
 
 Fedora 44, Linux 7.3.8, i9-13900KF, Btrfs, Rust 1.100.1, default release

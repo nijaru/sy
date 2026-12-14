@@ -276,8 +276,10 @@ async fn nested_updates_page_files_between_ordered_directory_phases() {
     let destination = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(source.path().join("a/b/c")).unwrap();
     std::fs::create_dir_all(destination.path().join("a/b")).unwrap();
-    std::fs::write(destination.path().join("a/b/update"), b"old").unwrap();
-    std::fs::write(source.path().join("a/b/update"), b"updated").unwrap();
+    for path in ["a/b/update", "a/b/sibling"] {
+        std::fs::write(destination.path().join(path), b"old").unwrap();
+        std::fs::write(source.path().join(path), path.as_bytes()).unwrap();
+    }
     std::fs::write(source.path().join("a/b/c/create"), b"created").unwrap();
     let (client, server) = tokio::io::duplex(4096);
     let (reader, writer) = tokio::io::split(server);
@@ -294,11 +296,11 @@ async fn nested_updates_page_files_between_ordered_directory_phases() {
         .execute(plan)
         .await
         .unwrap();
-    assert_eq!(summary.files_updated, 1);
-    assert_eq!(summary.files_transferred, 2);
+    assert_eq!(summary.files_updated, 2);
+    assert_eq!(summary.files_transferred, 3);
     client.finish().await.unwrap();
     server.await.unwrap().unwrap();
-    for path in ["a/b/update", "a/b/c/create"] {
+    for path in ["a/b/update", "a/b/sibling", "a/b/c/create"] {
         assert_eq!(
             std::fs::read(destination.path().join(path)).unwrap(),
             std::fs::read(source.path().join(path)).unwrap()
