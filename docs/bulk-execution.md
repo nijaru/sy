@@ -1,11 +1,254 @@
-# Bulk execution for one-way sync
+# Destination-driven execution
 
-The [architecture](architecture.md) defines the behavior to preserve. This
-document separates the current implementation from the proposed changes.
-Today pages cover eligible flat and shallow fresh copies in both directions,
-plus dense PULL updates, including nested updates. A page is not a transaction.
+**Target design, not implemented.** The [architecture](architecture.md)
+defines the contract, including changes to failure timing and directory
+timestamps. The [current implementation](#current-implementation) uses
+client-side planning and negotiated v5 pages. Those formats are not the
+design constraints for the replacement.
+
+## Why replace the core?
+
+On [nested PULL edits](benchmarks.md#batch-nested-pull-directory-finalization),
+moving 700 directories under seven more ancestors changed the zero-delay
+median from 138 to 190 ms for sy and 127 to 128 ms for rsync. Both sy
+cases already use file pages. Changing the page threshold cannot fix that
+difference. At +30 ms, sy took 532 ms versus 354 ms for rsync. These are
+process pipes with delayed peer output, not live SSH.
+
+Two separate problems matter:
+
+- **Time before useful work.** In a [nested profile](benchmarks.md#descriptor-growth-and-nested-pull-costs),
+  discovery and planning took 93 ms, including 8 ms in the seal. Removing
+  the seal alone cannot recover the whole gap. Let independent work start
+  before the last subtree is known. On PUSH, compare at the destination
+  instead of shipping its listing out and sending questions back.
+- **Work that grows with depth.** Represent shared ancestors once. Avoid
+  reopening a source directory solely to get a later timestamp. Today
+  seven sequential ancestor requests could expose seven reply delays;
+  measure the actual critical path rather than subtracting seven delays
+  from a benchmark. Destination postorder still matters.
+
+The [512-transfer boundary](benchmarks.md#dense-pull-updates) illustrates
+another cost of the existing design: one change in plan shape can switch
+the entire executor. Do not carry that rule into the new engine. Small files
+are ordinary records; large files add chunks, not a different scheduler.
+
+## One algorithm, three placements
+
+The initiator supplies typed operand intent, comparison, selection, limits,
+preservation and preview policy. Validate support before opening operands.
+The source advertises only selected entries and protection information.
+The destination runs the same reconciliation code locally, on the PUSH
+agent or on the PULL client. Return decisions and progress to the initiator
+for preview, itemization and JSON. Do not transfer a second copy of the
+destination tree to recreate the plan there.
+
+1. **List a directory.** Emit its ID, parent ID, native component, source
+   observation and ordered immediate entries, then an explicit successful
+   end marker. List children separately. A selected leaf uses a single
+   mapped slot, never a listing of its siblings. A contents-only root is
+   not a copied directory.
+2. **Compare locally.** Merge the source entries with the destination
+   listing. Check kept, excluded, selected and predicted names together
+   under the containing directory's rules. Use a separate bounded sort
+   for folded keys when native byte order isn't enough. An end marker
+   closes the name set, not the subtree or session.
+3. **Release ready work.** Once the directory is qualified and working
+   access is ready, enqueue independent child operations. Request only
+   payloads or extra observations that comparison needs. Skip satisfied
+   files without opening stages. A metadata-only item or a large basis
+   does not disable small records elsewhere.
+4. **Capture and publish.** Match requests to source-owned observations.
+   Read one opened version, verify completion and signal success only after
+   closing it. Bytes may stream into private staging earlier. The destination
+   verifies preparation, admits the mutation, checks the expected binding
+   and publishes each name. A failed input aborts its stage.
+5. **Close a subtree.** Track outstanding child work and staging cleanup
+   against the parent ID. Finalize a directory only when its listing is
+   complete and its children, cleanup and required deletions have succeeded.
+   Apply ordinary manifest mtimes locally, children first. Propagate completion
+   to the parent. A failed child never releases a parent for normal success.
+6. **Finish the run.** Require successful end-of-manifest, all requested
+   outcomes, joined workers and required finalization before optional source
+   removal. Recheck both endpoints while the connection is still live;
+   a remote receipt cannot directly unlink a source. Require clean protocol
+   shutdown and connector exit for overall success. Report confirmed work
+   even if a later step fails.
+
+### Directory records and bounds
+
+Use session-local IDs and a bounded store of native component bytes. Each
+directory record points to its parent. Each entry refers to its directory
+and carries kind, size, timestamps, identity and requested comparison facts.
+Keep destination observations local. Reconstruct paths for diagnostics and
+native lookup as needed. An ID never substitutes for a binding check.
+
+Validate ID ownership, parent references, component bounds, uniqueness,
+ordering and completion. Reject cycles, duplicate endings and entries after
+close. Keep a spillable source lookup for outstanding manifest entries;
+release it when the receiver has explicitly closed requests for that
+scope and no later operation needs the observation. A mirror may defer
+requests until the whole scan completes. Spill those observations rather
+than waiting for retirement to let discovery advance. On scratch exhaustion,
+fail and drain instead of waiting for a request that cannot yet arrive.
+Do not retain one descriptor per
+directory or one full pathname per queued descendant. Spill wide listings
+and deep continuations, including deferred parent completion state.
+
+Aim for one ordered merge linear in the two listing sizes after sorting,
+and one dependency update per child completion. Count actual path components
+visited separately: reacquiring an evicted directory still costs a walk.
+Limit resident bytes, open handles, pending records and scratch independently.
+A directory larger than the receive window must make progress by consuming
+records into bounded storage before its end marker arrives.
+
+### When streaming must wait
+
+| Operation | Required scope |
+|---|---|
+| Ordinary tree | Complete immediate names and required checks in the parent. No wait for unrelated descendant listings. |
+| Preview | Run comparison and checks to completion without any writer or destination creation. Report a failed preview as incomplete. |
+| Mirror | Finish both scans, source-ignore queries and the complete deletion-limit check before writes. Defer exact candidate deletion until main work and cleanup succeed. |
+| Backup or hardlink preservation | Reserve all potentially conflicting outputs or finish group planning before affected effects. Use a spillable whole-run plan if scope cannot be isolated. |
+| Source removal | Retain strong equality and completion observations through destination success. Recheck both endpoints before each source unlink. |
+| Permission-sensitive directories | Establish working access before children. Keep late source checks and destination binding checks for required final metadata. |
+
+These are dependencies in one engine, not permission to fall back to a
+different comparison policy. For example, a mirror with 70 changed files
+and too many deletions must still write **nothing**. In an ordinary copy,
+a later unreadable subtree may leave those 70 files published.
+
+## Native execution
+
+Use long-lived, joined blocking workers for filesystem operations. Keep
+Tokio for asynchronous transport, coordination and cancellation. Workers
+take ready work; do not reserve half the pool for idle directory tasks.
+Local copies use direct native copying, sparse extents or reflinks where
+qualified, without encoding a loopback manifest on the wire.
+
+The common path needs a directory, an input and a pending file. Create an
+exclusive stage in an owned private namespace or use a qualified unnamed
+inode. Reuse private directories when ownership, mount, access and cleanup
+permit it. Apply metadata and verify content before publication. For creates
+use native no-replace where available. For replacements compare the expected
+file immediately before rename. Report errors after the effect separately.
+Keep exchange, linked inodes, backups and uncertain network effects out of
+the ordinary single-link path. See [capture and publication](architecture.md#capture-and-publication)
+for the checks those operations require.
+
+## Remote streams
+
+Use a small number of logical flows on one framed connection. They are not
+one socket per flow or one stream per file. The same binary still runs as
+`sy __serve`. The connector starts and closes the channel; it does not
+implement synchronization.
+
+| Flow | Carries |
+|---|---|
+| Manifest | Source directory and entry records, protected slots, directory ends and terminal discovery status |
+| Requests | Destination-selected IDs, requested observations, basis signatures and transfer strategy |
+| Data | Small literals or bounded chunks, delta instructions, metadata, digest and capture completion or failure |
+| Results | Preview decisions, per-name effects, errors, cleanup status and final counts |
+| Control | Negotiation, credits, cancellation, drain and terminal status |
+
+Validate requests against the source's authorized set, not arbitrary paths
+supplied by the receiver. Bind each result to a session and operation.
+For PUSH, the agent publishes under the requested policy after successful
+capture, not after a second client command. For PULL, publication is local.
+Neither data acceptance nor released credit means a name has committed.
+
+**Progress rules:**
+
+- Reserve capacity for encoded and decoded bytes and record counts. Empty
+  files consume records. Respect both peers' budgets and explicit user
+  ceilings. Never equate network flight with native worker or handle count.
+- Drain manifest, request, data and result traffic concurrently. Reserve
+  independent capacity for control and failure messages. Release input
+  credit after consumption or bounded spooling, not after a later phase
+  that depends on the same channel. Flush short tails without waiting for
+  another request. Release native workers before waiting for a receipt.
+- Keep a bounded outcome window. Retire a prefix only when gap-free;
+  separately account for out-of-order commits. On failure close admission,
+  drain admitted work, abort owned stages and preserve cleanup errors.
+  If file 38 publishes before file 37 fails, report 38. If its receipt is
+  lost, the remote caller reports uncertainty, never a blind retry.
+
+## Migration and rejection criteria
+
+1. **Build a representative vertical slice.** Exercise ordinary regular-file
+   creates, replacements, skips, timestamp preservation and preview on local,
+   PUSH and PULL. Include the real CLI, both processes, bounded discovery,
+   late binding checks, staged verification, cancellation and partial results.
+   Use an isolated development entry path, not a new public speed flag.
+   Refuse unsupported combinations before effects. No synthetic manifest,
+   known fixture layout or unbounded in-memory index.
+2. **Prove or reject the architecture before porting advanced operations.**
+   Compare interleaved release builds against current sy and rsync on flat,
+   shallow, nested and deep trees. Test fresh, unchanged, sparse and dense
+   edits, mixed sizes, low descriptor limits and two CPUs. Include zero and
+   delayed pipes, then real SSH. Record first publication, last publication,
+   discovery end, critical reply waves, component visits, elapsed time,
+   CPU, bytes, memory and descriptors on both endpoints. Verify results
+   outside timing. Separate gains from changed semantics by testing the old
+   discovery barrier and late timestamp capture independently in the slice.
+3. **Exercise failure boundaries.** Inject an error in a later subtree,
+   a same-parent collision, a moved parent, a late target, source edits,
+   cancellation, a lost receipt and a nonzero connector exit. Test a listing
+   larger than credit, a blocked result consumer and corrupt spill data.
+   Check partial results, retained old files, no foreign cleanup and no
+   destructive work after failure. Keep the current suite for the old path;
+   replace only assertions tied to deliberately changed behavior.
+4. **Migrate and retire.** Bring over large-file strategies, filters,
+   preservation, backups, groups, mirroring and removal with their contract
+   tests. Version the private protocol and reject incompatible peers before
+   operand access. Never switch engines after dispatch. Update public docs
+   and release notes before switching defaults. Retire the old coordinator,
+   global seal, page/chain protocol variants and shape-specific scheduling
+   rules once coverage transfers. No durable sync database needs migration.
+
+The main risk is that native filesystem work still dominates once the
+replacement does equivalent work. If the slice cannot beat rsync on ordinary
+nested trees or regresses existing strengths, isolate the remaining cost
+before expanding it. Do not count skipped checks, missing outcomes or
+unbounded buffering as wins. A simpler plan reader alone would preserve
+the startup barrier and the PUSH planning round trips; rewriting the CLI,
+codecs or native copy primitives would not address either.
+
+## Evidence and limits
+
+A disposable feasibility test on Gentoo Linux 6.18, Btrfs, i9-13900KF, Rust
+1.99.1 and rsync 3.5.2 used the [pipe relay](benchmarks.md) with 2,800 × 1 KiB
+files. Six rotated samples per cell, median elapsed milliseconds. Delay applies
+to peer stdout only. The comparison used `-a --no-perms` for sy and rsync.
+Names, contents and descendant mtimes were checked after
+each run, including the source. This is not an SSH measurement.
+
+| Fresh PULL | sy `3db9217` | rsync | Probe: 256 ahead | Probe: 4,096 ahead |
+|---|---:|---:|---:|---:|
+| Flat, +0 ms | 358 | 86 | 61 | 61 |
+| Flat, +30 ms | 822 | 307 | 434 | 138 |
+| 700 directories, +0 ms | 674 | 94 | 77 | 71 |
+| 700 directories, +30 ms | 1,260 | 346 | 632 | 222 |
+
+The controlled comparison is **between the two probe columns**. Both used
+32-record requests, one sequential reader, one writer, a manifest, separate
+early and late directory reads, BLAKE3, staging and no-replace hardlink
+publication. The larger flight could request the entire fixture before the
+first file arrived. It did not open more destination files. At +30 ms the
+wide ranges were 630–634 versus 214–230 ms. At +0 ms the flat sy samples
+ranged from 140 to 549 ms; don't infer a stable baseline from that median.
+
+The probe knew the fixture shape, kept its manifest in memory and omitted sy's
+full planning, path confinement, negotiation, cancellation, cleanup and error
+semantics. It used a single terminal acknowledgement. **It is not a faster sy
+build.** The result supports decoupling read flight from open files. It does
+not establish production parity, the right credit size, or the cost of a
+fully checked receiver.
 
 ## Current implementation
+
+The rest of this document describes the existing v5 engine, not the target.
+The client builds a sealed plan before execution in both remote directions.
 
 ### PULL capture
 
@@ -181,263 +424,3 @@ source timestamps and pairs each with its destination identity. The agent
 applies them in request order, checking each binding and admission again.
 Both phases stop the page on the first error and use the chain protocol's
 prefix receipts. No receipt means no inferred success or automatic retry.
-
-## Direction: replace whole-plan eligibility with bounded runs
-
-Keep the shared planner and the native source and destination operations.
-Change the interface between them first. The planner already knows which
-names may change; the executor should choose how to carry each ready run.
-Changing the wire is a separate decision.
-
-### Why start here?
-
-In [the PULL boundary experiment](benchmarks.md#dense-pull-updates), 511 edits
-stayed on the scalar path. With 512 edits, pages cut the +2 ms median from
-305 to 136 ms. This is evidence for batching, not for a universal 512-file
-threshold. Today `PullScan::schedule` looks at the largest scanned source
-and basis, and `SyncPlan::supports_file_pages` checks a plan-wide flag.
-One oversized file, even an unchanged one, can rule out pages for thousands
-of small transfers. A metadata-only operation can do the same. PUSH page
-eligibility is narrower still.
-
-The other cost is depth. In [nested PULL](benchmarks.md#batch-nested-pull-directory-finalization),
-putting the same leaves under seven more ancestors increased the zero-delay
-median from 138 to 190 ms, while rsync took 127 and 128 ms. At +30 ms,
-batching sibling finalization cut 865 to 532 ms without using stale source
-metadata. The seven ancestors still require ordered finalization. A faster
-file path alone cannot remove that dependency.
-
-### Alternatives
-
-| Approach | Trade-off |
-|---|---|
-| Keep tuning whole-plan windows | Cheap to ship and sometimes effective, but one outlier can still change how every other file runs. First-entry delay includes enumeration, not just network latency. |
-| **Evolve the plan reader and executor together** | Reuse the same journal, native operations and negotiated messages. Mixed runs add boundary cases, but can be tested against scalar execution one operation at a time. |
-| Replace the remote subsystem | A continuous stream could remove per-page routing and reply waits. It would also need new backpressure, cancellation, failure and mixed-peer tests. Do this only if traces put those waits on the critical path after batching. |
-| Rewrite the engine or stream mutations during discovery | Starting earlier can hide setup time. It also risks publishing before a late alias, unreadable subtree or deletion-limit failure is known. A rewrite would have to recover native clone, sparse, mount, ACL and partial-failure behavior without evidence that replacing those parts helps. |
-
-The strongest objection to the incremental approach is that the full
-preflight barrier and native filesystem work may dominate even a perfect
-executor. On an already page-eligible nested tree, changing eligibility
-alone should buy nothing. Measure those costs separately. If they dominate,
-change the traversal or planning algorithm rather than adding another
-transport mode. Publishing before preflight succeeds would be a product
-change, not an implementation shortcut.
-
-## Target execution model
-
-1. **Discover and reconcile.** Keep the ordered, spillable scans, namespace
-   checks and sealed plan. Reconcile once, with the same selection, collision,
-   comparison and deletion policy for all directions. An unchanged run creates
-   no payload pipeline. A preview never opens a writer.
-2. **Schedule ready work.** A bounded cursor reads the plan. It can send a
-   run of independent reads ahead of native admission. Stop at
-   dependency boundaries, including backup work, respelling, type changes
-   and hardlink groups. Drain before switching to an exclusive operation.
-   Never reserve future work across a barrier that needs the same capacity.
-3. **Capture.** The source validates the selected path, identity and kind,
-   checks the opened version, reads bytes and requested metadata, then checks
-   the handle again. For small files one worker can do this for several
-   records sequentially. Close the reader before handing off a complete record.
-   A failed capture never emits a successful record for that item.
-4. **Receive and apply.** Match each record to an outstanding authorized item,
-   check its length and digest, then open a stage only when a native worker is
-   ready. Apply the actual captured metadata and reuse the existing destination
-   preparation, expectation, admission and publication operations. Report each
-   result, not the size of the batch. A worker may process many files; a file
-   owns its stage until commit or abort.
-5. **Drain.** Join every admitted worker. Only successful completion, including
-   required receipts and cleanup, permits the next destructive phase. Preserve
-   deletion, directory finalization and source removal dependencies. Connector
-   exit remains part of overall success.
-
-**Local:** lower the same decisions to native work. Keep direct copying,
-reflinks and sparse extents. No loopback protocol or mandatory digest pass.
-
-**PULL:** the client owns the plan and issues read requests. The agent returns
-captures. Only the client can admit local publication. A capture record is
-not permission to mutate its destination.
-
-**PUSH:** the client still owns the plan and captures the source. The agent
-validates each destination binding and prepares the stage. Require an explicit
-publish decision for each ID and report individual outcomes. Fresh creates can
-carry the decision with the literal. Work that requires a later decision must
-bound prepared stages independently of queued bytes.
-A full prepared queue must still accept publish and abort decisions. Do not
-reuse a PULL receipt as a PUSH commit, or promise the same latency for both.
-
-### Boundaries in a mixed plan
-
-Use one bounded cursor over the existing plan. Keep run-wide restrictions
-for options or peers that cannot support the same semantics. For each
-ready leaf, classify the actual source, destination, path and metadata
-requirements. Accumulate eligible records up to the negotiated byte and
-record limits. Flush before an incompatible operation, at a dependency
-boundary or at end of input. Never pull a later record across a barrier
-to fill a page. Start by draining before switching execution modes.
-
-For example, a run of small updates, one large delta and another run of
-small updates should use pages, the existing streaming transfer, then pages
-again. If the first run fails, drain it and do not start the delta. If an
-early page commits out of order, retain its individual results. A changed
-basis must not become a whole-file overwrite against a newer destination.
-A backup, group repair or spelling change keeps its own prerequisites.
-Do not batch an operation until all of its outcomes are representable.
-
-The cursor needs only the pending run and one lookahead record in addition
-to bounded in-flight work. Use the same admission, reporting and cleanup
-owners for a short tail as for a full page. No persistent state migration
-is needed: plans and ordinals live for one invocation. Keep the CLI,
-profiles, preview, itemization and JSON results independent of grouping.
-
-## Transport option if page waits dominate
-
-First reuse existing negotiated messages. If a trace justifies a new wire
-operation, test one bounded stream on the existing framed transport. Keep
-control and error traffic independently drainable. Start with a single ordered
-producer per direction; don't introduce a general task graph or per-file
-router entries. Keep large files, signatures and deltas on the existing
-streaming path. Flush a short page on a boundary or when no additional ready
-work is available; a partial page must never wait for its own reply.
-
-| Message | Meaning |
-|---|---|
-| Request page | Session-local ordinal range and bounded list of native relative paths, expected identities, sizes and capture intent. Reserve reply capacity first. |
-| Capture records | Exact requested ordinal, observed metadata, payload and digest, or explicit failure. Records can cross request-page boundaries in the response stream. |
-| Retirement | Contiguous prefix of consumed records, not a commit count. The next request can carry released capacity. |
-| Finish / abort | Confirm the final count and drain or cancel outstanding work. Missing records, extra data or premature EOF fail the operation. |
-
-Use ordinals only within the current operation. Start with paths and expected
-observations rather than an unbounded agent-side path table. Consider scan
-indices only if lookup storage and cleanup beat resending names. Reject wrong
-roles, ordinals, duplicates, size mismatches and oversized fields before
-allocation or mutation. Version the schema explicitly. Select the old path
-before dispatch when the capability is absent; never fall back after an
-uncertain effect.
-
-### Three independent limits
-
-- **Flight:** the receiver reserves a slot and the maximum decoded record
-  bytes, including metadata, before issuing a request. Count empty files.
-  Bound encoded requests and outstanding descriptions too. The sender may
-  not exceed the grant. Charge compression by decoded size. Reject records
-  too large for the lane before dispatch; send them through ordinary streaming.
-- **Native work:** use bounded, joined readers and writers. Charge descriptors,
-  scratch and stages separately. Explicit worker limits and constrained peers
-  remain ceilings. A read request does not reserve a destination handle.
-- **Outcomes:** keep a bounded ring keyed by ordinal. Release payload bytes
-  only when their last owner drops them. Release the outcome slot only after
-  the result is recorded. If a slow item blocks ordered retirement, stop
-  issuing work rather than growing the ring. A cumulative receipt is valid
-  only for a gap-free prefix; it cannot encode noncontiguous commits.
-
-Refill while work is draining, not after an entire window finishes. Initially
-use fixed bounded grants. Later size flight from observed useful throughput
-and reply delay, clamped to the two endpoints' limits. A scan duration alone
-is not a network measurement. If the plan ends, flush remaining work without
-waiting for another grant. Never hold inbound router permits while waiting
-for native work or for a control message queued behind that same permit.
-
-### Failure example
-
-Files 37 and 38 are ready. Writer 38 publishes first. Writer 37 encounters a
-late arrival. Stop new publication admission, preserve the arrival, join
-already admitted workers, abort owned unused stages and report 38 as committed.
-Neither the highest ordinal seen nor the last contiguous success describes
-this result. If PUSH loses a receipt, report dispatched but unconfirmed names
-as uncertain. Don't replay, mirror-delete or remove sources. Keep cleanup
-and transport errors alongside the primary failure.
-
-## Directory and setup costs
-
-Treat observations, not mutations, as the first directory batching unit.
-At preparation, request bounded groups of independent source directory checks.
-Use the same ordered dependency window for working access and parent creation.
-At finalization, **recapture** required source metadata after affected children,
-staging cleanup and deletion. Return per-name errors; don't replace late
-validation with scan metadata. A deep single chain and many siblings have
-different dependency shapes. Never require collecting the entire tree in RAM.
-
-For planning, test a compact directory record with a run-local parent index,
-native component, original identity or predicted absence, and filesystem
-profile. Resolve paths from these records only where needed. An index is
-not a filesystem identity or a substitute for checking a name. Keep records
-spillable and validate references, bounds and ordering on replay. A bounded
-active path can share prefix work across siblings; a deeper path must still
-work without a descriptor per level. Count actual component visits, including
-reopens. Do not assume a linear walk on every tree.
-
-Keep the existing phase barriers. Measure handshake,
-scan, namespace qualification, plan sealing and shutdown separately. Combine
-independent reads or messages before relaxing any barrier. Only then consider
-admitting leaves under prepared parents while other branches prepare. Let idle
-workers take ready work; a permanent directory/file split wastes capacity and
-has regressed delayed copies in prior trials.
-
-## Evidence and limits
-
-A disposable feasibility test on Gentoo Linux 6.18, Btrfs, i9-13900KF, Rust
-1.99.1 and rsync 3.5.2 used the [pipe relay](benchmarks.md) with 2,800 × 1 KiB
-files. Six rotated samples per cell, median elapsed milliseconds. Delay applies
-to peer stdout only. The comparison used `-a --no-perms` for sy and rsync.
-Names, contents and descendant mtimes were checked after
-each run, including the source. This is not an SSH measurement.
-
-| Fresh PULL | sy `3db9217` | rsync | Probe: 256 ahead | Probe: 4,096 ahead |
-|---|---:|---:|---:|---:|
-| Flat, +0 ms | 358 | 86 | 61 | 61 |
-| Flat, +30 ms | 822 | 307 | 434 | 138 |
-| 700 directories, +0 ms | 674 | 94 | 77 | 71 |
-| 700 directories, +30 ms | 1,260 | 346 | 632 | 222 |
-
-The controlled comparison is **between the two probe columns**. Both used
-32-record requests, one sequential reader, one writer, a manifest, separate
-early and late directory reads, BLAKE3, staging and no-replace hardlink
-publication. The larger flight could request the entire fixture before the
-first file arrived. It did not open more destination files. At +30 ms the
-wide ranges were 630–634 versus 214–230 ms. At +0 ms the flat sy samples
-ranged from 140 to 549 ms; don't infer a stable baseline from that median.
-
-The probe knew the fixture shape, kept its manifest in memory and omitted sy's
-full planning, path confinement, negotiation, cancellation, cleanup and error
-semantics. It used a single terminal acknowledgement. **It is not a faster sy
-build.** The result supports decoupling read flight from open files. It does
-not establish production parity, the right credit size, or the cost of a
-fully checked receiver.
-
-## Migration and rejection criteria
-
-1. **Measure the fallback first.** Compare the same dense PULL with and
-   without one unchanged file above 16 KiB. Add a changed large file in the
-   middle, a metadata-only change, and 511/512-transfer controls. Record the
-   selected path, time to first publication, page and scalar counts, elapsed
-   time and CPU. Compare equivalent trees between builds; adding a file
-   is not itself an A/B test of the implementation.
-2. **Try the smallest change.** Use planned transfer sizes instead of
-   scan maxima for PULL eligibility where no other decision needs those
-   maxima. Prove that large unchanged files never enter pages and large
-   changed bases still take the correct path. Then evaluate mixed runs,
-   including short tails, failures on both sides of a boundary, and slow
-   readers. Keep the ordinary streaming path for large files and deltas.
-3. **Measure the nested control independently.** Time scan, ordered merge,
-   access qualification, seal, journal replay, transfer and late directory
-   observations. Count path components and reply waves, not just requests.
-   Compare flat, sibling-heavy and single-chain trees. Test sharing a
-   verified prefix within one preflight traversal before retaining more
-   descriptors across workers. Recheck the original bindings on both sides
-   of a branch, predicted absences, mount changes and spill behavior.
-4. **Consolidate only after parity.** Reuse run formation for PUSH where
-   publication orders and receipts can express the same outcomes. Keep
-   local native batches and the existing byte strategies. Remove superseded
-   scheduling rules once the new path wins on the workloads they served.
-   Negotiate any wire extension before dispatch; test both mixed-version
-   directions. A missing receipt never permits fallback.
-
-Compare interleaved release builds with current sy and rsync. Include
-unchanged, sparse-edit, flat, nested, large-file and constrained controls;
-separate added pipe delay from real SSH. Verify both trees, preserved
-metadata, skipped identities, per-name results and cleanup. Exercise peer
-loss, corrupt replies, cancellation, blocked pipes and trees much larger
-than the flight budget. Check peak memory and descriptors on both ends.
-Reject a change that depends on unbounded lookahead, changes the failure
-contract, or cannot beat the simpler path reliably on its intended work.

@@ -3,8 +3,10 @@
 These are comparisons at specific revisions, not a scorecard for the latest
 checkout. Start with [nested PULL edits](#batch-nested-pull-directory-finalization)
 and the [descriptor experiment](#descriptor-growth-and-nested-pull-costs)
-for the current design discussion. See [reproduction](#reproduce) for the
-fixtures and limits.
+for the measurements behind the [replacement design](bulk-execution.md).
+These results are for the existing engine and experiments, not a benchmark
+of the proposed destination-driven engine. See [reproduction](#reproduce)
+for the fixtures and limits.
 
 At `da18894`, sy was faster in all 75 local pairs. Over process pipes, rsync
 was faster in all 80 pairs on the 2,800-file trees. Single-file results were

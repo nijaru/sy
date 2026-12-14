@@ -1,8 +1,10 @@
 # Contributing to sy
 
-Read [the architecture](docs/architecture.md) for the sync engine's scope
-and contracts. [README.md](README.md) describes delivered usage and release
-status.
+[README.md](README.md) describes current behavior. Read the
+[architecture](docs/architecture.md) for the replacement contract and
+release gates, and [execution design](docs/bulk-execution.md) for the
+migration and current v5 paths. Keep existing behavior covered until its
+replacement is explicitly tested and shipped.
 
 ## Build
 

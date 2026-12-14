@@ -2,8 +2,9 @@
 
 Build a fast one-way synchronizer for Linux and macOS. Familiar rsync behavior
 matters more than wire compatibility. [README](../README.md) describes delivered
-features and limitations. This document defines the behavior a replacement
-implementation must preserve, not a fixed sequence of tasks or messages.
+features and limitations. This document defines the **replacement design**,
+not the behavior of the current binary. The [execution design](bulk-execution.md)
+describes the migration and the existing v5 paths.
 
 ## Performance goals
 
@@ -18,100 +19,81 @@ discovery and planning, directory work, file transfer, publication and shutdown.
 Compare interleaved release builds on the same host and verify results outside
 timing. Record variation, not just the fastest run. See [benchmarks](benchmarks.md).
 
-## Design decision: one plan, bounded runs of work
+## Decision: reconcile at the destination
 
-Keep one engine and change how it executes a plan. A user copying a source
-checkout, updating a backup over SSH or previewing a mirror needs the same
-answer about which names will change. The filesystem and the connection
-can call for very different ways to do that work.
+Replace the synchronization core, not the whole tool. The destination
+compares the source manifest with local observations and schedules work as
+directories become ready. The initiator chooses policy and reports results.
+Moving the planner must not change which files a command selects.
 
-The target design below is not a claim that all paths use it today.
-[Bulk execution](bulk-execution.md) records current eligibility, the migration
-and the evidence that would justify replacing more of the implementation.
-The behavioral requirements in this document apply throughout.
-
-1. **Map and inspect.** Resolve operands and selection once. Each endpoint
-   produces ordered observations. Overlap independent scans. Merge in order,
-   keeping bounded buffers and spilling when necessary. A selected leaf
-   needs only its own mapping and observations, not a parent listing.
-2. **Decide once.** Produce a replayable sequence of changes, the directory
-   work they require and any destructive candidates. Keep counts for skipped
-   entries without replaying them unless a later decision needs them. Finish
-   discovery and required preflight before admitting effects. Preview stops
-   here. A late collision or exceeded deletion limit must still leave the
-   destination untouched.
-3. **Execute ready runs.** Group consecutive independent operations by what
-   they need, not by the largest file or deepest path anywhere in the tree.
-   A small literal, a streamed delta and a hardlink group have different
-   execution needs, not different sync policies. A page is a way to carry
-   several decisions; it grants no extra permission. Keep native copying
-   local. Pipeline remote reads and writes independently of open files.
-4. **Account and drain.** Record outcomes per name. Stop new admission on
-   failure and join owners of outstanding work. Only successful prerequisites
-   release deletion, final metadata and source removal, in that order.
-
-Use stable Rust for native filesystem work and bounded workers. Keep async I/O
-at the transport and coordination boundaries. Neither a durable database nor
-an always-running daemon is needed for a one-shot copy. A new connector
-should only have to establish and close the channel, not reproduce sync policy.
-
-### Owners
-
-| Owner | Responsibilities |
-|---|---|
-| Run coordinator | Policy, operand mapping, discovery success, work admission, dependency ordering, cancellation/drain, deletion gates, results |
-| Source session | Enumeration, opening selected inputs, handle-bound bytes/preservation, per-file change detection, explicit final removal |
-| Destination session | Inspection, directory setup, private staging, expected-destination checks, publication, backups, deletion and cleanup |
-| Byte strategy | Populate staging with whole/native/sparse/reflink/delta copying; no publication or deletion permission |
-| Remote session | Encode the same source/destination operations, bounded multiplexing, capability negotiation and connection lifecycle |
-| Connector | Establish an authenticated channel, report peer/exit failures, finish or abort the connection |
-
-Policy belongs in one place for local copies, PUSH and PULL. Today
-`src/sync/policy.rs` translates options, `src/engine/controller.rs` coordinates
-the plan and `src/engine/executor.rs` executes actions. The CLI and private
-agent (`sy __serve`) are the same binary. The connector owns OpenSSH invocation,
-configuration, authentication and exit status, never reconciliation.
-
-A file is a unit of correctness and reporting. It need not be a separate task,
-request or network round trip. Group independent work and overlap stages when
-the dependencies below permit it. Change internal interfaces, scheduling,
-storage, byte algorithms and the private protocol as measurements warrant.
-Retire superseded paths rather than maintaining competing engines.
-
-## Which checks earn their cost?
-
-Keep checks that can change a decision, protect a different object, or tell
-us what actually happened. A repeated lookup is not a stronger guarantee
-just because it runs in another layer. Before removing it, identify what
-can change between observations and which later action relies on the result.
-
-| Decision | Failure it prevents | Work to avoid |
+| Command | Source produces the manifest and bytes | Destination reconciles and publishes |
 |---|---|---|
-| Check operand overlap, use no-follow handles and verify the intended parent at publication | An open directory can be moved outside the target. Its descriptor still works there. | Reconstructing the same ancestry in every adapter, or replaying unrelated source paths. |
-| Check the opened source against the plan and bracket the read | A replacement file supplies bytes while the old file supplies metadata. | Reopening the input to retrieve information already captured from that version. |
-| Qualify names, access and mount behavior before writes | Distinct source names collapse, a backup overwrites a kept name, or a late refusal leaves a partial copy. | Recomputing a known parent profile for every child. A byte-exact root does not prove all descendants are byte-exact. |
-| Keep staging private through final metadata and check the expected target late | A named temporary file can become readable when its final mode or ACL is applied. A destination edit can arrive during transfer. | Creating a private directory per file when an owned one can be reused. Prefer a native no-replace operation for creates where available. |
-| Verify remote reconstruction and bind outcomes to names | Valid transport bytes can still produce the wrong file from a delta basis. A read acknowledgement does not prove publication. | Holding open files while waiting for unrelated receipts, or requiring a separate round trip for every result. |
-| Track shared inode changes and uncertain filesystem effects when relevant | Replacing one hardlink changes the remaining links' observations. A network rename can succeed despite an error reply. | Making ordinary independent single-link replacements wait behind unrelated retirement work. |
-| Recapture directory metadata after descendants and confirm final effects | A directory can be replaced during transfer. A successful rename alone cannot authorize later source deletion. | Finalizing clean subtrees with no work, or issuing one request per independent sibling. |
+| Local | Local | Local, without wire encoding |
+| PUSH | Client | Agent |
+| PULL | Agent | Client |
 
-The plan records original observations. A newer lookup can reject a plan,
-not silently replace its observations. Keep that distinction even if the
-catalogue, index, checksums, caches or wire encoding change. Detect corrupt
-scratch records; do not build a history of every namespace change. Internal
-checksums are not authentication against someone controlling the process.
+Today the client plans both remote directions. On PUSH that sends
+destination observations to the client and namespace questions back to
+the agent. Instead, send the selection and preservation policy once and
+keep name comparison, mount qualification, basis choice and mutation
+decisions beside the filesystem they concern. The source alone evaluates
+source ignore rules, authorizes reads and performs explicit source removal.
+The destination must obtain source protection decisions for destination-only
+names before treating them as deletable.
 
-For ordinary small PULL updates, `RootedNamespaceTransaction::publish_blocking`
-already has a single-link branch. `RootedStagedFile::commit_finalized_blocking`
-checks the published leaf through the just-verified parent. Counting every
-check in the general exchange and hardlink branch overstates the cost of
-this path. Likewise, discovery and plan journals already have resident
-buffers. Profile actual spills before changing storage.
+Keep the CLI and profiles, stable Rust, native filesystem and copy primitives,
+BLAKE3, rolling delta, zstd and the external OpenSSH connector. Replace the
+whole-tree coordinator, global destination seal, general transaction path
+for ordinary files and per-operation RPC scheduling. Retain one implementation
+of selection and comparison across directions. Do not build a second permanent
+engine, persistent index, daemon or connector-specific policy.
 
-A check at a different time may be essential after blocking I/O, a native
-mutation, a handoff or admission. For example, a post-rename mismatch must
-be reported as a committed operation with a later failure, not retried as an
-unstarted copy. Test the intervening change, not the number of `stat` calls.
+## Changes to the user contract
+
+These are intentional changes for the new engine. Until it ships, keep the
+current behavior and its tests. Do not silently select different guarantees
+by tree size, connection speed or peer version.
+
+| Situation | Current engine | Replacement |
+|---|---|---|
+| A later subtree cannot be read or contains an unsupported entry | Discovery and preflight precede writes. | An ordinary copy may already have published independent work. Stop, report it and suppress destructive phases. |
+| A name collides in a later directory | Whole-plan collision checks precede writes. | Reject before changing the conflicting names or descending through an ambiguous parent. Earlier independent directories may have changed. |
+| A source directory changes after enumeration | Finalization recaptures required source metadata after descendants. | For timestamp-only preservation, apply the enumerated mtime in postorder. A later edit may need another run. Keep fresh checks for access-sensitive metadata and destructive operations. |
+| A mirror exceeds its deletion limit | No writes. | Still no writes. Mirror plans must finish discovery, protection and limit checks first. |
+| Preview | No destination mutations. | Still none. Run the same selection and feasibility checks to completion; never start writers. |
+
+One question remains open: whether ordinary remote literals should verify
+the incoming bytes instead of rereading the staged file. **Keep staged
+verification until this is decided.** An incoming digest and successful
+writes do not detect an incorrect stage. Test that difference explicitly;
+retain staged verification for requested verification and reconstructed
+deltas. A change to the default requires a documented user-visible decision.
+
+## Ownership and lifetime
+
+- **Directory:** native component and parent ID, observed identity or
+  expected absence, destination rules and pending children. Hold a no-follow
+  handle while active. A descriptor survives a move outside the target, so
+  check the intended binding before mutation. Reopening must match the
+  original observation; it cannot adopt a replacement.
+- **Input file:** the source owns one opened version through byte and metadata
+  capture. Check it at completion and close it before publication. No later
+  stage reopens it implicitly.
+- **Pending file:** the destination owns an exclusive stage, expected target,
+  metadata and integrity result until publication or abort. Keep staging
+  private through final permissions: a named 0600 file can become readable
+  before rename when its final mode or ACL is applied.
+- **Outcome:** record each confirmed effect independently of transport
+  credit. Distinguish not started, failed before publication, published,
+  published with later failure, and uncertain. A missing reply cannot
+  authorize a retry, deletion or source removal.
+
+Specialize the operations that need extra state. Shared destination inodes
+can change link count and ctime when sy replaces another name, even without
+`-H`. Track those changes where needed, not behind a lock spanning every
+ordinary rename. Backups, group publication, exchange and uncertain network
+effects retain their own prerequisites and cleanup. A byte-copy strategy
+never decides to publish or delete.
 
 ## Scope and failure model
 
@@ -183,10 +165,23 @@ it does not change the comparison policy or the contents-only root rule.
 
 ## Planning and admission
 
-Enumerate and reconcile with bounded memory, descriptors and queued work.
-Use spill storage for large ordered scans, plans, signature indexes and
-completion records. Detect malformed or truncated scratch data. Avoid a
-second full-tree representation when an ordered merge suffices.
+For ordinary copies the admission unit is a directory, not the whole tree.
+Receive its complete immediate name set, including protected slots. Merge it
+with the local listing, qualify names and access, and resolve conflicts before
+admitting child operations. Do not require a complete descendant listing to
+copy a ready sibling. A failed or truncated listing cannot close a directory.
+
+Use broader planning only for broader dependencies. Reserve overlapping
+backup outputs before writes, resolve group membership and metadata before
+publishing a hardlink group, and finish mirror planning before any mutation.
+If the scope of a conflict cannot be bounded locally, plan the whole affected
+set first. Reject unsupported options at setup; report errors discovered
+later with exact partial progress.
+
+Bound memory, descriptors and queued work. Spill large listings, deferred
+decisions, signature indexes and completion records. Detect malformed or
+truncated scratch data. Avoid a second full-tree representation when an
+ordered merge suffices.
 
 Resolve destination case, normalization and mount behavior per parent.
 Reject ambiguous collisions before modifying the affected namespace. Preserve
@@ -278,9 +273,13 @@ and let an unexpected nonempty directory fail rather than recursively erasing
 unknown children. Report required cleanup/finalization failures distinctly.
 
 Finalize directory metadata after affected descendants, staging cleanup and
-deletion. Capture required source metadata at finalization, not from a stale
-scan or early preparation. Apply copied-root times before final restrictive
-permissions. Directory changes are not atomic subtree transactions.
+any required deletion. For ordinary timestamp-only work, use the manifest
+mtime without a final source round trip. Revalidate the destination directory
+before applying it. If policy retains destination metadata, restore that
+instead. Recapture required permission, ACL, xattr and flag observations at
+finalization and check the source binding. Apply copied-root times before
+final restrictive permissions. Directory changes are not atomic subtree
+transactions.
 
 `--remove-source-files` is a separate final phase after successful destination
 publication, deletion and required finalization. Quick equality alone is not
@@ -308,11 +307,12 @@ process limits before creating workers. A failed or stalled stream must not
 prevent control messages needed to drain it. Reserve receive capacity and
 release scan credit continuously; a larger queue alone cannot prevent cycles.
 
-An acknowledgement of verified capture is not a publication receipt. PUSH
-requires explicit publication for each file. For fresh creates the client can
-send that decision with the verified literal after closing the source. PULL
-closes the source producer before local publication. A batch must identify
-confirmed effects and stop on error.
+An acknowledgement of verified capture is not a publication receipt.
+The destination admits each publication under the negotiated operation
+and current cancellation state. A successful end-of-file record confirms
+source closure, not permission to bypass destination checks. No extra
+per-file authorization RPC is required for ordinary copies. Return outcomes
+in batches without losing per-name status. Stop new admission on failure.
 Do not infer success or retry an uncertain mutation after lost contact.
 
 Cancellation closes new work/publication admission promptly. A running native
@@ -331,6 +331,10 @@ A candidate is ready only when the delivered CLI, capability assertions,
 documentation and implementation agree, and:
 
 - Local, PUSH and PULL exercise the same contract suite on Linux and macOS.
+  Before switching defaults, document changed failure timing and directory
+  timestamps in the README, help where applicable and release notes. Test
+  partial progress after late discovery errors separately from no-write
+  failures in globally gated plans.
 - Interrupted/failing copy preserves OLD before regular-file publication;
   metadata failures, type transitions and post-publication errors are explicit.
 - Discovery/filter/worker errors suppress deletion; late arrivals survive;
