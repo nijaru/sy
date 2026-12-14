@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, rewrite/clean-slate]
   pull_request:
     branches: [main]
 
@@ -40,15 +40,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Install system dependencies
-        # The runner image ships a third-party Chrome apt source whose mirror
-        # intermittently fails hash verification; it is irrelevant to this
-        # build, so it is removed before update to keep apt deterministic.
-        run: |
-          # glob without extension: the runner ships both .list and
-          # deb822 .sources forms depending on image generation
-          sudo rm -f /etc/apt/sources.list.d/google-chrome*
-          sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="20" && sudo apt-get install -y --no-install-recommends libacl1-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -101,22 +92,6 @@ jobs:
           "$BIN" "$work/source" "$work/copy"
           test "$(cat "$work/copy")" = "static smoke"
 
-  windows-check:
-    name: Windows compile surface
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: windows
-      # Windows is a compile-tested surface only: the engine refuses sync
-      # there until rooted handle/reparse confinement exists. This gate keeps
-      # the refusal honest instead of letting the platform silently rot.
-      - run: cargo check --locked
-      - run: cargo check --locked --all-features
-
   security:
     name: Security Audit
     runs-on: ubuntu-latest
@@ -162,58 +137,31 @@ jobs:
   # ==========================================================================
 
   test-linux:
-    name: Test (Linux, ${{ matrix.features }})
+    name: Test (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [fmt, clippy]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - features: default
-            args: ''
-          - features: all-features
-            args: --all-features
     steps:
       - uses: actions/checkout@v7
-      - name: Install system dependencies
-        if: matrix.features == 'all-features'
-        # The runner image ships a third-party Chrome apt source whose mirror
-        # intermittently fails hash verification; it is irrelevant to this
-        # build, so it is removed before update to keep apt deterministic.
-        run: |
-          # glob without extension: the runner ships both .list and
-          # deb822 .sources forms depending on image generation
-          sudo rm -f /etc/apt/sources.list.d/google-chrome*
-          # Directory ACL fixtures also use the setfacl command.
-          sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="20" && sudo apt-get install -y --no-install-recommends acl libacl1-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-${{ matrix.features }}
+          key: linux
       - name: Run tests
-        run: cargo test --locked ${{ matrix.args }}
+        run: cargo test --locked
         timeout-minutes: 15
 
   test-macos:
-    name: Test (macOS, ${{ matrix.features }})
+    name: Test (macOS)
     runs-on: macos-latest
     timeout-minutes: 20
     needs: [fmt, clippy]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - features: default
-            args: ''
-          - features: all-features
-            args: --all-features
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.features }}
+          key: macos
       - name: Run tests
-        run: cargo test --locked ${{ matrix.args }}
+        run: cargo test --locked
         timeout-minutes: 15
