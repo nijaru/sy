@@ -54,9 +54,11 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
   `--delete-excluded`, `--max-delete` with a zero-writes pre-count
   gate). Remaining: metadata completeness (xattrs/ACLs), hardlink
   groups, backups, `--remove-source-files`.
-- **M4:** performance gates against rsync on flat/shallow/nested/deep
-  ordinary trees (see [benchmarks.md](benchmarks.md)); retire any
-  remaining compatibility shims.
+- **M4 (early local evidence):** `scripts/clean-slate-bench.py` on an
+  idle desktop, `-a`, medians of six interleaved runs: nested-edit
+  sy 81 ms/80 cpu vs rsync 143/127; flat-edit 77/76 vs 131/100;
+  nested-fresh 53/52 vs 109/98; nested-unchanged 11/11 vs 66/29.
+  Remote and deep-tree gates remain.
 
 ## Parity gates
 
