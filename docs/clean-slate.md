@@ -61,7 +61,10 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
   idle desktop, `-a`, medians of six interleaved runs: nested-edit
   sy 81 ms/80 cpu vs rsync 143/127; flat-edit 77/76 vs 131/100;
   nested-fresh 53/52 vs 109/98; nested-unchanged 11/11 vs 66/29.
-  Remote and deep-tree gates remain.
+  Remote PULL over a pipe shim (nested-edit, interleaved with local):
+  129 ms/133 cpu vs 85/85 local — still ahead of the rsync-local
+  143 ms reference and the old engine's ~190 ms remote nested-edit.
+  Deep-tree gates remain.
 
 ## Parity gates
 
