@@ -7,7 +7,8 @@
 //! agent against a local source served over the same channel (PUSH).
 
 use crate::engine::{
-    build_signature_map, delta_block_size, list_immediate, metadata_identity, run_remote,
+    build_signature_map, delta_block_size, list_immediate, metadata_identity,
+    open_root_relative_file, read_root_relative_link, remove_root_relative_entry, run_remote,
     run_remote_path, run_single_file, scan_delta_ops, DeltaOp, DeltaSignature, FilterRule, Kind,
     Observed, Options, Outcome, SourceAccess, SourceInput, Stats, SyncError,
 };
@@ -18,7 +19,6 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -697,16 +697,11 @@ fn stream_file<R: Read, W: Write>(
     expected_size: u64,
     compress: bool,
 ) -> io::Result<()> {
-    let path = root.join(rel);
-    let mut file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-    {
+    let mut file = match open_root_relative_file(root, rel) {
         Ok(file) => file,
         Err(error) => {
             return io.write_message(&Message::FileError {
-                message: format!("cannot open source file: {error}"),
+                message: format!("cannot open source file: {}", error.message),
             });
         }
     };
@@ -786,16 +781,11 @@ fn serve_delta<R: Read, W: Write>(
     block_size: u32,
     entries: Vec<SigEntryWire>,
 ) -> io::Result<()> {
-    let path = root.join(rel);
-    let mut file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-    {
+    let mut file = match open_root_relative_file(root, rel) {
         Ok(file) => file,
         Err(error) => {
             return io.write_message(&Message::FileError {
-                message: format!("cannot open source file: {error}"),
+                message: format!("cannot open source file: {}", error.message),
             });
         }
     };
@@ -911,31 +901,22 @@ fn serve_loop<R: Read, W: Write>(
             )?,
             Message::RemoveSource { rel } => {
                 let rel_path = path_from_bytes(&rel);
-                let path = root.join(&rel_path);
-                let reply = match std::fs::symlink_metadata(&path) {
-                    Ok(meta) if meta.is_dir() => Message::FileError {
-                        message: "refusing to remove a directory as a source file".into(),
-                    },
-                    Ok(_) => match std::fs::remove_file(&path) {
-                        Ok(()) => Message::RemoveOk,
-                        Err(error) => Message::FileError {
-                            message: format!("cannot remove source file: {error}"),
-                        },
-                    },
+                let reply = match remove_root_relative_entry(root, &rel_path) {
+                    Ok(()) => Message::RemoveOk,
                     Err(error) => Message::FileError {
-                        message: format!("cannot inspect source file: {error}"),
+                        message: format!("cannot remove source file: {}", error.message),
                     },
                 };
                 io.write_message(&reply)?;
             }
             Message::ReadLink { rel } => {
                 let rel_path = path_from_bytes(&rel);
-                match std::fs::read_link(root.join(&rel_path)) {
+                match read_root_relative_link(root, &rel_path) {
                     Ok(target) => io.write_message(&Message::LinkTarget {
                         target: path_bytes(&target),
                     })?,
                     Err(error) => io.write_message(&Message::FileError {
-                        message: format!("cannot read symlink target: {error}"),
+                        message: format!("cannot read symlink target: {}", error.message),
                     })?,
                 }
             }

@@ -10,13 +10,13 @@
 //! `docs/clean-slate.md` for the milestone plan.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -209,6 +209,414 @@ pub fn metadata_identity(meta: &fs::Metadata) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// Reject relative paths that could escape a held root directory.
+/// `CurDir` components are harmless and accepted; every other
+/// component must be a plain name.
+pub(crate) fn validate_rel(rel: &Path) -> Result<(), SyncError> {
+    for component in rel.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SyncError::at(rel, "path escapes its root directory"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sync_io_error(rel: &Path, context: &str, error: &io::Error) -> SyncError {
+    SyncError::at(rel, format!("{context}: {error}"))
+}
+
+fn c_string(name: &OsStr, rel: &Path) -> Result<CString, SyncError> {
+    CString::new(name.as_bytes())
+        .map_err(|_| SyncError::at(rel, "path component contains a NUL byte"))
+}
+
+pub(crate) fn open_root_fd(root: &Path) -> io::Result<File> {
+    let c = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
+    let c = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))?;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags) };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+fn normal_components(rel: &Path) -> Vec<OsString> {
+    rel.components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_os_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn open_rel_dir(root: &File, rel: &Path) -> Result<File, SyncError> {
+    validate_rel(rel)?;
+    let mut current = root
+        .try_clone()
+        .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
+    for name in normal_components(rel) {
+        current = open_at(
+            &current,
+            &name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
+    }
+    Ok(current)
+}
+
+fn open_rel_parent_and_name(root: &File, rel: &Path) -> Result<(File, OsString), SyncError> {
+    validate_rel(rel)?;
+    let names = normal_components(rel);
+    let Some(name) = names.last().cloned() else {
+        return Err(SyncError::at(rel, "source path has no final component"));
+    };
+    let mut current = root
+        .try_clone()
+        .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
+    for parent in &names[..names.len() - 1] {
+        current = open_at(
+            &current,
+            parent,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
+    }
+    Ok((current, name))
+}
+
+pub(crate) fn open_rel_file(root: &File, rel: &Path) -> Result<File, SyncError> {
+    let (parent, name) = open_rel_parent_and_name(root, rel)?;
+    open_at(
+        &parent,
+        &name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+    .map_err(|error| sync_io_error(rel, "cannot open source file", &error))
+}
+
+pub(crate) fn open_root_relative_file(root: &Path, rel: &Path) -> Result<File, SyncError> {
+    validate_rel(rel)?;
+    let root_fd = open_root_fd(root)
+        .map_err(|error| sync_io_error(rel, "cannot open source root", &error))?;
+    open_rel_file(&root_fd, rel)
+}
+
+fn stat_at(dir: &File, name: &OsStr, rel: &Path) -> Result<libc::stat, SyncError> {
+    let c = c_string(name, rel)?;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(sync_io_error(
+            rel,
+            "cannot inspect source entry",
+            &io::Error::last_os_error(),
+        ));
+    }
+    Ok(stat)
+}
+
+fn observed_from_stat(name: OsString, stat: &libc::stat) -> Observed {
+    let mode = stat.st_mode as u32;
+    let kind = match mode & libc::S_IFMT as u32 {
+        x if x == libc::S_IFDIR as u32 => Kind::Directory,
+        x if x == libc::S_IFREG as u32 => Kind::File,
+        x if x == libc::S_IFLNK as u32 => Kind::Symlink,
+        _ => Kind::Special,
+    };
+    let (seconds, nanos) = (stat.st_mtime, stat.st_mtime_nsec as u32);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(stat.st_dev as u64).to_le_bytes());
+    hasher.update(&(stat.st_ino).to_le_bytes());
+    Observed {
+        name,
+        kind,
+        size: if stat.st_size < 0 {
+            0
+        } else {
+            stat.st_size as u64
+        },
+        modified_seconds: seconds,
+        modified_nanoseconds: nanos,
+        mode,
+        nlink: stat.st_nlink as u64,
+        xattrs: Vec::new(),
+        identity: Some(*hasher.finalize().as_bytes()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn raw_flistxattr(fd: libc::c_int, buf: *mut libc::c_char, size: libc::size_t) -> libc::ssize_t {
+    unsafe { libc::flistxattr(fd, buf, size, 0) }
+}
+#[cfg(not(target_os = "macos"))]
+fn raw_flistxattr(fd: libc::c_int, buf: *mut libc::c_char, size: libc::size_t) -> libc::ssize_t {
+    unsafe { libc::flistxattr(fd, buf, size) }
+}
+#[cfg(target_os = "macos")]
+fn raw_fgetxattr(
+    fd: libc::c_int,
+    name: *const libc::c_char,
+    buf: *mut libc::c_void,
+    size: libc::size_t,
+) -> libc::ssize_t {
+    unsafe { libc::fgetxattr(fd, name, buf, size, 0, 0) }
+}
+#[cfg(not(target_os = "macos"))]
+fn raw_fgetxattr(
+    fd: libc::c_int,
+    name: *const libc::c_char,
+    buf: *mut libc::c_void,
+    size: libc::size_t,
+) -> libc::ssize_t {
+    unsafe { libc::fgetxattr(fd, name, buf, size) }
+}
+
+fn get_xattr_fd(file: &File, name: &OsStr) -> Option<Vec<u8>> {
+    let c = CString::new(name.as_bytes()).ok()?;
+    let size = raw_fgetxattr(file.as_raw_fd(), c.as_ptr(), std::ptr::null_mut(), 0);
+    if size < 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; size as usize];
+    let written = raw_fgetxattr(
+        file.as_raw_fd(),
+        c.as_ptr(),
+        buffer.as_mut_ptr() as *mut libc::c_void,
+        buffer.len(),
+    );
+    if written < 0 {
+        return None;
+    }
+    buffer.truncate(written as usize);
+    Some(buffer)
+}
+
+fn read_xattrs_and_acls_fd(
+    file: &File,
+    preserve_xattrs: bool,
+    preserve_acls: bool,
+) -> Vec<(OsString, Vec<u8>)> {
+    let mut out = Vec::new();
+    if preserve_xattrs {
+        let size = raw_flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0);
+        if size > 0 {
+            let mut buffer = vec![0u8; size as usize];
+            let written = raw_flistxattr(
+                file.as_raw_fd(),
+                buffer.as_mut_ptr() as *mut libc::c_char,
+                buffer.len(),
+            );
+            if written > 0 {
+                buffer.truncate(written as usize);
+                for name in buffer.split(|byte| *byte == 0) {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let name = OsString::from_vec(name.to_vec());
+                    if let Some(value) = get_xattr_fd(file, &name) {
+                        out.push((name, value));
+                    }
+                }
+            }
+        }
+    }
+    if preserve_acls {
+        for name in ACL_XATTR_NAMES {
+            let name = OsString::from(name);
+            if !out.iter().any(|(existing, _)| existing == &name) {
+                if let Some(value) = get_xattr_fd(file, &name) {
+                    out.push((name, value));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn clear_errno() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(not(target_os = "macos"))]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+struct DirStream(*mut libc::DIR);
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libc::closedir(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+fn read_dir_fd(
+    dir: &File,
+    rel: &Path,
+    preserve_xattrs: bool,
+    preserve_acls: bool,
+) -> Result<Vec<Observed>, SyncError> {
+    let owned = dir
+        .try_clone()
+        .map_err(|error| sync_io_error(rel, "cannot list directory", &error))?;
+    let raw_fd = owned.into_raw_fd();
+    let stream_ptr = unsafe { libc::fdopendir(raw_fd) };
+    if stream_ptr.is_null() {
+        drop(unsafe { File::from_raw_fd(raw_fd) });
+        return Err(sync_io_error(
+            rel,
+            "cannot list directory",
+            &io::Error::last_os_error(),
+        ));
+    }
+    let stream = DirStream(stream_ptr);
+    let mut entries = Vec::new();
+    loop {
+        clear_errno();
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error().unwrap_or(0) != 0 {
+                return Err(sync_io_error(rel, "cannot read directory entry", &error));
+            }
+            break;
+        }
+        let name_bytes = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }
+            .to_bytes()
+            .to_vec();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let name = OsString::from_vec(name_bytes);
+        let stat = stat_at(dir, &name, rel)?;
+        let mut observed = observed_from_stat(name.clone(), &stat);
+        if (preserve_xattrs || preserve_acls)
+            && matches!(observed.kind, Kind::File | Kind::Directory)
+        {
+            if let Ok(child) = open_at(
+                dir,
+                &name,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            ) {
+                observed.xattrs = read_xattrs_and_acls_fd(&child, preserve_xattrs, preserve_acls);
+            }
+        }
+        entries.push(observed);
+    }
+    entries.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+    Ok(entries)
+}
+
+pub(crate) fn list_immediate_fd(
+    root_fd: &File,
+    rel: &Path,
+    preserve_xattrs: bool,
+    preserve_acls: bool,
+) -> Result<Vec<Observed>, SyncError> {
+    validate_rel(rel)?;
+    let dir = open_rel_dir(root_fd, rel)?;
+    read_dir_fd(&dir, rel, preserve_xattrs, preserve_acls)
+}
+
+pub(crate) fn remove_rel_entry(root: &File, rel: &Path) -> Result<(), SyncError> {
+    let (parent, name) = open_rel_parent_and_name(root, rel)?;
+    let stat = stat_at(&parent, &name, rel)?;
+    if stat.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
+        return Err(SyncError::at(
+            rel,
+            "refusing to remove a directory as a source file",
+        ));
+    }
+    let c = c_string(&name, rel)?;
+    let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), c.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(sync_io_error(
+            rel,
+            "cannot remove source file",
+            &io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_root_relative_entry(root: &Path, rel: &Path) -> Result<(), SyncError> {
+    validate_rel(rel)?;
+    let root_fd = open_root_fd(root)
+        .map_err(|error| sync_io_error(rel, "cannot open source root", &error))?;
+    remove_rel_entry(&root_fd, rel)
+}
+
+pub(crate) fn read_rel_link(root: &File, rel: &Path) -> Result<PathBuf, SyncError> {
+    let (parent, name) = open_rel_parent_and_name(root, rel)?;
+    let c = c_string(&name, rel)?;
+    let mut buffer = vec![0u8; 256];
+    loop {
+        let rc = unsafe {
+            libc::readlinkat(
+                parent.as_raw_fd(),
+                c.as_ptr(),
+                buffer.as_mut_ptr() as *mut libc::c_char,
+                buffer.len(),
+            )
+        };
+        if rc < 0 {
+            return Err(sync_io_error(
+                rel,
+                "cannot read symlink target",
+                &io::Error::last_os_error(),
+            ));
+        }
+        let len = rc as usize;
+        if len < buffer.len() {
+            buffer.truncate(len);
+            return Ok(PathBuf::from(OsString::from_vec(buffer)));
+        }
+        buffer.resize(buffer.len() * 2, 0);
+    }
+}
+
+pub(crate) fn read_root_relative_link(root: &Path, rel: &Path) -> Result<PathBuf, SyncError> {
+    validate_rel(rel)?;
+    let root_fd = open_root_fd(root)
+        .map_err(|error| sync_io_error(rel, "cannot open source root", &error))?;
+    read_rel_link(&root_fd, rel)
+}
+
 pub const DELTA_MIN_BYTES: u64 = 1024 * 1024;
 
 pub trait SourceInput {
@@ -291,32 +699,10 @@ pub fn list_immediate(
     preserve_xattrs: bool,
     preserve_acls: bool,
 ) -> Result<Vec<Observed>, SyncError> {
-    let dir = root.join(rel);
-    let read = fs::read_dir(&dir)
-        .map_err(|error| SyncError::at(rel, format!("cannot list directory: {error}")))?;
-    let mut entries = Vec::new();
-    for entry in read {
-        let entry = entry
-            .map_err(|error| SyncError::at(rel, format!("cannot read directory entry: {error}")))?;
-        let meta = fs::symlink_metadata(entry.path()).map_err(|error| {
-            SyncError::at(
-                rel,
-                format!(
-                    "cannot inspect entry {}: {error}",
-                    entry.file_name().to_string_lossy()
-                ),
-            )
-        })?;
-        let mut observed = Observed::from_metadata(entry.file_name(), &meta);
-        if (preserve_xattrs || preserve_acls)
-            && matches!(observed.kind, Kind::File | Kind::Directory)
-        {
-            observed.xattrs = read_xattrs_and_acls(&entry.path(), preserve_xattrs, preserve_acls);
-        }
-        entries.push(observed);
-    }
-    entries.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
-    Ok(entries)
+    validate_rel(rel)?;
+    let root_fd =
+        open_root_fd(root).map_err(|error| sync_io_error(rel, "cannot list directory", &error))?;
+    list_immediate_fd(&root_fd, rel, preserve_xattrs, preserve_acls)
 }
 
 fn list_local(dir: &Path, rel: &Path) -> Result<Vec<Observed>, SyncError> {
@@ -345,7 +731,7 @@ fn list_local(dir: &Path, rel: &Path) -> Result<Vec<Observed>, SyncError> {
 }
 
 pub struct LocalAccess {
-    root: PathBuf,
+    root_fd: Option<File>,
     preserve_xattrs: bool,
     preserve_acls: bool,
 }
@@ -357,10 +743,16 @@ impl LocalAccess {
 
     pub fn with_acls(root: &Path, preserve_xattrs: bool, preserve_acls: bool) -> Self {
         Self {
-            root: root.to_path_buf(),
+            root_fd: open_root_fd(root).ok(),
             preserve_xattrs,
             preserve_acls,
         }
+    }
+
+    fn root_fd(&self, rel: &Path) -> Result<&File, SyncError> {
+        self.root_fd
+            .as_ref()
+            .ok_or_else(|| SyncError::at(rel, "cannot open source root"))
     }
 }
 
@@ -404,19 +796,19 @@ impl SourceInput for LocalInput {
 
 impl SourceAccess for LocalAccess {
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
-        list_immediate(&self.root, rel, self.preserve_xattrs, self.preserve_acls)
+        list_immediate_fd(
+            self.root_fd(rel)?,
+            rel,
+            self.preserve_xattrs,
+            self.preserve_acls,
+        )
     }
     fn open_file(
         &mut self,
         rel: &Path,
         _observed: &Observed,
     ) -> Result<Box<dyn SourceInput>, SyncError> {
-        let path = self.root.join(rel);
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(|error| SyncError::at(rel, format!("cannot open source file: {error}")))?;
+        let file = open_rel_file(self.root_fd(rel)?, rel)?;
         let meta = file
             .metadata()
             .map_err(|error| SyncError::at(rel, format!("cannot inspect source file: {error}")))?;
@@ -441,12 +833,10 @@ impl SourceAccess for LocalAccess {
         if !dest_meta.is_file() || dest_meta.len() == 0 {
             return None;
         }
-        let source_path = self.root.join(rel);
-        let mut source_file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&source_path)
-            .ok()?;
+        let Ok(root_fd) = self.root_fd(rel) else {
+            return None;
+        };
+        let mut source_file = open_rel_file(root_fd, rel).ok()?;
         let before = source_file.metadata().ok()?;
         if before.len() != observed.size || observed.size > 256 * 1024 * 1024 {
             return None;
@@ -477,21 +867,10 @@ impl SourceAccess for LocalAccess {
         ))
     }
     fn remove_source_file(&mut self, rel: &Path) -> Result<(), SyncError> {
-        let path = self.root.join(rel);
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|error| SyncError::at(rel, format!("cannot inspect source file: {error}")))?;
-        if meta.is_dir() {
-            return Err(SyncError::at(
-                rel,
-                "refusing to remove a directory as a source file",
-            ));
-        }
-        fs::remove_file(&path)
-            .map_err(|error| SyncError::at(rel, format!("cannot remove source file: {error}")))
+        remove_rel_entry(self.root_fd(rel)?, rel)
     }
     fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError> {
-        fs::read_link(self.root.join(rel))
-            .map_err(|error| SyncError::at(rel, format!("cannot read symlink target: {error}")))
+        read_rel_link(self.root_fd(rel)?, rel)
     }
 }
 
@@ -1373,6 +1752,22 @@ impl<'a> Engine<'a> {
         }
         match entry.kind {
             Kind::Directory => {
+                match fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                    Ok(_) => {
+                        return self.fail(
+                            rel,
+                            "destination directory changed into a non-directory during deletion",
+                        );
+                    }
+                    Err(error) => {
+                        return self.fail_io(
+                            rel,
+                            "cannot inspect destination directory before deletion",
+                            &error,
+                        );
+                    }
+                }
                 let children = match list_local(path, rel) {
                     Ok(children) => children,
                     Err(error) => return self.fail_error(error),
@@ -1904,5 +2299,44 @@ mod tests {
                     .wrapping_add(data[index + block] as u32);
             }
         }
+    }
+    #[test]
+    fn validate_rel_rejects_escapes() {
+        for rel in ["../x", "a/../../x", "/etc/passwd", "a/../b"] {
+            assert!(
+                validate_rel(Path::new(rel)).is_err(),
+                "{rel} must be rejected"
+            );
+        }
+        for rel in ["", ".", "a/b/c", "a/./b", "file.txt"] {
+            assert!(
+                validate_rel(Path::new(rel)).is_ok(),
+                "{rel} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn local_access_refuses_intermediate_symlink() {
+        let root = std::env::temp_dir().join(format!("sy-fd-confinement-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("file.txt"), "data").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+        let mut access = LocalAccess::new(&root, false);
+        assert!(access.list_dir(Path::new("link")).is_err());
+        let entries = access.list_dir(Path::new("real")).unwrap();
+        let observed = entries
+            .iter()
+            .find(|entry| entry.name == "file.txt")
+            .unwrap()
+            .clone();
+        assert!(access
+            .open_file(Path::new("link/file.txt"), &observed)
+            .is_err());
+        assert!(access.read_link(Path::new("link/file.txt")).is_err());
+        assert!(list_immediate(&root, Path::new("../"), false, false).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

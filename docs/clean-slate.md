@@ -61,7 +61,14 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
   groups (`-H`), xattrs (`-X`), backups (`-b`, `--backup-dir`,
   `--suffix`), `--remove-source-files`, and ACLs (`-A`, via the
   `system.posix_acl_*` pseudo-xattrs; verified on Linux) are in.
-  M3 remaining: held-FD traversal hardening.
+  Source-side held-FD confinement is in: listings, opens, link
+  reads, source removals, and the wire agent all resolve paths
+  with openat/fstatat/unlinkat/readlinkat from a held root FD
+  with `O_NOFOLLOW`, and wire-supplied relative paths are
+  validated against escaping the root. Destination writes are
+  still path-based (stage rename in the destination directory;
+  mirror deletion re-statistics directories before recursing);
+  full destination FD confinement remains future work.
 - **M4 (early local evidence):** `scripts/clean-slate-bench.py` on an
   idle desktop, `-a`, medians of six interleaved runs: nested-edit
   sy 81 ms/80 cpu vs rsync 143/127; flat-edit 77/76 vs 131/100;
