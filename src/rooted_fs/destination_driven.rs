@@ -822,7 +822,8 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
             None => Vec::new(),
         };
         let previous_dir_entry_count = self.dir_entry_count;
-        self.dir_entry_count = source_entries.len();
+        let own_dir_entry_count = source_entries.len();
+        self.dir_entry_count = own_dir_entry_count;
         let mut source_index = 0usize;
         let mut destination_index = 0usize;
         while source_index < source_entries.len() || destination_index < destination_entries.len() {
@@ -876,6 +877,15 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
         self.dir_entry_count = previous_dir_entry_count;
         if self.error.is_some() {
             return false;
+        }
+        if own_dir_entry_count < 32 {
+            return self.finalize_directory(
+                destination_fd,
+                rel,
+                source_obs,
+                destination_obs,
+                destination_created,
+            );
         }
         if !rel.as_os_str().is_empty() {
             if let Some(destination_fd) = destination_fd {
@@ -1045,27 +1055,18 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
                 let Some(_parent_destination_fd) = destination_fd else {
                     return self.fail(rel, "destination parent is missing during publication");
                 };
-                if source.size <= BATCH_MAX_FILE_BYTES {
+                if source.size <= BATCH_MAX_FILE_BYTES && self.dir_entry_count >= 32 {
                     if self.pool.as_ref().is_some_and(|pool| pool.stopped()) {
                         return self.fail(rel, "cancelled");
                     }
                     match self.source_access.read_file_bytes(rel, source_dir, &source) {
-                        Ok(data) => {
-                            let job = BatchJob {
-                                id: 0,
-                                rel: rel.to_path_buf(),
-                                source,
-                                destination,
-                                data,
-                            };
-                            if self.dir_entry_count >= 32 {
-                                self.submit_job(job)
-                            } else {
-                                let outcome =
-                                    copy_job(self.destination, self.options.preserve_times, &job);
-                                self.record_result(outcome)
-                            }
-                        }
+                        Ok(data) => self.submit_job(BatchJob {
+                            id: 0,
+                            rel: rel.to_path_buf(),
+                            source,
+                            destination,
+                            data,
+                        }),
                         Err(error) => self.fail_error(error),
                     }
                 } else {
