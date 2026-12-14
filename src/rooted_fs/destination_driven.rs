@@ -227,6 +227,14 @@ pub(crate) fn run_with_source<S: SourceAccess>(
     if outcome.error.is_none() && engine.options.cancelled.load(Ordering::Acquire) {
         outcome.error = Some(DestinationDrivenError::at(Path::new(""), "cancelled"));
     }
+    if let Err(error) = destination.drain_staging_blocking() {
+        if outcome.error.is_none() {
+            outcome.error = Some(DestinationDrivenError::at(
+                Path::new(""),
+                format!("staging cleanup failed: {error}"),
+            ));
+        }
+    }
     let _ = engine.spool.close();
     outcome
 }

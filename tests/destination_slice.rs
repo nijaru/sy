@@ -71,6 +71,7 @@ fn pull_slice_publishes_over_pipe() {
         std::fs::read(destination.join("fresh.txt")).unwrap(),
         b"fresh"
     );
+    assert_no_staging_leftovers(&destination);
 }
 
 #[test]
@@ -102,4 +103,19 @@ fn push_slice_publishes_over_pipe() {
         std::fs::read(destination.join("fresh.txt")).unwrap(),
         b"fresh"
     );
+    assert_no_staging_leftovers(&destination);
+}
+
+fn assert_no_staging_leftovers(destination: &Path) {
+    for entry in std::fs::read_dir(destination).unwrap() {
+        let entry = entry.unwrap();
+        assert!(
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".sy-stage-"),
+            "staging directory left behind: {}",
+            entry.path().display()
+        );
+    }
 }

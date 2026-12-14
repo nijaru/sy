@@ -519,31 +519,33 @@ impl RootedFs {
         Err(RootedFsError::StagingNameExhausted(TEMP_CREATE_ATTEMPTS))
     }
 
-    pub(crate) async fn drain_staging(&self) -> Result<()> {
+    pub(crate) fn drain_staging_blocking(&self) -> Result<()> {
         let Some(pool) = self.staging_pool.clone() else {
             return Ok(());
         };
+        let (idle, shared_root) = {
+            let mut state = pool.lock();
+            (std::mem::take(&mut state.idle), state.shared_root.take())
+        };
+        let mut failure = None;
+        for entry in idle {
+            if let Err(error) = entry.remove(self) {
+                failure.get_or_insert_with(|| entry.cleanup_error(error));
+            }
+        }
+        if let Some(shared) = shared_root {
+            if let Err(error) = shared.remove(self) {
+                failure.get_or_insert_with(|| shared.cleanup_error(error));
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    pub(crate) async fn drain_staging(&self) -> Result<()> {
         let rooted = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let (idle, shared_root) = {
-                let mut state = pool.lock();
-                (std::mem::take(&mut state.idle), state.shared_root.take())
-            };
-            let mut failure = None;
-            for entry in idle {
-                if let Err(error) = entry.remove(&rooted) {
-                    failure.get_or_insert_with(|| entry.cleanup_error(error));
-                }
-            }
-            if let Some(shared) = shared_root {
-                if let Err(error) = shared.remove(&rooted) {
-                    failure.get_or_insert_with(|| shared.cleanup_error(error));
-                }
-            }
-            failure.map_or(Ok(()), Err)
-        })
-        .await
-        .map_err(|error| RootedFsError::Worker(error.to_string()))?
+        tokio::task::spawn_blocking(move || rooted.drain_staging_blocking())
+            .await
+            .map_err(|error| RootedFsError::Worker(error.to_string()))?
     }
 }
 
