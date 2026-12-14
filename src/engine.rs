@@ -33,6 +33,7 @@ pub struct Options {
     pub backup: bool,
     pub backup_dir: Option<PathBuf>,
     pub backup_suffix: String,
+    pub remove_source_files: bool,
     pub verbose: bool,
     pub ignore_existing: bool,
     pub existing_only: bool,
@@ -66,6 +67,7 @@ impl Default for Options {
             backup: false,
             backup_dir: None,
             backup_suffix: "~".to_string(),
+            remove_source_files: false,
             verbose: false,
             ignore_existing: false,
             existing_only: false,
@@ -90,6 +92,7 @@ pub struct Stats {
     pub files_skipped: u64,
     pub entries_deleted: u64,
     pub backups: u64,
+    pub sources_removed: u64,
     pub dirs_created: u64,
     pub bytes_transferred: u64,
 }
@@ -219,6 +222,9 @@ pub trait SourceAccess {
         observed: &Observed,
     ) -> Result<Box<dyn SourceInput>, SyncError>;
     fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError>;
+    fn remove_source_file(&mut self, _rel: &Path) -> Result<(), SyncError> {
+        Ok(())
+    }
     fn try_delta(
         &mut self,
         _rel: &Path,
@@ -423,6 +429,19 @@ impl SourceAccess for LocalAccess {
             stage,
             rel,
         ))
+    }
+    fn remove_source_file(&mut self, rel: &Path) -> Result<(), SyncError> {
+        let path = self.root.join(rel);
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| SyncError::at(rel, format!("cannot inspect source file: {error}")))?;
+        if meta.is_dir() {
+            return Err(SyncError::at(
+                rel,
+                "refusing to remove a directory as a source file",
+            ));
+        }
+        fs::remove_file(&path)
+            .map_err(|error| SyncError::at(rel, format!("cannot remove source file: {error}")))
     }
     fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError> {
         fs::read_link(self.root.join(rel))
@@ -806,6 +825,15 @@ impl<'a> Engine<'a> {
                                 self.stats.files_created =
                                     self.stats.files_created.saturating_add(1);
                             }
+                            if self.options.remove_source_files {
+                                match self.access.remove_source_file(rel) {
+                                    Ok(()) => {
+                                        self.stats.sources_removed =
+                                            self.stats.sources_removed.saturating_add(1);
+                                    }
+                                    Err(error) => return self.fail_error(error),
+                                }
+                            }
                             if self.options.verbose {
                                 println!(
                                     "{} {} (hardlink)",
@@ -829,6 +857,15 @@ impl<'a> Engine<'a> {
                 }
                 self.stats.bytes_transferred = self.stats.bytes_transferred.saturating_add(bytes);
                 self.note_hardlink(source, dest_path);
+                if self.options.remove_source_files {
+                    match self.access.remove_source_file(rel) {
+                        Ok(()) => {
+                            self.stats.sources_removed =
+                                self.stats.sources_removed.saturating_add(1);
+                        }
+                        Err(error) => return self.fail_error(error),
+                    }
+                }
                 if self.options.verbose {
                     println!(
                         "{} {}",
@@ -1064,6 +1101,14 @@ impl<'a> Engine<'a> {
             self.stats.files_updated = self.stats.files_updated.saturating_add(1);
         } else {
             self.stats.files_created = self.stats.files_created.saturating_add(1);
+        }
+        if self.options.remove_source_files {
+            match self.access.remove_source_file(rel) {
+                Ok(()) => {
+                    self.stats.sources_removed = self.stats.sources_removed.saturating_add(1);
+                }
+                Err(error) => return self.fail_error(error),
+            }
         }
         if self.options.verbose {
             println!(

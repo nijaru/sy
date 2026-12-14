@@ -757,3 +757,84 @@ fn backup_dir_collects_updated_and_deleted() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn remove_source_files_local() {
+    let base = tree("remove-src");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "a");
+    write(&src.join("sub/b.txt"), "b");
+    let contents = contents_arg(&src);
+    let out = run(&["--remove-source-files", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "a");
+    assert_eq!(fs::read_to_string(dst.join("sub/b.txt")).unwrap(), "b");
+    assert!(!src.join("a.txt").exists());
+    assert!(!src.join("sub/b.txt").exists());
+    assert!(src.join("sub").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn remove_source_files_keeps_unpublished_source() {
+    let base = tree("remove-src-fail");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "a");
+    fs::create_dir_all(dst.join("a.txt")).unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["--remove-source-files", &contents, &dst.to_string_lossy()]);
+    assert!(!out.status.success());
+    assert!(src.join("a.txt").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn remove_source_files_remote() {
+    let base = tree("remove-src-remote");
+    let shim = ssh_shim(&base);
+    // PULL: the agent removes each source file after the client publishes it.
+    let remote_src = base.join("remote-src");
+    let dst = base.join("dst");
+    write(&remote_src.join("a.txt"), "pulled");
+    let pull_operand = format!("fakehost:{}/", remote_src.display());
+    let out = run_with_shim(
+        &shim,
+        &[
+            "--remove-source-files",
+            &pull_operand,
+            &dst.to_string_lossy(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "pulled");
+    assert!(!remote_src.join("a.txt").exists());
+
+    // PUSH: the initiator responder removes local sources on agent confirmation.
+    let local_src = base.join("local-src");
+    let remote_dst = base.join("remote-dst");
+    write(&local_src.join("a.txt"), "pushed");
+    let push_operand = format!("fakehost:{}", remote_dst.display());
+    let contents = contents_arg(&local_src);
+    let out = run_with_shim(&shim, &["--remove-source-files", &contents, &push_operand]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(remote_dst.join("a.txt")).unwrap(),
+        "pushed"
+    );
+    assert!(!local_src.join("a.txt").exists());
+    let _ = fs::remove_dir_all(&base);
+}

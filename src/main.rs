@@ -27,6 +27,7 @@ options:
   -b, --backup         back up replaced or deleted files
       --backup-dir=DIR   put backups under DIR (relative to DEST)
       --suffix=SUFFIX    backup suffix (default: tilde)
+      --remove-source-files  delete each source file after it is sent
   -z, --compress       compress file data on remote transfers
       --exclude=PATTERN   exclude matching paths (first match wins)
       --include=PATTERN   include matching paths (first match wins)
@@ -114,6 +115,7 @@ fn run() -> Result<ExitCode, String> {
             "-I" | "--ignore-times" => options.ignore_times = true,
             "--size-only" => options.size_only = true,
             "--delete" => options.delete = true,
+            "--remove-source-files" => options.remove_source_files = true,
             "--no-delta" => options.delta = false,
             "--delete-excluded" => options.delete_excluded = true,
             "--max-delete" => {
@@ -265,14 +267,15 @@ fn run() -> Result<ExitCode, String> {
     };
     let stats = &outcome.stats;
     println!(
-        "{} created, {} updated, {} skipped, {} deleted, {} backups, {} dirs, {} bytes",
+        "{} created, {} updated, {} skipped, {} deleted, {} backups, {} dirs, {} bytes, {} sources removed",
         stats.files_created,
         stats.files_updated,
         stats.files_skipped,
         stats.entries_deleted,
         stats.backups,
         stats.dirs_created,
-        stats.bytes_transferred
+        stats.bytes_transferred,
+        stats.sources_removed
     );
     match outcome.error {
         Some(error) => {

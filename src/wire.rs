@@ -42,6 +42,7 @@ struct WireOptions {
     backup: bool,
     backup_dir: Option<Vec<u8>>,
     backup_suffix: String,
+    remove_source_files: bool,
     ignore_existing: bool,
     existing_only: bool,
     update_only: bool,
@@ -76,6 +77,7 @@ impl From<&Options> for WireOptions {
                 .as_ref()
                 .map(|path| path.as_os_str().as_bytes().to_vec()),
             backup_suffix: options.backup_suffix.clone(),
+            remove_source_files: options.remove_source_files,
             ignore_existing: options.ignore_existing,
             existing_only: options.existing_only,
             update_only: options.update_only,
@@ -113,6 +115,7 @@ impl From<&WireOptions> for Options {
                 .as_ref()
                 .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes.clone()))),
             backup_suffix: options.backup_suffix.clone(),
+            remove_source_files: options.remove_source_files,
             verbose: false,
             ignore_existing: options.ignore_existing,
             existing_only: options.existing_only,
@@ -157,6 +160,7 @@ struct StatsWire {
     files_skipped: u64,
     entries_deleted: u64,
     backups: u64,
+    sources_removed: u64,
     dirs_created: u64,
     bytes_transferred: u64,
 }
@@ -170,6 +174,7 @@ impl From<&Stats> for StatsWire {
             files_skipped: stats.files_skipped,
             entries_deleted: stats.entries_deleted,
             backups: stats.backups,
+            sources_removed: stats.sources_removed,
             dirs_created: stats.dirs_created,
             bytes_transferred: stats.bytes_transferred,
         }
@@ -185,6 +190,7 @@ impl From<&StatsWire> for Stats {
             files_skipped: stats.files_skipped,
             entries_deleted: stats.entries_deleted,
             backups: stats.backups,
+            sources_removed: stats.sources_removed,
             dirs_created: stats.dirs_created,
             bytes_transferred: stats.bytes_transferred,
         }
@@ -260,6 +266,10 @@ enum Message {
     DeltaEnd {
         total: u64,
     },
+    RemoveSource {
+        rel: Vec<u8>,
+    },
+    RemoveOk,
     ReadLink {
         rel: Vec<u8>,
     },
@@ -640,6 +650,22 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
         };
         Some(result)
     }
+    fn remove_source_file(&mut self, rel: &Path) -> Result<(), SyncError> {
+        self.send(
+            &Message::RemoveSource {
+                rel: path_bytes(rel),
+            },
+            rel,
+        )?;
+        match self.recv(rel)? {
+            Message::RemoveOk => Ok(()),
+            Message::FileError { message } => Err(SyncError::at(rel, message)),
+            other => Err(SyncError::at(
+                rel,
+                format!("unexpected wire message: {other:?}"),
+            )),
+        }
+    }
     fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError> {
         self.send(
             &Message::ReadLink {
@@ -877,6 +903,25 @@ fn serve_loop<R: Read, W: Write>(
                 block_size,
                 entries,
             )?,
+            Message::RemoveSource { rel } => {
+                let rel_path = path_from_bytes(&rel);
+                let path = root.join(&rel_path);
+                let reply = match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_dir() => Message::FileError {
+                        message: "refusing to remove a directory as a source file".into(),
+                    },
+                    Ok(_) => match std::fs::remove_file(&path) {
+                        Ok(()) => Message::RemoveOk,
+                        Err(error) => Message::FileError {
+                            message: format!("cannot remove source file: {error}"),
+                        },
+                    },
+                    Err(error) => Message::FileError {
+                        message: format!("cannot inspect source file: {error}"),
+                    },
+                };
+                io.write_message(&reply)?;
+            }
             Message::ReadLink { rel } => {
                 let rel_path = path_from_bytes(&rel);
                 match std::fs::read_link(root.join(&rel_path)) {
