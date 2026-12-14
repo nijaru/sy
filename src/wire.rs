@@ -19,6 +19,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -572,7 +573,11 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
         dest_path: &Path,
         stage: &mut File,
     ) -> Option<Result<u64, SyncError>> {
-        let mut dest = File::open(dest_path).ok()?;
+        let mut dest = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dest_path)
+            .ok()?;
         let dest_meta = dest.metadata().ok()?;
         let dest_len = dest_meta.len();
         if !dest_meta.is_file() || dest_len == 0 || observed.size > 256 * 1024 * 1024 {

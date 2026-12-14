@@ -66,9 +66,16 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
   with openat/fstatat/unlinkat/readlinkat from a held root FD
   with `O_NOFOLLOW`, and wire-supplied relative paths are
   validated against escaping the root. Destination writes are
-  still path-based (stage rename in the destination directory;
-  mirror deletion re-statistics directories before recursing);
-  full destination FD confinement remains future work.
+  FD-relative too: the engine holds the destination root FD and
+  creates stages, directories, symlinks, and hardlinks with
+  openat/mkdirat/symlinkat/linkat, publishes and deletes with
+  renameat/unlinkat, moves backups with renameat between held
+  directory FDs, and applies directory metadata with
+  fchmod/futimens/fsetxattr on the opened directory. Plain path
+  operations remain only where no held FD exists yet (creating
+  the destination/backup roots themselves, and as fallbacks
+  when the root FD could not be opened, e.g. dry-run against a
+  missing destination).
 - **M4 (early local evidence):** `scripts/clean-slate-bench.py` on an
   idle desktop, `-a`, medians of six interleaved runs: nested-edit
   sy 81 ms/80 cpu vs rsync 143/127; flat-edit 77/76 vs 131/100;

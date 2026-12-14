@@ -18,8 +18,19 @@ fn run(args: &[&str]) -> Output {
 }
 
 fn write(path: &Path, content: &str) {
+    use std::fs::FileTimes;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, content).unwrap();
+    // Coarse-timestamp filesystems can give two sequential writes
+    // identical mtimes, which would make same-size files look
+    // unchanged to the quick check. Stamp a distinct mtime.
+    let slot = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000 + slot * 2);
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_times(FileTimes::new().set_modified(when)).unwrap();
 }
 
 fn stdout(output: &Output) -> String {

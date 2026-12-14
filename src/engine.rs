@@ -617,6 +617,126 @@ pub(crate) fn read_root_relative_link(root: &Path, rel: &Path) -> Result<PathBuf
     read_rel_link(&root_fd, rel)
 }
 
+fn c_string_io(name: &OsStr) -> io::Result<CString> {
+    CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))
+}
+
+fn create_at(dir: &File, name: &OsStr, mode: u32) -> io::Result<File> {
+    let c = c_string_io(name)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+fn renameat_fd(dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
+    let from_c = c_string_io(from)?;
+    let to_c = c_string_io(to)?;
+    let rc = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            from_c.as_ptr(),
+            to_dir.as_raw_fd(),
+            to_c.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn unlinkat_fd(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
+    let c = c_string_io(name)?;
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), flags) };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn mkdirat_fd(dir: &File, name: &OsStr, mode: u32) -> io::Result<()> {
+    let c = c_string_io(name)?;
+    let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), mode as libc::mode_t) };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn symlinkat_fd(target: &Path, dir: &File, name: &OsStr) -> io::Result<()> {
+    let target_c = c_string_io(target.as_os_str())?;
+    let c = c_string_io(name)?;
+    let rc = unsafe { libc::symlinkat(target_c.as_ptr(), dir.as_raw_fd(), c.as_ptr()) };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn linkat_fd(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
+    let from_c = c_string_io(from)?;
+    let to_c = c_string_io(to)?;
+    let rc = unsafe {
+        libc::linkat(
+            from_dir.as_raw_fd(),
+            from_c.as_ptr(),
+            to_dir.as_raw_fd(),
+            to_c.as_ptr(),
+            0,
+        )
+    };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn raw_fsetxattr(
+    fd: libc::c_int,
+    name: *const libc::c_char,
+    value: *const libc::c_void,
+    size: libc::size_t,
+) -> libc::c_int {
+    unsafe { libc::fsetxattr(fd, name, value, size, 0, 0) }
+}
+#[cfg(not(target_os = "macos"))]
+fn raw_fsetxattr(
+    fd: libc::c_int,
+    name: *const libc::c_char,
+    value: *const libc::c_void,
+    size: libc::size_t,
+) -> libc::c_int {
+    unsafe { libc::fsetxattr(fd, name, value, size, 0) }
+}
+
+fn set_xattr_fd(file: &File, name: &OsStr, value: &[u8]) {
+    if let Ok(c) = c_string_io(name) {
+        let _ = raw_fsetxattr(
+            file.as_raw_fd(),
+            c.as_ptr(),
+            value.as_ptr() as *const libc::c_void,
+            value.len(),
+        );
+    }
+}
+
 pub const DELTA_MIN_BYTES: u64 = 1024 * 1024;
 
 pub trait SourceInput {
@@ -828,7 +948,11 @@ impl SourceAccess for LocalAccess {
         dest_path: &Path,
         stage: &mut File,
     ) -> Option<Result<u64, SyncError>> {
-        let mut dest = File::open(dest_path).ok()?;
+        let mut dest = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dest_path)
+            .ok()?;
         let dest_meta = dest.metadata().ok()?;
         if !dest_meta.is_file() || dest_meta.len() == 0 {
             return None;
@@ -963,10 +1087,12 @@ fn run_with_source_at(
         stage_counter: AtomicU64::new(0),
         hardlinks: HashMap::new(),
         dest_root: dest_root.to_path_buf(),
+        dest_root_fd: None,
     };
     if !engine.ensure_dest_root(dest_root) {
         return engine.outcome();
     }
+    engine.hold_dest_root(dest_root);
     let dest_root_observed = fs::symlink_metadata(dest_root)
         .map(|meta| Observed::from_metadata(OsString::new(), &meta))
         .ok();
@@ -1035,10 +1161,12 @@ fn run_single_file_with_obs(
         stage_counter: AtomicU64::new(0),
         hardlinks: HashMap::new(),
         dest_root: dest_root.to_path_buf(),
+        dest_root_fd: None,
     };
     if !engine.ensure_dest_root(dest_root) {
         return engine.outcome();
     }
+    engine.hold_dest_root(dest_root);
     let rel = Path::new(file_name);
     if engine.excluded(rel, false) {
         engine.stats.files_skipped = engine.stats.files_skipped.saturating_add(1);
@@ -1167,6 +1295,7 @@ struct Engine<'a> {
     stage_counter: AtomicU64,
     hardlinks: HashMap<[u8; 32], PathBuf>,
     dest_root: PathBuf,
+    dest_root_fd: Option<File>,
 }
 
 impl<'a> Engine<'a> {
@@ -1200,6 +1329,7 @@ impl<'a> Engine<'a> {
             stage_counter: AtomicU64::new(0),
             hardlinks: HashMap::new(),
             dest_root: PathBuf::new(),
+            dest_root_fd: None,
         }
     }
     fn outcome(self) -> Outcome {
@@ -1252,6 +1382,34 @@ impl<'a> Engine<'a> {
             Err(error) => self.fail_io(dest_root, "cannot inspect destination root", &error),
         }
     }
+    fn hold_dest_root(&mut self, dest_root: &Path) {
+        self.dest_root_fd = open_root_fd(dest_root).ok();
+    }
+
+    fn dest_dir_fd(&self, rel: &Path) -> Option<File> {
+        let root = self.dest_root_fd.as_ref()?;
+        open_rel_dir(root, rel).ok()
+    }
+
+    fn dest_parent_fd(&self, rel: &Path) -> Option<(File, OsString)> {
+        let name = rel.file_name()?.to_os_string();
+        let parent = rel.parent().unwrap_or(Path::new(""));
+        Some((self.dest_dir_fd(parent)?, name))
+    }
+
+    fn list_dest(&self, rel: &Path, dest_dir: &Path) -> Result<Vec<Observed>, SyncError> {
+        if let Some(root_fd) = &self.dest_root_fd {
+            return match list_immediate_fd(root_fd, rel, false, false) {
+                Ok(entries) => Ok(entries),
+                Err(error) => match fs::symlink_metadata(dest_dir) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                    _ => Err(error),
+                },
+            };
+        }
+        list_local(dest_dir, rel)
+    }
+
     fn excluded(&self, rel: &Path, is_dir: bool) -> bool {
         for rule in &self.options.rules {
             if pattern_matches(&rule.pattern, rel, is_dir) {
@@ -1277,7 +1435,7 @@ impl<'a> Engine<'a> {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
-        let dest_entries = match list_local(dest_dir, rel) {
+        let dest_entries = match self.list_dest(rel, dest_dir) {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
@@ -1367,11 +1525,22 @@ impl<'a> Engine<'a> {
             None => {
                 self.stats.dirs_created = self.stats.dirs_created.saturating_add(1);
                 if !self.options.dry_run {
-                    let mut builder = fs::DirBuilder::new();
-                    if self.options.preserve_permissions {
-                        builder.mode(source.mode);
-                    }
-                    if let Err(error) = builder.create(dest_path) {
+                    let mode = if self.options.preserve_permissions {
+                        source.mode
+                    } else {
+                        0o777
+                    };
+                    let created = match self.dest_parent_fd(rel) {
+                        Some((parent_fd, name)) => mkdirat_fd(&parent_fd, &name, mode),
+                        None => {
+                            let mut builder = fs::DirBuilder::new();
+                            if self.options.preserve_permissions {
+                                builder.mode(source.mode);
+                            }
+                            builder.create(dest_path)
+                        }
+                    };
+                    if let Err(error) = created {
                         return self.fail_io(rel, "cannot create destination directory", &error);
                     }
                 }
@@ -1509,6 +1678,22 @@ impl<'a> Engine<'a> {
     }
 
     fn move_to_backup(&mut self, rel: &Path, dest_path: &Path) -> Result<(), SyncError> {
+        if let Some((dest_parent_fd, dest_name)) = self.dest_parent_fd(rel) {
+            if let Some((backup_parent_fd, final_name)) =
+                self.backup_parent_fd(rel, &dest_parent_fd)
+            {
+                renameat_fd(&dest_parent_fd, &dest_name, &backup_parent_fd, &final_name).map_err(
+                    |error| {
+                        SyncError::at(
+                            rel,
+                            format!("cannot move destination entry to backup: {error}"),
+                        )
+                    },
+                )?;
+                self.stats.backups = self.stats.backups.saturating_add(1);
+                return Ok(());
+            }
+        }
         let target = self.backup_target(rel, dest_path);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|error| {
@@ -1525,6 +1710,43 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    fn backup_parent_fd(&self, rel: &Path, dest_parent_fd: &File) -> Option<(File, OsString)> {
+        let file_name = rel.file_name()?;
+        let Some(dir) = &self.options.backup_dir else {
+            // Sibling backup: same directory, suffixed name.
+            let mut final_name = file_name.to_os_string();
+            final_name.push(&self.options.backup_suffix);
+            return dest_parent_fd.try_clone().ok().map(|fd| (fd, final_name));
+        };
+        let backup_root = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            self.dest_root.join(dir)
+        };
+        fs::create_dir_all(&backup_root).ok()?;
+        let mut current = open_root_fd(&backup_root).ok()?;
+        let parent_rel = rel.parent().unwrap_or(Path::new(""));
+        for component in normal_components(parent_rel) {
+            current = match open_at(
+                &current,
+                &component,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            ) {
+                Ok(fd) => fd,
+                Err(_) => {
+                    mkdirat_fd(&current, &component, 0o777).ok()?;
+                    open_at(
+                        &current,
+                        &component,
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                    .ok()?
+                }
+            };
+        }
+        Some((current, file_name.to_os_string()))
+    }
+
     fn note_hardlink(&mut self, source: &Observed, dest_path: &Path) {
         if !self.options.preserve_hardlinks || source.nlink <= 1 {
             return;
@@ -1539,11 +1761,31 @@ impl<'a> Engine<'a> {
     fn link_from(&mut self, first: &Path, dest_path: &Path, rel: &Path) -> Result<(), SyncError> {
         let dest_dir = dest_path.parent().unwrap_or(Path::new("."));
         let pid = std::process::id();
-        let stage_path = loop {
+        let parent_entry = self.dest_parent_fd(rel);
+        let first_entry = first
+            .strip_prefix(&self.dest_root)
+            .ok()
+            .and_then(|first_rel| self.dest_parent_fd(first_rel));
+        let (stage_path, stage_name) = loop {
             let counter = self.stage_counter.fetch_add(1, Ordering::Relaxed);
-            let candidate = dest_dir.join(format!(".sy-stage-linkfile-{pid}-{counter}"));
+            let name = OsString::from(format!(".sy-stage-linkfile-{pid}-{counter}"));
+            if let (Some((first_dir, first_name)), Some((dest_dir_fd, _))) =
+                (&first_entry, &parent_entry)
+            {
+                match linkat_fd(first_dir, first_name, dest_dir_fd, &name) {
+                    Ok(()) => break (dest_dir.join(&name), name),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(SyncError::at(
+                            rel,
+                            format!("cannot create staging hardlink: {error}"),
+                        ));
+                    }
+                }
+            }
+            let candidate = dest_dir.join(&name);
             match fs::hard_link(first, &candidate) {
-                Ok(()) => break candidate,
+                Ok(()) => break (candidate, name),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => {
                     return Err(SyncError::at(
@@ -1560,8 +1802,25 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        fs::rename(&stage_path, dest_path).map_err(|error| {
-            let _ = fs::remove_file(&stage_path);
+        let publish = match &parent_entry {
+            Some((dir_fd, _)) => {
+                let dest_name = dest_path
+                    .file_name()
+                    .unwrap_or(OsStr::new(""))
+                    .to_os_string();
+                renameat_fd(dir_fd, &stage_name, dir_fd, &dest_name)
+            }
+            None => fs::rename(&stage_path, dest_path),
+        };
+        publish.map_err(|error| {
+            match &parent_entry {
+                Some((dir_fd, _)) => {
+                    let _ = unlinkat_fd(dir_fd, &stage_name, 0);
+                }
+                None => {
+                    let _ = fs::remove_file(&stage_path);
+                }
+            }
             SyncError::at(rel, format!("cannot publish staged hardlink: {error}"))
         })
     }
@@ -1574,9 +1833,23 @@ impl<'a> Engine<'a> {
     ) -> Result<u64, SyncError> {
         let dest_dir = dest_path.parent().unwrap_or(Path::new("."));
         let pid = std::process::id();
-        let (mut stage, stage_path) = loop {
+        let parent_entry = self.dest_parent_fd(rel);
+        let (mut stage, stage_path, stage_name) = loop {
             let counter = self.stage_counter.fetch_add(1, Ordering::Relaxed);
-            let candidate = dest_dir.join(format!(".sy-stage-{pid}-{counter}"));
+            let name = OsString::from(format!(".sy-stage-{pid}-{counter}"));
+            if let Some((dir_fd, _)) = &parent_entry {
+                match create_at(dir_fd, &name, 0o600) {
+                    Ok(file) => break (file, dest_dir.join(&name), name),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(SyncError::at(
+                            rel,
+                            format!("cannot create staging file: {error}"),
+                        ));
+                    }
+                }
+            }
+            let candidate = dest_dir.join(&name);
             match OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1584,7 +1857,7 @@ impl<'a> Engine<'a> {
                 .mode(0o600)
                 .open(&candidate)
             {
-                Ok(file) => break (file, candidate),
+                Ok(file) => break (file, candidate, name),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => {
                     return Err(SyncError::at(
@@ -1594,6 +1867,14 @@ impl<'a> Engine<'a> {
                 }
             }
         };
+        let remove_stage =
+            |parent_entry: &Option<(File, OsString)>, stage_path: &Path, stage_name: &OsString| {
+                if let Some((dir_fd, _)) = parent_entry {
+                    let _ = unlinkat_fd(dir_fd, stage_name, 0);
+                } else {
+                    let _ = fs::remove_file(stage_path);
+                }
+            };
         let delta_result = if self.options.delta && source.size >= DELTA_MIN_BYTES {
             self.access.try_delta(rel, source, dest_path, &mut stage)
         } else {
@@ -1640,7 +1921,11 @@ impl<'a> Engine<'a> {
                 }
                 if self.options.preserve_xattrs || self.options.preserve_acls {
                     for (name, value) in &source.xattrs {
-                        let _ = xattr::set(&stage_path, name, value);
+                        if parent_entry.is_some() {
+                            set_xattr_fd(&stage, name, value);
+                        } else {
+                            let _ = xattr::set(&stage_path, name, value);
+                        }
                     }
                 }
                 drop(stage);
@@ -1651,14 +1936,24 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                fs::rename(&stage_path, dest_path).map_err(|error| {
+                let publish = match &parent_entry {
+                    Some((dir_fd, _)) => {
+                        let dest_name = dest_path
+                            .file_name()
+                            .unwrap_or(OsStr::new(""))
+                            .to_os_string();
+                        renameat_fd(dir_fd, &stage_name, dir_fd, &dest_name)
+                    }
+                    None => fs::rename(&stage_path, dest_path),
+                };
+                publish.map_err(|error| {
                     SyncError::at(rel, format!("cannot publish staged file: {error}"))
                 })?;
                 Ok(bytes)
             }
             Err(error) => {
                 drop(stage);
-                let _ = fs::remove_file(&stage_path);
+                remove_stage(&parent_entry, &stage_path, &stage_name);
                 Err(error)
             }
         }
@@ -1699,17 +1994,45 @@ impl<'a> Engine<'a> {
         }
         let dest_dir = dest_path.parent().unwrap_or(Path::new("."));
         let pid = std::process::id();
-        let stage_path = loop {
+        let parent_entry = self.dest_parent_fd(rel);
+        let (stage_path, stage_name) = loop {
             let counter = self.stage_counter.fetch_add(1, Ordering::Relaxed);
-            let candidate = dest_dir.join(format!(".sy-stage-link-{pid}-{counter}"));
+            let name = OsString::from(format!(".sy-stage-link-{pid}-{counter}"));
+            if let Some((dir_fd, _)) = &parent_entry {
+                match symlinkat_fd(&target, dir_fd, &name) {
+                    Ok(()) => break (dest_dir.join(&name), name),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return self.fail_io(rel, "cannot create staging symlink", &error);
+                    }
+                }
+            }
+            let candidate = dest_dir.join(&name);
             match std::os::unix::fs::symlink(&target, &candidate) {
-                Ok(()) => break candidate,
+                Ok(()) => break (candidate, name),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return self.fail_io(rel, "cannot create staging symlink", &error),
             }
         };
-        if let Err(error) = fs::rename(&stage_path, dest_path) {
-            let _ = fs::remove_file(&stage_path);
+        let publish = match &parent_entry {
+            Some((dir_fd, _)) => {
+                let dest_name = dest_path
+                    .file_name()
+                    .unwrap_or(OsStr::new(""))
+                    .to_os_string();
+                renameat_fd(dir_fd, &stage_name, dir_fd, &dest_name)
+            }
+            None => fs::rename(&stage_path, dest_path),
+        };
+        if let Err(error) = publish {
+            match &parent_entry {
+                Some((dir_fd, _)) => {
+                    let _ = unlinkat_fd(dir_fd, &stage_name, 0);
+                }
+                None => {
+                    let _ = fs::remove_file(&stage_path);
+                }
+            }
             return self.fail_io(rel, "cannot publish staged symlink", &error);
         }
         if existed {
@@ -1768,7 +2091,7 @@ impl<'a> Engine<'a> {
                         );
                     }
                 }
-                let children = match list_local(path, rel) {
+                let children = match self.list_dest(rel, path) {
                     Ok(children) => children,
                     Err(error) => return self.fail_error(error),
                 };
@@ -1785,7 +2108,13 @@ impl<'a> Engine<'a> {
                 }
                 if all_removed {
                     if !self.options.dry_run {
-                        if let Err(error) = fs::remove_dir(path) {
+                        let removed = match self.dest_parent_fd(rel) {
+                            Some((parent_fd, name)) => {
+                                unlinkat_fd(&parent_fd, &name, libc::AT_REMOVEDIR)
+                            }
+                            None => fs::remove_dir(path),
+                        };
+                        if let Err(error) = removed {
                             return self.fail_io(
                                 rel,
                                 "cannot remove destination directory",
@@ -1805,8 +2134,14 @@ impl<'a> Engine<'a> {
                         if let Err(error) = self.move_to_backup(rel, path) {
                             return self.fail_error(error);
                         }
-                    } else if let Err(error) = fs::remove_file(path) {
-                        return self.fail_io(rel, "cannot remove destination entry", &error);
+                    } else {
+                        let removed = match self.dest_parent_fd(rel) {
+                            Some((parent_fd, name)) => unlinkat_fd(&parent_fd, &name, 0),
+                            None => fs::remove_file(path),
+                        };
+                        if let Err(error) = removed {
+                            return self.fail_io(rel, "cannot remove destination entry", &error);
+                        }
                     }
                 }
                 self.record_deletion(rel)
@@ -1829,7 +2164,7 @@ impl<'a> Engine<'a> {
         } else {
             HashSet::new()
         };
-        let dest_entries = list_local(dest_dir, rel)?;
+        let dest_entries = self.list_dest(rel, dest_dir)?;
         let mut total: u64 = 0;
         let mut all = true;
         for dest in &dest_entries {
@@ -1873,6 +2208,26 @@ impl<'a> Engine<'a> {
         let Some(source) = source_obs else {
             return true;
         };
+        if let Some(dir_fd) = self.dest_dir_fd(rel) {
+            if self.options.preserve_permissions {
+                let rc = unsafe { libc::fchmod(dir_fd.as_raw_fd(), source.mode as libc::mode_t) };
+                if rc != 0 {
+                    let error = io::Error::last_os_error();
+                    return self.fail_io(rel, "cannot apply directory permissions", &error);
+                }
+            }
+            if self.options.preserve_xattrs || self.options.preserve_acls {
+                for (name, value) in &source.xattrs {
+                    set_xattr_fd(&dir_fd, name, value);
+                }
+            }
+            if self.options.preserve_times {
+                if let Err(error) = futimens_fd(dir_fd.as_raw_fd(), source.modified()) {
+                    return self.fail_io(rel, "cannot apply directory timestamp", &error);
+                }
+            }
+            return true;
+        }
         let dest_meta = match fs::symlink_metadata(dest_dir) {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
