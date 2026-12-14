@@ -112,17 +112,8 @@ tempfile = "3"
 proptest = "1"
 usage = { package = "usage-rs", version = "6.12", features = ["test", "completions"] }
 
-[[bench]]
-name = "sync_bench"
-harness = false
 
-[[bench]]
-name = "delta_bench"
-harness = false
 
-[[bench]]
-name = "compress_bench"
-harness = false
 
 
 [[bin]]
@@ -130,48 +121,15 @@ name = "sy"
 path = "src/main.rs"
 
 
-[[test]]
-name = "sync_basic"
-path = "tests/sync/basic.rs"
-
-[[test]]
-name = "sync_filters"
-path = "tests/sync/filters.rs"
-
-[[test]]
-name = "sync_metadata"
-path = "tests/sync/metadata.rs"
-
-[[test]]
-name = "sync_comparison"
-path = "tests/sync/comparison.rs"
-
-[[test]]
-name = "sync_edge_cases"
-path = "tests/sync/edge_cases.rs"
-
-[[test]]
-name = "sync_scale"
-path = "tests/sync/scale.rs"
 
 
-[[test]]
-name = "sync_ssh"
-path = "tests/sync/ssh.rs"
 
-[[test]]
-name = "sync_archive"
-path = "tests/sync/archive.rs"
 
-[[test]]
-name = "sync_change_ratio"
-path = "tests/sync/change_ratio.rs"
 
-[[test]]
-name = "sync_compression"
-path = "tests/sync/compression.rs"
 
-[[test]]
-name = "sync_property"
-path = "tests/sync/property.rs"
+
+
+
+
+
 

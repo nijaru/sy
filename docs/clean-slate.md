@@ -1,0 +1,61 @@
+# Clean-slate rewrite
+
+Status: **milestone 0 (skeleton)** on branch `rewrite/clean-slate`.
+The `main` branch keeps the 0.6.x engine; this branch rebuilds `sy`
+from the design in [architecture.md](architecture.md) ("Decision:
+reconcile at the destination") and [bulk-execution.md](bulk-execution.md),
+without carrying the old planner, controller, namespace catalogue, or
+wire protocol forward. Nothing here is released; there is no wire or
+CLI compatibility with 0.6.x until a milestone explicitly adds it.
+
+## Principles
+
+- The destination reconciles one directory at a time and publishes
+  ready work before later siblings are discovered. Directory is the
+  admission unit; there is no whole-tree discovery barrier or global
+  namespace seal on the ordinary path.
+- Failures are reported with exact partial progress: independent work
+  already published stays published; destructive phases (deletion,
+  source removal) stay gated on complete discovery.
+- Never follow symlinks implicitly, never replace a destination entry
+  whose type does not match, publish files by rename from a staging
+  file in the destination directory.
+- Verify before publish: source identity/size/mtime stability across
+  the read, content digest on the wire milestones.
+- Prefer eliminating work (round trips, rereads, rescans) over caching
+  or concurrency tweaks; parallelism is for large directories only.
+
+## Target layout
+
+- `src/engine.rs` — destination-driven reconciler (local source first,
+  then the same core over remote streams).
+- `src/wire.rs` (M2) — continuous credit-controlled streams
+  (listings, requests, data, results) over one framed connection;
+  `sy __serve` is the remote agent. No per-operation RPC lifecycle.
+- `src/cli.rs` (M1) — usage-rs facade, generated help/man/completions,
+  profiles and configuration, matching the documented CLI surface.
+
+## Milestones
+
+- **M0 (this commit):** local contents/directory copy of regular files
+  and directories, `-a/-t/-p/-n/-v`, atomic staged publication,
+  late errors with partial progress, directory metadata postorder.
+- **M1:** CLI parity (filters, selection, size/time rules, exit codes,
+  usage-rs help/man/completions) and the rewritten black-box tests.
+- **M2:** remote PUSH/PULL over continuous streams, including delta
+  transfer and compression for large files.
+- **M3:** metadata completeness (xattrs/ACLs), hardlink groups,
+  backups, mirror deletion with `--max-delete`, `--remove-source-files`.
+- **M4:** performance gates against rsync on flat/shallow/nested/deep
+  ordinary trees (see [benchmarks.md](benchmarks.md)); retire any
+  remaining compatibility shims.
+
+## Parity gates
+
+Behavioral semantics are the contract in
+[architecture.md](architecture.md), including its "Changes to the user
+contract" table. The old test suite was removed with the old engine;
+its cases are rewritten as black-box tests per milestone (see
+`tests/clean_slate_sync.rs` for the M0 set). A milestone is done when
+its tests pass and, from M2 on, the desktop pipe benchmarks show no
+regression category versus rsync.
