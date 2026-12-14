@@ -613,3 +613,58 @@ fn delta_update_large_file() {
     assert_eq!(fs::read(dst.join("big.bin")).unwrap(), grown);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn remote_delta_pull_and_push() {
+    let base = tree("remote-delta");
+    let shim = ssh_shim(&base);
+    let remote_src = base.join("remote-src");
+    let dst = base.join("dst");
+    let original = large_bytes(3, 2 * 1024 * 1024);
+    write(&remote_src.join("big.bin"), "");
+    fs::write(remote_src.join("big.bin"), &original).unwrap();
+    let pull_operand = format!("fakehost:{}/", remote_src.display());
+    let first = run_with_shim(&shim, &["-a", &pull_operand, &dst.to_string_lossy()]);
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(fs::read(dst.join("big.bin")).unwrap(), original);
+
+    let mut edited = original.clone();
+    for byte in &mut edited[500_000..650_000] {
+        *byte ^= 0x3C;
+    }
+    fs::write(remote_src.join("big.bin"), &edited).unwrap();
+    let second = run_with_shim(&shim, &["-a", &pull_operand, &dst.to_string_lossy()]);
+    assert!(
+        second.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(fs::read(dst.join("big.bin")).unwrap(), edited);
+
+    // PUSH direction: local source edits flow delta-style to the agent dest.
+    let local_src = base.join("local-src");
+    let remote_dst = base.join("remote-dst");
+    write(&local_src.join("big.bin"), "");
+    fs::write(local_src.join("big.bin"), &original).unwrap();
+    let push_operand = format!("fakehost:{}", remote_dst.display());
+    let contents = contents_arg(&local_src);
+    let first = run_with_shim(&shim, &["-a", &contents, &push_operand]);
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    fs::write(local_src.join("big.bin"), &edited).unwrap();
+    let second = run_with_shim(&shim, &["-a", &contents, &push_operand]);
+    assert!(
+        second.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(fs::read(remote_dst.join("big.bin")).unwrap(), edited);
+    let _ = fs::remove_dir_all(&base);
+}

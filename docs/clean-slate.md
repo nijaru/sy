@@ -48,10 +48,11 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
 - **M2 (in progress):** the engine now runs over a `SourceAccess`
   trait; PULL and PUSH work over one framed wire connection
   (`sy __serve` agent, external OpenSSH connector) with whole-file
-  streaming and digest verification. Local delta transfer for files
+  streaming and digest verification. Delta transfer for files
   >= 1 MiB (rolling weak checksum + BLAKE3 block signatures against
-  the old destination file) is in behind `--no-delta`; remote delta
-  and compression remain.
+  the old destination file) works locally and remotely — the
+  receiver sends block signatures, the sender scans and streams
+  literal/copy ops — behind `--no-delta`. Compression remains.
 - **M3 (in progress):** mirror deletion is in (`--delete`,
   `--delete-excluded`, `--max-delete` with a zero-writes pre-count
   gate). Remaining: metadata completeness (xattrs/ACLs), hardlink

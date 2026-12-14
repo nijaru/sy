@@ -7,13 +7,16 @@
 //! agent against a local source served over the same channel (PUSH).
 
 use crate::engine::{
-    list_immediate, metadata_identity, run_remote, FilterRule, Kind, Observed, Options, Outcome,
+    build_signature_map, delta_block_size, list_immediate, metadata_identity, run_remote,
+    scan_delta_ops, DeltaOp, DeltaSignature, FilterRule, Kind, Observed, Options, Outcome,
     SourceAccess, SourceInput, Stats, SyncError,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -168,6 +171,13 @@ impl From<&StatsWire> for Stats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct SigEntryWire {
+    weak: u32,
+    offset: u64,
+    strong: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ErrorWire {
     path: Vec<u8>,
     message: String,
@@ -210,6 +220,23 @@ enum Message {
     },
     FileError {
         message: String,
+    },
+    SendSignature {
+        rel: Vec<u8>,
+        identity: Option<[u8; 32]>,
+        size: u64,
+        block_size: u32,
+        entries: Vec<SigEntryWire>,
+    },
+    DeltaData {
+        data: Vec<u8>,
+    },
+    DeltaCopy {
+        offset: u64,
+        len: u64,
+    },
+    DeltaEnd {
+        total: u64,
     },
     ReadLink {
         rel: Vec<u8>,
@@ -488,6 +515,96 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             )),
         }
     }
+    fn try_delta(
+        &mut self,
+        rel: &Path,
+        observed: &Observed,
+        dest_path: &Path,
+        stage: &mut File,
+    ) -> Option<Result<u64, SyncError>> {
+        let mut dest = File::open(dest_path).ok()?;
+        let dest_meta = dest.metadata().ok()?;
+        let dest_len = dest_meta.len();
+        if !dest_meta.is_file() || dest_len == 0 || observed.size > 256 * 1024 * 1024 {
+            return None;
+        }
+        let block = delta_block_size(dest_len);
+        let signature = match build_signature_map(&mut dest, block, rel) {
+            Ok(signature) => signature,
+            Err(error) => return Some(Err(error)),
+        };
+        let entries: Vec<SigEntryWire> = signature
+            .iter()
+            .flat_map(|(weak, candidates)| {
+                candidates.iter().map(move |(offset, strong)| SigEntryWire {
+                    weak: *weak,
+                    offset: *offset,
+                    strong: *strong,
+                })
+            })
+            .collect();
+        if self
+            .send(
+                &Message::SendSignature {
+                    rel: path_bytes(rel),
+                    identity: observed.identity,
+                    size: observed.size,
+                    block_size: block as u32,
+                    entries,
+                },
+                rel,
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let mut total: u64 = 0;
+        let result = loop {
+            match self.recv(rel) {
+                Ok(Message::DeltaData { data }) => {
+                    if let Err(error) = stage.write_all(&data) {
+                        break Err(SyncError::at(rel, format!("delta write failed: {error}")));
+                    }
+                    total = total.saturating_add(data.len() as u64);
+                }
+                Ok(Message::DeltaCopy { offset, len }) => {
+                    if offset.checked_add(len).is_none_or(|end| end > dest_len) {
+                        break Err(SyncError::at(rel, "delta copy range out of bounds"));
+                    }
+                    if let Err(error) = dest.seek(SeekFrom::Start(offset)) {
+                        break Err(SyncError::at(rel, format!("delta seek failed: {error}")));
+                    }
+                    match io::copy(&mut Read::take(&mut dest, len), &mut *stage) {
+                        Ok(copied) if copied == len => {
+                            total = total.saturating_add(len);
+                        }
+                        Ok(_) => {
+                            break Err(SyncError::at(rel, "delta copy range changed size"));
+                        }
+                        Err(error) => {
+                            break Err(SyncError::at(rel, format!("delta write failed: {error}")));
+                        }
+                    }
+                }
+                Ok(Message::DeltaEnd { total: expected }) => {
+                    break if expected == observed.size && total == expected {
+                        Ok(total)
+                    } else {
+                        Err(SyncError::at(rel, "source file changed during read"))
+                    };
+                }
+                Ok(Message::FileError { message }) => break Err(SyncError::at(rel, message)),
+                Ok(other) => {
+                    break Err(SyncError::at(
+                        rel,
+                        format!("unexpected wire message: {other:?}"),
+                    ));
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        Some(result)
+    }
     fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError> {
         self.send(
             &Message::ReadLink {
@@ -579,6 +696,91 @@ fn stream_file<R: Read, W: Write>(
     })
 }
 
+fn serve_delta<R: Read, W: Write>(
+    io: &mut FrameIo<R, W>,
+    root: &Path,
+    rel: &Path,
+    expected_identity: Option<[u8; 32]>,
+    expected_size: u64,
+    block_size: u32,
+    entries: Vec<SigEntryWire>,
+) -> io::Result<()> {
+    let path = root.join(rel);
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            return io.write_message(&Message::FileError {
+                message: format!("cannot open source file: {error}"),
+            });
+        }
+    };
+    let before = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => {
+            return io.write_message(&Message::FileError {
+                message: format!("cannot inspect source file: {error}"),
+            });
+        }
+    };
+    if before.len() != expected_size
+        || expected_identity.is_some_and(|expected| expected != metadata_identity(&before))
+    {
+        return io.write_message(&Message::FileError {
+            message: "source file changed before read".into(),
+        });
+    }
+    if expected_size > 256 * 1024 * 1024 {
+        return io.write_message(&Message::FileError {
+            message: "file too large for delta transfer".into(),
+        });
+    }
+    let mut data = Vec::with_capacity(expected_size as usize);
+    if let Err(error) = file.read_to_end(&mut data) {
+        return io.write_message(&Message::FileError {
+            message: format!("cannot read source file: {error}"),
+        });
+    }
+    match file.metadata() {
+        Ok(after)
+            if metadata_identity(&after) == metadata_identity(&before)
+                && after.len() == before.len() => {}
+        _ => {
+            return io.write_message(&Message::FileError {
+                message: "source file changed during read".into(),
+            });
+        }
+    }
+    let mut signature: DeltaSignature = HashMap::new();
+    for entry in entries {
+        signature
+            .entry(entry.weak)
+            .or_default()
+            .push((entry.offset, entry.strong));
+    }
+    let ops = scan_delta_ops(&data, block_size as usize, &signature);
+    for op in ops {
+        match op {
+            DeltaOp::Data { start, len } => {
+                for chunk in data[start..start + len].chunks(64 * 1024) {
+                    io.write_message(&Message::DeltaData {
+                        data: chunk.to_vec(),
+                    })?;
+                }
+            }
+            DeltaOp::Copy { offset, len } => {
+                io.write_message(&Message::DeltaCopy { offset, len })?;
+            }
+        }
+    }
+    io.write_message(&Message::DeltaEnd {
+        total: data.len() as u64,
+    })
+}
+
 fn serve_loop<R: Read, W: Write>(
     io: &mut FrameIo<R, W>,
     root: &Path,
@@ -609,6 +811,21 @@ fn serve_loop<R: Read, W: Write>(
                 identity,
                 size,
             } => stream_file(io, root, &path_from_bytes(&rel), identity, size)?,
+            Message::SendSignature {
+                rel,
+                identity,
+                size,
+                block_size,
+                entries,
+            } => serve_delta(
+                io,
+                root,
+                &path_from_bytes(&rel),
+                identity,
+                size,
+                block_size,
+                entries,
+            )?,
             Message::ReadLink { rel } => {
                 let rel_path = path_from_bytes(&rel);
                 match std::fs::read_link(root.join(&rel_path)) {

@@ -1273,7 +1273,9 @@ fn utimensat(path: &Path, time: SystemTime) -> io::Result<()> {
     }
 }
 
-enum DeltaOp {
+pub(crate) type DeltaSignature = HashMap<u32, Vec<(u64, [u8; 32])>>;
+
+pub(crate) enum DeltaOp {
     Copy { offset: u64, len: u64 },
     Data { start: usize, len: usize },
 }
@@ -1286,7 +1288,7 @@ fn weak_of(window: &[u8]) -> u32 {
     hash
 }
 
-fn delta_block_size(dest_len: u64) -> usize {
+pub(crate) fn delta_block_size(dest_len: u64) -> usize {
     let mut block = 1024usize;
     while (block as u64) * (block as u64) < dest_len && block < 64 * 1024 {
         block *= 2;
@@ -1294,15 +1296,12 @@ fn delta_block_size(dest_len: u64) -> usize {
     block
 }
 
-fn delta_write(
+pub(crate) fn build_signature_map(
     dest: &mut File,
-    dest_len: u64,
-    source: &[u8],
-    stage: &mut File,
+    block: usize,
     rel: &Path,
-) -> Result<u64, SyncError> {
-    let block = delta_block_size(dest_len);
-    let mut signature: HashMap<u32, Vec<(u64, [u8; 32])>> = HashMap::new();
+) -> Result<DeltaSignature, SyncError> {
+    let mut signature: DeltaSignature = HashMap::new();
     dest.seek(SeekFrom::Start(0))
         .map_err(|error| SyncError::at(rel, format!("delta seek failed: {error}")))?;
     let mut buffer = vec![0u8; block];
@@ -1326,7 +1325,14 @@ fn delta_write(
         signature.entry(weak).or_default().push((offset, strong));
         offset += block as u64;
     }
+    Ok(signature)
+}
 
+pub(crate) fn scan_delta_ops(
+    source: &[u8],
+    block: usize,
+    signature: &DeltaSignature,
+) -> Vec<DeltaOp> {
     let mut ops: Vec<DeltaOp> = Vec::new();
     let mut literal_start = 0usize;
     let mut index = 0usize;
@@ -1378,7 +1384,19 @@ fn delta_write(
             len: source.len() - literal_start,
         });
     }
+    ops
+}
 
+fn delta_write(
+    dest: &mut File,
+    dest_len: u64,
+    source: &[u8],
+    stage: &mut File,
+    rel: &Path,
+) -> Result<u64, SyncError> {
+    let block = delta_block_size(dest_len);
+    let signature = build_signature_map(dest, block, rel)?;
+    let ops = scan_delta_ops(source, block, &signature);
     let mut total: u64 = 0;
     for op in ops {
         match op {
