@@ -249,6 +249,9 @@ pub(crate) fn run_with_source<S: SourceAccess>(
         error: None,
         pool: Some(pool),
         next_job_id: 0,
+        submitted: 0,
+        received: 0,
+        pending_finalize: Vec::new(),
     };
     engine.process_directory(
         &source_dir,
@@ -258,6 +261,7 @@ pub(crate) fn run_with_source<S: SourceAccess>(
         None,
         false,
     );
+    engine.finish_pool();
     let mut outcome = DestinationDrivenOutcome {
         stats: engine.stats.clone(),
         error: engine.error.clone(),
@@ -513,7 +517,6 @@ impl SourceAccess for LocalSourceAccess {
     }
 }
 const BATCH_MAX_FILE_BYTES: u64 = 1024 * 1024;
-const BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 struct BatchJob {
     id: u64,
@@ -541,7 +544,7 @@ impl JobPool {
         let worker_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .clamp(1, 6);
+            .clamp(1, 4);
         let (sender, receiver) = std::sync::mpsc::sync_channel::<BatchJob>(16);
         let receiver = Arc::new(std::sync::Mutex::new(receiver));
         let (result_sender, results) = std::sync::mpsc::channel::<JobResult>();
@@ -657,6 +660,14 @@ fn copy_job(
     }
 }
 
+struct PendingFinalize {
+    fd: OwnedFd,
+    rel: PathBuf,
+    source: Option<Observed>,
+    destination: Option<Observed>,
+    created: bool,
+}
+
 struct Engine<'a, S: SourceAccess> {
     source_access: &'a mut S,
     destination: &'a RootedFs,
@@ -666,6 +677,9 @@ struct Engine<'a, S: SourceAccess> {
     error: Option<DestinationDrivenError>,
     pool: Option<JobPool>,
     next_job_id: u64,
+    submitted: usize,
+    received: usize,
+    pending_finalize: Vec<PendingFinalize>,
 }
 
 impl<'a, S: SourceAccess> Engine<'a, S> {
@@ -691,45 +705,63 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
             true
         }
     }
-    fn submit_batch(&mut self, mut jobs: Vec<BatchJob>) -> bool {
-        if jobs.is_empty() {
-            return true;
-        }
+    fn submit_job(&mut self, mut job: BatchJob) -> bool {
         let Some(pool) = self.pool.as_ref() else {
-            for job in &jobs {
-                match copy_job(self.destination, self.options.preserve_times, job) {
-                    Ok((created, bytes)) => {
-                        if created {
-                            self.stats.files_created = self.stats.files_created.saturating_add(1);
-                        } else {
-                            self.stats.files_updated = self.stats.files_updated.saturating_add(1);
-                        }
-                        self.stats.bytes_transferred =
-                            self.stats.bytes_transferred.saturating_add(bytes);
+            return match copy_job(self.destination, self.options.preserve_times, &job) {
+                Ok((created, bytes)) => {
+                    if created {
+                        self.stats.files_created = self.stats.files_created.saturating_add(1);
+                    } else {
+                        self.stats.files_updated = self.stats.files_updated.saturating_add(1);
                     }
-                    Err(error) => return self.fail_error(error),
+                    self.stats.bytes_transferred =
+                        self.stats.bytes_transferred.saturating_add(bytes);
+                    true
                 }
-            }
-            return true;
+                Err(error) => self.fail_error(error),
+            };
         };
-        let expected = jobs.len();
-        for job in &mut jobs {
-            job.id = self.next_job_id;
-            self.next_job_id = self.next_job_id.saturating_add(1);
-        }
         let sender = pool.sender.as_ref().expect("pool sender").clone();
         let results = Arc::clone(&pool.results);
-        for job in jobs {
-            if sender.send(job).is_err() {
-                return self.fail(Path::new(""), "publication worker pool closed");
-            }
+        job.id = self.next_job_id;
+        self.next_job_id = self.next_job_id.saturating_add(1);
+        self.submitted = self.submitted.saturating_add(1);
+        if sender.send(job).is_err() {
+            return self.fail(Path::new(""), "publication worker pool closed");
         }
-        let mut received = 0usize;
-        while received < expected {
-            let next = { results.lock().unwrap().recv() };
+        self.drain_results_with(results, false)
+    }
+    fn drain_results(&mut self, blocking: bool) -> bool {
+        let Some(pool) = self.pool.as_ref() else {
+            return true;
+        };
+        let results = Arc::clone(&pool.results);
+        self.drain_results_with(results, blocking)
+    }
+    fn drain_results_with(
+        &mut self,
+        results: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<JobResult>>>,
+        blocking: bool,
+    ) -> bool {
+        loop {
+            if self.received >= self.submitted {
+                break;
+            }
+            let next = {
+                let lock = results.lock().unwrap();
+                if blocking {
+                    lock.recv().map_err(|_| true)
+                } else {
+                    match lock.try_recv() {
+                        Ok(result) => Ok(result),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(true),
+                    }
+                }
+            };
             match next {
                 Ok(result) => {
-                    received += 1;
+                    self.received = self.received.saturating_add(1);
                     match result.outcome {
                         Ok((created, bytes)) => {
                             if created {
@@ -748,6 +780,27 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
                     }
                 }
                 Err(_) => return self.fail(Path::new(""), "publication worker pool closed"),
+            }
+        }
+        self.error.is_none()
+    }
+    fn finish_pool(&mut self) -> bool {
+        if self.pool.is_some() && !self.drain_results(true) {
+            return false;
+        }
+        if self.error.is_some() {
+            return false;
+        }
+        let pending = std::mem::take(&mut self.pending_finalize);
+        for item in pending {
+            if !self.finalize_directory(
+                Some(&item.fd),
+                &item.rel,
+                item.source.as_ref(),
+                item.destination.as_ref(),
+                item.created,
+            ) {
+                return false;
             }
         }
         self.error.is_none()
@@ -778,8 +831,6 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
             }
             None => Vec::new(),
         };
-        let mut batch: Vec<BatchJob> = Vec::new();
-        let mut batch_bytes = 0usize;
         let mut source_index = 0usize;
         let mut destination_index = 0usize;
         while source_index < source_entries.len() || destination_index < destination_entries.len() {
@@ -826,38 +877,36 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
                 &child_rel,
                 source_entry,
                 destination_entry,
-                &mut batch,
-                &mut batch_bytes,
             ) {
                 break;
             }
-            if batch_bytes >= BATCH_MAX_BYTES {
-                let jobs = std::mem::take(&mut batch);
-                batch_bytes = 0;
-                if !self.submit_batch(jobs) {
-                    break;
+        }
+        if self.error.is_some() {
+            return false;
+        }
+        if !rel.as_os_str().is_empty() {
+            if let Some(destination_fd) = destination_fd {
+                match destination_fd.try_clone() {
+                    Ok(fd) => self.pending_finalize.push(PendingFinalize {
+                        fd,
+                        rel: rel.to_path_buf(),
+                        source: source_obs.cloned(),
+                        destination: destination_obs.cloned(),
+                        created: destination_created,
+                    }),
+                    Err(error) => {
+                        return self.fail(
+                            rel,
+                            format!("cannot clone directory for finalization: {error}"),
+                        )
+                    }
                 }
             }
         }
-        let jobs = std::mem::take(&mut batch);
-        let submitted = self.submit_batch(jobs);
-        if self.error.is_some() || !submitted {
-            return false;
-        }
-        self.finalize_directory(
-            destination_fd,
-            rel,
-            source_obs,
-            destination_obs,
-            destination_created,
-        )
+        true
     }
 }
 impl<'a, S: SourceAccess> Engine<'a, S> {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "directory merge context plus the pending batch"
-    )]
     fn handle_entry(
         &mut self,
         source_dir: &S::Dir,
@@ -865,8 +914,6 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
         rel: &Path,
         source: Option<Observed>,
         destination: Option<Observed>,
-        batch: &mut Vec<BatchJob>,
-        batch_bytes: &mut usize,
     ) -> bool {
         let Some(source) = source else { return true };
         match source.kind {
@@ -1010,17 +1057,13 @@ impl<'a, S: SourceAccess> Engine<'a, S> {
                         return self.fail(rel, "cancelled");
                     }
                     match self.source_access.read_file_bytes(rel, source_dir, &source) {
-                        Ok(data) => {
-                            *batch_bytes += data.len();
-                            batch.push(BatchJob {
-                                id: 0,
-                                rel: rel.to_path_buf(),
-                                source,
-                                destination,
-                                data,
-                            });
-                            true
-                        }
+                        Ok(data) => self.submit_job(BatchJob {
+                            id: 0,
+                            rel: rel.to_path_buf(),
+                            source,
+                            destination,
+                            data,
+                        }),
                         Err(error) => self.fail_error(error),
                     }
                 } else {
