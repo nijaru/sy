@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use sy::engine::{sync, Options};
+use sy::engine::{sync, FilterRule, Options};
 
 const USAGE: &str = "usage: sy [options] SOURCE[/] DEST
 options:
@@ -10,6 +10,15 @@ options:
   -p, --perms          preserve permissions
   -n, --dry-run        report what would change, write nothing
   -v, --verbose        print each published file
+  -l, --links          copy symlinks as symlinks (the default)
+  -u, --update         skip files newer at the destination
+  -I, --ignore-times   compare by size only
+      --size-only      skip files of equal size
+      --ignore-existing   never overwrite existing files
+      --existing-only  never create new files
+      --modify-window=SEC  tolerate timestamps within SEC seconds
+      --exclude=PATTERN   exclude matching paths (first match wins)
+      --include=PATTERN   include matching paths (first match wins)
   -h, --help           show this help
 With a trailing slash on SOURCE, its contents are copied into DEST;
 otherwise DEST gains a child named after SOURCE.
@@ -29,7 +38,11 @@ fn run() -> Result<ExitCode, String> {
     let mut options = Options::default();
     let mut positional: Vec<OsString> = Vec::new();
     let mut only_positional = false;
-    for arg in std::env::args_os().skip(1) {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut arg_index = 0usize;
+    while arg_index < raw_args.len() {
+        let arg = raw_args[arg_index].clone();
+        arg_index += 1;
         if only_positional {
             positional.push(arg);
             continue;
@@ -48,6 +61,54 @@ fn run() -> Result<ExitCode, String> {
             "-p" | "--perms" | "--permissions" => options.preserve_permissions = true,
             "-n" | "--dry-run" => options.dry_run = true,
             "-v" | "--verbose" => options.verbose = true,
+            "-l" | "--links" => {}
+            "-u" | "--update" => options.update_only = true,
+            "-I" | "--ignore-times" => options.ignore_times = true,
+            "--size-only" => options.size_only = true,
+            "--ignore-existing" => options.ignore_existing = true,
+            "--existing-only" => options.existing_only = true,
+            "--exclude" | "--include" => {
+                let include = text == "--include";
+                let value = raw_args
+                    .get(arg_index)
+                    .cloned()
+                    .ok_or_else(|| format!("option {text} requires a value"))?;
+                arg_index += 1;
+                let pattern = value
+                    .to_str()
+                    .ok_or_else(|| "filter pattern is not valid UTF-8".to_string())?
+                    .to_string();
+                options.rules.push(FilterRule { include, pattern });
+            }
+            "--modify-window" => {
+                let value = raw_args
+                    .get(arg_index)
+                    .cloned()
+                    .ok_or_else(|| "option --modify-window requires a value".to_string())?;
+                arg_index += 1;
+                options.modify_window_seconds =
+                    value
+                        .to_str()
+                        .and_then(|text| text.parse().ok())
+                        .ok_or_else(|| "invalid --modify-window value".to_string())?;
+            }
+            other if other.strip_prefix("--exclude=").is_some() => {
+                options.rules.push(FilterRule {
+                    include: false,
+                    pattern: other["--exclude=".len()..].to_string(),
+                });
+            }
+            other if other.strip_prefix("--include=").is_some() => {
+                options.rules.push(FilterRule {
+                    include: true,
+                    pattern: other["--include=".len()..].to_string(),
+                });
+            }
+            other if other.strip_prefix("--modify-window=").is_some() => {
+                options.modify_window_seconds = other["--modify-window=".len()..]
+                    .parse()
+                    .map_err(|_| "invalid --modify-window value".to_string())?;
+            }
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return Ok(ExitCode::SUCCESS);
@@ -55,7 +116,7 @@ fn run() -> Result<ExitCode, String> {
             other
                 if other.starts_with('-')
                     && other.len() > 1
-                    && other[1..].chars().all(|c| "atpnvh".contains(c)) =>
+                    && other[1..].chars().all(|c| "atpnvluhI".contains(c)) =>
             {
                 for flag in other[1..].chars() {
                     match flag {
@@ -67,6 +128,9 @@ fn run() -> Result<ExitCode, String> {
                         'p' => options.preserve_permissions = true,
                         'n' => options.dry_run = true,
                         'v' => options.verbose = true,
+                        'l' => {}
+                        'u' => options.update_only = true,
+                        'I' => options.ignore_times = true,
                         'h' => {
                             print!("{USAGE}");
                             return Ok(ExitCode::SUCCESS);

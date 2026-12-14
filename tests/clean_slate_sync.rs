@@ -133,19 +133,33 @@ fn preserve_times_and_permissions() {
 }
 
 #[test]
-fn symlink_source_errors_after_earlier_work() {
-    let base = tree("late");
+fn symlink_copied_as_symlink() {
+    let base = tree("link");
     let src = base.join("src");
     let dst = base.join("dst");
     write(&src.join("a.txt"), "kept");
     std::os::unix::fs::symlink("a.txt", src.join("zlink")).unwrap();
-    let out = run(&[
-        &(src.to_string_lossy().to_string() + "/"),
-        &dst.to_string_lossy(),
-    ]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("zlink"));
+    let contents = src.to_string_lossy().to_string() + "/";
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "kept");
+    let dest_link = dst.join("zlink");
+    assert!(fs::symlink_metadata(&dest_link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_link(&dest_link).unwrap(), Path::new("a.txt"));
+    let second = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(second.status.success());
+    assert!(
+        stdout(&second).contains("2 skipped"),
+        "stdout: {}",
+        stdout(&second)
+    );
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -169,5 +183,137 @@ fn destination_symlink_leaf_is_not_followed_or_replaced() {
         .unwrap()
         .file_type()
         .is_symlink());
+    let _ = fs::remove_dir_all(&base);
+}
+
+fn contents_arg(src: &Path) -> String {
+    src.to_string_lossy().to_string() + "/"
+}
+
+#[test]
+fn exclude_patterns_prune_files_and_dirs() {
+    let base = tree("exclude");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "a");
+    write(&src.join("b.log"), "b");
+    write(&src.join("sub/c.log"), "c");
+    write(&src.join("sub/d.txt"), "d");
+    write(&src.join("build/e.txt"), "e");
+    let contents = contents_arg(&src);
+    let out = run(&[
+        "--exclude",
+        "*.log",
+        "--exclude=build/",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dst.join("a.txt").exists());
+    assert!(dst.join("sub/d.txt").exists());
+    assert!(!dst.join("b.log").exists());
+    assert!(!dst.join("sub/c.log").exists());
+    assert!(!dst.join("build").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn include_before_exclude_wins() {
+    let base = tree("include");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("keep.log"), "k");
+    write(&src.join("other.log"), "o");
+    let contents = contents_arg(&src);
+    let out = run(&[
+        "--include",
+        "keep.log",
+        "--exclude",
+        "*.log",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dst.join("keep.log").exists());
+    assert!(!dst.join("other.log").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ignore_existing_keeps_destination_content() {
+    let base = tree("ignore-existing");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "new");
+    write(&dst.join("a.txt"), "old");
+    let contents = contents_arg(&src);
+    let out = run(&["--ignore-existing", &contents, &dst.to_string_lossy()]);
+    assert!(out.status.success());
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn update_only_keeps_newer_destination() {
+    let base = tree("update-only");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "new-content");
+    write(&dst.join("a.txt"), "old-content");
+    let contents = contents_arg(&src);
+    let out = run(&["-u", &contents, &dst.to_string_lossy()]);
+    assert!(out.status.success());
+    assert_eq!(
+        fs::read_to_string(dst.join("a.txt")).unwrap(),
+        "old-content"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn size_only_skips_same_size_file() {
+    let base = tree("size-only");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "aaaa");
+    let contents = contents_arg(&src);
+    let first = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(first.status.success());
+    write(&dst.join("a.txt"), "bbbb");
+    let second = run(&["-a", "--size-only", &contents, &dst.to_string_lossy()]);
+    assert!(second.status.success());
+    assert!(
+        stdout(&second).contains("1 skipped"),
+        "stdout: {}",
+        stdout(&second)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "bbbb");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn existing_only_creates_nothing_new() {
+    let base = tree("existing-only");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "data");
+    fs::create_dir_all(&dst).unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["--existing-only", &contents, &dst.to_string_lossy()]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("1 skipped"),
+        "stdout: {}",
+        stdout(&out)
+    );
+    assert!(!dst.join("a.txt").exists());
     let _ = fs::remove_dir_all(&base);
 }

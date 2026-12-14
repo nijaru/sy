@@ -23,7 +23,20 @@ pub struct Options {
     pub preserve_times: bool,
     pub preserve_permissions: bool,
     pub verbose: bool,
+    pub ignore_existing: bool,
+    pub existing_only: bool,
+    pub update_only: bool,
+    pub size_only: bool,
+    pub ignore_times: bool,
+    pub modify_window_seconds: u64,
+    pub rules: Vec<FilterRule>,
     pub cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterRule {
+    pub include: bool,
+    pub pattern: String,
 }
 
 impl Default for Options {
@@ -33,6 +46,13 @@ impl Default for Options {
             preserve_times: false,
             preserve_permissions: false,
             verbose: false,
+            ignore_existing: false,
+            existing_only: false,
+            update_only: false,
+            size_only: false,
+            ignore_times: false,
+            modify_window_seconds: 0,
+            rules: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -246,6 +266,9 @@ impl Engine {
                 }
             };
             let file_type = source_meta.file_type();
+            if self.excluded(&child_rel, file_type.is_dir()) {
+                continue;
+            }
             let handled = if file_type.is_dir() {
                 self.handle_directory(
                     &source_path,
@@ -263,10 +286,7 @@ impl Engine {
                     dest_meta.as_ref(),
                 )
             } else if file_type.is_symlink() {
-                self.fail(
-                    &child_rel,
-                    "symlink entries are not supported by this build",
-                )
+                self.handle_symlink(&source_path, &dest_path, &child_rel, dest_meta.as_ref())
             } else {
                 self.fail(
                     &child_rel,
@@ -324,6 +344,14 @@ impl Engine {
         dest_meta: Option<&fs::Metadata>,
     ) -> bool {
         self.stats.files_scanned = self.stats.files_scanned.saturating_add(1);
+        if self.options.existing_only && dest_meta.is_none() {
+            self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
+            return true;
+        }
+        if self.options.ignore_existing && dest_meta.is_some() {
+            self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
+            return true;
+        }
         let existed = dest_meta.is_some();
         if let Some(meta) = dest_meta {
             if !meta.is_file() || meta.file_type().is_symlink() {
@@ -332,9 +360,20 @@ impl Engine {
                     "destination entry is not a regular file; refusing to replace it",
                 );
             }
+            if self.options.update_only {
+                if let (Ok(source_time), Ok(dest_time)) = (source_meta.modified(), meta.modified())
+                {
+                    if dest_time > source_time {
+                        self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
+                        return true;
+                    }
+                }
+            }
             let mode_differs =
                 self.options.preserve_permissions && meta.mode() != source_meta.mode();
-            let times_match = meta.modified().ok() == source_meta.modified().ok();
+            let times_match = self.options.size_only
+                || self.options.ignore_times
+                || times_within(source_meta, meta, self.options.modify_window_seconds);
             if !mode_differs && meta.len() == source_meta.len() && times_match {
                 self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
                 return true;
@@ -372,6 +411,85 @@ impl Engine {
                 false
             }
         }
+    }
+
+    fn excluded(&self, rel: &Path, is_dir: bool) -> bool {
+        for rule in &self.options.rules {
+            if pattern_matches(&rule.pattern, rel, is_dir) {
+                return !rule.include;
+            }
+        }
+        false
+    }
+
+    fn handle_symlink(
+        &mut self,
+        source_path: &Path,
+        dest_path: &Path,
+        rel: &Path,
+        dest_meta: Option<&fs::Metadata>,
+    ) -> bool {
+        self.stats.files_scanned = self.stats.files_scanned.saturating_add(1);
+        if self.options.existing_only && dest_meta.is_none() {
+            self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
+            return true;
+        }
+        if self.options.ignore_existing && dest_meta.is_some() {
+            self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
+            return true;
+        }
+        let target = match fs::read_link(source_path) {
+            Ok(target) => target,
+            Err(error) => return self.fail_io(rel, "cannot read symlink target", &error),
+        };
+        if let Some(meta) = dest_meta {
+            if meta.file_type().is_symlink() {
+                if fs::read_link(dest_path).ok().as_deref() == Some(target.as_path()) {
+                    self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
+                    return true;
+                }
+            } else if meta.is_dir() {
+                return self.fail(rel, "source symlink would replace a destination directory");
+            }
+        }
+        let existed = dest_meta.is_some();
+        if self.options.dry_run {
+            if existed {
+                self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+            } else {
+                self.stats.files_created = self.stats.files_created.saturating_add(1);
+            }
+            return true;
+        }
+        let dest_dir = dest_path.parent().unwrap_or(Path::new("."));
+        let pid = std::process::id();
+        let stage_path = loop {
+            let counter = self.stage_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = dest_dir.join(format!(".sy-stage-link-{pid}-{counter}"));
+            match std::os::unix::fs::symlink(&target, &candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return self.fail_io(rel, "cannot create staging symlink", &error),
+            }
+        };
+        if let Err(error) = fs::rename(&stage_path, dest_path) {
+            let _ = fs::remove_file(&stage_path);
+            return self.fail_io(rel, "cannot publish staged symlink", &error);
+        }
+        if existed {
+            self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+        } else {
+            self.stats.files_created = self.stats.files_created.saturating_add(1);
+        }
+        if self.options.verbose {
+            println!(
+                "{} {} -> {}",
+                if existed { "update" } else { "create" },
+                rel.display(),
+                target.display()
+            );
+        }
+        true
     }
 
     fn copy_atomic(
@@ -549,5 +667,80 @@ fn utimensat(path: &Path, time: SystemTime) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+fn times_within(source: &fs::Metadata, dest: &fs::Metadata, window_seconds: u64) -> bool {
+    let (Ok(source_time), Ok(dest_time)) = (source.modified(), dest.modified()) else {
+        return source.modified().ok() == dest.modified().ok();
+    };
+    let diff = if source_time >= dest_time {
+        source_time.duration_since(dest_time).unwrap_or_default()
+    } else {
+        dest_time.duration_since(source_time).unwrap_or_default()
+    };
+    diff <= std::time::Duration::from_secs(window_seconds)
+}
+
+fn pattern_matches(pattern: &str, rel: &Path, is_dir: bool) -> bool {
+    let (pattern, dir_only) = match pattern.strip_suffix('/') {
+        Some(stripped) => (stripped, true),
+        None => (pattern, false),
+    };
+    if dir_only && !is_dir {
+        return false;
+    }
+    let anchored = pattern.starts_with('/') || pattern.contains('/');
+    let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
+    let rel_text = rel.to_string_lossy();
+    if anchored {
+        glob_match(pattern.as_bytes(), rel_text.as_bytes())
+    } else {
+        let base = rel_text.rsplit('/').next().unwrap_or(&rel_text);
+        glob_match(pattern.as_bytes(), base.as_bytes())
+    }
+}
+
+fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    if pattern.is_empty() {
+        return text.is_empty();
+    }
+    if pattern.starts_with(b"**/") {
+        if glob_match(&pattern[3..], text) {
+            return true;
+        }
+        for index in 0..text.len() {
+            if text[index] == b'/' && glob_match(pattern, &text[index + 1..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if pattern.starts_with(b"**") {
+        for index in 0..=text.len() {
+            if glob_match(&pattern[2..], &text[index..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if text.is_empty() {
+        return false;
+    }
+    match pattern[0] {
+        b'*' => {
+            let mut index = 0;
+            loop {
+                if glob_match(&pattern[1..], &text[index..]) {
+                    return true;
+                }
+                if index >= text.len() || text[index] == b'/' {
+                    return false;
+                }
+                index += 1;
+            }
+        }
+        b'?' => text[0] != b'/' && glob_match(&pattern[1..], &text[1..]),
+        literal => literal == text[0] && glob_match(&pattern[1..], &text[1..]),
     }
 }

@@ -40,8 +40,11 @@ CLI compatibility with 0.6.x until a milestone explicitly adds it.
 - **M0 (this commit):** local contents/directory copy of regular files
   and directories, `-a/-t/-p/-n/-v`, atomic staged publication,
   late errors with partial progress, directory metadata postorder.
-- **M1:** CLI parity (filters, selection, size/time rules, exit codes,
-  usage-rs help/man/completions) and the rewritten black-box tests.
+- **M1 (in progress):** filters (`--include`/`--exclude`, first match
+  wins), symlinks copied as symlinks, and skip rules
+  (`--ignore-existing`, `--existing-only`, `-u`, `--size-only`,
+  `-I`, `--modify-window`) are in; CLI parity tail (usage-rs
+  help/man/completions, selection operands) remains.
 - **M2:** remote PUSH/PULL over continuous streams, including delta
   transfer and compression for large files.
 - **M3:** metadata completeness (xattrs/ACLs), hardlink groups,
