@@ -284,9 +284,11 @@ snapshots or whole-run rollback. Full contracts and release gates live in
   On mounts that defer unlink, replacing or deleting a hardlinked file can
   require a verified surviving link inside the sync root. See the mounted
   destination policy below.
-- **Concurrent writers**: Validation and rename are separate syscalls, not an
-  atomic compare-and-swap. Files modified during a sync fail safely and can be
-  retried on a later run.
+- **Concurrent writers**: sy checks for changes while reading a source and
+  before publishing to the destination. It stops on a detected conflict, but
+  validation and rename are separate syscalls. A change between them can be
+  overwritten. If you need a consistent tree, sync from a snapshot and keep
+  other writers off the destination.
 - **Directory transitions**: Replacing a nonempty directory (even with
   `--delete`) or replacing a file/symlink with a directory is refused.
 - **Source removal (`--remove-source-files`)**: Supported on local sync and SSH
@@ -361,10 +363,13 @@ the remaining names for inspection.
 
 ## Benchmarks
 
-[Current Btrfs comparison and reproduction steps](docs/benchmarks.md): at
-`da18894`, sy was faster in all 15 local cases. Over process pipes, rsync was
-faster on the 2,800-file trees, even without added delay. Single-file results
-were closer. The pipe tests exercise both remote protocols without OpenSSH.
+[Btrfs comparisons and reproduction steps](docs/benchmarks.md) cover
+different development builds. At `da18894`, sy was faster in all 15 local
+cases. A later [PULL comparison](docs/benchmarks.md#batch-nested-pull-directory-finalization)
+at `2733f4e` updated 2,800 small files in 112 ms versus rsync's 125 ms in
+one directory, but took 190 ms versus 128 ms on the nested tree. These
+are warm-cache medians over process pipes without added delay, not live SSH
+results.
 
 ### Earlier local and SSH results
 

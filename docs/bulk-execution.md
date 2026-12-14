@@ -1,9 +1,9 @@
 # Bulk execution for one-way sync
 
-**Implemented for eligible fresh copies in both directions and dense PULL
-updates, up to one directory level deep.**
-The broader model below is a proposal, not a description of every transfer.
-The [architecture contract](architecture.md) applies to both paths.
+The [architecture](architecture.md) defines the behavior to preserve. This
+document separates the current implementation from the proposed changes.
+Today pages cover eligible flat and shallow fresh copies in both directions,
+plus dense PULL updates, including nested updates. A page is not a transaction.
 
 ## Current implementation
 
@@ -182,49 +182,57 @@ applies them in request order, checking each binding and admission again.
 Both phases stop the page on the first error and use the chain protocol's
 prefix receipts. No receipt means no inferred success or automatic retry.
 
-## Decision
+## Direction: replace whole-plan eligibility with bounded runs
 
-Let the receiver request work well ahead of the writer. Bound that distance
-by **bytes and records**, not by the number of open files. A session can have
-thousands of small reads authorized, a few active source readers and one or a
-few destination writers. No file needs a round trip to release a disk worker.
+Keep the shared planner and the native source and destination operations.
+Change the interface between them first. The planner already knows which
+names may change; the executor should choose how to carry each ready run.
+Changing the wire is a separate decision.
 
-The planner still decides *what* may change. The source decides *how* to read
-an authorized input. The destination decides *whether* a prepared change can
-commit. The wire carries work and outcomes; it does not own those decisions.
+### Why start here?
 
-### Why change the unit of work?
+In [the PULL boundary experiment](benchmarks.md#dense-pull-updates), 511 edits
+stayed on the scalar path. With 512 edits, pages cut the +2 ms median from
+305 to 136 ms. This is evidence for batching, not for a universal 512-file
+threshold. Today `PullScan::schedule` looks at the largest scanned source
+and basis, and `SyncPlan::supports_file_pages` checks a plan-wide flag.
+One oversized file, even an unchanged one, can rule out pages for thousands
+of small transfers. A metadata-only operation can do the same. PUSH page
+eligibility is narrower still.
 
-At `3db9217`, `src/engine/file.rs` opens the destination stage before calling
-`ConnectedSource::capture_into`. `src/remote/serve.rs` holds a scheduler permit
-through `serve_decoded_file_fetch`, which waits for an ACK. For ordinary PULL,
-`PreparedFileOperation::publish` sends that ACK **after** local publication.
-It closes the read transaction, not a remote publication. A lost ACK can leave
-a committed local file. This couples source capacity to destination latency.
+The other cost is depth. In [nested PULL](benchmarks.md#batch-nested-pull-directory-finalization),
+putting the same leaves under seven more ancestors increased the zero-delay
+median from 138 to 190 ms, while rsync took 127 and 128 ms. At +30 ms,
+batching sibling finalization cut 865 to 532 ms without using stale source
+metadata. The seven ancestors still require ordered finalization. A faster
+file path alone cannot remove that dependency.
 
-Even without disk cost, 2,800 independent files behind 256 slots require at
-least 11 reply waves if each slot needs a reply before reuse. At 30 ms per
-wave that's 330 ms before setup or directory work. The router already
-coalesces writes. Packing the three parts of one response into one frame is a
-useful CPU experiment, but it cannot remove that dependency. Widening the
-same window opened too many descriptors on a nonempty destination in testing.
+### Alternatives
 
-The [rsync pipeline](https://rsync.samba.org/how-rsync-works.html) passes file
-indices from generator to sender and streams results to a receiver. Borrow
-that separation. Unlike [Syncthing](https://docs.syncthing.net/specs/bep-v1.html),
-sy has no replicated index or version reconciliation. Unlike [restic packs](https://restic.readthedocs.io/en/stable/100_references.html),
-a transfer page needs no durable content address or repository lifecycle.
-Don't prehash unchanged trees to build a deduplication index.
+| Approach | Trade-off |
+|---|---|
+| Keep tuning whole-plan windows | Cheap to ship and sometimes effective, but one outlier can still change how every other file runs. First-entry delay includes enumeration, not just network latency. |
+| **Evolve the plan reader and executor together** | Reuse the same journal, native operations and negotiated messages. Mixed runs add boundary cases, but can be tested against scalar execution one operation at a time. |
+| Replace the remote subsystem | A continuous stream could remove per-page routing and reply waits. It would also need new backpressure, cancellation, failure and mixed-peer tests. Do this only if traces put those waits on the critical path after batching. |
+| Rewrite the engine or stream mutations during discovery | Starting earlier can hide setup time. It also risks publishing before a late alias, unreadable subtree or deletion-limit failure is known. A rewrite would have to recover native clone, sparse, mount, ACL and partial-failure behavior without evidence that replacing those parts helps. |
 
-## Execution model
+The strongest objection to the incremental approach is that the full
+preflight barrier and native filesystem work may dominate even a perfect
+executor. On an already page-eligible nested tree, changing eligibility
+alone should buy nothing. Measure those costs separately. If they dominate,
+change the traversal or planning algorithm rather than adding another
+transport mode. Publishing before preflight succeeds would be a product
+change, not an implementation shortcut.
+
+## Target execution model
 
 1. **Discover and reconcile.** Keep the ordered, spillable scans, namespace
    checks and sealed plan. Reconcile once, with the same selection, collision,
    comparison and deletion policy for all directions. An unchanged run creates
    no payload pipeline. A preview never opens a writer.
 2. **Schedule ready work.** A bounded cursor reads the plan. It can send a
-   run of independent ordinary creates ahead of native admission. Stop at
-   dependency boundaries, including backup work, respelling, replacements
+   run of independent reads ahead of native admission. Stop at
+   dependency boundaries, including backup work, respelling, type changes
    and hardlink groups. Drain before switching to an exclusive operation.
    Never reserve future work across a barrier that needs the same capacity.
 3. **Capture.** The source validates the selected path, identity and kind,
@@ -258,9 +266,34 @@ bound prepared stages independently of queued bytes.
 A full prepared queue must still accept publish and abort decisions. Do not
 reuse a PULL receipt as a PUSH commit, or promise the same latency for both.
 
-## Proposed transport and resource ownership
+### Boundaries in a mixed plan
 
-Use one negotiated bulk operation on the existing framed transport. Keep
+Use one bounded cursor over the existing plan. Keep run-wide restrictions
+for options or peers that cannot support the same semantics. For each
+ready leaf, classify the actual source, destination, path and metadata
+requirements. Accumulate eligible records up to the negotiated byte and
+record limits. Flush before an incompatible operation, at a dependency
+boundary or at end of input. Never pull a later record across a barrier
+to fill a page. Start by draining before switching execution modes.
+
+For example, a run of small updates, one large delta and another run of
+small updates should use pages, the existing streaming transfer, then pages
+again. If the first run fails, drain it and do not start the delta. If an
+early page commits out of order, retain its individual results. A changed
+basis must not become a whole-file overwrite against a newer destination.
+A backup, group repair or spelling change keeps its own prerequisites.
+Do not batch an operation until all of its outcomes are representable.
+
+The cursor needs only the pending run and one lookahead record in addition
+to bounded in-flight work. Use the same admission, reporting and cleanup
+owners for a short tail as for a full page. No persistent state migration
+is needed: plans and ordinals live for one invocation. Keep the CLI,
+profiles, preview, itemization and JSON results independent of grouping.
+
+## Transport option if page waits dominate
+
+First reuse existing negotiated messages. If a trace justifies a new wire
+operation, test one bounded stream on the existing framed transport. Keep
 control and error traffic independently drainable. Start with a single ordered
 producer per direction; don't introduce a general task graph or per-file
 router entries. Keep large files, signatures and deltas on the existing
@@ -325,6 +358,15 @@ staging cleanup and deletion. Return per-name errors; don't replace late
 validation with scan metadata. A deep single chain and many siblings have
 different dependency shapes. Never require collecting the entire tree in RAM.
 
+For planning, test a compact directory record with a run-local parent index,
+native component, original identity or predicted absence, and filesystem
+profile. Resolve paths from these records only where needed. An index is
+not a filesystem identity or a substitute for checking a name. Keep records
+spillable and validate references, bounds and ordering on replay. A bounded
+active path can share prefix work across siblings; a deeper path must still
+work without a descriptor per level. Count actual component visits, including
+reopens. Do not assume a linear walk on every tree.
+
 Keep the existing phase barriers. Measure handshake,
 scan, namespace qualification, plan sealing and shutdown separately. Combine
 independent reads or messages before relaxing any barrier. Only then consider
@@ -365,23 +407,37 @@ fully checked receiver.
 
 ## Migration and rejection criteria
 
-1. **Flat PULL.** Keep the [production comparison](benchmarks.md#flat-pull-pages)
-   separate from the feasibility probe. Recheck elapsed time, CPU, stage
-   counts, wait time and wire bytes when changing either window.
-2. **Wide PULL.** Measure [both observation phases](benchmarks.md#shallow-pull-pages)
-   separately from discovery and sealing. Test mixed sizes, slow consumers,
-   empty files, nonempty destinations, deep chains and a narrow peer.
-   Prove bounded memory and descriptor use on
-   trees much larger than flight. Exercise corrupt and missing records, partial
-   publication, late arrivals, cancellation and pipe saturation.
-3. **PUSH and consolidation.** Reuse record encoding and flow control, not
-   mutation authority. Test missing publish receipts and cleanup on peer loss.
-   Once the bulk path wins with equivalent behavior, remove redundant small-file
-   scheduling thresholds and per-file machinery for that workload. Keep scalar
-   operations where they serve a different contract.
+1. **Measure the fallback first.** Compare the same dense PULL with and
+   without one unchanged file above 16 KiB. Add a changed large file in the
+   middle, a metadata-only change, and 511/512-transfer controls. Record the
+   selected path, time to first publication, page and scalar counts, elapsed
+   time and CPU. Compare equivalent trees between builds; adding a file
+   is not itself an A/B test of the implementation.
+2. **Try the smallest change.** Use planned transfer sizes instead of
+   scan maxima for PULL eligibility where no other decision needs those
+   maxima. Prove that large unchanged files never enter pages and large
+   changed bases still take the correct path. Then evaluate mixed runs,
+   including short tails, failures on both sides of a boundary, and slow
+   readers. Keep the ordinary streaming path for large files and deltas.
+3. **Measure the nested control independently.** Time scan, ordered merge,
+   access qualification, seal, journal replay, transfer and late directory
+   observations. Count path components and reply waves, not just requests.
+   Compare flat, sibling-heavy and single-chain trees. Test sharing a
+   verified prefix within one preflight traversal before retaining more
+   descriptors across workers. Recheck the original bindings on both sides
+   of a branch, predicted absences, mount changes and spill behavior.
+4. **Consolidate only after parity.** Reuse run formation for PUSH where
+   publication orders and receipts can express the same outcomes. Keep
+   local native batches and the existing byte strategies. Remove superseded
+   scheduling rules once the new path wins on the workloads they served.
+   Negotiate any wire extension before dispatch; test both mixed-version
+   directions. A missing receipt never permits fallback.
 
-Compare against current sy and rsync on identical inputs, including unchanged,
-sparse-edit and large-file controls, constrained links and real SSH. Reject a
-new default that depends on unbounded lookahead, weakens the contract or cannot
-beat the simpler implementation reliably on its intended workloads. If the
-full receiver dominates, optimize its native work before adding protocol modes.
+Compare interleaved release builds with current sy and rsync. Include
+unchanged, sparse-edit, flat, nested, large-file and constrained controls;
+separate added pipe delay from real SSH. Verify both trees, preserved
+metadata, skipped identities, per-name results and cleanup. Exercise peer
+loss, corrupt replies, cancellation, blocked pipes and trees much larger
+than the flight budget. Check peak memory and descriptors on both ends.
+Reject a change that depends on unbounded lookahead, changes the failure
+contract, or cannot beat the simpler path reliably on its intended work.

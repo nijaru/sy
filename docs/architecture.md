@@ -18,7 +18,44 @@ discovery and planning, directory work, file transfer, publication and shutdown.
 Compare interleaved release builds on the same host and verify results outside
 timing. Record variation, not just the fastest run. See [benchmarks](benchmarks.md).
 
-## One engine
+## Design decision: one plan, bounded runs of work
+
+Keep one engine and change how it executes a plan. A user copying a source
+checkout, updating a backup over SSH or previewing a mirror needs the same
+answer about which names will change. The filesystem and the connection
+can call for very different ways to do that work.
+
+The target design below is not a claim that all paths use it today.
+[Bulk execution](bulk-execution.md) records current eligibility, the migration
+and the evidence that would justify replacing more of the implementation.
+The behavioral requirements in this document apply throughout.
+
+1. **Map and inspect.** Resolve operands and selection once. Each endpoint
+   produces ordered observations. Overlap independent scans. Merge in order,
+   keeping bounded buffers and spilling when necessary. A selected leaf
+   needs only its own mapping and observations, not a parent listing.
+2. **Decide once.** Produce a replayable sequence of changes, the directory
+   work they require and any destructive candidates. Keep counts for skipped
+   entries without replaying them unless a later decision needs them. Finish
+   discovery and required preflight before admitting effects. Preview stops
+   here. A late collision or exceeded deletion limit must still leave the
+   destination untouched.
+3. **Execute ready runs.** Group consecutive independent operations by what
+   they need, not by the largest file or deepest path anywhere in the tree.
+   A small literal, a streamed delta and a hardlink group have different
+   execution needs, not different sync policies. A page is a way to carry
+   several decisions; it grants no extra permission. Keep native copying
+   local. Pipeline remote reads and writes independently of open files.
+4. **Account and drain.** Record outcomes per name. Stop new admission on
+   failure and join owners of outstanding work. Only successful prerequisites
+   release deletion, final metadata and source removal, in that order.
+
+Use stable Rust for native filesystem work and bounded workers. Keep async I/O
+at the transport and coordination boundaries. Neither a durable database nor
+an always-running daemon is needed for a one-shot copy. A new connector
+should only have to establish and close the channel, not reproduce sync policy.
+
+### Owners
 
 | Owner | Responsibilities |
 |---|---|
@@ -40,8 +77,41 @@ request or network round trip. Group independent work and overlap stages when
 the dependencies below permit it. Change internal interfaces, scheduling,
 storage, byte algorithms and the private protocol as measurements warrant.
 Retire superseded paths rather than maintaining competing engines.
-[Bulk execution](bulk-execution.md) describes shallow-tree PULL capture and
-PUSH publication pages and distinguishes them from proposed extensions.
+
+## Which checks earn their cost?
+
+Keep checks that can change a decision, protect a different object, or tell
+us what actually happened. A repeated lookup is not a stronger guarantee
+just because it runs in another layer. Before removing it, identify what
+can change between observations and which later action relies on the result.
+
+| Decision | Failure it prevents | Work to avoid |
+|---|---|---|
+| Check operand overlap, use no-follow handles and verify the intended parent at publication | An open directory can be moved outside the target. Its descriptor still works there. | Reconstructing the same ancestry in every adapter, or replaying unrelated source paths. |
+| Check the opened source against the plan and bracket the read | A replacement file supplies bytes while the old file supplies metadata. | Reopening the input to retrieve information already captured from that version. |
+| Qualify names, access and mount behavior before writes | Distinct source names collapse, a backup overwrites a kept name, or a late refusal leaves a partial copy. | Recomputing a known parent profile for every child. A byte-exact root does not prove all descendants are byte-exact. |
+| Keep staging private through final metadata and check the expected target late | A named temporary file can become readable when its final mode or ACL is applied. A destination edit can arrive during transfer. | Creating a private directory per file when an owned one can be reused. Prefer a native no-replace operation for creates where available. |
+| Verify remote reconstruction and bind outcomes to names | Valid transport bytes can still produce the wrong file from a delta basis. A read acknowledgement does not prove publication. | Holding open files while waiting for unrelated receipts, or requiring a separate round trip for every result. |
+| Track shared inode changes and uncertain filesystem effects when relevant | Replacing one hardlink changes the remaining links' observations. A network rename can succeed despite an error reply. | Making ordinary independent single-link replacements wait behind unrelated retirement work. |
+| Recapture directory metadata after descendants and confirm final effects | A directory can be replaced during transfer. A successful rename alone cannot authorize later source deletion. | Finalizing clean subtrees with no work, or issuing one request per independent sibling. |
+
+The plan records original observations. A newer lookup can reject a plan,
+not silently replace its observations. Keep that distinction even if the
+catalogue, index, checksums, caches or wire encoding change. Detect corrupt
+scratch records; do not build a history of every namespace change. Internal
+checksums are not authentication against someone controlling the process.
+
+For ordinary small PULL updates, `RootedNamespaceTransaction::publish_blocking`
+already has a single-link branch. `RootedStagedFile::commit_finalized_blocking`
+checks the published leaf through the just-verified parent. Counting every
+check in the general exchange and hardlink branch overstates the cost of
+this path. Likewise, discovery and plan journals already have resident
+buffers. Profile actual spills before changing storage.
+
+A check at a different time may be essential after blocking I/O, a native
+mutation, a handoff or admission. For example, a post-rename mismatch must
+be reported as a committed operation with a later failure, not retried as an
+unstarted copy. Test the intervening change, not the number of `stat` calls.
 
 ## Scope and failure model
 

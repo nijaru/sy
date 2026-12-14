@@ -1,5 +1,11 @@
 # sy vs rsync on Btrfs
 
+These are comparisons at specific revisions, not a scorecard for the latest
+checkout. Start with [nested PULL edits](#batch-nested-pull-directory-finalization)
+and the [descriptor experiment](#descriptor-growth-and-nested-pull-costs)
+for the current design discussion. See [reproduction](#reproduce) for the
+fixtures and limits.
+
 At `da18894`, sy was faster in all 75 local pairs. Over process pipes, rsync
 was faster in all 80 pairs on the 2,800-file trees. Single-file results were
 closer. These are warm-cache CLI measurements, not live SSH or disk throughput.
@@ -1076,6 +1082,43 @@ comparisons. With that change and four writers instead of six, child CPU
 fell from 803 to 683 ms but elapsed time rose from 208 to 240 ms. Keep the
 ordinary parent walks for file updates. These runs do not isolate the cause
 of the slowdown.
+
+### Descriptor growth and nested PULL costs
+
+A follow-up at `f93835d` separated a startup stall from the cost of checking
+parents. On the same Gentoo Btrfs nested-edit fixture, a launcher duplicated
+stderr with `F_DUPFD_CLOEXEC` and closed the duplicate before executing sy.
+Changing the requested minimum descriptor from 63 to 64 reduced the median
+time with at least one active page writer from 99 to 76 ms in the pin
+prototype. Without the duplicate it was 103 ms; with a minimum of 256 it
+was 74 ms. Six instrumented runs per variant, no added delay. The threshold
+is consistent with Linux growing a shared descriptor table during file work.
+We didn't trace the kernel wait directly.
+
+A separate instrumented baseline in that series took a median 93 ms from
+scan start through planning, including 50 ms in discovery and 40 ms in
+planning. The namespace seal accounted for 8 ms **within** planning.
+Writers were active for 74 ms. These are independently computed medians,
+not additive CPU totals or a measure of how much time can be removed.
+They do not identify the source of the entire gap to rsync.
+
+For the end-to-end check, both uninstrumented sy builds used the same
+launcher with a minimum of 256. The candidate included the pin prototype;
+rsync ran normally. Six randomized tool orders per row, median elapsed
+milliseconds, with basis and tree checks as above.
+
+| Reply delay | Baseline | Pins | rsync 3.5.2 | Pins faster than baseline |
+|---|---:|---:|---:|---:|
+| 0 ms | 223 | 222 | 143 | 3/6 |
+| 2 ms | 258 | 250 | 145 | 3/6 |
+| 30 ms | 605 | 630 | 390 | 0/6 |
+| 0 ms, CPUs 0 and 1 | 346 | 322 | 146 | 6/6 |
+
+At zero delay unrestricted median child CPU fell from 870 to 799 ms.
+Avoiding the stall changed the interpretation of the earlier regression,
+but did not establish an unrestricted elapsed-time win. Neither descriptor
+preallocation nor the pin prototype is a default. These tests don't isolate
+why the delayed runs lost.
 
 ## Reproduce
 
