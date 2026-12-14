@@ -9,6 +9,7 @@ options:
   -a, --archive        preserve times and permissions
   -t, --times          preserve modification times
   -p, --perms          preserve permissions
+  -H, --hard-links     preserve hardlink groups
   -n, --dry-run        report what would change, write nothing
   -v, --verbose        print each published file
   -l, --links          copy symlinks as symlinks (the default)
@@ -69,6 +70,7 @@ fn run() -> Result<ExitCode, String> {
             }
             "-t" | "--times" => options.preserve_times = true,
             "-p" | "--perms" | "--permissions" => options.preserve_permissions = true,
+            "-H" | "--hard-links" => options.preserve_hardlinks = true,
             "-n" | "--dry-run" => options.dry_run = true,
             "-v" | "--verbose" => options.verbose = true,
             "-l" | "--links" => {}
@@ -148,7 +150,7 @@ fn run() -> Result<ExitCode, String> {
             other
                 if other.starts_with('-')
                     && other.len() > 1
-                    && other[1..].chars().all(|c| "atpnvluhI".contains(c)) =>
+                    && other[1..].chars().all(|c| "atpnvluhIH".contains(c)) =>
             {
                 for flag in other[1..].chars() {
                     match flag {
@@ -158,6 +160,7 @@ fn run() -> Result<ExitCode, String> {
                         }
                         't' => options.preserve_times = true,
                         'p' => options.preserve_permissions = true,
+                        'H' => options.preserve_hardlinks = true,
                         'n' => options.dry_run = true,
                         'v' => options.verbose = true,
                         'l' => {}

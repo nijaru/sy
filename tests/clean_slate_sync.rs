@@ -503,3 +503,33 @@ fn max_delete_exceeded_writes_nothing() {
     assert!(dst.join("extra2.txt").exists());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn hardlinks_preserved_with_flag() {
+    let base = tree("hardlinks");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "shared");
+    fs::hard_link(src.join("a.txt"), src.join("b.txt")).unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["-H", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    use std::os::unix::fs::MetadataExt;
+    let ino_a = fs::metadata(dst.join("a.txt")).unwrap().ino();
+    let ino_b = fs::metadata(dst.join("b.txt")).unwrap().ino();
+    assert_eq!(ino_a, ino_b);
+    assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "shared");
+
+    // Without -H the files are copied independently.
+    let dst2 = base.join("dst2");
+    let out = run(&[&contents, &dst2.to_string_lossy()]);
+    assert!(out.status.success());
+    let ino_a2 = fs::metadata(dst2.join("a.txt")).unwrap().ino();
+    let ino_b2 = fs::metadata(dst2.join("b.txt")).unwrap().ino();
+    assert_ne!(ino_a2, ino_b2);
+    let _ = fs::remove_dir_all(&base);
+}

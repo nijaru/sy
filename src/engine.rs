@@ -9,7 +9,7 @@
 //! but keeps already-published independent work. See
 //! `docs/clean-slate.md` for the milestone plan.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -26,6 +26,7 @@ pub struct Options {
     pub dry_run: bool,
     pub preserve_times: bool,
     pub preserve_permissions: bool,
+    pub preserve_hardlinks: bool,
     pub verbose: bool,
     pub ignore_existing: bool,
     pub existing_only: bool,
@@ -52,6 +53,7 @@ impl Default for Options {
             dry_run: false,
             preserve_times: false,
             preserve_permissions: false,
+            preserve_hardlinks: false,
             verbose: false,
             ignore_existing: false,
             existing_only: false,
@@ -122,6 +124,7 @@ pub struct Observed {
     pub modified_seconds: i64,
     pub modified_nanoseconds: u32,
     pub mode: u32,
+    pub nlink: u64,
     pub identity: Option<[u8; 32]>,
 }
 
@@ -148,6 +151,7 @@ impl Observed {
             modified_seconds: seconds,
             modified_nanoseconds: nanos,
             mode: meta.mode(),
+            nlink: meta.nlink(),
             identity: Some(metadata_identity(meta)),
         }
     }
@@ -392,6 +396,7 @@ fn run_with_source(
         stats: Stats::default(),
         error: None,
         stage_counter: AtomicU64::new(0),
+        hardlinks: HashMap::new(),
     };
     match fs::symlink_metadata(dest_root) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -453,6 +458,7 @@ struct Engine<'a> {
     stats: Stats,
     error: Option<SyncError>,
     stage_counter: AtomicU64,
+    hardlinks: HashMap<[u8; 32], PathBuf>,
 }
 
 impl<'a> Engine<'a> {
@@ -484,6 +490,7 @@ impl<'a> Engine<'a> {
             stats: Stats::default(),
             error: None,
             stage_counter: AtomicU64::new(0),
+            hardlinks: HashMap::new(),
         }
     }
     fn outcome(self) -> Outcome {
@@ -676,6 +683,7 @@ impl<'a> Engine<'a> {
                 || times_within(source, meta, self.options.modify_window_seconds);
             if !mode_differs && meta.size == source.size && times_match {
                 self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
+                self.note_hardlink(source, dest_path);
                 return true;
             }
         }
@@ -685,7 +693,34 @@ impl<'a> Engine<'a> {
             } else {
                 self.stats.files_created = self.stats.files_created.saturating_add(1);
             }
+            self.note_hardlink(source, dest_path);
             return true;
+        }
+        if self.options.preserve_hardlinks && source.nlink > 1 {
+            if let Some(identity) = source.identity {
+                if let Some(first) = self.hardlinks.get(&identity).cloned() {
+                    return match self.link_from(&first, dest_path, rel) {
+                        Ok(()) => {
+                            if existed {
+                                self.stats.files_updated =
+                                    self.stats.files_updated.saturating_add(1);
+                            } else {
+                                self.stats.files_created =
+                                    self.stats.files_created.saturating_add(1);
+                            }
+                            if self.options.verbose {
+                                println!(
+                                    "{} {} (hardlink)",
+                                    if existed { "update" } else { "create" },
+                                    rel.display()
+                                );
+                            }
+                            true
+                        }
+                        Err(error) => self.fail_error(error),
+                    };
+                }
+            }
         }
         match self.copy_atomic(rel, dest_path, source) {
             Ok(bytes) => {
@@ -695,6 +730,7 @@ impl<'a> Engine<'a> {
                     self.stats.files_created = self.stats.files_created.saturating_add(1);
                 }
                 self.stats.bytes_transferred = self.stats.bytes_transferred.saturating_add(bytes);
+                self.note_hardlink(source, dest_path);
                 if self.options.verbose {
                     println!(
                         "{} {}",
@@ -706,6 +742,40 @@ impl<'a> Engine<'a> {
             }
             Err(error) => self.fail_error(error),
         }
+    }
+
+    fn note_hardlink(&mut self, source: &Observed, dest_path: &Path) {
+        if !self.options.preserve_hardlinks || source.nlink <= 1 {
+            return;
+        }
+        if let Some(identity) = source.identity {
+            self.hardlinks
+                .entry(identity)
+                .or_insert_with(|| dest_path.to_path_buf());
+        }
+    }
+
+    fn link_from(&mut self, first: &Path, dest_path: &Path, rel: &Path) -> Result<(), SyncError> {
+        let dest_dir = dest_path.parent().unwrap_or(Path::new("."));
+        let pid = std::process::id();
+        let stage_path = loop {
+            let counter = self.stage_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = dest_dir.join(format!(".sy-stage-linkfile-{pid}-{counter}"));
+            match fs::hard_link(first, &candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(SyncError::at(
+                        rel,
+                        format!("cannot create staging hardlink: {error}"),
+                    ));
+                }
+            }
+        };
+        fs::rename(&stage_path, dest_path).map_err(|error| {
+            let _ = fs::remove_file(&stage_path);
+            SyncError::at(rel, format!("cannot publish staged hardlink: {error}"))
+        })
     }
 
     fn copy_atomic(

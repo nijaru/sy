@@ -32,6 +32,7 @@ struct WireOptions {
     dry_run: bool,
     preserve_times: bool,
     preserve_permissions: bool,
+    preserve_hardlinks: bool,
     ignore_existing: bool,
     existing_only: bool,
     update_only: bool,
@@ -56,6 +57,7 @@ impl From<&Options> for WireOptions {
             dry_run: options.dry_run,
             preserve_times: options.preserve_times,
             preserve_permissions: options.preserve_permissions,
+            preserve_hardlinks: options.preserve_hardlinks,
             ignore_existing: options.ignore_existing,
             existing_only: options.existing_only,
             update_only: options.update_only,
@@ -83,6 +85,7 @@ impl From<&WireOptions> for Options {
             dry_run: options.dry_run,
             preserve_times: options.preserve_times,
             preserve_permissions: options.preserve_permissions,
+            preserve_hardlinks: options.preserve_hardlinks,
             verbose: false,
             ignore_existing: options.ignore_existing,
             existing_only: options.existing_only,
@@ -114,6 +117,7 @@ struct EntryWire {
     modified_seconds: i64,
     modified_nanoseconds: u32,
     mode: u32,
+    nlink: u64,
     identity: Option<[u8; 32]>,
 }
 
@@ -374,6 +378,7 @@ fn entry_from_wire(entry: EntryWire, rel: &Path) -> Result<Observed, SyncError> 
         modified_seconds: entry.modified_seconds,
         modified_nanoseconds: entry.modified_nanoseconds,
         mode: entry.mode,
+        nlink: entry.nlink,
         identity: entry.identity,
     })
 }
@@ -392,6 +397,7 @@ fn entry_to_wire(observed: &Observed) -> EntryWire {
         modified_seconds: observed.modified_seconds,
         modified_nanoseconds: observed.modified_nanoseconds,
         mode: observed.mode,
+        nlink: observed.nlink,
         identity: observed.identity,
     }
 }
