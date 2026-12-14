@@ -115,6 +115,11 @@ pub struct SyncSession {
     push_source: tokio::sync::Mutex<PushSource>,
 }
 
+#[cfg(unix)]
+fn destination_driven_requested() -> bool {
+    std::env::var("SY_DESTINATION_DRIVEN").is_ok_and(|value| value == "1")
+}
+
 impl SyncSession {
     pub fn new(source: EndpointPair, dest: EndpointPair, config: SyncConfig) -> Self {
         Self {
@@ -242,6 +247,15 @@ impl SyncSession {
         // Serialize acquisition, execution and drain.
         let mut owner = self.local_source.lock().await;
         let (source, attempt) = self.acquire_local_source(&mut owner).await?;
+        #[cfg(unix)]
+        if destination_driven_requested() {
+            let result = self.destination_driven_local(source.clone()).await;
+            if result.is_err() {
+                let _ = source.retire_failed_run(false).await;
+            }
+            attempt.finish();
+            return result;
+        }
         // Preflight closes both producers; execute_until joins the controller,
         // native workers and removal owner. Composite errors remain intact.
         let result = super::local::run_acquired(
@@ -259,6 +273,132 @@ impl SyncSession {
         }
         attempt.finish();
         result
+    }
+
+    #[cfg(unix)]
+    async fn destination_driven_local(
+        &self,
+        source: sy::endpoint::source_root::SourceRoot,
+    ) -> Result<SyncStats> {
+        use crate::cli::SymlinkMode;
+        let started = Instant::now();
+        if self.scope != SyncScope::Tree {
+            return Err(SyncError::Config(
+                "destination-driven slice currently supports directory trees only".into(),
+            ));
+        }
+        let unsupported = |label: &str| {
+            SyncError::Config(format!("destination-driven slice does not support {label}"))
+        };
+        if self.config.delete.is_enabled() {
+            return Err(unsupported("--delete"));
+        }
+        if self.config.backup.is_some() || self.config.backup_dir.is_some() {
+            return Err(unsupported("backups"));
+        }
+        if self.config.remove_source_files {
+            return Err(unsupported("--remove-source-files"));
+        }
+        if self.config.preserve.xattrs
+            || self.config.preserve.hardlinks
+            || self.config.preserve.acls
+            || self.config.preserve.flags
+        {
+            return Err(unsupported("extended preservation"));
+        }
+        if self.config.preserve.symlink_mode != SymlinkMode::Preserve {
+            return Err(unsupported("symlink following/skipping"));
+        }
+        if self.config.comparison.checksum {
+            return Err(unsupported("--checksum comparison"));
+        }
+        if self.config.bwlimit.is_some() || self.config.timeout.is_some() {
+            return Err(unsupported("bandwidth/time limits"));
+        }
+        if self.config.min_size.is_some() || self.config.max_size.is_some() {
+            return Err(unsupported("size filters"));
+        }
+        if !self.config.filter_engine.is_empty() {
+            return Err(unsupported("filter rules"));
+        }
+        if self.scan_options.respect_gitignore {
+            return Err(unsupported("--gitignore"));
+        }
+        if self.config.dirs || self.scan_options.dirs_only {
+            return Err(unsupported("--dirs-only"));
+        }
+        source
+            .validate()
+            .await
+            .map_err(sy::endpoint::local::map_source_rooted_fs_error)?;
+        let binding =
+            super::selected::bind_destination(self.dest.path(), self.copied_directory.as_ref())
+                .await
+                .map_err(sy::endpoint::local::map_rooted_fs_error)?;
+        super::policy::validate_copied_root_preservation(&self.config, binding.is_copied_root())?;
+        let (qualified, source) = binding
+            .qualify_local_copy(&source, &self.scope, false)
+            .await
+            .map_err(super::policy::map_io)?;
+        let qualified =
+            qualified.with_mount_policy(super::policy::destination_mount_policy(&self.config));
+        let destination_rooted = if qualified.is_copied_root() {
+            qualified
+                .prepare_copied_root(true, None)
+                .await
+                .map_err(super::policy::map_io)?
+        } else {
+            qualified
+                .acquire_local()
+                .await
+                .map_err(super::policy::map_io)?
+        };
+        let source_rooted = source.rooted();
+        let cancelled = source_rooted
+            .source_run_cancellation()
+            .map_err(sy::endpoint::local::map_source_rooted_fs_error)?;
+        let options = sy::rooted_fs::destination_driven::DestinationDrivenOptions {
+            dry_run: self.config.dry_run,
+            preserve_times: self.config.preserve.times,
+            preserve_permissions: self.config.preserve.permissions,
+            ignore_times: self.config.comparison.ignore_times,
+            size_only: self.config.comparison.size_only,
+            modify_window: self.config.comparison.modify_window,
+            ignore_existing: self.config.comparison.ignore_existing,
+            existing_only: self.config.existing,
+            update_only: self.config.comparison.update_only,
+            cancelled,
+        };
+        let outcome = tokio::task::spawn_blocking(move || {
+            sy::rooted_fs::destination_driven::run_local(
+                &source_rooted,
+                &destination_rooted,
+                options,
+            )
+        })
+        .await
+        .map_err(|error| SyncError::Io(std::io::Error::other(error)))?;
+        let stats = SyncStats {
+            files_scanned: outcome.stats.files_scanned,
+            files_created: outcome.stats.files_created,
+            files_updated: outcome.stats.files_updated,
+            files_skipped: outcome.stats.files_skipped,
+            bytes_transferred: outcome.stats.bytes_transferred,
+            bytes_would_add: outcome.stats.bytes_would_add,
+            bytes_would_change: outcome.stats.bytes_would_change,
+            dirs_created: outcome.stats.dirs_created,
+            duration: started.elapsed(),
+            ..SyncStats::default()
+        };
+        if let Some(error) = outcome.error {
+            let message = if error.path.as_os_str().is_empty() {
+                error.message
+            } else {
+                format!("{}: {}", error.path.display(), error.message)
+            };
+            return Err(SyncError::Io(std::io::Error::other(message)));
+        }
+        Ok(stats)
     }
 
     /// Verify local source and destination trees through the same strict,

@@ -65,6 +65,8 @@ mod retirement;
 pub(crate) use metadata::MetadataPreservation;
 #[cfg(unix)]
 use retirement::{OldDestinationObservation, RetirementLineage, RetirementStep};
+#[cfg(unix)]
+pub(crate) mod destination_driven;
 #[cfg(all(test, unix))]
 mod metadata_tests;
 #[cfg(all(test, unix))]
