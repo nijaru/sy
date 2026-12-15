@@ -8,9 +8,10 @@
 
 use crate::engine::{
     build_signature_map, delta_block_size, list_immediate, metadata_identity,
-    open_root_relative_file, read_root_relative_link, remove_root_relative_entry, run_remote,
-    run_remote_path, run_single_file, scan_delta_ops, DeltaOp, DeltaSignature, FilterRule, Kind,
-    Observed, Options, Outcome, SourceAccess, SourceInput, Stats, SyncError,
+    open_root_relative_file, parent_or_current, read_root_relative_link,
+    remove_root_relative_entry, run_remote, run_remote_path, run_single_file, scan_delta_ops,
+    DeltaOp, DeltaSignature, FilterRule, Kind, Observed, Options, Outcome, SourceAccess,
+    SourceInput, Stats, SyncError,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -1157,10 +1158,7 @@ pub fn run_pull_file(
         return error_outcome("remote source has no final component");
     };
     let file_name = file_name.to_os_string();
-    let parent = operand_path
-        .parent()
-        .map(|parent| parent.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
+    let parent = parent_or_current(operand_path).to_path_buf();
     let mut child = match spawn_ssh(operand) {
         Ok(child) => child,
         Err(error) => {

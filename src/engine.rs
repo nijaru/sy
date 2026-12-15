@@ -202,6 +202,122 @@ pub fn time_from_parts(seconds: i64, nanos: u32) -> SystemTime {
     }
 }
 
+/// Parent directory of `path`, treating a bare relative filename's
+/// empty parent as the current directory.
+pub fn parent_or_current(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn normalize_directory_argument(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn lexical_absolute(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            Component::Normal(name) => normalized.push(name),
+        }
+    }
+    Some(normalized)
+}
+
+/// Resolve symlinks in the existing prefix of `path` and append any
+/// missing components lexically. Used for overlap checks before the
+/// destination exists.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    let normalized = lexical_absolute(path)?;
+    let mut current = normalized.as_path();
+    let mut tail: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(mut canonical) = fs::canonicalize(current) {
+            for part in tail.iter().rev() {
+                canonical.push(part);
+            }
+            return Some(canonical);
+        }
+        let name = current.file_name()?.to_os_string();
+        tail.push(name);
+        current = current.parent()?;
+    }
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+fn ensure_no_overlap(
+    source: &Path,
+    destination_target: &Path,
+    destination_root: &Path,
+    options: &Options,
+) -> Result<(), SyncError> {
+    let Some(source_path) = resolve_path(source) else {
+        return Ok(());
+    };
+    if let Some(target_path) = resolve_path(destination_target) {
+        if paths_overlap(&source_path, &target_path) {
+            return Err(SyncError::at(
+                source,
+                format!(
+                    "source and destination overlap: {} and {}",
+                    source.display(),
+                    destination_target.display()
+                ),
+            ));
+        }
+    }
+    if options.backup {
+        if let Some(dir) = &options.backup_dir {
+            let backup_root = if dir.is_absolute() {
+                dir.clone()
+            } else {
+                destination_root.join(dir)
+            };
+            let Some(backup_path) = resolve_path(&backup_root) else {
+                return Ok(());
+            };
+            if let Some(root_path) = resolve_path(destination_root) {
+                if backup_path == root_path {
+                    return Err(SyncError::at(
+                        source,
+                        "backup directory must not be the destination directory",
+                    ));
+                }
+            }
+            if paths_overlap(&source_path, &backup_path) {
+                return Err(SyncError::at(
+                    source,
+                    format!(
+                        "backup directory overlaps source: {} and {}",
+                        backup_root.display(),
+                        source.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn metadata_identity(meta: &fs::Metadata) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&meta.dev().to_le_bytes());
@@ -1029,6 +1145,10 @@ pub fn sync(source: &Path, destination: &Path, contents: bool, options: Options)
         engine.fail(source, "source root is not a directory");
         return engine.outcome();
     }
+    if let Err(error) = ensure_no_overlap(source, &root_destination, &root_destination, &options) {
+        drop(engine);
+        return error_outcome(error);
+    }
     let mut root_observed = Observed::from_metadata(OsString::new(), &source_meta);
     if options.preserve_xattrs || options.preserve_acls {
         root_observed.xattrs =
@@ -1211,7 +1331,17 @@ pub fn sync_file(
     let Some(file_name) = source.file_name() else {
         return error_outcome(SyncError::at(source, "source has no final component"));
     };
-    let parent = source.parent().unwrap_or(Path::new("."));
+    let parent = parent_or_current(source);
+    let target_name = dest_name.unwrap_or(file_name);
+    let target = normalize_directory_argument(dest_dir).join(target_name);
+    if let Err(error) = ensure_no_overlap(
+        source,
+        &target,
+        &normalize_directory_argument(dest_dir),
+        &options,
+    ) {
+        return error_outcome(error);
+    }
     let mut access = LocalAccess::with_acls(parent, options.preserve_xattrs, options.preserve_acls);
     run_single_file(&mut access, dest_dir, file_name, dest_name, options)
 }
@@ -1246,10 +1376,7 @@ pub fn sync_many(
         } else {
             let dest_name = single_file_dest_name(dest, sources.len() == 1);
             let (dest_dir, dest_name) = match &dest_name {
-                Some(name) => (
-                    dest.parent().unwrap_or(Path::new(".")),
-                    Some(name.as_os_str()),
-                ),
+                Some(name) => (parent_or_current(dest), Some(name.as_os_str())),
                 None => (dest, None),
             };
             sync_file(source, dest_dir, dest_name, options.clone())
@@ -1361,6 +1488,9 @@ impl<'a> Engine<'a> {
         }
     }
     fn ensure_dest_root(&mut self, dest_root: &Path) -> bool {
+        if dest_root.as_os_str().is_empty() {
+            return self.fail(dest_root, "destination directory is empty");
+        }
         match fs::symlink_metadata(dest_root) {
             Ok(meta) if meta.file_type().is_symlink() => self.fail(
                 dest_root,
@@ -1759,7 +1889,7 @@ impl<'a> Engine<'a> {
     }
 
     fn link_from(&mut self, first: &Path, dest_path: &Path, rel: &Path) -> Result<(), SyncError> {
-        let dest_dir = dest_path.parent().unwrap_or(Path::new("."));
+        let dest_dir = parent_or_current(dest_path);
         let pid = std::process::id();
         let parent_entry = self.dest_parent_fd(rel);
         let first_entry = first
@@ -1831,7 +1961,7 @@ impl<'a> Engine<'a> {
         dest_path: &Path,
         source: &Observed,
     ) -> Result<u64, SyncError> {
-        let dest_dir = dest_path.parent().unwrap_or(Path::new("."));
+        let dest_dir = parent_or_current(dest_path);
         let pid = std::process::id();
         let parent_entry = self.dest_parent_fd(rel);
         let (mut stage, stage_path, stage_name) = loop {
@@ -1992,7 +2122,7 @@ impl<'a> Engine<'a> {
             }
             return true;
         }
-        let dest_dir = dest_path.parent().unwrap_or(Path::new("."));
+        let dest_dir = parent_or_current(dest_path);
         let pid = std::process::id();
         let parent_entry = self.dest_parent_fd(rel);
         let (stage_path, stage_name) = loop {

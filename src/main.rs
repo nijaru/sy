@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use sy::engine::{FilterRule, Options};
+use sy::engine::{parent_or_current, FilterRule, Options};
 use sy::wire::{run_pull, run_pull_file, run_push, RemoteOperand};
 
 fn main() -> ExitCode {
@@ -99,10 +99,7 @@ fn run() -> Result<ExitCode, String> {
                                 .file_name()
                                 .ok_or_else(|| "destination has no final component".to_string())?
                                 .to_os_string();
-                            let parent = destination
-                                .parent()
-                                .map(|parent| parent.to_path_buf())
-                                .unwrap_or_else(|| PathBuf::from("."));
+                            let parent = parent_or_current(&destination).to_path_buf();
                             run_pull_file(source, &parent, Some(name), options)
                         }
                     }
@@ -144,10 +141,7 @@ fn run() -> Result<ExitCode, String> {
                             .file_name()
                             .ok_or_else(|| "local source has no final component".to_string())?
                             .to_os_string();
-                        let serve_root = source
-                            .parent()
-                            .map(|parent| parent.to_path_buf())
-                            .unwrap_or_else(|| PathBuf::from("."));
+                        let serve_root = parent_or_current(source).to_path_buf();
                         let (dest_root, dest_name) = if destination.path.ends_with('/') {
                             (PathBuf::from(&destination.path), None)
                         } else {
@@ -158,10 +152,7 @@ fn run() -> Result<ExitCode, String> {
                                     "remote destination has no final component".to_string()
                                 })?
                                 .to_os_string();
-                            let parent = dest_path
-                                .parent()
-                                .map(|parent| parent.to_path_buf())
-                                .unwrap_or_else(|| PathBuf::from("."));
+                            let parent = parent_or_current(&dest_path).to_path_buf();
                             (parent, Some(name))
                         };
                         run_push(

@@ -114,6 +114,68 @@ fn dry_run_writes_nothing() {
 }
 
 #[test]
+fn relative_file_operands_use_current_directory() {
+    let base = tree("relative-file");
+    write(&base.join("a.txt"), "relative");
+    let out = Command::new(env!("CARGO_BIN_EXE_sy"))
+        .current_dir(&base)
+        .args(["a.txt", "out.txt"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("out.txt")).unwrap(),
+        "relative"
+    );
+    assert!(stdout(&out).contains("0 dirs"), "stdout: {}", stdout(&out));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn overlapping_paths_are_refused_before_writing() {
+    let base = tree("overlap");
+    let src = base.join("src");
+    write(&src.join("a.txt"), "data");
+    let contents = contents_arg(&src);
+    let nested = src.join("nested");
+    let out = run(&["-a", &contents, &nested.to_string_lossy()]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("overlap"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!nested.exists());
+
+    let out = run(&["-a", &contents, &src.to_string_lossy()]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("overlap"));
+
+    let file = src.join("a.txt");
+    let out = run(&[&file.to_string_lossy(), &file.to_string_lossy()]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("overlap"));
+
+    let dest = base.join("dest");
+    let backup = src.join("backup");
+    let out = run(&[
+        "-a",
+        "-b",
+        &format!("--backup-dir={}", backup.display()),
+        &contents,
+        &dest.to_string_lossy(),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("overlap"));
+    assert!(!dest.exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn preserve_times_and_permissions() {
     let base = tree("meta");
     let src = base.join("src");
