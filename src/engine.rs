@@ -151,7 +151,7 @@ pub struct Observed {
     pub mode: u32,
     pub nlink: u64,
     pub xattrs: Vec<(OsString, Vec<u8>)>,
-    pub identity: Option<[u8; 32]>,
+    pub identity: Option<FileIdentity>,
 }
 
 impl Observed {
@@ -325,36 +325,12 @@ fn ensure_no_overlap(
     Ok(())
 }
 
-/// Identity for a (device, inode) pair, expanded to 32 bytes with
-/// two SplitMix64 lanes. This runs on every stat during listing
-/// and verification; a cryptographic hash there was measurable
-/// overhead for no benefit at these input sizes. Collisions need
-/// both lanes to collide; the pair itself is the on-disk key.
-fn identity_from_parts(dev: u64, ino: u64) -> [u8; 32] {
-    fn lane(mut state: u64, out: &mut [u8]) {
-        for chunk in out.chunks_mut(8) {
-            state ^= state >> 30;
-            state = state.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            state ^= state >> 27;
-            state = state.wrapping_mul(0x94D0_49BB_1331_11EB);
-            state ^= state >> 31;
-            chunk.copy_from_slice(&state.to_le_bytes());
-        }
-    }
-    let mut identity = [0u8; 32];
-    lane(
-        dev ^ ino.wrapping_mul(0x9E37_79B9_7F4A_7C15),
-        &mut identity[..16],
-    );
-    lane(
-        ino ^ dev.wrapping_mul(0xC2B2_AE3D_27D4_EB4F).rotate_left(32),
-        &mut identity[16..],
-    );
-    identity
-}
+/// Device and inode on one filesystem host. File contents are hashed separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct FileIdentity(u64, u64);
 
-pub fn metadata_identity(meta: &fs::Metadata) -> [u8; 32] {
-    identity_from_parts(meta.dev(), meta.ino())
+pub fn metadata_identity(meta: &fs::Metadata) -> FileIdentity {
+    FileIdentity(meta.dev(), meta.ino())
 }
 
 /// Reject relative paths that could escape a held root directory.
@@ -514,7 +490,7 @@ fn observed_from_stat(name: OsString, stat: &libc::stat) -> Observed {
         _ => Kind::Special,
     };
     let (seconds, nanos) = (stat.st_mtime, stat.st_mtime_nsec as u32);
-    let identity = identity_from_parts(stat_dev_key(stat), stat.st_ino);
+    let identity = FileIdentity(stat_dev_key(stat), stat.st_ino);
     Observed {
         name,
         kind,
@@ -879,33 +855,97 @@ pub(crate) fn observe_root_relative(
     observe_dir_fd(&dir, rel, preserve_xattrs, preserve_acls)
 }
 
-#[allow(clippy::useless_conversion)]
-pub(crate) fn remove_rel_entry(root: &File, rel: &Path) -> Result<(), SyncError> {
-    let (parent, name) = open_rel_parent_and_name(root, rel)?;
-    let stat = stat_at(&parent, &name, rel)?;
-    if u32::from(stat.st_mode) & u32::from(libc::S_IFMT) == u32::from(libc::S_IFDIR) {
-        return Err(SyncError::at(
-            rel,
-            "refusing to remove a directory as a source file",
-        ));
-    }
-    let c = c_string(&name, rel)?;
-    let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), c.as_ptr(), 0) };
-    if rc != 0 {
-        return Err(sync_io_error(
-            rel,
-            "cannot remove source file",
-            &io::Error::last_os_error(),
-        ));
-    }
-    Ok(())
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceStamp {
+    identity: FileIdentity,
+    size: u64,
+    seconds: i64,
+    nanos: u32,
+    symlink: bool,
 }
 
-pub(crate) fn remove_root_relative_entry(root: &Path, rel: &Path) -> Result<(), SyncError> {
+impl SourceStamp {
+    fn capture(entry: &Observed) -> Option<Self> {
+        Some(Self {
+            identity: entry.identity?,
+            size: entry.size,
+            seconds: entry.modified_seconds,
+            nanos: entry.modified_nanoseconds,
+            symlink: match entry.kind {
+                Kind::File => false,
+                Kind::Symlink => true,
+                _ => return None,
+            },
+        })
+    }
+}
+
+fn removal_digest(
+    parent: &File,
+    name: &OsStr,
+    rel: &Path,
+    symlink: bool,
+) -> Result<[u8; 32], SyncError> {
+    if symlink {
+        let target = read_link_at(parent, name, rel)?;
+        return Ok(*blake3::hash(target.as_os_str().as_bytes()).as_bytes());
+    }
+    let mut file = open_at(
+        parent,
+        name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    )
+    .map_err(|e| sync_io_error(rel, "cannot open file for removal check", &e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| sync_io_error(rel, "cannot inspect file for removal check", &e))?;
+    if !meta.is_file() {
+        return Err(SyncError::at(
+            rel,
+            "expected regular file for removal check",
+        ));
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(&mut file)
+        .map_err(|e| sync_io_error(rel, "cannot verify file for removal", &e))?;
+    Ok(*hash.finalize().as_bytes())
+}
+
+fn remove_rel_entry(
+    root: &File,
+    rel: &Path,
+    expected: &SourceStamp,
+    digest: [u8; 32],
+) -> Result<(), SyncError> {
+    let (parent, name) = open_rel_parent_and_name(root, rel)?;
+    let check = || {
+        let entry = observed_from_stat(name.clone(), &stat_at(&parent, &name, rel)?);
+        if SourceStamp::capture(&entry).as_ref() != Some(expected) {
+            return Err(SyncError::at(rel, "source changed before removal"));
+        }
+        Ok(())
+    };
+    check()?;
+    if removal_digest(&parent, &name, rel, expected.symlink)? != digest {
+        return Err(SyncError::at(
+            rel,
+            "source and destination differ; refusing removal",
+        ));
+    }
+    check()?;
+    unlinkat_fd(&parent, &name, 0).map_err(|e| sync_io_error(rel, "cannot remove source file", &e))
+}
+
+pub(crate) fn remove_root_relative_entry(
+    root: &Path,
+    rel: &Path,
+    expected: &SourceStamp,
+    digest: [u8; 32],
+) -> Result<(), SyncError> {
     validate_rel(rel)?;
     let root_fd = open_root_fd(root)
         .map_err(|error| sync_io_error(rel, "cannot open source root", &error))?;
-    remove_rel_entry(&root_fd, rel)
+    remove_rel_entry(&root_fd, rel, expected, digest)
 }
 
 pub(crate) fn read_rel_link(root: &File, rel: &Path) -> Result<PathBuf, SyncError> {
@@ -1242,8 +1282,13 @@ pub trait SourceAccess {
         observed: &Observed,
     ) -> Result<Box<dyn SourceInput>, SyncError>;
     fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError>;
-    fn remove_source_file(&mut self, _rel: &Path) -> Result<(), SyncError> {
-        Ok(())
+    fn remove_source_file(
+        &mut self,
+        rel: &Path,
+        _expected: &SourceStamp,
+        _digest: [u8; 32],
+    ) -> Result<(), SyncError> {
+        Err(SyncError::at(rel, "source removal not supported"))
     }
     fn supports_delta(&self) -> bool {
         false
@@ -1520,8 +1565,13 @@ impl SourceAccess for LocalAccess {
             rel: rel.to_path_buf(),
         }))
     }
-    fn remove_source_file(&mut self, rel: &Path) -> Result<(), SyncError> {
-        remove_rel_entry(self.root_fd(rel)?, rel)
+    fn remove_source_file(
+        &mut self,
+        rel: &Path,
+        expected: &SourceStamp,
+        digest: [u8; 32],
+    ) -> Result<(), SyncError> {
+        remove_rel_entry(self.root_fd(rel)?, rel, expected, digest)
     }
     fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError> {
         let (parent, name) = self.parent_fd(rel)?;
@@ -1533,38 +1583,28 @@ impl SourceAccess for LocalAccess {
 /// in `destination`; otherwise `destination` gains a child named
 /// after `source`'s final component.
 pub fn sync(source: &Path, destination: &Path, contents: bool, options: Options) -> Outcome {
-    let mut engine = Engine::new_placeholder();
     let root_destination = if contents {
         destination.to_path_buf()
+    } else if let Some(name) = source.file_name() {
+        destination.join(name)
     } else {
-        match source.file_name() {
-            Some(name) => destination.join(name),
-            None => {
-                engine.fail(source, "source has no final component");
-                return engine.outcome();
-            }
-        }
+        return error_outcome(SyncError::at(source, "source has no final component"));
     };
     let source_meta = match fs::symlink_metadata(source) {
         Ok(meta) => meta,
         Err(error) => {
-            engine.fail_io(source, "cannot inspect source root", &error);
-            return engine.outcome();
+            return error_outcome(sync_io_error(source, "cannot inspect source root", &error))
         }
     };
     if source_meta.file_type().is_symlink() {
-        engine.fail(source, "source root is a symlink");
-        return engine.outcome();
+        return error_outcome(SyncError::at(source, "source root is a symlink"));
     }
     if !source_meta.is_dir() {
-        engine.fail(source, "source root is not a directory");
-        return engine.outcome();
+        return error_outcome(SyncError::at(source, "source root is not a directory"));
     }
     if let Err(error) = ensure_no_overlap(source, &root_destination, &root_destination, &options) {
-        drop(engine);
         return error_outcome(error);
     }
-    drop(engine);
     let mut access = LocalAccess::with_acls(source, options.preserve_xattrs, options.preserve_acls);
     run_with_source(&mut access, &root_destination, None, options)
 }
@@ -1610,24 +1650,7 @@ fn run_with_source_at(
     };
     let mut options = options;
     options.rules.extend(ignore_rules);
-    let mut engine = Engine {
-        access,
-        options,
-        stats: Stats::default(),
-        error: None,
-        stage_counter: AtomicU64::new(0),
-        hardlinks: HashMap::new(),
-        backed_up_targets: HashSet::new(),
-        dest_dir_stack: Vec::new(),
-        scratch: Vec::new(),
-        source_listings: HashMap::new(),
-        dest_listings: HashMap::new(),
-        dest_root: dest_root.to_path_buf(),
-        dest_root_fd: None,
-        dest_root_created: false,
-        umask: current_umask(),
-        root_rel: rel.to_path_buf(),
-    };
+    let mut engine = Engine::new(access, options, dest_root, rel);
     if engine.options.delete {
         if let Some(max) = engine.options.max_delete {
             // Count through the held root FD when the destination
@@ -1681,7 +1704,7 @@ fn run_with_source_at(
         dest_root_observed.as_ref(),
         dest_root_created,
     );
-    engine.outcome()
+    engine.finish()
 }
 
 /// Synchronize one named source entry (file or symlink) found at
@@ -1711,24 +1734,7 @@ pub(crate) fn run_single_file_with_obs(
     source_obs: Observed,
     options: Options,
 ) -> Outcome {
-    let mut engine = Engine {
-        access,
-        options,
-        stats: Stats::default(),
-        error: None,
-        stage_counter: AtomicU64::new(0),
-        hardlinks: HashMap::new(),
-        backed_up_targets: HashSet::new(),
-        dest_dir_stack: Vec::new(),
-        scratch: Vec::new(),
-        source_listings: HashMap::new(),
-        dest_listings: HashMap::new(),
-        dest_root: dest_root.to_path_buf(),
-        dest_root_fd: None,
-        dest_root_created: false,
-        umask: current_umask(),
-        root_rel: PathBuf::new(),
-    };
+    let mut engine = Engine::new(access, options, dest_root, Path::new(""));
     if !engine.ensure_dest_root(dest_root) {
         return engine.outcome();
     }
@@ -1760,7 +1766,7 @@ pub(crate) fn run_single_file_with_obs(
             engine.fail(rel, "special file entries are not supported by this build");
         }
     }
-    engine.outcome()
+    engine.finish()
 }
 
 fn error_outcome(error: SyncError) -> Outcome {
@@ -2100,7 +2106,12 @@ impl SourceAccess for CompositeAccess {
         self.mounts[index].access.read_link(&underlying)
     }
 
-    fn remove_source_file(&mut self, rel: &Path) -> Result<(), SyncError> {
+    fn remove_source_file(
+        &mut self,
+        rel: &Path,
+        expected: &SourceStamp,
+        digest: [u8; 32],
+    ) -> Result<(), SyncError> {
         let index = *self
             .routes
             .get(rel)
@@ -2108,7 +2119,9 @@ impl SourceAccess for CompositeAccess {
         let kind = self.mounts[index].kind.clone();
         let underlying = mount_underlying_rel(&kind, rel)
             .ok_or_else(|| SyncError::at(rel, "source entry not found"))?;
-        self.mounts[index].access.remove_source_file(&underlying)
+        self.mounts[index]
+            .access
+            .remove_source_file(&underlying, expected, digest)
     }
 }
 
@@ -2125,18 +2138,35 @@ fn single_file_dest_name(dest: &Path, sole_source: bool) -> Option<OsString> {
     }
 }
 
+struct PendingDelete {
+    rel: PathBuf,
+    identity: FileIdentity,
+    directory: bool,
+}
+
+struct PendingDirectory {
+    rel: PathBuf,
+    source: Option<Observed>,
+    identity: Option<FileIdentity>,
+    created: bool,
+}
+
 struct Engine<'a> {
     access: &'a mut dyn SourceAccess,
     options: Options,
     stats: Stats,
     error: Option<SyncError>,
     stage_counter: AtomicU64,
-    hardlinks: HashMap<[u8; 32], PathBuf>,
+    hardlinks: HashMap<FileIdentity, PathBuf>,
     backed_up_targets: HashSet<PathBuf>,
     dest_dir_stack: Vec<(PathBuf, File)>,
     scratch: Vec<u8>,
+    removals: Vec<(PathBuf, PathBuf, SourceStamp)>,
+    deletes: Vec<PendingDelete>,
+    finalizers: Vec<PendingDirectory>,
     source_listings: HashMap<PathBuf, Vec<Observed>>,
     dest_listings: HashMap<PathBuf, Vec<Observed>>,
+    cached_bytes: usize,
     dest_root: PathBuf,
     dest_root_fd: Option<File>,
     dest_root_created: bool,
@@ -2145,34 +2175,15 @@ struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
-    fn new_placeholder() -> Self {
-        // Only used to report operand errors before an access exists;
-        // replaced immediately by a real access in `sync`.
-        struct NoAccess;
-        impl SourceAccess for NoAccess {
-            fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
-                Err(SyncError::at(rel, "no source access"))
-            }
-            fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
-                Err(SyncError::at(rel, "no source access"))
-            }
-            fn open_file(
-                &mut self,
-                rel: &Path,
-                _observed: &Observed,
-            ) -> Result<Box<dyn SourceInput>, SyncError> {
-                Err(SyncError::at(rel, "no source access"))
-            }
-            fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError> {
-                Err(SyncError::at(rel, "no source access"))
-            }
-        }
-        // Leak a single NoAccess for the placeholder lifetime; the
-        // engine is dropped before any real work happens.
-        let access: &'static mut NoAccess = Box::leak(Box::new(NoAccess));
+    fn new(
+        access: &'a mut dyn SourceAccess,
+        options: Options,
+        dest_root: &Path,
+        rel: &Path,
+    ) -> Self {
         Engine {
             access,
-            options: Options::default(),
+            options,
             stats: Stats::default(),
             error: None,
             stage_counter: AtomicU64::new(0),
@@ -2180,15 +2191,69 @@ impl<'a> Engine<'a> {
             backed_up_targets: HashSet::new(),
             dest_dir_stack: Vec::new(),
             scratch: Vec::new(),
+            removals: Vec::new(),
+            deletes: Vec::new(),
+            finalizers: Vec::new(),
             source_listings: HashMap::new(),
             dest_listings: HashMap::new(),
-            dest_root: PathBuf::new(),
+            cached_bytes: 0,
+            dest_root: dest_root.to_path_buf(),
             dest_root_fd: None,
             dest_root_created: false,
-            umask: 0,
-            root_rel: PathBuf::new(),
+            umask: current_umask(),
+            root_rel: rel.to_path_buf(),
         }
     }
+
+    fn queue_removal(&mut self, rel: &Path, dest: &Path, source: &Observed) -> bool {
+        if !self.options.remove_source_files {
+            return true;
+        }
+        let Some(stamp) = SourceStamp::capture(source) else {
+            return self.fail(rel, "missing source identity for removal");
+        };
+        self.removals
+            .push((rel.to_path_buf(), dest.to_path_buf(), stamp));
+        true
+    }
+
+    fn finish_removals(&mut self) -> Result<(), SyncError> {
+        for (source, dest, stamp) in std::mem::take(&mut self.removals) {
+            let (parent, name) = self
+                .dest_parent_fd(&dest)
+                .ok_or_else(|| SyncError::at(&dest, "cannot open destination for removal check"))?;
+            let digest = removal_digest(&parent, &name, &dest, stamp.symlink)?;
+            if self.options.cancelled.load(Ordering::Acquire) {
+                return Err(SyncError::at(&source, "cancelled"));
+            }
+            self.access.remove_source_file(&source, &stamp, digest)?;
+            self.stats.sources_removed = self.stats.sources_removed.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Outcome {
+        if self.error.is_none() && !self.deletes.is_empty() {
+            self.error = self.finish_deletes().err();
+        }
+        if self.error.is_none() {
+            for dir in std::mem::take(&mut self.finalizers) {
+                if !self.finalize_directory(
+                    &dir.rel,
+                    dir.source.as_ref(),
+                    dir.identity,
+                    dir.created,
+                ) {
+                    break;
+                }
+            }
+        }
+        if self.error.is_none() && !self.removals.is_empty() {
+            self.error = self.finish_removals().err();
+        }
+        self.outcome()
+    }
+
     fn outcome(self) -> Outcome {
         Outcome {
             stats: self.stats,
@@ -2355,41 +2420,40 @@ impl<'a> Engine<'a> {
         Ok(Some(observed))
     }
 
-    // With --max-delete, the precheck walks both trees before the
-    // sync walk lists them again (over the wire, that doubles the
-    // RPCs). Cache those listings and hand the identical snapshots
-    // to the sync walk: nothing mutates between the two phases
-    // except destination-root creation, which only happens when
-    // the precheck was skipped (missing root) and so left no cache.
-    fn list_source(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
-        if self.options.max_delete.is_some() {
-            if let Some(entries) = self.source_listings.get(rel) {
-                return Ok(entries.clone());
+    // Retain small preflight listings by moving, not cloning, them. Cache
+    // both sides together or neither; a miss re-lists on the execution pass.
+    fn cache_preflight(&mut self, rel: &Path, source: Option<Vec<Observed>>, dest: Vec<Observed>) {
+        const BUDGET: usize = 8 * 1024 * 1024;
+        if self.options.preserve_xattrs || self.options.preserve_acls || self.cached_bytes >= BUDGET
+        {
+            return;
+        }
+        let cost = |entries: &Vec<Observed>| {
+            128 + rel.as_os_str().len()
+                + entries.capacity() * std::mem::size_of::<Observed>()
+                + entries
+                    .iter()
+                    .map(|entry| entry.name.capacity())
+                    .sum::<usize>()
+        };
+        let bytes = cost(&dest) + source.as_ref().map_or(0, cost);
+        if bytes <= BUDGET - self.cached_bytes {
+            self.cached_bytes += bytes;
+            if let Some(entries) = source {
+                self.source_listings.insert(rel.to_path_buf(), entries);
             }
-            let entries = self.access.list_dir(rel)?;
-            self.source_listings
-                .insert(rel.to_path_buf(), entries.clone());
-            Ok(entries)
-        } else {
-            self.access.list_dir(rel)
+            self.dest_listings.insert(rel.to_path_buf(), dest);
         }
     }
 
-    fn list_dest_cached(
+    fn take_dest_listing(
         &mut self,
         rel: &Path,
         dest_dir: &Path,
     ) -> Result<Vec<Observed>, SyncError> {
-        if self.options.max_delete.is_some() {
-            if let Some(entries) = self.dest_listings.get(rel) {
-                return Ok(entries.clone());
-            }
-            let entries = self.list_dest(rel, dest_dir)?;
-            self.dest_listings
-                .insert(rel.to_path_buf(), entries.clone());
-            Ok(entries)
-        } else {
-            self.list_dest(rel, dest_dir)
+        match self.dest_listings.remove(rel) {
+            Some(entries) => Ok(entries),
+            None => self.list_dest(rel, dest_dir),
         }
     }
 
@@ -2496,15 +2560,20 @@ impl<'a> Engine<'a> {
         if !self.check_cancelled(rel) {
             return false;
         }
-        let source_entries = match self.list_source(rel) {
+        let source_entries = match self
+            .source_listings
+            .remove(rel)
+            .map_or_else(|| self.access.list_dir(rel), Ok)
+        {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
-        let dest_entries = match self.list_dest_cached(rel, dest_dir) {
+        let dest_entries = match self.take_dest_listing(rel, dest_dir) {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
-        let mut dest_only: Vec<Observed> = Vec::new();
+        let previous_deletes = self.deletes.len();
+        let mut dest_only = Vec::new();
         let mut source_index = 0usize;
         let mut dest_index = 0usize;
         while source_index < source_entries.len() || dest_index < dest_entries.len() {
@@ -2530,8 +2599,8 @@ impl<'a> Engine<'a> {
                 dest_index += 1;
             }
             let Some(source) = source_entry.filter(|_| take_source) else {
-                if let Some(dest) = dest_entry {
-                    dest_only.push(dest.clone());
+                if let Some(dest) = dest_entry.filter(|_| self.options.delete) {
+                    dest_only.push(dest);
                 }
                 continue;
             };
@@ -2540,7 +2609,7 @@ impl<'a> Engine<'a> {
             if self.excluded(&child_rel, source.kind == Kind::Directory) {
                 if self.options.delete_excluded {
                     if let Some(dest) = dest {
-                        dest_only.push(dest.clone());
+                        dest_only.push(dest);
                     }
                 }
                 continue;
@@ -2563,18 +2632,27 @@ impl<'a> Engine<'a> {
             return false;
         }
         if self.options.delete {
-            for entry in &dest_only {
+            for entry in dest_only {
                 let child_rel = rel.join(&entry.name);
                 let dest_path = dest_dir.join(&entry.name);
-                if !self.delete_entry(&child_rel, &dest_path, entry) {
-                    break;
+                if let Err(error) = self.plan_delete(&child_rel, &dest_path, entry) {
+                    return self.fail_error(error);
                 }
             }
         }
-        if self.error.is_some() {
-            return false;
+        let identity = dest_obs.and_then(|obs| obs.identity);
+        if self.deletes.len() != previous_deletes {
+            // Keep ancestors accessible until postorder deletes are complete,
+            // and set directory mtimes only after the final namespace change.
+            self.finalizers.push(PendingDirectory {
+                rel: rel.to_path_buf(),
+                source: source_obs.cloned(),
+                identity,
+                created: dest_created,
+            });
+            return true;
         }
-        self.finalize_directory(dest_dir, rel, source_obs, dest_obs, dest_created)
+        self.finalize_directory(rel, source_obs, identity, dest_created)
     }
 
     fn handle_directory(
@@ -2669,11 +2747,7 @@ impl<'a> Engine<'a> {
             }
         }
 
-        // Earlier removals may have left the last member with just one name
-        // by the time its directory is listed. Look up, but don't register, it.
-        let hardlink_identity = if self.options.preserve_hardlinks
-            && (source.nlink > 1 || self.options.remove_source_files)
-        {
+        let hardlink_identity = if self.options.preserve_hardlinks && source.nlink > 1 {
             source.identity
         } else {
             None
@@ -2697,14 +2771,8 @@ impl<'a> Engine<'a> {
                         } else {
                             self.stats.files_created = self.stats.files_created.saturating_add(1);
                         }
-                        if self.options.remove_source_files {
-                            match self.access.remove_source_file(rel) {
-                                Ok(()) => {
-                                    self.stats.sources_removed =
-                                        self.stats.sources_removed.saturating_add(1);
-                                }
-                                Err(error) => return self.fail_error(error),
-                            }
+                        if !self.queue_removal(rel, &dest_rel, source) {
+                            return false;
                         }
                         if self.options.verbose {
                             println!(
@@ -2738,7 +2806,14 @@ impl<'a> Engine<'a> {
                         self.note_hardlink(source, &dest_rel);
                         return true;
                     }
-                    match self.apply_metadata_only(rel, &dest_rel, source, meta) {
+                    // Never chmod or change xattrs through another name's inode.
+                    let result = if meta.nlink > 1 {
+                        self.copy_atomic(rel, &dest_rel, dest_path, source, Some(meta), true)
+                            .map(|_| ())
+                    } else {
+                        self.apply_metadata_only(rel, &dest_rel, source, meta)
+                    };
+                    match result {
                         Ok(()) => {
                             self.stats.files_updated = self.stats.files_updated.saturating_add(1);
                             self.note_hardlink(source, &dest_rel);
@@ -2764,7 +2839,7 @@ impl<'a> Engine<'a> {
             self.note_hardlink(source, &dest_rel);
             return true;
         }
-        match self.copy_atomic(rel, &dest_rel, dest_path, source, dest) {
+        match self.copy_atomic(rel, &dest_rel, dest_path, source, dest, false) {
             Ok(bytes) => {
                 if existed {
                     self.stats.files_updated = self.stats.files_updated.saturating_add(1);
@@ -2773,14 +2848,8 @@ impl<'a> Engine<'a> {
                 }
                 self.stats.bytes_transferred = self.stats.bytes_transferred.saturating_add(bytes);
                 self.note_hardlink(source, &dest_rel);
-                if self.options.remove_source_files {
-                    match self.access.remove_source_file(rel) {
-                        Ok(()) => {
-                            self.stats.sources_removed =
-                                self.stats.sources_removed.saturating_add(1);
-                        }
-                        Err(error) => return self.fail_error(error),
-                    }
+                if !self.queue_removal(rel, &dest_rel, source) {
+                    return false;
                 }
                 if self.options.verbose {
                     println!(
@@ -2803,7 +2872,7 @@ impl<'a> Engine<'a> {
     }
 
     #[allow(clippy::useless_conversion)]
-    fn destination_inode(&self, dest_rel: &Path) -> Option<[u8; 32]> {
+    fn destination_inode(&self, dest_rel: &Path) -> Option<FileIdentity> {
         let root = self.dest_root_fd.as_ref()?;
         let (parent, name) = open_rel_parent_and_name(root, dest_rel).ok()?;
         let c = CString::new(name.as_bytes()).ok()?;
@@ -2823,10 +2892,13 @@ impl<'a> Engine<'a> {
         if mode & u32::from(libc::S_IFMT) != u32::from(libc::S_IFREG) {
             return None;
         }
-        Some(identity_from_parts(stat_dev_key(&stat), stat.st_ino))
+        Some(FileIdentity(stat_dev_key(&stat), stat.st_ino))
     }
 
-    fn current_destination_identity(&self, dest_rel: &Path) -> Result<Option<[u8; 32]>, SyncError> {
+    fn current_destination_identity(
+        &self,
+        dest_rel: &Path,
+    ) -> Result<Option<FileIdentity>, SyncError> {
         let (parent, name) = match self.dest_parent_fd(dest_rel) {
             Some(pair) => pair,
             None => {
@@ -2858,7 +2930,7 @@ impl<'a> Engine<'a> {
                 &error,
             ));
         }
-        Ok(Some(identity_from_parts(stat_dev_key(&stat), stat.st_ino)))
+        Ok(Some(FileIdentity(stat_dev_key(&stat), stat.st_ino)))
     }
 
     fn verify_destination(
@@ -2939,6 +3011,12 @@ impl<'a> Engine<'a> {
             if metadata_identity(&meta) != expected {
                 return Err(SyncError::at(rel, "destination entry changed during sync"));
             }
+        }
+        if meta.nlink() > 1 {
+            return Err(SyncError::at(
+                rel,
+                "destination gained a hardlink during sync",
+            ));
         }
         let current_mode = meta.mode() & 0o7777;
         let mut target_mode = if self.options.preserve_permissions {
@@ -3179,6 +3257,7 @@ impl<'a> Engine<'a> {
         dest_path: &Path,
         source: &Observed,
         dest: Option<&Observed>,
+        isolate_metadata: bool,
     ) -> Result<u64, SyncError> {
         let Some((parent_fd, dest_name)) = self.dest_parent_fd(dest_rel) else {
             return Err(SyncError::at(rel, "cannot open destination directory"));
@@ -3201,7 +3280,41 @@ impl<'a> Engine<'a> {
         let cleanup = |name: &OsStr| {
             let _ = unlinkat_fd(&parent_fd, name, 0);
         };
-        let delta_result = if self.options.delta
+        let prepared = if isolate_metadata {
+            // Quick checks (notably --size-only) selected destination bytes.
+            // Don't replace those bytes with a possibly different source.
+            Some((|| {
+                let mut original = open_at(
+                    &parent_fd,
+                    &dest_name,
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+                .map_err(|e| sync_io_error(rel, "cannot isolate destination metadata", &e))?;
+                let before = original
+                    .metadata()
+                    .map_err(|e| sync_io_error(rel, "cannot inspect destination", &e))?;
+                if !before.is_file()
+                    || Some(metadata_identity(&before)) != dest.and_then(|d| d.identity)
+                {
+                    return Err(SyncError::at(rel, "destination entry changed during sync"));
+                }
+                let bytes = io::copy(&mut original, &mut stage)
+                    .map_err(|e| sync_io_error(rel, "cannot isolate destination metadata", &e))?;
+                let after = original
+                    .metadata()
+                    .map_err(|e| sync_io_error(rel, "cannot inspect destination", &e))?;
+                if bytes != source.size
+                    || after.len() != bytes
+                    || before.modified().ok() != after.modified().ok()
+                {
+                    return Err(SyncError::at(
+                        rel,
+                        "destination changed during metadata update",
+                    ));
+                }
+                Ok(bytes)
+            })())
+        } else if self.options.delta
             && source.size >= DELTA_MIN_BYTES
             && self.access.supports_delta()
             && dest.is_some()
@@ -3221,7 +3334,7 @@ impl<'a> Engine<'a> {
         if buffer.is_empty() {
             buffer = vec![0u8; 64 * 1024];
         }
-        let read_result = match delta_result {
+        let read_result = match prepared {
             Some(result) => result,
             None => match self.access.open_file(rel, source) {
                 Ok(mut input) => (|| -> Result<u64, SyncError> {
@@ -3285,8 +3398,13 @@ impl<'a> Engine<'a> {
                 rel,
             )?;
             fchmod_fd(&stage, desired_mode, rel)?;
-            if self.options.preserve_times {
-                futimens_fd(stage.as_raw_fd(), source.modified())
+            if self.options.preserve_times || isolate_metadata {
+                let modified = if self.options.preserve_times {
+                    source.modified()
+                } else {
+                    dest.map_or_else(|| source.modified(), Observed::modified)
+                };
+                futimens_fd(stage.as_raw_fd(), modified)
                     .map_err(|error| sync_io_error(rel, "cannot apply timestamp", &error))?;
             }
             Ok(())
@@ -3437,13 +3555,8 @@ impl<'a> Engine<'a> {
         } else {
             self.stats.files_created = self.stats.files_created.saturating_add(1);
         }
-        if self.options.remove_source_files {
-            match self.access.remove_source_file(rel) {
-                Ok(()) => {
-                    self.stats.sources_removed = self.stats.sources_removed.saturating_add(1);
-                }
-                Err(error) => return self.fail_error(error),
-            }
+        if !self.queue_removal(rel, &dest_rel, source) {
+            return false;
         }
         if self.options.verbose {
             println!(
@@ -3456,95 +3569,87 @@ impl<'a> Engine<'a> {
         true
     }
 
-    fn check_delete_budget(&mut self, rel: &Path) -> bool {
-        if let Some(max) = self.options.max_delete {
-            if self.stats.entries_deleted >= max {
-                return self.fail(rel, "maximum number of deletions exceeded");
+    // True only if this name will disappear. A protected descendant
+    // retains every ancestor, even when siblings were deleted.
+    fn plan_delete(
+        &mut self,
+        rel: &Path,
+        path: &Path,
+        entry: &Observed,
+    ) -> Result<bool, SyncError> {
+        if (self.excluded(rel, entry.kind == Kind::Directory) && !self.options.delete_excluded)
+            || self.is_protected_backup_dest(rel)
+            || self.backed_up_targets.contains(rel)
+        {
+            return Ok(false);
+        }
+        self.verify_destination(rel, Some(entry), rel)?;
+        let directory = entry.kind == Kind::Directory;
+        if directory {
+            let mut all_removed = true;
+            for child in self.take_dest_listing(rel, path)? {
+                all_removed &=
+                    self.plan_delete(&rel.join(&child.name), &path.join(&child.name), &child)?;
+            }
+            if !all_removed {
+                return Ok(false);
             }
         }
-        true
+        if self.options.cancelled.load(Ordering::Acquire) {
+            return Err(SyncError::at(rel, "cancelled"));
+        }
+        if self
+            .options
+            .max_delete
+            .is_some_and(|max| self.deletes.len() as u64 >= max)
+        {
+            return Err(SyncError::at(rel, "maximum number of deletions exceeded"));
+        }
+        self.deletes.push(PendingDelete {
+            rel: rel.to_path_buf(),
+            identity: entry
+                .identity
+                .ok_or_else(|| SyncError::at(rel, "missing deletion identity"))?,
+            directory,
+        });
+        // A suffix backup leaves a new name in the same parent.
+        Ok(directory || !self.options.backup || self.options.backup_dir.is_some())
     }
 
-    fn delete_entry(&mut self, rel: &Path, path: &Path, entry: &Observed) -> bool {
-        if self.excluded(rel, entry.kind == Kind::Directory) && !self.options.delete_excluded {
-            return true;
-        }
-        if self.is_protected_backup_dest(rel) {
-            // The backup directory inside the destination is ours;
-            // never mirror-delete (or back up) a previous run's stash.
-            return true;
-        }
-        if self.backed_up_targets.contains(rel) {
-            // Backing up an earlier entry already replaced this
-            // snapshot entry (suffix collision); its identity check
-            // would now fail spuriously.
-            return true;
-        }
-        if let Err(error) = self.verify_destination(rel, Some(entry), rel) {
-            return self.fail_error(error);
-        }
-        match entry.kind {
-            Kind::Directory => {
-                let children = match self.list_dest(rel, path) {
-                    Ok(children) => children,
-                    Err(error) => return self.fail_error(error),
-                };
-                let mut all_removed = true;
-                for child in &children {
-                    let child_rel = rel.join(&child.name);
-                    let before = self.stats.entries_deleted;
-                    if !self.delete_entry(&child_rel, &path.join(&child.name), child) {
-                        return false;
-                    }
-                    if self.stats.entries_deleted == before {
-                        all_removed = false;
-                    }
-                }
-                if all_removed {
-                    if !self.check_delete_budget(rel) {
-                        return false;
-                    }
-                    if !self.options.dry_run {
-                        if let Err(error) = self.verify_destination(rel, Some(entry), rel) {
-                            return self.fail_error(error);
-                        }
-                        let Some((parent_fd, name)) = self.dest_parent_fd(rel) else {
-                            return self.fail(rel, "cannot open destination directory");
-                        };
-                        if let Err(error) = unlinkat_fd(&parent_fd, &name, libc::AT_REMOVEDIR) {
-                            return self.fail_io(
-                                rel,
-                                "cannot remove destination directory",
-                                &error,
-                            );
-                        }
-                    }
-                    self.stats.entries_deleted = self.stats.entries_deleted.saturating_add(1);
-                }
-                true
+    fn finish_deletes(&mut self) -> Result<(), SyncError> {
+        for item in std::mem::take(&mut self.deletes) {
+            let rel = &item.rel;
+            if self.options.cancelled.load(Ordering::Acquire) {
+                return Err(SyncError::at(rel, "cancelled"));
             }
-            _ => {
-                if !self.check_delete_budget(rel) {
-                    return false;
-                }
-                if !self.options.dry_run {
-                    if self.options.backup {
-                        if let Err(error) = self.move_to_backup(rel, path) {
-                            return self.fail_error(error);
-                        }
+            if self.backed_up_targets.contains(rel) {
+                continue;
+            }
+            if self.current_destination_identity(rel)? != Some(item.identity) {
+                return Err(SyncError::at(
+                    rel,
+                    "destination entry changed before deletion",
+                ));
+            }
+            if !self.options.dry_run {
+                if self.options.backup && !item.directory {
+                    self.move_to_backup(rel, &self.dest_root.join(rel))?;
+                } else {
+                    let (parent, name) = self
+                        .dest_parent_fd(rel)
+                        .ok_or_else(|| SyncError::at(rel, "cannot open destination directory"))?;
+                    let flags = if item.directory {
+                        libc::AT_REMOVEDIR
                     } else {
-                        let Some((parent_fd, name)) = self.dest_parent_fd(rel) else {
-                            return self.fail(rel, "cannot open destination directory");
-                        };
-                        if let Err(error) = unlinkat_fd(&parent_fd, &name, 0) {
-                            return self.fail_io(rel, "cannot remove destination entry", &error);
-                        }
-                    }
+                        0
+                    };
+                    unlinkat_fd(&parent, &name, flags)
+                        .map_err(|e| sync_io_error(rel, "cannot remove destination entry", &e))?;
                 }
-                self.stats.entries_deleted = self.stats.entries_deleted.saturating_add(1);
-                true
             }
+            self.stats.entries_deleted = self.stats.entries_deleted.saturating_add(1);
         }
+        Ok(())
     }
 
     fn count_deletable(
@@ -3554,23 +3659,35 @@ impl<'a> Engine<'a> {
         source_present: bool,
     ) -> Result<(u64, bool), SyncError> {
         let source_entries = if source_present {
-            Some(self.list_source(rel)?)
+            Some(self.access.list_dir(rel)?)
         } else {
             None
         };
-        let dest_entries = self.list_dest_cached(rel, dest_dir)?;
+        let dest_entries = self.list_dest(rel, dest_dir)?;
+        let mut sources = source_entries
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .peekable();
         let mut total: u64 = 0;
         let mut all = true;
         for dest in &dest_entries {
+            if self.options.cancelled.load(Ordering::Acquire) {
+                return Err(SyncError::at(rel, "cancelled"));
+            }
             let child_rel = rel.join(&dest.name);
             if self.is_protected_backup_dest(&child_rel) {
                 all = false;
                 continue;
             }
-            let source_match = source_entries
-                .as_ref()
-                .and_then(|entries| entries.iter().find(|entry| entry.name == dest.name));
-            if let Some(source) = source_match {
+            // Both lists are sorted in raw name order, just as in the sync walk.
+            while sources
+                .peek()
+                .is_some_and(|s| s.name.as_bytes() < dest.name.as_bytes())
+            {
+                sources.next();
+            }
+            if let Some(source) = sources.next_if(|s| s.name == dest.name) {
                 let source_excluded = self.excluded(&child_rel, source.kind == Kind::Directory);
                 if source_excluded {
                     if !self.options.delete_excluded {
@@ -3605,18 +3722,21 @@ impl<'a> Engine<'a> {
                 }
             } else {
                 total = total.saturating_add(1);
+                if self.options.backup && self.options.backup_dir.is_none() {
+                    all = false;
+                }
             }
         }
+        self.cache_preflight(rel, source_entries, dest_entries);
         Ok((total, all))
     }
 
     fn finalize_directory(
         &mut self,
-        _dest_dir: &Path,
         rel: &Path,
         source_obs: Option<&Observed>,
-        dest_obs: Option<&Observed>,
-        _dest_created: bool,
+        identity: Option<FileIdentity>,
+        dest_created: bool,
     ) -> bool {
         if self.options.dry_run {
             return true;
@@ -3631,17 +3751,13 @@ impl<'a> Engine<'a> {
             Ok(meta) => meta,
             Err(error) => return self.fail_io(rel, "cannot inspect destination directory", &error),
         };
-        if let Some(expected) = dest_obs {
-            if let Some(identity) = expected.identity {
-                if metadata_identity(&meta) != identity {
-                    return self.fail(rel, "destination directory changed during sync");
-                }
-            }
+        if identity.is_some_and(|expected| metadata_identity(&meta) != expected) {
+            return self.fail(rel, "destination directory changed during sync");
         }
         let original_mode = meta.mode() & 0o7777;
         let desired_mode = if self.options.preserve_permissions {
             Some(source.mode & 0o7777)
-        } else if _dest_created {
+        } else if dest_created {
             Some(source.mode & 0o777 & !self.umask)
         } else {
             None
@@ -4031,6 +4147,29 @@ mod tests {
                 "{rel} must be accepted"
             );
         }
+    }
+
+    #[test]
+    fn removal_refuses_replaced_name_even_with_identical_bytes_and_time() {
+        let dir = std::env::temp_dir().join(format!("sy-replaced-source-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = open_root_fd(&dir).unwrap();
+        let rel = Path::new("file");
+        let path = dir.join(rel);
+        fs::write(&path, b"old").unwrap();
+        let observed = observe_entry_fd(&root, rel, false, false).unwrap().unwrap();
+        let stamp = SourceStamp::capture(&observed).unwrap();
+        fs::rename(&path, dir.join("original")).unwrap();
+        fs::write(&path, b"old").unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_modified(observed.modified())
+            .unwrap();
+        let error =
+            remove_rel_entry(&root, rel, &stamp, *blake3::hash(b"old").as_bytes()).unwrap_err();
+        assert!(error.message.contains("source changed"));
+        assert!(path.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

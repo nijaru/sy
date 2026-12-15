@@ -117,7 +117,7 @@ pub struct Arguments {
     #[usage(display_order = 210, long = "no-delta")]
     pub no_delta: bool,
 
-    /// Delete each source file after it is sent
+    /// Remove verified source files after destination work succeeds
     #[usage(display_order = 220, long = "remove-source-files")]
     pub remove_source_files: bool,
 

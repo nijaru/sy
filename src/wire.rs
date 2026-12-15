@@ -10,8 +10,8 @@ use crate::engine::{
     build_signature_map, delta_block_size, list_immediate, metadata_identity,
     open_root_relative_file, parent_or_current, parse_ignore_rules, read_root_ignore_bytes,
     read_root_relative_link, remove_root_relative_entry, run_remote, run_single_file,
-    run_single_file_with_obs, scan_delta_ops, DeltaOp, DeltaSignature, FilterRule, Kind, Observed,
-    Options, Outcome, SourceAccess, SourceInput, Stats, SyncError,
+    run_single_file_with_obs, scan_delta_ops, DeltaOp, DeltaSignature, FileIdentity, FilterRule,
+    Kind, Observed, Options, Outcome, SourceAccess, SourceInput, SourceStamp, Stats, SyncError,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
 const DIRECTION_PULL: u8 = 0;
@@ -157,7 +157,7 @@ struct EntryWire {
     mode: u32,
     nlink: u64,
     xattrs: Vec<(Vec<u8>, Vec<u8>)>,
-    identity: Option<[u8; 32]>,
+    identity: Option<FileIdentity>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -256,11 +256,11 @@ enum Message {
     },
     GetFile {
         rel: Vec<u8>,
-        identity: Option<[u8; 32]>,
+        identity: Option<FileIdentity>,
         size: u64,
     },
     FileStart {
-        identity: [u8; 32],
+        identity: FileIdentity,
         size: u64,
         compressed: bool,
     },
@@ -268,7 +268,7 @@ enum Message {
         data: Vec<u8>,
     },
     FileEnd {
-        identity: [u8; 32],
+        identity: FileIdentity,
         hash: [u8; 32],
     },
     FileError {
@@ -276,7 +276,7 @@ enum Message {
     },
     SendSignature {
         rel: Vec<u8>,
-        identity: Option<[u8; 32]>,
+        identity: Option<FileIdentity>,
         size: u64,
         block_size: u32,
         entries: Vec<SigEntryWire>,
@@ -294,6 +294,8 @@ enum Message {
     },
     RemoveSource {
         rel: Vec<u8>,
+        expected: SourceStamp,
+        digest: [u8; 32],
     },
     RemoveOk,
     ReadLink {
@@ -399,10 +401,10 @@ impl<R: Read, W: Write> RemoteAccess<R, W> {
 struct RemoteInput<R: Read, W: Write> {
     io: Rc<RefCell<FrameIo<R, W>>>,
     rel: PathBuf,
-    start_identity: [u8; 32],
+    start_identity: FileIdentity,
     pending: Vec<u8>,
     position: usize,
-    end: Option<([u8; 32], [u8; 32])>,
+    end: Option<(FileIdentity, [u8; 32])>,
     hasher: blake3::Hasher,
     compressed: bool,
 }
@@ -833,10 +835,17 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
         };
         Some(result)
     }
-    fn remove_source_file(&mut self, rel: &Path) -> Result<(), SyncError> {
+    fn remove_source_file(
+        &mut self,
+        rel: &Path,
+        expected: &SourceStamp,
+        digest: [u8; 32],
+    ) -> Result<(), SyncError> {
         self.send(
             &Message::RemoveSource {
                 rel: path_bytes(rel),
+                expected: expected.clone(),
+                digest,
             },
             rel,
         )?;
@@ -871,7 +880,7 @@ fn stream_file<R: Read, W: Write>(
     io: &mut FrameIo<R, W>,
     root: &Path,
     rel: &Path,
-    expected_identity: Option<[u8; 32]>,
+    expected_identity: Option<FileIdentity>,
     expected_size: u64,
     compress: bool,
 ) -> io::Result<()> {
@@ -954,7 +963,7 @@ fn serve_delta<R: Read, W: Write>(
     io: &mut FrameIo<R, W>,
     root: &Path,
     rel: &Path,
-    expected_identity: Option<[u8; 32]>,
+    expected_identity: Option<FileIdentity>,
     expected_size: u64,
     block_size: u32,
     entries: Vec<SigEntryWire>,
@@ -1047,6 +1056,7 @@ fn serve_loop<R: Read, W: Write>(
     preserve_xattrs: bool,
     preserve_acls: bool,
     compress: bool,
+    allow_removal: bool,
 ) -> io::Result<Option<Message>> {
     loop {
         let message = match io.read_message() {
@@ -1135,9 +1145,13 @@ fn serve_loop<R: Read, W: Write>(
                 block_size,
                 entries,
             )?,
-            Message::RemoveSource { rel } => {
+            Message::RemoveSource {
+                rel,
+                expected,
+                digest,
+            } if allow_removal => {
                 let rel_path = path_from_bytes(&rel);
-                let reply = match remove_root_relative_entry(root, &rel_path) {
+                let reply = match remove_root_relative_entry(root, &rel_path, &expected, digest) {
                     Ok(()) => Message::RemoveOk,
                     Err(error) => Message::FileError {
                         message: format!("cannot remove source file: {}", error.message),
@@ -1264,6 +1278,7 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
                 options.preserve_xattrs,
                 options.preserve_acls,
                 options.compress,
+                options.remove_source_files && !options.dry_run,
             )?;
             Ok(())
         }
@@ -1475,9 +1490,14 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for SubdirAccess<'_, R,
         self.inner.read_link(&mapped)
     }
 
-    fn remove_source_file(&mut self, rel: &Path) -> Result<(), SyncError> {
+    fn remove_source_file(
+        &mut self,
+        rel: &Path,
+        expected: &SourceStamp,
+        digest: [u8; 32],
+    ) -> Result<(), SyncError> {
         let mapped = self.mapped(rel);
-        self.inner.remove_source_file(&mapped)
+        self.inner.remove_source_file(&mapped, expected, digest)
     }
 }
 
@@ -1598,10 +1618,18 @@ pub fn run_push(
     let preserve_xattrs = options.preserve_xattrs;
     let preserve_acls = options.preserve_acls;
     let compress = options.compress;
+    let allow_removal = options.remove_source_files && !options.dry_run;
     let responder = std::thread::spawn(move || -> Result<Option<Message>, String> {
         let mut io = io;
-        serve_loop(&mut io, &source, preserve_xattrs, preserve_acls, compress)
-            .map_err(|error| error.to_string())
+        serve_loop(
+            &mut io,
+            &source,
+            preserve_xattrs,
+            preserve_acls,
+            compress,
+            allow_removal,
+        )
+        .map_err(|error| error.to_string())
     });
     let outcome = match responder.join() {
         Ok(Ok(Some(Message::Outcome { stats, error }))) => outcome_from_wire(stats, error),

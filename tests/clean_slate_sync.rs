@@ -330,6 +330,43 @@ fn existing_read_only_destination_dir_is_finalized_with_archive() {
 }
 
 #[test]
+fn metadata_only_update_isolates_unselected_hardlinks() {
+    use std::os::unix::fs::MetadataExt;
+    let base = tree("metadata-alias");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let selected = dst.join("file");
+    let other = base.join("outside");
+    write(&src.join("file"), "new");
+    write(&selected, "old");
+    fs::set_permissions(src.join("file"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&selected, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::hard_link(&selected, &other).unwrap();
+    let original = fs::metadata(&other).unwrap();
+    for dry in [true, false] {
+        let mut args = vec!["-p", "--size-only", "--remove-source-files"];
+        if dry {
+            args.push("-n");
+        }
+        let from = contents_arg(&src);
+        args.extend([from.as_str(), dst.to_str().unwrap()]);
+        let out = run(&args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let metadata = fs::metadata(&selected).unwrap();
+        assert_eq!(metadata.ino() == original.ino(), dry);
+        assert_eq!(metadata.mode() & 0o777, if dry { 0o644 } else { 0o600 });
+        assert_eq!(fs::metadata(&other).unwrap().mode(), original.mode());
+        assert_eq!(fs::read_to_string(&selected).unwrap(), "old");
+        assert_eq!(fs::read_to_string(src.join("file")).unwrap(), "new");
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn metadata_update_handles_read_only_and_unreadable_files() {
     let base = tree("meta-readonly-update");
     let src = base.join("src");
@@ -1382,6 +1419,94 @@ fn delete_protects_excluded_entries_unless_delete_excluded() {
 }
 
 #[test]
+fn mirror_waits_for_late_siblings_and_restores_directory_times() {
+    let base = tree("late-delete");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a/selected"), "publish");
+    write(&dst.join("a/extra"), "keep on error");
+    write(&src.join("z"), "conflict");
+    fs::create_dir(dst.join("z")).unwrap();
+    let from = contents_arg(&src);
+    let sync = || run(&["-a", "--delete", &from, dst.to_str().unwrap()]);
+    let out = sync();
+    assert!(!out.status.success());
+    assert!(dst.join("a/selected").exists());
+    assert!(dst.join("a/extra").exists());
+    fs::remove_dir(dst.join("z")).unwrap();
+    let out = sync();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dst.join("a/extra").exists());
+    assert_eq!(
+        fs::metadata(dst.join("a")).unwrap().modified().unwrap(),
+        fs::metadata(src.join("a")).unwrap().modified().unwrap()
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn suffix_backup_keeps_its_parent_with_an_exact_limit() {
+    let base = tree("delete-suffix-parent");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    fs::create_dir(&src).unwrap();
+    write(&dst.join("old/file"), "saved");
+    let out = run(&[
+        "-b",
+        "--delete",
+        "--max-delete=1",
+        &contents_arg(&src),
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("old/file~")).unwrap(), "saved");
+    assert!(!dst.join("old/file").exists());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn protected_grandchild_retains_ancestors_but_not_siblings() {
+    let base = tree("delete-protected-deep");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    fs::create_dir(&src).unwrap();
+    write(&dst.join("outer/inner/keep"), "protected");
+    write(&dst.join("outer/inner/drop"), "delete");
+    write(&dst.join("outer/last"), "delete");
+    for dry in [true, false] {
+        let out = run(&[
+            if dry { "-n" } else { "-a" },
+            "--delete",
+            "--max-delete=2",
+            "--exclude=keep",
+            &contents_arg(&src),
+            &dst.to_string_lossy(),
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout(&out).contains("2 deleted"), "{}", stdout(&out));
+        assert_eq!(
+            fs::read_to_string(dst.join("outer/inner/keep")).unwrap(),
+            "protected"
+        );
+        assert_eq!(dst.join("outer/inner/drop").exists(), dry);
+        assert_eq!(dst.join("outer/last").exists(), dry);
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn max_delete_exact_boundary_nested() {
     let base = tree("max-delete-boundary");
     let src = base.join("src");
@@ -1907,6 +2032,57 @@ fn backup_dir_collects_updated_and_deleted() {
         "gone"
     );
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn late_destination_failure_keeps_earlier_sources() {
+    let base = tree("remove-after-success");
+    let shim = ssh_shim(&base);
+    let src = base.join("src");
+    write(&src.join("a"), "published");
+    write(&src.join("z"), "conflict");
+    for mode in ["local", "pull", "push"] {
+        let dst = base.join(mode);
+        fs::create_dir_all(dst.join("z")).unwrap();
+        let mut from = contents_arg(&src);
+        let mut to = dst.display().to_string();
+        match mode {
+            "pull" => from.insert_str(0, "host:"),
+            "push" => to.insert_str(0, "host:"),
+            _ => {}
+        }
+        let out = run_with_shim(&shim, &["--remove-source-files", &from, &to]);
+        assert!(!out.status.success(), "{mode}");
+        assert_eq!(fs::read_to_string(dst.join("a")).unwrap(), "published");
+        assert_eq!(fs::read_to_string(src.join("a")).unwrap(), "published");
+        assert!(src.join("z").exists());
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn removal_requires_byte_equality_even_after_size_only_link() {
+    let base = tree("remove-digest");
+    let shim = ssh_shim(&base);
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a"), "new");
+    fs::hard_link(src.join("a"), src.join("b")).unwrap();
+    write(&dst.join("a"), "old");
+    let out = run_with_shim(
+        &shim,
+        &[
+            "-H",
+            "--size-only",
+            "--remove-source-files",
+            &format!("host:{}", contents_arg(&src)),
+            &dst.to_string_lossy(),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("differ"));
+    assert_eq!(fs::read_to_string(src.join("b")).unwrap(), "new");
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
