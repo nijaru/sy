@@ -81,7 +81,7 @@ pub struct Arguments {
     #[usage(display_order = 120, long)]
     pub suffix: Option<String>,
 
-    /// Compare by size only (like --size-only plus relaxed times)
+    /// Always copy regular files
     #[usage(display_order = 130, short = 'I', long = "ignore-times")]
     pub ignore_times: bool,
 

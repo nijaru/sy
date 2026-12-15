@@ -15,7 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -515,66 +515,126 @@ fn raw_fgetxattr(
     unsafe { libc::fgetxattr(fd, name, buf, size) }
 }
 
-fn get_xattr_fd(file: &File, name: &OsStr) -> Option<Vec<u8>> {
-    let c = CString::new(name.as_bytes()).ok()?;
-    let size = raw_fgetxattr(file.as_raw_fd(), c.as_ptr(), std::ptr::null_mut(), 0);
-    if size < 0 {
-        return None;
+#[cfg(target_os = "macos")]
+const XATTR_NO_ATTR: libc::c_int = libc::ENOATTR;
+#[cfg(not(target_os = "macos"))]
+const XATTR_NO_ATTR: libc::c_int = libc::ENODATA;
+
+fn is_acl_xattr(name: &OsStr) -> bool {
+    ACL_XATTR_NAMES
+        .iter()
+        .any(|acl| name.as_bytes() == acl.as_bytes())
+}
+
+fn list_xattrs_fd(file: &File, rel: &Path) -> Result<Vec<OsString>, SyncError> {
+    for _ in 0..4 {
+        let size = raw_flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0);
+        if size < 0 {
+            return Err(sync_io_error(
+                rel,
+                "cannot list extended attributes",
+                &io::Error::last_os_error(),
+            ));
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buffer = vec![0u8; size as usize];
+        let written = raw_flistxattr(
+            file.as_raw_fd(),
+            buffer.as_mut_ptr() as *mut libc::c_char,
+            buffer.len(),
+        );
+        if written < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ERANGE) {
+                continue;
+            }
+            return Err(sync_io_error(
+                rel,
+                "cannot list extended attributes",
+                &error,
+            ));
+        }
+        buffer.truncate(written as usize);
+        let mut names = Vec::new();
+        for name in buffer.split(|byte| *byte == 0) {
+            if !name.is_empty() {
+                names.push(OsString::from_vec(name.to_vec()));
+            }
+        }
+        return Ok(names);
     }
-    let mut buffer = vec![0u8; size as usize];
-    let written = raw_fgetxattr(
-        file.as_raw_fd(),
-        c.as_ptr(),
-        buffer.as_mut_ptr() as *mut libc::c_void,
-        buffer.len(),
-    );
-    if written < 0 {
-        return None;
+    Err(SyncError::at(
+        rel,
+        "extended attribute list changed while reading",
+    ))
+}
+
+fn get_xattr_fd(file: &File, name: &OsStr, rel: &Path) -> Result<Option<Vec<u8>>, SyncError> {
+    let c = c_string(name, rel)?;
+    for _ in 0..4 {
+        let size = raw_fgetxattr(file.as_raw_fd(), c.as_ptr(), std::ptr::null_mut(), 0);
+        if size < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(XATTR_NO_ATTR) {
+                return Ok(None);
+            }
+            return Err(sync_io_error(rel, "cannot read extended attribute", &error));
+        }
+        let mut buffer = vec![0u8; size as usize];
+        let written = raw_fgetxattr(
+            file.as_raw_fd(),
+            c.as_ptr(),
+            buffer.as_mut_ptr() as *mut libc::c_void,
+            buffer.len(),
+        );
+        if written < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(XATTR_NO_ATTR) {
+                return Ok(None);
+            }
+            if error.raw_os_error() == Some(libc::ERANGE) {
+                continue;
+            }
+            return Err(sync_io_error(rel, "cannot read extended attribute", &error));
+        }
+        buffer.truncate(written as usize);
+        return Ok(Some(buffer));
     }
-    buffer.truncate(written as usize);
-    Some(buffer)
+    Err(SyncError::at(
+        rel,
+        "extended attribute changed while reading",
+    ))
 }
 
 fn read_xattrs_and_acls_fd(
     file: &File,
     preserve_xattrs: bool,
     preserve_acls: bool,
-) -> Vec<(OsString, Vec<u8>)> {
+    rel: &Path,
+) -> Result<Vec<(OsString, Vec<u8>)>, SyncError> {
     let mut out = Vec::new();
     if preserve_xattrs {
-        let size = raw_flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0);
-        if size > 0 {
-            let mut buffer = vec![0u8; size as usize];
-            let written = raw_flistxattr(
-                file.as_raw_fd(),
-                buffer.as_mut_ptr() as *mut libc::c_char,
-                buffer.len(),
-            );
-            if written > 0 {
-                buffer.truncate(written as usize);
-                for name in buffer.split(|byte| *byte == 0) {
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let name = OsString::from_vec(name.to_vec());
-                    if let Some(value) = get_xattr_fd(file, &name) {
-                        out.push((name, value));
-                    }
-                }
+        for name in list_xattrs_fd(file, rel)? {
+            if is_acl_xattr(&name) {
+                continue;
+            }
+            if let Some(value) = get_xattr_fd(file, &name, rel)? {
+                out.push((name, value));
             }
         }
     }
     if preserve_acls {
         for name in ACL_XATTR_NAMES {
             let name = OsString::from(name);
-            if !out.iter().any(|(existing, _)| existing == &name) {
-                if let Some(value) = get_xattr_fd(file, &name) {
-                    out.push((name, value));
-                }
+            if let Some(value) = get_xattr_fd(file, &name, rel)? {
+                out.push((name, value));
             }
         }
     }
-    out
+    out.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    Ok(out)
 }
 
 fn clear_errno() {
@@ -644,13 +704,13 @@ fn read_dir_fd(
         if (preserve_xattrs || preserve_acls)
             && matches!(observed.kind, Kind::File | Kind::Directory)
         {
-            if let Ok(child) = open_at(
+            let child = open_at(
                 dir,
                 &name,
                 libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            ) {
-                observed.xattrs = read_xattrs_and_acls_fd(&child, preserve_xattrs, preserve_acls);
-            }
+            )
+            .map_err(|error| sync_io_error(rel, "cannot open source entry", &error))?;
+            observed.xattrs = read_xattrs_and_acls_fd(&child, preserve_xattrs, preserve_acls, rel)?;
         }
         entries.push(observed);
     }
@@ -667,6 +727,44 @@ pub(crate) fn list_immediate_fd(
     validate_rel(rel)?;
     let dir = open_rel_dir(root_fd, rel)?;
     read_dir_fd(&dir, rel, preserve_xattrs, preserve_acls)
+}
+
+fn observe_dir_fd(
+    dir: &File,
+    rel: &Path,
+    preserve_xattrs: bool,
+    preserve_acls: bool,
+) -> Result<Observed, SyncError> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(dir.as_raw_fd(), &mut stat) };
+    if rc != 0 {
+        return Err(sync_io_error(
+            rel,
+            "cannot inspect source directory",
+            &io::Error::last_os_error(),
+        ));
+    }
+    let mut observed = observed_from_stat(OsString::new(), &stat);
+    if observed.kind != Kind::Directory {
+        return Err(SyncError::at(rel, "source entry is not a directory"));
+    }
+    if preserve_xattrs || preserve_acls {
+        observed.xattrs = read_xattrs_and_acls_fd(dir, preserve_xattrs, preserve_acls, rel)?;
+    }
+    Ok(observed)
+}
+
+pub(crate) fn observe_root_relative(
+    root: &Path,
+    rel: &Path,
+    preserve_xattrs: bool,
+    preserve_acls: bool,
+) -> Result<Observed, SyncError> {
+    validate_rel(rel)?;
+    let root_fd = open_root_fd(root)
+        .map_err(|error| sync_io_error(rel, "cannot open source root", &error))?;
+    let dir = open_rel_dir(&root_fd, rel)?;
+    observe_dir_fd(&dir, rel, preserve_xattrs, preserve_acls)
 }
 
 pub(crate) fn remove_rel_entry(root: &File, rel: &Path) -> Result<(), SyncError> {
@@ -842,14 +940,155 @@ fn raw_fsetxattr(
     unsafe { libc::fsetxattr(fd, name, value, size, 0) }
 }
 
-fn set_xattr_fd(file: &File, name: &OsStr, value: &[u8]) {
-    if let Ok(c) = c_string_io(name) {
-        let _ = raw_fsetxattr(
-            file.as_raw_fd(),
+#[cfg(target_os = "macos")]
+fn raw_fremovexattr(fd: libc::c_int, name: *const libc::c_char) -> libc::c_int {
+    unsafe { libc::fremovexattr(fd, name, 0) }
+}
+#[cfg(not(target_os = "macos"))]
+fn raw_fremovexattr(fd: libc::c_int, name: *const libc::c_char) -> libc::c_int {
+    unsafe { libc::fremovexattr(fd, name) }
+}
+
+fn set_xattr_fd(file: &File, name: &OsStr, value: &[u8], rel: &Path) -> Result<(), SyncError> {
+    let c = c_string(name, rel)?;
+    let rc = raw_fsetxattr(
+        file.as_raw_fd(),
+        c.as_ptr(),
+        value.as_ptr() as *const libc::c_void,
+        value.len(),
+    );
+    if rc != 0 {
+        return Err(sync_io_error(
+            rel,
+            "cannot set extended attribute",
+            &io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+fn remove_xattr_fd(file: &File, name: &OsStr, rel: &Path) -> Result<(), SyncError> {
+    let c = c_string(name, rel)?;
+    let rc = raw_fremovexattr(file.as_raw_fd(), c.as_ptr());
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(XATTR_NO_ATTR) {
+            return Ok(());
+        }
+        return Err(sync_io_error(
+            rel,
+            "cannot remove extended attribute",
+            &error,
+        ));
+    }
+    Ok(())
+}
+
+fn xattrs_match(left: &[(OsString, Vec<u8>)], right: &[(OsString, Vec<u8>)]) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(name, value)| {
+            right
+                .iter()
+                .any(|(other_name, other_value)| other_name == name && other_value == value)
+        })
+}
+
+fn sync_xattrs_fd(
+    file: &File,
+    desired: &[(OsString, Vec<u8>)],
+    preserve_xattrs: bool,
+    preserve_acls: bool,
+    rel: &Path,
+) -> Result<(), SyncError> {
+    if !preserve_xattrs && !preserve_acls {
+        return Ok(());
+    }
+    let managed = |name: &OsStr| {
+        let acl = is_acl_xattr(name);
+        (acl && preserve_acls) || (!acl && preserve_xattrs)
+    };
+    let mut existing_names = list_xattrs_fd(file, rel)?;
+    if preserve_acls {
+        for acl in ACL_XATTR_NAMES {
+            let name = OsString::from(acl);
+            if !existing_names.contains(&name) && get_xattr_fd(file, &name, rel)?.is_some() {
+                existing_names.push(name);
+            }
+        }
+    }
+    let mut present = HashSet::new();
+    for name in existing_names {
+        if !managed(&name) {
+            continue;
+        }
+        present.insert(name.clone());
+        match desired
+            .iter()
+            .find(|(desired_name, _)| desired_name == &name)
+        {
+            Some((_, value)) => {
+                let current = get_xattr_fd(file, &name, rel)?;
+                if current.as_deref() != Some(value.as_slice()) {
+                    set_xattr_fd(file, &name, value, rel)?;
+                }
+            }
+            None => remove_xattr_fd(file, &name, rel)?,
+        }
+    }
+    for (name, value) in desired {
+        if !managed(name) || present.contains(name) {
+            continue;
+        }
+        set_xattr_fd(file, name, value, rel)?;
+    }
+    Ok(())
+}
+
+fn fchmod_fd(file: &File, mode: u32, rel: &Path) -> Result<(), SyncError> {
+    let rc = unsafe { libc::fchmod(file.as_raw_fd(), (mode & 0o7777) as libc::mode_t) };
+    if rc != 0 {
+        return Err(sync_io_error(
+            rel,
+            "cannot apply permissions",
+            &io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+fn fchmodat_fd(dir: &File, name: &OsStr, mode: u32, rel: &Path) -> Result<(), SyncError> {
+    let c = c_string(name, rel)?;
+    let rc = unsafe {
+        libc::fchmodat(
+            dir.as_raw_fd(),
             c.as_ptr(),
-            value.as_ptr() as *const libc::c_void,
-            value.len(),
-        );
+            (mode & 0o7777) as libc::mode_t,
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(sync_io_error(
+            rel,
+            "cannot apply directory permissions",
+            &io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+fn current_umask() -> u32 {
+    unsafe {
+        let mask = libc::umask(0);
+        libc::umask(mask);
+        mask as u32
+    }
+}
+
+fn new_entry_mode(source_mode: u32, preserve_permissions: bool, umask: u32) -> u32 {
+    if preserve_permissions {
+        source_mode & 0o7777
+    } else {
+        source_mode & 0o777 & !umask
     }
 }
 
@@ -862,6 +1101,7 @@ pub trait SourceInput {
 
 pub trait SourceAccess {
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError>;
+    fn observe(&mut self, rel: &Path) -> Result<Observed, SyncError>;
     fn open_file(
         &mut self,
         rel: &Path,
@@ -882,52 +1122,11 @@ pub trait SourceAccess {
     }
 }
 
-pub fn read_xattrs(path: &Path) -> Vec<(OsString, Vec<u8>)> {
-    let mut out = Vec::new();
-    if let Ok(names) = xattr::list(path) {
-        for name in names {
-            if let Ok(Some(value)) = xattr::get(path, &name) {
-                out.push((name, value));
-            }
-        }
-    }
-    out
-}
-
 /// POSIX ACLs ride as the `system.posix_acl_*` pseudo-xattrs on
 /// Linux. Other platforms either expose no such names (reads fail
 /// and are skipped) or use a different store this build does not
 /// translate.
 pub const ACL_XATTR_NAMES: [&str; 2] = ["system.posix_acl_access", "system.posix_acl_default"];
-
-pub fn read_acls(path: &Path) -> Vec<(OsString, Vec<u8>)> {
-    let mut out = Vec::new();
-    for name in ACL_XATTR_NAMES {
-        if let Ok(Some(value)) = xattr::get(path, name) {
-            out.push((OsString::from(name), value));
-        }
-    }
-    out
-}
-
-fn read_xattrs_and_acls(
-    path: &Path,
-    preserve_xattrs: bool,
-    preserve_acls: bool,
-) -> Vec<(OsString, Vec<u8>)> {
-    let mut out = Vec::new();
-    if preserve_xattrs {
-        out.extend(read_xattrs(path));
-    }
-    if preserve_acls {
-        for (name, value) in read_acls(path) {
-            if !out.iter().any(|(existing, _)| existing == &name) {
-                out.push((name, value));
-            }
-        }
-    }
-    out
-}
 
 pub fn list_immediate(
     root: &Path,
@@ -1039,6 +1238,10 @@ impl SourceAccess for LocalAccess {
             self.preserve_acls,
         )
     }
+    fn observe(&mut self, rel: &Path) -> Result<Observed, SyncError> {
+        let dir = open_rel_dir(self.root_fd(rel)?, rel)?;
+        observe_dir_fd(&dir, rel, self.preserve_xattrs, self.preserve_acls)
+    }
     fn open_file(
         &mut self,
         rel: &Path,
@@ -1149,14 +1352,9 @@ pub fn sync(source: &Path, destination: &Path, contents: bool, options: Options)
         drop(engine);
         return error_outcome(error);
     }
-    let mut root_observed = Observed::from_metadata(OsString::new(), &source_meta);
-    if options.preserve_xattrs || options.preserve_acls {
-        root_observed.xattrs =
-            read_xattrs_and_acls(source, options.preserve_xattrs, options.preserve_acls);
-    }
     drop(engine);
     let mut access = LocalAccess::with_acls(source, options.preserve_xattrs, options.preserve_acls);
-    run_with_source(&mut access, &root_destination, Some(root_observed), options)
+    run_with_source(&mut access, &root_destination, None, options)
 }
 
 /// Run the destination engine against a remote source. The
@@ -1199,6 +1397,13 @@ fn run_with_source_at(
     root_observed: Option<Observed>,
     options: Options,
 ) -> Outcome {
+    let root_observed = match root_observed {
+        Some(observed) => Some(observed),
+        None => match access.observe(rel) {
+            Ok(observed) => Some(observed),
+            Err(error) => return error_outcome(error),
+        },
+    };
     let mut engine = Engine {
         access,
         options,
@@ -1208,11 +1413,15 @@ fn run_with_source_at(
         hardlinks: HashMap::new(),
         dest_root: dest_root.to_path_buf(),
         dest_root_fd: None,
+        dest_root_created: false,
+        umask: current_umask(),
     };
     if !engine.ensure_dest_root(dest_root) {
         return engine.outcome();
     }
-    engine.hold_dest_root(dest_root);
+    if !engine.hold_dest_root(dest_root) {
+        return engine.outcome();
+    }
     let dest_root_observed = fs::symlink_metadata(dest_root)
         .map(|meta| Observed::from_metadata(OsString::new(), &meta))
         .ok();
@@ -1231,11 +1440,13 @@ fn run_with_source_at(
             }
         }
     }
+    let dest_root_created = engine.dest_root_created;
     engine.process_directory(
         rel,
         dest_root,
         root_observed.as_ref(),
         dest_root_observed.as_ref(),
+        dest_root_created,
     );
     engine.outcome()
 }
@@ -1282,20 +1493,26 @@ fn run_single_file_with_obs(
         hardlinks: HashMap::new(),
         dest_root: dest_root.to_path_buf(),
         dest_root_fd: None,
+        dest_root_created: false,
+        umask: current_umask(),
     };
     if !engine.ensure_dest_root(dest_root) {
         return engine.outcome();
     }
-    engine.hold_dest_root(dest_root);
+    if !engine.hold_dest_root(dest_root) {
+        return engine.outcome();
+    }
     let rel = Path::new(file_name);
     if engine.excluded(rel, false) {
         engine.stats.files_skipped = engine.stats.files_skipped.saturating_add(1);
         return engine.outcome();
     }
-    let dest_path = dest_root.join(dest_name.unwrap_or(file_name));
-    let dest_obs = fs::symlink_metadata(&dest_path)
-        .map(|meta| Observed::from_metadata(OsString::new(), &meta))
-        .ok();
+    let dest_rel = PathBuf::from(dest_name.unwrap_or(file_name));
+    let dest_path = dest_root.join(&dest_rel);
+    let dest_obs = match engine.observe_destination(&dest_rel) {
+        Ok(observed) => observed,
+        Err(error) => return error_outcome(error),
+    };
     match source_obs.kind {
         Kind::File => {
             engine.handle_file(rel, &dest_path, &source_obs, dest_obs.as_ref());
@@ -1423,6 +1640,8 @@ struct Engine<'a> {
     hardlinks: HashMap<[u8; 32], PathBuf>,
     dest_root: PathBuf,
     dest_root_fd: Option<File>,
+    dest_root_created: bool,
+    umask: u32,
 }
 
 impl<'a> Engine<'a> {
@@ -1432,6 +1651,9 @@ impl<'a> Engine<'a> {
         struct NoAccess;
         impl SourceAccess for NoAccess {
             fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
+                Err(SyncError::at(rel, "no source access"))
+            }
+            fn observe(&mut self, rel: &Path) -> Result<Observed, SyncError> {
                 Err(SyncError::at(rel, "no source access"))
             }
             fn open_file(
@@ -1457,6 +1679,8 @@ impl<'a> Engine<'a> {
             hardlinks: HashMap::new(),
             dest_root: PathBuf::new(),
             dest_root_fd: None,
+            dest_root_created: false,
+            umask: 0,
         }
     }
     fn outcome(self) -> Outcome {
@@ -1506,14 +1730,28 @@ impl<'a> Engine<'a> {
                         return self.fail_io(dest_root, "cannot create destination root", &error);
                     }
                 }
+                self.dest_root_created = true;
                 self.stats.dirs_created = self.stats.dirs_created.saturating_add(1);
                 true
             }
             Err(error) => self.fail_io(dest_root, "cannot inspect destination root", &error),
         }
     }
-    fn hold_dest_root(&mut self, dest_root: &Path) {
-        self.dest_root_fd = open_root_fd(dest_root).ok();
+    fn hold_dest_root(&mut self, dest_root: &Path) -> bool {
+        match open_root_fd(dest_root) {
+            Ok(root) => {
+                self.dest_root_fd = Some(root);
+                true
+            }
+            Err(error) => {
+                if self.options.dry_run && self.dest_root_created {
+                    self.dest_root_fd = None;
+                    true
+                } else {
+                    self.fail_io(dest_root, "cannot open destination root", &error)
+                }
+            }
+        }
     }
 
     fn dest_dir_fd(&self, rel: &Path) -> Option<File> {
@@ -1527,9 +1765,60 @@ impl<'a> Engine<'a> {
         Some((self.dest_dir_fd(parent)?, name))
     }
 
+    fn observe_destination(&self, dest_rel: &Path) -> Result<Option<Observed>, SyncError> {
+        let Some(root) = self.dest_root_fd.as_ref() else {
+            return Ok(None);
+        };
+        let (parent, name) = open_rel_parent_and_name(root, dest_rel)?;
+        let c = c_string(&name, dest_rel)?;
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                c.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(sync_io_error(
+                dest_rel,
+                "cannot inspect destination entry",
+                &error,
+            ));
+        }
+        let mut observed = observed_from_stat(name.clone(), &stat);
+        if (self.options.preserve_xattrs || self.options.preserve_acls)
+            && matches!(observed.kind, Kind::File | Kind::Directory)
+        {
+            let file = open_at(
+                &parent,
+                &name,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+            .map_err(|error| sync_io_error(dest_rel, "cannot open destination entry", &error))?;
+            observed.xattrs = read_xattrs_and_acls_fd(
+                &file,
+                self.options.preserve_xattrs,
+                self.options.preserve_acls,
+                dest_rel,
+            )?;
+        }
+        Ok(Some(observed))
+    }
+
     fn list_dest(&self, rel: &Path, dest_dir: &Path) -> Result<Vec<Observed>, SyncError> {
         if let Some(root_fd) = &self.dest_root_fd {
-            return match list_immediate_fd(root_fd, rel, false, false) {
+            return match list_immediate_fd(
+                root_fd,
+                rel,
+                self.options.preserve_xattrs,
+                self.options.preserve_acls,
+            ) {
                 Ok(entries) => Ok(entries),
                 Err(error) => match fs::symlink_metadata(dest_dir) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -1557,6 +1846,7 @@ impl<'a> Engine<'a> {
         dest_dir: &Path,
         source_obs: Option<&Observed>,
         _dest_obs: Option<&Observed>,
+        dest_created: bool,
     ) -> bool {
         if !self.check_cancelled(rel) {
             return false;
@@ -1634,7 +1924,7 @@ impl<'a> Engine<'a> {
         if self.error.is_some() {
             return false;
         }
-        self.finalize_directory(dest_dir, rel, source_obs)
+        self.finalize_directory(dest_dir, rel, source_obs, dest_created)
     }
 
     fn handle_directory(
@@ -1644,8 +1934,21 @@ impl<'a> Engine<'a> {
         source: &Observed,
         dest: Option<&Observed>,
     ) -> bool {
+        let mut created = false;
         match dest {
-            Some(meta) if meta.kind == Kind::Directory => {}
+            Some(meta) if meta.kind == Kind::Directory => {
+                if self.options.preserve_permissions
+                    && !self.options.dry_run
+                    && (meta.mode & 0o700) != 0o700
+                {
+                    let Some(dir_fd) = self.dest_dir_fd(rel) else {
+                        return self.fail(rel, "cannot open destination directory");
+                    };
+                    if let Err(error) = fchmod_fd(&dir_fd, (meta.mode & 0o7777) | 0o700, rel) {
+                        return self.fail_error(error);
+                    }
+                }
+            }
             Some(_) => {
                 return self.fail(
                     rel,
@@ -1653,30 +1956,27 @@ impl<'a> Engine<'a> {
                 );
             }
             None => {
+                created = true;
                 self.stats.dirs_created = self.stats.dirs_created.saturating_add(1);
                 if !self.options.dry_run {
-                    let mode = if self.options.preserve_permissions {
-                        source.mode
-                    } else {
-                        0o777
+                    let final_mode =
+                        new_entry_mode(source.mode, self.options.preserve_permissions, self.umask);
+                    let temp_mode = (final_mode & 0o777) | 0o700;
+                    let Some((parent_fd, name)) = self.dest_parent_fd(rel) else {
+                        return self.fail(rel, "cannot open destination directory");
                     };
-                    let created = match self.dest_parent_fd(rel) {
-                        Some((parent_fd, name)) => mkdirat_fd(&parent_fd, &name, mode),
-                        None => {
-                            let mut builder = fs::DirBuilder::new();
-                            if self.options.preserve_permissions {
-                                builder.mode(source.mode);
-                            }
-                            builder.create(dest_path)
-                        }
-                    };
-                    if let Err(error) = created {
-                        return self.fail_io(rel, "cannot create destination directory", &error);
+                    let result = mkdirat_fd(&parent_fd, &name, temp_mode)
+                        .map_err(|error| {
+                            sync_io_error(rel, "cannot create destination directory", &error)
+                        })
+                        .and_then(|()| fchmodat_fd(&parent_fd, &name, temp_mode, rel));
+                    if let Err(error) = result {
+                        return self.fail_error(error);
                     }
                 }
             }
         }
-        self.process_directory(rel, dest_path, Some(source), dest)
+        self.process_directory(rel, dest_path, Some(source), dest, created)
     }
 
     fn handle_file(
@@ -1707,13 +2007,88 @@ impl<'a> Engine<'a> {
                 self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
                 return true;
             }
-            let mode_differs = self.options.preserve_permissions && meta.mode != source.mode;
-            let times_match = self.options.size_only
-                || self.options.ignore_times
-                || times_within(source, meta, self.options.modify_window_seconds);
-            if !mode_differs && meta.size == source.size && times_match {
+        }
+        let dest_rel = self.destination_rel(rel, dest_path);
+
+        let hardlink_identity = if self.options.preserve_hardlinks && source.nlink > 1 {
+            source.identity
+        } else {
+            None
+        };
+        let first_dest =
+            hardlink_identity.and_then(|identity| self.hardlinks.get(&identity).cloned());
+        if let Some(first) = &first_dest {
+            if !self.same_destination_inode(first, &dest_rel) {
+                if self.options.dry_run {
+                    if existed {
+                        self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+                    } else {
+                        self.stats.files_created = self.stats.files_created.saturating_add(1);
+                    }
+                    return true;
+                }
+                return match self.link_from(first, &dest_rel, dest_path, rel, dest) {
+                    Ok(()) => {
+                        if existed {
+                            self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+                        } else {
+                            self.stats.files_created = self.stats.files_created.saturating_add(1);
+                        }
+                        if self.options.remove_source_files {
+                            match self.access.remove_source_file(rel) {
+                                Ok(()) => {
+                                    self.stats.sources_removed =
+                                        self.stats.sources_removed.saturating_add(1);
+                                }
+                                Err(error) => return self.fail_error(error),
+                            }
+                        }
+                        if self.options.verbose {
+                            println!(
+                                "{} {} (hardlink)",
+                                if existed { "update" } else { "create" },
+                                rel.display()
+                            );
+                        }
+                        true
+                    }
+                    Err(error) => self.fail_error(error),
+                };
+            }
+            self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
+            return true;
+        }
+
+        if let Some(meta) = dest {
+            let quick_match = if self.options.ignore_times {
+                false
+            } else if self.options.size_only {
+                meta.size == source.size
+            } else {
+                meta.size == source.size
+                    && times_within(source, meta, self.options.modify_window_seconds)
+            };
+            if quick_match {
+                if !self.metadata_matches(source, meta) {
+                    if self.options.dry_run {
+                        self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+                        self.note_hardlink(source, &dest_rel);
+                        return true;
+                    }
+                    match self.apply_metadata_only(rel, &dest_rel, source, meta) {
+                        Ok(()) => {
+                            self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+                            self.note_hardlink(source, &dest_rel);
+                            if self.options.verbose {
+                                println!("update {}", rel.display());
+                            }
+                            return true;
+                        }
+                        Err(error) => return self.fail_error(error),
+                    }
+                }
                 self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
-                self.note_hardlink(source, dest_path);
+                self.note_hardlink(source, &dest_rel);
                 return true;
             }
         }
@@ -1723,45 +2098,10 @@ impl<'a> Engine<'a> {
             } else {
                 self.stats.files_created = self.stats.files_created.saturating_add(1);
             }
-            self.note_hardlink(source, dest_path);
+            self.note_hardlink(source, &dest_rel);
             return true;
         }
-        if self.options.preserve_hardlinks && source.nlink > 1 {
-            if let Some(identity) = source.identity {
-                if let Some(first) = self.hardlinks.get(&identity).cloned() {
-                    return match self.link_from(&first, dest_path, rel) {
-                        Ok(()) => {
-                            if existed {
-                                self.stats.files_updated =
-                                    self.stats.files_updated.saturating_add(1);
-                            } else {
-                                self.stats.files_created =
-                                    self.stats.files_created.saturating_add(1);
-                            }
-                            if self.options.remove_source_files {
-                                match self.access.remove_source_file(rel) {
-                                    Ok(()) => {
-                                        self.stats.sources_removed =
-                                            self.stats.sources_removed.saturating_add(1);
-                                    }
-                                    Err(error) => return self.fail_error(error),
-                                }
-                            }
-                            if self.options.verbose {
-                                println!(
-                                    "{} {} (hardlink)",
-                                    if existed { "update" } else { "create" },
-                                    rel.display()
-                                );
-                            }
-                            true
-                        }
-                        Err(error) => self.fail_error(error),
-                    };
-                }
-            }
-        }
-        match self.copy_atomic(rel, dest_path, source) {
+        match self.copy_atomic(rel, &dest_rel, dest_path, source, dest) {
             Ok(bytes) => {
                 if existed {
                     self.stats.files_updated = self.stats.files_updated.saturating_add(1);
@@ -1769,7 +2109,7 @@ impl<'a> Engine<'a> {
                     self.stats.files_created = self.stats.files_created.saturating_add(1);
                 }
                 self.stats.bytes_transferred = self.stats.bytes_transferred.saturating_add(bytes);
-                self.note_hardlink(source, dest_path);
+                self.note_hardlink(source, &dest_rel);
                 if self.options.remove_source_files {
                     match self.access.remove_source_file(rel) {
                         Ok(()) => {
@@ -1792,70 +2132,150 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn backup_target(&self, rel: &Path, dest_path: &Path) -> PathBuf {
-        if let Some(dir) = &self.options.backup_dir {
-            let root = if dir.is_absolute() {
-                dir.clone()
-            } else {
-                self.dest_root.join(dir)
-            };
-            root.join(rel)
-        } else {
-            let mut target = dest_path.as_os_str().to_os_string();
-            target.push(&self.options.backup_suffix);
-            PathBuf::from(target)
+    fn destination_rel(&self, rel: &Path, dest_path: &Path) -> PathBuf {
+        dest_path
+            .strip_prefix(&self.dest_root)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| rel.to_path_buf())
+    }
+
+    fn destination_inode(&self, dest_rel: &Path) -> Option<[u8; 32]> {
+        let root = self.dest_root_fd.as_ref()?;
+        let (parent, name) = open_rel_parent_and_name(root, dest_rel).ok()?;
+        let c = CString::new(name.as_bytes()).ok()?;
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                c.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let mode = stat.st_mode as u32;
+        if mode & libc::S_IFMT as u32 != libc::S_IFREG as u32 {
+            return None;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&(stat.st_dev as u64).to_le_bytes());
+        hasher.update(&stat.st_ino.to_le_bytes());
+        Some(*hasher.finalize().as_bytes())
+    }
+
+    fn same_destination_inode(&self, left_rel: &Path, right_rel: &Path) -> bool {
+        match (
+            self.destination_inode(left_rel),
+            self.destination_inode(right_rel),
+        ) {
+            (Some(left), Some(right)) => left == right,
+            _ => false,
         }
     }
 
-    fn move_to_backup(&mut self, rel: &Path, dest_path: &Path) -> Result<(), SyncError> {
-        if let Some((dest_parent_fd, dest_name)) = self.dest_parent_fd(rel) {
-            if let Some((backup_parent_fd, final_name)) =
-                self.backup_parent_fd(rel, &dest_parent_fd)
-            {
-                renameat_fd(&dest_parent_fd, &dest_name, &backup_parent_fd, &final_name).map_err(
-                    |error| {
-                        SyncError::at(
-                            rel,
-                            format!("cannot move destination entry to backup: {error}"),
-                        )
-                    },
-                )?;
-                self.stats.backups = self.stats.backups.saturating_add(1);
-                return Ok(());
-            }
+    fn metadata_matches(&self, source: &Observed, dest: &Observed) -> bool {
+        if self.options.preserve_permissions && (source.mode & 0o7777) != (dest.mode & 0o7777) {
+            return false;
         }
-        let target = self.backup_target(rel, dest_path);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                SyncError::at(rel, format!("cannot create backup directory: {error}"))
-            })?;
+        if self.options.preserve_times
+            && (source.modified_seconds != dest.modified_seconds
+                || source.modified_nanoseconds != dest.modified_nanoseconds)
+        {
+            return false;
         }
-        fs::rename(dest_path, &target).map_err(|error| {
-            SyncError::at(
+        if (self.options.preserve_xattrs || self.options.preserve_acls)
+            && !xattrs_match(&source.xattrs, &dest.xattrs)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn apply_metadata_only(
+        &mut self,
+        rel: &Path,
+        dest_rel: &Path,
+        source: &Observed,
+        dest: &Observed,
+    ) -> Result<(), SyncError> {
+        let Some((parent_fd, name)) = self.dest_parent_fd(dest_rel) else {
+            return Err(SyncError::at(rel, "cannot open destination directory"));
+        };
+        let file = open_at(
+            &parent_fd,
+            &name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .map_err(|error| sync_io_error(rel, "cannot open destination file", &error))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| sync_io_error(rel, "cannot inspect destination file", &error))?;
+        let current_mode = meta.mode() & 0o7777;
+        let target_mode = if self.options.preserve_permissions {
+            source.mode & 0o7777
+        } else {
+            current_mode
+        };
+        let xattrs_needed = (self.options.preserve_xattrs || self.options.preserve_acls)
+            && !xattrs_match(&source.xattrs, &dest.xattrs);
+        let time_needed = self.options.preserve_times
+            && (source.modified_seconds != dest.modified_seconds
+                || source.modified_nanoseconds != dest.modified_nanoseconds);
+        let mut temp_changed = false;
+        if xattrs_needed && (current_mode & 0o200) == 0 && (target_mode & 0o200) == 0 {
+            fchmod_fd(&file, current_mode | 0o600, rel)?;
+            temp_changed = true;
+        }
+        if xattrs_needed {
+            sync_xattrs_fd(
+                &file,
+                &source.xattrs,
+                self.options.preserve_xattrs,
+                self.options.preserve_acls,
                 rel,
-                format!("cannot move destination entry to backup: {error}"),
-            )
-        })?;
-        self.stats.backups = self.stats.backups.saturating_add(1);
+            )?;
+        }
+        if temp_changed
+            || (self.options.preserve_permissions && (target_mode != current_mode || xattrs_needed))
+        {
+            fchmod_fd(&file, target_mode, rel)?;
+        }
+        if time_needed {
+            futimens_fd(file.as_raw_fd(), source.modified())
+                .map_err(|error| sync_io_error(rel, "cannot apply timestamp", &error))?;
+        }
         Ok(())
     }
 
-    fn backup_parent_fd(&self, rel: &Path, dest_parent_fd: &File) -> Option<(File, OsString)> {
-        let file_name = rel.file_name()?;
+    fn backup_parent_fd(
+        &self,
+        dest_rel: &Path,
+        dest_parent_fd: &File,
+    ) -> Result<(File, OsString), SyncError> {
+        let file_name = dest_rel
+            .file_name()
+            .ok_or_else(|| SyncError::at(dest_rel, "destination path has no final component"))?;
         let Some(dir) = &self.options.backup_dir else {
-            // Sibling backup: same directory, suffixed name.
             let mut final_name = file_name.to_os_string();
             final_name.push(&self.options.backup_suffix);
-            return dest_parent_fd.try_clone().ok().map(|fd| (fd, final_name));
+            let fd = dest_parent_fd.try_clone().map_err(|error| {
+                sync_io_error(dest_rel, "cannot open destination directory", &error)
+            })?;
+            return Ok((fd, final_name));
         };
         let backup_root = if dir.is_absolute() {
             dir.clone()
         } else {
             self.dest_root.join(dir)
         };
-        fs::create_dir_all(&backup_root).ok()?;
-        let mut current = open_root_fd(&backup_root).ok()?;
-        let parent_rel = rel.parent().unwrap_or(Path::new(""));
+        fs::create_dir_all(&backup_root).map_err(|error| {
+            SyncError::at(dest_rel, format!("cannot create backup directory: {error}"))
+        })?;
+        let mut current = open_root_fd(&backup_root)
+            .map_err(|error| sync_io_error(dest_rel, "cannot open backup directory", &error))?;
+        let parent_rel = dest_rel.parent().unwrap_or(Path::new(""));
         for component in normal_components(parent_rel) {
             current = match open_at(
                 &current,
@@ -1863,59 +2283,82 @@ impl<'a> Engine<'a> {
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             ) {
                 Ok(fd) => fd,
-                Err(_) => {
-                    mkdirat_fd(&current, &component, 0o777).ok()?;
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    mkdirat_fd(&current, &component, 0o777).map_err(|error| {
+                        sync_io_error(dest_rel, "cannot create backup directory", &error)
+                    })?;
                     open_at(
                         &current,
                         &component,
                         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                     )
-                    .ok()?
+                    .map_err(|error| {
+                        sync_io_error(dest_rel, "cannot open backup directory", &error)
+                    })?
+                }
+                Err(error) => {
+                    return Err(sync_io_error(
+                        dest_rel,
+                        "cannot open backup directory",
+                        &error,
+                    ));
                 }
             };
         }
-        Some((current, file_name.to_os_string()))
+        Ok((current, file_name.to_os_string()))
     }
 
-    fn note_hardlink(&mut self, source: &Observed, dest_path: &Path) {
+    fn move_to_backup(&mut self, dest_rel: &Path, dest_path: &Path) -> Result<(), SyncError> {
+        let Some((dest_parent_fd, dest_name)) = self.dest_parent_fd(dest_rel) else {
+            return Err(SyncError::at(dest_rel, "cannot open destination directory"));
+        };
+        let (backup_parent_fd, final_name) = self.backup_parent_fd(dest_rel, &dest_parent_fd)?;
+        renameat_fd(&dest_parent_fd, &dest_name, &backup_parent_fd, &final_name).map_err(
+            |error| {
+                SyncError::at(
+                    dest_rel,
+                    format!(
+                        "cannot move destination entry to backup ({}): {error}",
+                        dest_path.display()
+                    ),
+                )
+            },
+        )?;
+        self.stats.backups = self.stats.backups.saturating_add(1);
+        Ok(())
+    }
+
+    fn note_hardlink(&mut self, source: &Observed, dest_rel: &Path) {
         if !self.options.preserve_hardlinks || source.nlink <= 1 {
             return;
         }
         if let Some(identity) = source.identity {
             self.hardlinks
                 .entry(identity)
-                .or_insert_with(|| dest_path.to_path_buf());
+                .or_insert_with(|| dest_rel.to_path_buf());
         }
     }
 
-    fn link_from(&mut self, first: &Path, dest_path: &Path, rel: &Path) -> Result<(), SyncError> {
-        let dest_dir = parent_or_current(dest_path);
+    fn link_from(
+        &mut self,
+        first_rel: &Path,
+        dest_rel: &Path,
+        dest_path: &Path,
+        rel: &Path,
+        dest: Option<&Observed>,
+    ) -> Result<(), SyncError> {
+        let Some((dest_parent_fd, dest_name)) = self.dest_parent_fd(dest_rel) else {
+            return Err(SyncError::at(rel, "cannot open destination directory"));
+        };
+        let Some((first_parent_fd, first_name)) = self.dest_parent_fd(first_rel) else {
+            return Err(SyncError::at(rel, "cannot open destination directory"));
+        };
         let pid = std::process::id();
-        let parent_entry = self.dest_parent_fd(rel);
-        let first_entry = first
-            .strip_prefix(&self.dest_root)
-            .ok()
-            .and_then(|first_rel| self.dest_parent_fd(first_rel));
-        let (stage_path, stage_name) = loop {
+        let stage_name = loop {
             let counter = self.stage_counter.fetch_add(1, Ordering::Relaxed);
             let name = OsString::from(format!(".sy-stage-linkfile-{pid}-{counter}"));
-            if let (Some((first_dir, first_name)), Some((dest_dir_fd, _))) =
-                (&first_entry, &parent_entry)
-            {
-                match linkat_fd(first_dir, first_name, dest_dir_fd, &name) {
-                    Ok(()) => break (dest_dir.join(&name), name),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => {
-                        return Err(SyncError::at(
-                            rel,
-                            format!("cannot create staging hardlink: {error}"),
-                        ));
-                    }
-                }
-            }
-            let candidate = dest_dir.join(&name);
-            match fs::hard_link(first, &candidate) {
-                Ok(()) => break (candidate, name),
+            match linkat_fd(&first_parent_fd, &first_name, &dest_parent_fd, &name) {
+                Ok(()) => break name,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => {
                     return Err(SyncError::at(
@@ -1925,69 +2368,39 @@ impl<'a> Engine<'a> {
                 }
             }
         };
-        if self.options.backup {
-            if let Ok(meta) = fs::symlink_metadata(dest_path) {
-                if meta.is_file() {
-                    self.move_to_backup(rel, dest_path)?;
-                }
+        if self.options.backup && dest.is_some() {
+            if let Err(error) = self.move_to_backup(dest_rel, dest_path) {
+                let _ = unlinkat_fd(&dest_parent_fd, &stage_name, 0);
+                return Err(error);
             }
         }
-        let publish = match &parent_entry {
-            Some((dir_fd, _)) => {
-                let dest_name = dest_path
-                    .file_name()
-                    .unwrap_or(OsStr::new(""))
-                    .to_os_string();
-                renameat_fd(dir_fd, &stage_name, dir_fd, &dest_name)
-            }
-            None => fs::rename(&stage_path, dest_path),
-        };
-        publish.map_err(|error| {
-            match &parent_entry {
-                Some((dir_fd, _)) => {
-                    let _ = unlinkat_fd(dir_fd, &stage_name, 0);
-                }
-                None => {
-                    let _ = fs::remove_file(&stage_path);
-                }
-            }
-            SyncError::at(rel, format!("cannot publish staged hardlink: {error}"))
-        })
+        if let Err(error) = renameat_fd(&dest_parent_fd, &stage_name, &dest_parent_fd, &dest_name) {
+            let _ = unlinkat_fd(&dest_parent_fd, &stage_name, 0);
+            return Err(SyncError::at(
+                rel,
+                format!("cannot publish staged hardlink: {error}"),
+            ));
+        }
+        Ok(())
     }
 
     fn copy_atomic(
         &mut self,
         rel: &Path,
+        dest_rel: &Path,
         dest_path: &Path,
         source: &Observed,
+        dest: Option<&Observed>,
     ) -> Result<u64, SyncError> {
-        let dest_dir = parent_or_current(dest_path);
+        let Some((parent_fd, dest_name)) = self.dest_parent_fd(dest_rel) else {
+            return Err(SyncError::at(rel, "cannot open destination directory"));
+        };
         let pid = std::process::id();
-        let parent_entry = self.dest_parent_fd(rel);
-        let (mut stage, stage_path, stage_name) = loop {
+        let (mut stage, stage_name) = loop {
             let counter = self.stage_counter.fetch_add(1, Ordering::Relaxed);
             let name = OsString::from(format!(".sy-stage-{pid}-{counter}"));
-            if let Some((dir_fd, _)) = &parent_entry {
-                match create_at(dir_fd, &name, 0o600) {
-                    Ok(file) => break (file, dest_dir.join(&name), name),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => {
-                        return Err(SyncError::at(
-                            rel,
-                            format!("cannot create staging file: {error}"),
-                        ));
-                    }
-                }
-            }
-            let candidate = dest_dir.join(&name);
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&candidate)
-            {
-                Ok(file) => break (file, candidate, name),
+            match create_at(&parent_fd, &name, 0o600) {
+                Ok(file) => break (file, name),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => {
                     return Err(SyncError::at(
@@ -1997,24 +2410,18 @@ impl<'a> Engine<'a> {
                 }
             }
         };
-        let remove_stage =
-            |parent_entry: &Option<(File, OsString)>, stage_path: &Path, stage_name: &OsString| {
-                if let Some((dir_fd, _)) = parent_entry {
-                    let _ = unlinkat_fd(dir_fd, stage_name, 0);
-                } else {
-                    let _ = fs::remove_file(stage_path);
-                }
-            };
+        let cleanup = |name: &OsStr| {
+            let _ = unlinkat_fd(&parent_fd, name, 0);
+        };
         let delta_result = if self.options.delta && source.size >= DELTA_MIN_BYTES {
             self.access.try_delta(rel, source, dest_path, &mut stage)
         } else {
             None
         };
-        let result = match delta_result {
+        let read_result = match delta_result {
             Some(result) => result,
-            None => {
-                let mut input = self.access.open_file(rel, source)?;
-                (|| -> Result<u64, SyncError> {
+            None => match self.access.open_file(rel, source) {
+                Ok(mut input) => (|| -> Result<u64, SyncError> {
                     let mut buffer = vec![0u8; 64 * 1024];
                     let mut total: u64 = 0;
                     loop {
@@ -2038,55 +2445,60 @@ impl<'a> Engine<'a> {
                     }
                     input.finish(source)?;
                     Ok(total)
-                })()
-            }
+                })(),
+                Err(error) => Err(error),
+            },
         };
-        match result {
-            Ok(bytes) => {
-                if self.options.preserve_permissions {
-                    let _ = stage.set_permissions(fs::Permissions::from_mode(source.mode));
-                }
-                if self.options.preserve_times {
-                    let _ = futimens_fd(stage.as_raw_fd(), source.modified());
-                }
-                if self.options.preserve_xattrs || self.options.preserve_acls {
-                    for (name, value) in &source.xattrs {
-                        if parent_entry.is_some() {
-                            set_xattr_fd(&stage, name, value);
-                        } else {
-                            let _ = xattr::set(&stage_path, name, value);
-                        }
-                    }
-                }
-                drop(stage);
-                if self.options.backup {
-                    if let Ok(meta) = fs::symlink_metadata(dest_path) {
-                        if meta.is_file() {
-                            self.move_to_backup(rel, dest_path)?;
-                        }
-                    }
-                }
-                let publish = match &parent_entry {
-                    Some((dir_fd, _)) => {
-                        let dest_name = dest_path
-                            .file_name()
-                            .unwrap_or(OsStr::new(""))
-                            .to_os_string();
-                        renameat_fd(dir_fd, &stage_name, dir_fd, &dest_name)
-                    }
-                    None => fs::rename(&stage_path, dest_path),
-                };
-                publish.map_err(|error| {
-                    SyncError::at(rel, format!("cannot publish staged file: {error}"))
-                })?;
-                Ok(bytes)
-            }
+        let bytes = match read_result {
+            Ok(bytes) => bytes,
             Err(error) => {
                 drop(stage);
-                remove_stage(&parent_entry, &stage_path, &stage_name);
-                Err(error)
+                cleanup(&stage_name);
+                return Err(error);
+            }
+        };
+        let desired_mode = if self.options.preserve_permissions {
+            source.mode & 0o7777
+        } else if let Some(meta) = dest {
+            meta.mode & 0o7777
+        } else {
+            source.mode & 0o777 & !self.umask
+        };
+        let metadata_result: Result<(), SyncError> = (|| {
+            sync_xattrs_fd(
+                &stage,
+                &source.xattrs,
+                self.options.preserve_xattrs,
+                self.options.preserve_acls,
+                rel,
+            )?;
+            fchmod_fd(&stage, desired_mode, rel)?;
+            if self.options.preserve_times {
+                futimens_fd(stage.as_raw_fd(), source.modified())
+                    .map_err(|error| sync_io_error(rel, "cannot apply timestamp", &error))?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = metadata_result {
+            drop(stage);
+            cleanup(&stage_name);
+            return Err(error);
+        }
+        drop(stage);
+        if self.options.backup && dest.is_some() {
+            if let Err(error) = self.move_to_backup(dest_rel, dest_path) {
+                cleanup(&stage_name);
+                return Err(error);
             }
         }
+        if let Err(error) = renameat_fd(&parent_fd, &stage_name, &parent_fd, &dest_name) {
+            cleanup(&stage_name);
+            return Err(SyncError::at(
+                rel,
+                format!("cannot publish staged file: {error}"),
+            ));
+        }
+        Ok(bytes)
     }
 
     fn handle_symlink(&mut self, rel: &Path, dest_path: &Path, dest: Option<&Observed>) -> bool {
@@ -2111,6 +2523,11 @@ impl<'a> Engine<'a> {
                 }
             } else if meta.kind == Kind::Directory {
                 return self.fail(rel, "source symlink would replace a destination directory");
+            } else if meta.kind == Kind::Special {
+                return self.fail(
+                    rel,
+                    "source symlink would replace a special destination entry",
+                );
             }
         }
         let existed = dest.is_some();
@@ -2122,47 +2539,28 @@ impl<'a> Engine<'a> {
             }
             return true;
         }
-        let dest_dir = parent_or_current(dest_path);
+        let dest_rel = self.destination_rel(rel, dest_path);
+        let Some((parent_fd, dest_name)) = self.dest_parent_fd(&dest_rel) else {
+            return self.fail(rel, "cannot open destination directory");
+        };
         let pid = std::process::id();
-        let parent_entry = self.dest_parent_fd(rel);
-        let (stage_path, stage_name) = loop {
+        let stage_name = loop {
             let counter = self.stage_counter.fetch_add(1, Ordering::Relaxed);
             let name = OsString::from(format!(".sy-stage-link-{pid}-{counter}"));
-            if let Some((dir_fd, _)) = &parent_entry {
-                match symlinkat_fd(&target, dir_fd, &name) {
-                    Ok(()) => break (dest_dir.join(&name), name),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => {
-                        return self.fail_io(rel, "cannot create staging symlink", &error);
-                    }
-                }
-            }
-            let candidate = dest_dir.join(&name);
-            match std::os::unix::fs::symlink(&target, &candidate) {
-                Ok(()) => break (candidate, name),
+            match symlinkat_fd(&target, &parent_fd, &name) {
+                Ok(()) => break name,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return self.fail_io(rel, "cannot create staging symlink", &error),
             }
         };
-        let publish = match &parent_entry {
-            Some((dir_fd, _)) => {
-                let dest_name = dest_path
-                    .file_name()
-                    .unwrap_or(OsStr::new(""))
-                    .to_os_string();
-                renameat_fd(dir_fd, &stage_name, dir_fd, &dest_name)
+        if self.options.backup && dest.is_some() {
+            if let Err(error) = self.move_to_backup(&dest_rel, dest_path) {
+                let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
+                return self.fail_error(error);
             }
-            None => fs::rename(&stage_path, dest_path),
-        };
-        if let Err(error) = publish {
-            match &parent_entry {
-                Some((dir_fd, _)) => {
-                    let _ = unlinkat_fd(dir_fd, &stage_name, 0);
-                }
-                None => {
-                    let _ = fs::remove_file(&stage_path);
-                }
-            }
+        }
+        if let Err(error) = renameat_fd(&parent_fd, &stage_name, &parent_fd, &dest_name) {
+            let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
             return self.fail_io(rel, "cannot publish staged symlink", &error);
         }
         if existed {
@@ -2328,9 +2726,10 @@ impl<'a> Engine<'a> {
 
     fn finalize_directory(
         &mut self,
-        dest_dir: &Path,
+        _dest_dir: &Path,
         rel: &Path,
         source_obs: Option<&Observed>,
+        dest_created: bool,
     ) -> bool {
         if self.options.dry_run {
             return true;
@@ -2338,49 +2737,55 @@ impl<'a> Engine<'a> {
         let Some(source) = source_obs else {
             return true;
         };
-        if let Some(dir_fd) = self.dest_dir_fd(rel) {
-            if self.options.preserve_permissions {
-                let rc = unsafe { libc::fchmod(dir_fd.as_raw_fd(), source.mode as libc::mode_t) };
-                if rc != 0 {
-                    let error = io::Error::last_os_error();
-                    return self.fail_io(rel, "cannot apply directory permissions", &error);
-                }
-            }
-            if self.options.preserve_xattrs || self.options.preserve_acls {
-                for (name, value) in &source.xattrs {
-                    set_xattr_fd(&dir_fd, name, value);
-                }
-            }
-            if self.options.preserve_times {
-                if let Err(error) = futimens_fd(dir_fd.as_raw_fd(), source.modified()) {
-                    return self.fail_io(rel, "cannot apply directory timestamp", &error);
-                }
-            }
-            return true;
-        }
-        let dest_meta = match fs::symlink_metadata(dest_dir) {
+        let Some(dir_fd) = self.dest_dir_fd(rel) else {
+            return self.fail(rel, "cannot open destination directory");
+        };
+        let meta = match dir_fd.metadata() {
             Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
             Err(error) => return self.fail_io(rel, "cannot inspect destination directory", &error),
         };
-        if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
-            return self.fail(rel, "destination directory changed type during sync");
-        }
-        if self.options.preserve_permissions {
-            if let Err(error) =
-                fs::set_permissions(dest_dir, fs::Permissions::from_mode(source.mode))
-            {
-                return self.fail_io(rel, "cannot apply directory permissions", &error);
+        let original_mode = meta.mode() & 0o7777;
+        let desired_mode = if self.options.preserve_permissions {
+            Some(source.mode & 0o7777)
+        } else if dest_created {
+            Some(source.mode & 0o777 & !self.umask)
+        } else {
+            None
+        };
+        let manage_xattrs = self.options.preserve_xattrs || self.options.preserve_acls;
+        let mut temp_changed = false;
+        if manage_xattrs {
+            let target = desired_mode.unwrap_or(original_mode);
+            if (original_mode & 0o200) == 0 && (target & 0o200) == 0 {
+                if let Err(error) = fchmod_fd(&dir_fd, original_mode | 0o600, rel) {
+                    return self.fail_error(error);
+                }
+                temp_changed = true;
+            }
+            if let Err(error) = sync_xattrs_fd(
+                &dir_fd,
+                &source.xattrs,
+                self.options.preserve_xattrs,
+                self.options.preserve_acls,
+                rel,
+            ) {
+                return self.fail_error(error);
             }
         }
-        if self.options.preserve_xattrs || self.options.preserve_acls {
-            for (name, value) in &source.xattrs {
-                let _ = xattr::set(dest_dir, name, value);
+        if let Some(mode) = desired_mode {
+            if let Err(error) = fchmod_fd(&dir_fd, mode, rel) {
+                return self.fail_error(error);
+            }
+        } else if temp_changed {
+            if let Err(error) = fchmod_fd(&dir_fd, original_mode, rel) {
+                return self.fail_error(error);
             }
         }
         if self.options.preserve_times {
-            if let Err(error) = utimensat(dest_dir, source.modified()) {
-                return self.fail_io(rel, "cannot apply directory timestamp", &error);
+            if let Err(error) = futimens_fd(dir_fd.as_raw_fd(), source.modified())
+                .map_err(|error| sync_io_error(rel, "cannot apply directory timestamp", &error))
+            {
+                return self.fail_error(error);
             }
         }
         true
@@ -2479,17 +2884,6 @@ fn omit_timespec() -> libc::timespec {
 fn futimens_fd(fd: std::os::fd::RawFd, time: SystemTime) -> io::Result<()> {
     let times = [omit_timespec(), system_time_timespec(time)];
     if unsafe { libc::futimens(fd, times.as_ptr()) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn utimensat(path: &Path, time: SystemTime) -> io::Result<()> {
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-    let times = [omit_timespec(), system_time_timespec(time)];
-    if unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())

@@ -232,6 +232,12 @@ enum Message {
     ListDir {
         rel: Vec<u8>,
     },
+    ObserveDir {
+        rel: Vec<u8>,
+    },
+    Observed {
+        entry: EntryWire,
+    },
     Listing {
         entries: Vec<EntryWire>,
         error: Option<String>,
@@ -494,6 +500,26 @@ fn entry_to_wire(observed: &Observed) -> EntryWire {
 }
 
 impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> {
+    fn observe(&mut self, rel: &Path) -> Result<Observed, SyncError> {
+        self.send(
+            &Message::ObserveDir {
+                rel: path_bytes(rel),
+            },
+            rel,
+        )?;
+        match self.recv(rel)? {
+            Message::Observed { entry } => {
+                let mut observed = entry_from_wire(entry, rel)?;
+                observed.name = OsString::new();
+                Ok(observed)
+            }
+            Message::FileError { message } => Err(SyncError::at(rel, message)),
+            other => Err(SyncError::at(
+                rel,
+                format!("unexpected wire message: {other:?}"),
+            )),
+        }
+    }
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
         self.send(
             &Message::ListDir {
@@ -882,6 +908,22 @@ fn serve_loop<R: Read, W: Write>(
                     Err(error) => io.write_message(&Message::Listing {
                         entries: Vec::new(),
                         error: Some(error.message),
+                    })?,
+                }
+            }
+            Message::ObserveDir { rel } => {
+                let rel_path = path_from_bytes(&rel);
+                match crate::engine::observe_root_relative(
+                    root,
+                    &rel_path,
+                    preserve_xattrs,
+                    preserve_acls,
+                ) {
+                    Ok(observed) => io.write_message(&Message::Observed {
+                        entry: entry_to_wire(&observed),
+                    })?,
+                    Err(error) => io.write_message(&Message::FileError {
+                        message: error.message,
                     })?,
                 }
             }

@@ -33,6 +33,12 @@ fn write(path: &Path, content: &str) {
     file.set_times(FileTimes::new().set_modified(when)).unwrap();
 }
 
+fn set_mtime(path: &Path, when: std::time::SystemTime) {
+    use std::fs::FileTimes;
+    let file = fs::File::open(path).unwrap();
+    file.set_times(FileTimes::new().set_modified(when)).unwrap();
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).unwrap()
 }
@@ -172,6 +178,304 @@ fn overlapping_paths_are_refused_before_writing() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("overlap"));
     assert!(!dest.exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn default_modes_preserve_executable_bits_and_existing_modes() {
+    let base = tree("modes");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("run.sh"), "#!/bin/sh\n");
+    fs::set_permissions(src.join("run.sh"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&[&contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(dst.join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    // Updating an existing file without -p keeps its destination mode.
+    let src_file = src.join("run.sh");
+    let dst_file = dst.join("run.sh");
+    fs::set_permissions(&dst_file, fs::Permissions::from_mode(0o644)).unwrap();
+    write(&src_file, "#!/bin/sh\necho updated\n");
+    let out = run(&[&contents, &dst.to_string_lossy()]);
+    assert!(out.status.success());
+    assert_eq!(
+        fs::metadata(&dst_file).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert_eq!(
+        fs::read_to_string(&dst_file).unwrap(),
+        "#!/bin/sh\necho updated\n"
+    );
+
+    // With -p the source mode replaces the destination mode.
+    fs::set_permissions(&src_file, fs::Permissions::from_mode(0o755)).unwrap();
+    write(&src_file, "#!/bin/sh\necho perms\n");
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(out.status.success());
+    assert_eq!(
+        fs::metadata(&dst_file).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn read_only_directories_sync_with_archive() {
+    let base = tree("readonly-dirs");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("locked/inside.txt"), "secret");
+    fs::set_permissions(
+        src.join("locked/inside.txt"),
+        fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(dst.join("locked"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert_eq!(
+        fs::metadata(dst.join("locked/inside.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+    // A second run must be able to descend and finalize the read-only dirs.
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(dst.join("locked"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn existing_read_only_destination_dir_is_finalized_with_archive() {
+    let base = tree("dest-readonly");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("sub/new.txt"), "new");
+    fs::create_dir_all(dst.join("sub")).unwrap();
+    fs::set_permissions(dst.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(src.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("sub/new.txt")).unwrap(), "new");
+    assert_eq!(
+        fs::metadata(dst.join("sub")).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn contents_copy_applies_root_directory_metadata() {
+    let base = tree("root-meta");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "a");
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+    set_mtime(&src, when);
+    fs::create_dir_all(&dst).unwrap();
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), when);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ignore_times_forces_regulare_file_copy() {
+    let base = tree("ignore-times");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "aaaa");
+    let contents = contents_arg(&src);
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(out.status.success());
+    fs::write(dst.join("a.txt"), "bbbb").unwrap();
+    set_mtime(
+        &dst.join("a.txt"),
+        fs::metadata(src.join("a.txt")).unwrap().modified().unwrap(),
+    );
+    let out = run(&["-a", "-I", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "aaaa");
+    assert!(
+        stdout(&out).contains("1 updated"),
+        "stdout: {}",
+        stdout(&out)
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn xattrs_update_and_remove_without_rewriting_content() {
+    let base = tree("xattr-update");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let file = src.join("a.txt");
+    let dest_file = dst.join("a.txt");
+    write(&file, "data");
+    xattr::set(&file, "user.sytest", b"one").unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["-a", "-X", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        xattr::get(&dest_file, "user.sytest").unwrap(),
+        Some(b"one".to_vec())
+    );
+    xattr::set(&file, "user.sytest", b"two").unwrap();
+    let out = run(&["-a", "-X", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("1 updated"),
+        "stdout: {}",
+        stdout(&out)
+    );
+    assert_eq!(
+        xattr::get(&dest_file, "user.sytest").unwrap(),
+        Some(b"two".to_vec())
+    );
+    xattr::remove(&file, "user.sytest").unwrap();
+    let out = run(&["-a", "-X", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(xattr::get(&dest_file, "user.sytest").unwrap(), None);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn directory_extra_xattrs_are_removed() {
+    let base = tree("xattr-dir");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("sub/a.txt"), "a");
+    xattr::set(src.join("sub"), "user.sydir", b"src").unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["-a", "-X", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        xattr::get(dst.join("sub"), "user.sydir").unwrap(),
+        Some(b"src".to_vec())
+    );
+    xattr::set(dst.join("sub"), "user.syextra", b"stale").unwrap();
+    let out = run(&["-a", "-X", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(xattr::get(dst.join("sub"), "user.syextra").unwrap(), None);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn hardlink_topology_is_repaired_when_content_is_unchanged() {
+    let base = tree("hardlink-repair");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "shared");
+    fs::hard_link(src.join("a.txt"), src.join("b.txt")).unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["-a", "-H", &contents, &dst.to_string_lossy()]);
+    assert!(out.status.success());
+    fs::remove_file(dst.join("b.txt")).unwrap();
+    fs::copy(dst.join("a.txt"), dst.join("b.txt")).unwrap();
+    set_mtime(
+        &dst.join("b.txt"),
+        fs::metadata(src.join("b.txt")).unwrap().modified().unwrap(),
+    );
+    use std::os::unix::fs::MetadataExt;
+    assert_ne!(
+        fs::metadata(dst.join("a.txt")).unwrap().ino(),
+        fs::metadata(dst.join("b.txt")).unwrap().ino()
+    );
+    let out = run(&["-a", "-H", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(dst.join("a.txt")).unwrap().ino(),
+        fs::metadata(dst.join("b.txt")).unwrap().ino()
+    );
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -364,11 +668,15 @@ fn size_only_skips_same_size_file() {
     let second = run(&["-a", "--size-only", &contents, &dst.to_string_lossy()]);
     assert!(second.status.success());
     assert!(
-        stdout(&second).contains("1 skipped"),
+        stdout(&second).contains("1 updated"),
         "stdout: {}",
         stdout(&second)
     );
     assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "bbbb");
+    assert_eq!(
+        fs::metadata(dst.join("a.txt")).unwrap().modified().unwrap(),
+        fs::metadata(src.join("a.txt")).unwrap().modified().unwrap()
+    );
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -459,6 +767,50 @@ fn remote_push_over_pipe() {
         fs::read_to_string(remote_dst.join("sub/b.txt")).unwrap(),
         "nested"
     );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn remote_roots_preserve_directory_metadata() {
+    let base = tree("remote-root-meta");
+    let shim = ssh_shim(&base);
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    let remote_src = base.join("remote-src");
+    write(&remote_src.join("a.txt"), "a");
+    fs::set_permissions(&remote_src, fs::Permissions::from_mode(0o700)).unwrap();
+    set_mtime(&remote_src, when);
+    let dst = base.join("dst");
+    let operand = format!("fakehost:{}/", remote_src.display());
+    let out = run_with_shim(&shim, &["-a", &operand, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), when);
+
+    let local_src = base.join("local-src");
+    write(&local_src.join("b.txt"), "b");
+    fs::set_permissions(&local_src, fs::Permissions::from_mode(0o700)).unwrap();
+    set_mtime(&local_src, when);
+    let remote_dst = base.join("remote-dst");
+    let push_operand = format!("fakehost:{}", remote_dst.display());
+    let contents = contents_arg(&local_src);
+    let out = run_with_shim(&shim, &["-a", &contents, &push_operand]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&remote_dst).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(fs::metadata(&remote_dst).unwrap().modified().unwrap(), when);
     let _ = fs::remove_dir_all(&base);
 }
 
