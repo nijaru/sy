@@ -52,18 +52,21 @@ released; there is no wire or CLI compatibility with 0.6.x.
   owner access for read-only entries), `-t` mtimes including symlink times and
   directory-root metadata over the wire, `-H` hardlink groups and topology
   repair, `-X` exact non-ACL xattrs, `-A` Linux POSIX ACL xattrs. Metadata-only
-  updates happen in place when content is unchanged.
+  updates happen in place for singly linked files. Shared destination inodes
+  are isolated by staging a copy of the destination bytes.
 - Filters: ordered `--include`/`--exclude`, `--include-from`/`--exclude-from`,
   root `.syignore` per source with scoped rules for named mounts, first match
   wins, exclusion protection for `--delete`, and `--delete-excluded`.
 - Safe deletion: `--delete`, recursive destination-only removal,
   `--delete-excluded`, `--max-delete` whole-tree zero-writes precheck before
-  creating the destination or holding descriptors, and per-mutation budget
-  checks.
+  creating the destination, and a second budget check while queuing deletes.
+  A failed copy pass suppresses mirror deletion. Affected directories receive
+  final metadata after deletion. Source removal runs last and requires a
+  matching source stamp and equal BLAKE3 digests on both sides.
 - Backups: `-b`, `--backup-dir`, `--suffix` via rename for regular-file,
   symlink, and hardlink replacements and non-directory deletions; failed
   backups clean their staged files.
-- Remote transfer: private framed protocol version 1 over external OpenSSH
+- Remote transfer: private framed protocol version 3 over external OpenSSH
   (`ssh -T [-l user] -- host sy __serve`), buffered I/O, BLAKE3 verification
   for whole files and remote delta reconstruction, bounded decompression, and
   validation of wire names/paths.
@@ -94,30 +97,32 @@ cargo run --locked --example man-gen
 git diff --exit-code man/sy.1
 ```
 
-At the last local run: 8 unit tests (CLI spec, engine
-confinement/rolling-hash/relative-validation/delta scan, wire name and
-delta block-size validation) and 76 integration tests pass on macOS. The
-same suite passes inside a Debian Bookworm Linux container with Rust 1.99.1
-and `acl` installed (including ACL update/removal and remote tests) and
-natively on the desktop Linux host. Fresh desktop benchmark measurements
-for the current commit are recorded under Benchmarks below.
+The latest local checks passed 9 unit tests and 84 integration tests on
+macOS, and 9 unit tests and 85 integration tests on desktop Linux. The extra
+Linux test covers ACL masks under a restrictive umask.
 
 ## Benchmarks
 
-`scripts/clean-slate-bench.py` on an idle desktop with release builds, `-a`,
-medians of six interleaved runs against rsync on the same fixture. Fresh
-measurements with the current commit (including destination identity checks):
+Desktop Linux, Btrfs, Core i9-13900KF, release build vs rsync 3.5.2.
+Medians of six interleaved runs per tool, in milliseconds (wall / CPU).
+The harness verifies names, types, modes, contents and whole-second file
+mtimes after each timed run.
 
-- nested-edit: sy 81.0 ms / 80 cpu vs rsync 144.6 / 130
-- flat-edit: sy 76.8 / 76 vs rsync 126.1 / 94
-- nested-fresh: sy 55.1 / 55 vs rsync 104.9 / 93
-- nested-unchanged: sy 12.8 / 13 vs rsync 63.2 / 25
+| Case | sy | rsync |
+| --- | ---: | ---: |
+| nested-edit | 81.8 / 81 | 128.6 / 109 |
+| flat-edit | 73.4 / 73 | 121.2 / 89 |
+| nested-fresh | 54.6 / 54 | 103.0 / 91 |
+| nested-unchanged | 11.2 / 11 | 56.8 / 18 |
+| wide-delete | 24.9 / 24.7 | 79.2 / 42.8 |
 
-sy leads on both wall time and CPU in every category. Holding destination
-directory FDs down the traversal (instead of re-walking from the root for
-every entry) plus cheap identity mixing recovered the integrity checks'
-cost entirely: nested-edit is back to 81 ms (it was 120.6 ms with per-entry
-re-walks; 81 ms before those checks existed).
+Run `python3 scripts/clean-slate-bench.py` for the four 2,800-file cases.
+Pass `wide-delete` for 20,000 matching names and one extra destination
+file with `-a --delete --max-delete=1`. For the three-way comparison we
+ran each ordering of sy, the previous build and rsync once. At `6b3e1e8`,
+preflight searched the source list from the start for each destination name.
+That build took 379.1 ms (377.7–381.8); the sorted merge took 24.9 ms
+(24.0–28.7). rsync took 79.2 ms (77.8–86.6).
 
 Evidence preserved from the earlier commit: deep tree (60 levels, warm copy,
 edit all) sy 8 ms vs rsync 55 ms; remote PULL over a process-pipe shim,
@@ -142,10 +147,11 @@ verifies the destination outside timing.
 - `-A` only translates Linux `system.posix_acl_*` xattrs; other ACL stores are
   untouched. When ACLs are synced, the group triad is taken from the source
   so the final chmod does not clobber `ACL_MASK`.
-- When `--max-delete` is set, precheck listings of both trees are cached
-  and reused by the sync walk (memory proportional to total entries).
-- No CI run has been observed from this branch yet; the workflow triggers on
-  `rewrite/clean-slate` once pushed.
+- `--max-delete` retains precheck listings up to an estimated 8 MiB and
+  re-lists uncached directories. It skips caching with `-A` or `-X`.
+  This budget does not bound active directory listings, queued deletions,
+  affected directory metadata, or pending source removals. Those queues
+  grow with the number of affected paths.
 
 ## Parity gates
 

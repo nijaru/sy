@@ -94,7 +94,7 @@ both operands cannot be remote.
 | `--delete-excluded` | Also remove destination-only entries matching a filter |
 | `--max-delete <N>` | Refuse the run if more than `N` entries would be deleted |
 | `--no-delta` | Disable remote delta transfer (local copies are always whole-file) |
-| `--remove-source-files` | Unlink each transferred source file or symlink after publication |
+| `--remove-source-files` | Remove verified source files and symlinks after destination work succeeds |
 | `--exclude <PATTERN>` | Exclude matching paths (repeatable, first match wins) |
 | `--include <PATTERN>` | Include matching paths (repeatable, first match wins) |
 | `--exclude-from <FILE>` | Read exclude patterns from `FILE`, one per line (repeatable) |
@@ -144,17 +144,19 @@ copied like any other entry unless a rule excludes it.
 
 Regular files are skipped when size and mtime match (within
 `--modify-window`). When the quick check says unchanged but requested metadata
-differs, the metadata (permissions, times, xattrs/ACLs) is updated in place
-instead of rewriting file data. `--size-only` skips data transfer based on
-size while still applying requested metadata; `-I` forces regular-file copies;
+differs, sy normally updates the metadata in place. If the destination file
+has other hardlinks, sy stages a private copy of its existing bytes so the
+metadata change cannot affect those other names. `--size-only` skips data
+transfer based on size while still applying requested metadata; `-I` forces
+regular-file copies;
 `-u` keeps a newer destination; `--ignore-existing` and `--existing-only`
 limit which entries are written.
 
 Files are written to a hidden staging name in the destination directory and
 published with one rename. Source identity, size, and mtime are rechecked at
 the end of the read; destination entry identity is rechecked before backup,
-metadata updates, deletion, and publication so concurrent replacements stop
-the run instead of being silently overwritten.
+metadata updates, deletion, and publication. A detected replacement stops
+the run. These checks do not lock out concurrent writers.
 
 Without `-p`, new files and directories receive the source mode masked by the
 local umask, while existing destination file modes are retained on update.
@@ -172,17 +174,25 @@ files (FIFOs, devices, sockets) fail the run when reached.
 
 `-H` recreates hardlink groups and repairs missing links even when file
 content is unchanged. Entries skipped by `-u` or `--ignore-existing` stay
-untouched and never supply the contents of other group members. `-X` syncs the exact non-ACL xattr set (adding, updating,
-and removing extra attributes); `-A` syncs the Linux POSIX ACL xattrs and does
-nothing on platforms without that store. `--remove-source-files` unlinks a
-regular file or symlink only after its publication succeeds (including each
-extracted hardlink); skipped entries and directories stay.
+untouched and never supply the contents of other group members. `-X` syncs
+the exact non-ACL xattr set (adding, updating, and removing extra attributes);
+`-A` syncs the Linux POSIX ACL xattrs and does nothing on other stores.
+
+`--remove-source-files` waits for destination work to succeed, then checks
+each transferred file or symlink before unlinking it. sy rechecks the source
+identity, type, size and mtime, and compares BLAKE3 digests of the two files
+or link targets. This rereads both copies. Skipped entries and directories
+stay. A failed check stops removal without undoing earlier unlinks. Keep both
+trees quiescent: these checks and the unlink are not one atomic operation.
 
 ### Mirror deletion and backups
 
-`--delete` removes destination-only entries after processing the source
-entries of a directory. Deletion is recursive for destination-only
-directories. Filters protect matching destination entries unless
+`--delete` waits for the whole copy pass to succeed before removing
+destination-only entries, children first. sy rechecks each entry's identity
+before removal and finalizes affected directories afterward. A failure during
+deletion or finalization does not roll back previous changes.
+
+Filters protect matching destination entries unless
 `--delete-excluded` is set; with `--delete-excluded`, destination entries whose
 source counterparts are excluded are also deleted. `--max-delete N` counts the
 deletable entries for the whole tree before creating the destination or any
@@ -217,7 +227,7 @@ Delta streams are not compressed.
 Remote operands use `[user@]host:path`. The client runs
 `ssh -T [-l user] -- host sy __serve`, so `~/.ssh/config` aliases and options
 work. `__serve` is an internal agent entry point; stdout carries a framed
-postcard wire protocol (private version 2) and stderr is inherited. Both
+postcard wire protocol (private version 3) and stderr is inherited. Both
 sides must run the same build. A nonzero SSH exit fails the run even if the
 files have already been published. There are no timeout, bandwidth limit, port,
 or extra-SSH-argument flags; use an SSH config alias for connection settings.
@@ -253,10 +263,11 @@ The following 0.6.x surfaces are absent:
 ## Benchmarks
 
 Desktop Linux evidence and reproduction notes live in
-[docs/clean-slate.md](docs/clean-slate.md). Fresh interleaved desktop results
-(seven-level nested tree, 700 dirs x 4 files; medians of six runs) beat local
-rsync on wall time in every category: nested-edit 81.0 ms vs 144.6, flat-edit
-76.8 vs 126.1, nested-fresh 55.1 vs 104.9, nested-unchanged 12.8 vs 63.2.
+[docs/clean-slate.md](docs/clean-slate.md). On desktop Linux, six interleaved
+release runs per tool gave median wall times of 81.8 ms for sy vs 128.6 ms
+for rsync on 2,800 nested edits, and 11.2 vs 56.8 ms on the unchanged tree.
+With 20,000 matching names and one deletion under `--max-delete=1`, sy took
+24.9 ms vs 79.2 ms for rsync.
 Remote pipe timings are process-pipe measurements, not live SSH.
 
 ```bash

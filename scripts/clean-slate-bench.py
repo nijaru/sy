@@ -5,13 +5,15 @@ Fixtures: nested = 7 ancestors, 700 dirs x 4 files of 1 KiB;
 flat = 2800 files of 1 KiB. Cases edit one byte per file (same
 size, fresh mtime), fresh copies into an empty destination, or
 unchanged trees. Six interleaved iterations, medians reported;
-fixture copies are outside the timed region.
+fixture copies and result verification are outside the timed region.
+Pass wide-delete explicitly for the 20,000-name --max-delete precheck.
 
 Env: BENCH_BINARY (default ./target/release/sy),
 BENCH_ROOT (default /var/tmp/sy-clean-bench).
 """
 import os, resource, shutil, subprocess, sys, time
 from pathlib import Path
+from statistics import median
 
 ROOT = Path(os.environ.get('BENCH_ROOT', '/var/tmp/sy-clean-bench'))
 SY = os.environ.get('BENCH_BINARY', './target/release/sy')
@@ -55,13 +57,25 @@ def timed(argv):
     elapsed = (time.perf_counter() - t0) * 1000
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu = ((after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)) * 1000
-    assert r.returncode == 0, (argv, r.stderr.decode()[:400])
+    if r.returncode:
+        raise RuntimeError((argv, r.stderr.decode()[:400]))
     return elapsed, cpu
 
-def median(xs):
-    return sorted(xs)[len(xs) // 2]
+def verify(src, dst):
+    if set(os.listdir(src)) != set(os.listdir(dst)):
+        raise RuntimeError(f'name mismatch: {dst}')
+    for source in src.iterdir():
+        target = dst / source.name
+        before, after = source.stat(), target.lstat()
+        if before.st_mode != after.st_mode:
+            raise RuntimeError(f'type or mode mismatch: {target}')
+        if source.is_dir():
+            verify(source, target)
+        elif (source.read_bytes() != target.read_bytes() or
+              before.st_mtime_ns // 10**9 != after.st_mtime_ns // 10**9):
+            raise RuntimeError(f'content or timestamp mismatch: {target}')
 
-def bench(case, fixture, edit=False, fresh=False, runs=6):
+def bench(case, fixture, edit=False, fresh=False, runs=6, delete=False):
     sy_t, sy_c, rs_t, rs_c = [], [], [], []
     for i in range(runs):
         order = ['sy', 'rsync'] if i % 2 == 0 else ['rsync', 'sy']
@@ -77,11 +91,16 @@ def bench(case, fixture, edit=False, fresh=False, runs=6):
                 copy_tree(src, dst)
                 if edit:
                     edit_tree(src)
+            flags = ['-a']
+            if delete:
+                (dst / 'extra').write_bytes(b'extra')
+                flags.extend(['--delete', '--max-delete=1'])
+            binary = SY if who == 'sy' else RSYNC
+            e, c = timed([binary, *flags, str(src) + '/', str(dst)])
+            verify(src, dst)
             if who == 'sy':
-                e, c = timed([SY, '-a', str(src) + '/', str(dst)])
                 sy_t.append(e); sy_c.append(c)
             else:
-                e, c = timed([RSYNC, '-a', str(src) + '/', str(dst)])
                 rs_t.append(e); rs_c.append(c)
             shutil.rmtree(src); shutil.rmtree(dst)
     print(f"{case}: sy {median(sy_t):.1f}ms/{median(sy_c):.0f}cpu rsync {median(rs_t):.1f}ms/{median(rs_c):.0f}cpu")
@@ -97,5 +116,12 @@ def main():
         bench('nested-fresh', nested_src, fresh=True)
     if 'nested-unchanged' in cases:
         bench('nested-unchanged', nested_src)
+    if 'wide-delete' in cases:
+        wide = ROOT / 'wide'
+        wide.mkdir()
+        for i in range(20_000):
+            (wide / f'f{i:05d}').write_bytes(b'same')
+        bench('wide-delete', wide, delete=True)
 
-main()
+if __name__ == '__main__':
+    main()
