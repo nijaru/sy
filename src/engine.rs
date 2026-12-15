@@ -325,11 +325,36 @@ fn ensure_no_overlap(
     Ok(())
 }
 
+/// Identity for a (device, inode) pair, expanded to 32 bytes with
+/// two SplitMix64 lanes. This runs on every stat during listing
+/// and verification; a cryptographic hash there was measurable
+/// overhead for no benefit at these input sizes. Collisions need
+/// both lanes to collide; the pair itself is the on-disk key.
+fn identity_from_parts(dev: u64, ino: u64) -> [u8; 32] {
+    fn lane(mut state: u64, out: &mut [u8]) {
+        for chunk in out.chunks_mut(8) {
+            state ^= state >> 30;
+            state = state.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            state ^= state >> 27;
+            state = state.wrapping_mul(0x94D0_49BB_1331_11EB);
+            state ^= state >> 31;
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+    }
+    let mut identity = [0u8; 32];
+    lane(
+        dev ^ ino.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        &mut identity[..16],
+    );
+    lane(
+        ino ^ dev.wrapping_mul(0xC2B2_AE3D_27D4_EB4F).rotate_left(32),
+        &mut identity[16..],
+    );
+    identity
+}
+
 pub fn metadata_identity(meta: &fs::Metadata) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&meta.dev().to_le_bytes());
-    hasher.update(&meta.ino().to_le_bytes());
-    *hasher.finalize().as_bytes()
+    identity_from_parts(meta.dev(), meta.ino())
 }
 
 /// Reject relative paths that could escape a held root directory.
@@ -489,9 +514,7 @@ fn observed_from_stat(name: OsString, stat: &libc::stat) -> Observed {
         _ => Kind::Special,
     };
     let (seconds, nanos) = (stat.st_mtime, stat.st_mtime_nsec as u32);
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&(stat_dev_key(stat)).to_le_bytes());
-    hasher.update(&(stat.st_ino).to_le_bytes());
+    let identity = identity_from_parts(stat_dev_key(stat), stat.st_ino);
     Observed {
         name,
         kind,
@@ -505,7 +528,7 @@ fn observed_from_stat(name: OsString, stat: &libc::stat) -> Observed {
         mode,
         nlink: u64::from(stat.st_nlink),
         xattrs: Vec::new(),
-        identity: Some(*hasher.finalize().as_bytes()),
+        identity: Some(identity),
     }
 }
 
@@ -1447,12 +1470,12 @@ impl SourceInput for LocalInput {
 
 impl SourceAccess for LocalAccess {
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
-        list_immediate_fd(
-            self.root_fd(rel)?,
-            rel,
-            self.preserve_xattrs,
-            self.preserve_acls,
-        )
+        let root = self.root_fd(rel)?;
+        let dir = open_rel_dir(root, rel)?;
+        if let Ok(cloned) = dir.try_clone() {
+            self.dir_cache = Some((rel.to_path_buf(), cloned));
+        }
+        read_dir_fd(&dir, rel, self.preserve_xattrs, self.preserve_acls)
     }
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
         let dir = open_rel_dir(self.root_fd(rel)?, rel)?;
@@ -1596,6 +1619,7 @@ fn run_with_source_at(
         hardlinks: HashMap::new(),
         backed_up_targets: HashSet::new(),
         dest_dir_stack: Vec::new(),
+        scratch: Vec::new(),
         dest_root: dest_root.to_path_buf(),
         dest_root_fd: None,
         dest_root_created: false,
@@ -1694,6 +1718,7 @@ pub(crate) fn run_single_file_with_obs(
         hardlinks: HashMap::new(),
         backed_up_targets: HashSet::new(),
         dest_dir_stack: Vec::new(),
+        scratch: Vec::new(),
         dest_root: dest_root.to_path_buf(),
         dest_root_fd: None,
         dest_root_created: false,
@@ -2105,6 +2130,7 @@ struct Engine<'a> {
     hardlinks: HashMap<[u8; 32], PathBuf>,
     backed_up_targets: HashSet<PathBuf>,
     dest_dir_stack: Vec<(PathBuf, File)>,
+    scratch: Vec<u8>,
     dest_root: PathBuf,
     dest_root_fd: Option<File>,
     dest_root_created: bool,
@@ -2147,6 +2173,7 @@ impl<'a> Engine<'a> {
             hardlinks: HashMap::new(),
             backed_up_targets: HashSet::new(),
             dest_dir_stack: Vec::new(),
+            scratch: Vec::new(),
             dest_root: PathBuf::new(),
             dest_root_fd: None,
             dest_root_created: false,
@@ -2746,10 +2773,7 @@ impl<'a> Engine<'a> {
         if mode & u32::from(libc::S_IFMT) != u32::from(libc::S_IFREG) {
             return None;
         }
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&(stat_dev_key(&stat)).to_le_bytes());
-        hasher.update(&stat.st_ino.to_le_bytes());
-        Some(*hasher.finalize().as_bytes())
+        Some(identity_from_parts(stat_dev_key(&stat), stat.st_ino))
     }
 
     fn current_destination_identity(&self, dest_rel: &Path) -> Result<Option<[u8; 32]>, SyncError> {
@@ -2784,10 +2808,7 @@ impl<'a> Engine<'a> {
                 &error,
             ));
         }
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&(stat_dev_key(&stat)).to_le_bytes());
-        hasher.update(&stat.st_ino.to_le_bytes());
-        Ok(Some(*hasher.finalize().as_bytes()))
+        Ok(Some(identity_from_parts(stat_dev_key(&stat), stat.st_ino)))
     }
 
     fn verify_destination(
@@ -2870,11 +2891,17 @@ impl<'a> Engine<'a> {
             }
         }
         let current_mode = meta.mode() & 0o7777;
-        let target_mode = if self.options.preserve_permissions {
+        let mut target_mode = if self.options.preserve_permissions {
             source.mode & 0o7777
         } else {
             original_mode
         };
+        if self.options.preserve_acls && has_acl_access(&source.xattrs) {
+            // chmod derives ACL_MASK from the group triad; keep the
+            // source triad (the source mask) instead of the
+            // destination's retained/original triad.
+            target_mode = (target_mode & !0o070) | (source.mode & 0o070);
+        }
         let xattrs_needed = (self.options.preserve_xattrs || self.options.preserve_acls)
             && !xattrs_match(&source.xattrs, &dest.xattrs);
         let time_needed = self.options.preserve_times
@@ -3140,11 +3167,14 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
+        let mut buffer = std::mem::take(&mut self.scratch);
+        if buffer.is_empty() {
+            buffer = vec![0u8; 64 * 1024];
+        }
         let read_result = match delta_result {
             Some(result) => result,
             None => match self.access.open_file(rel, source) {
                 Ok(mut input) => (|| -> Result<u64, SyncError> {
-                    let mut buffer = vec![0u8; 64 * 1024];
                     let mut total: u64 = 0;
                     loop {
                         if self.options.cancelled.load(Ordering::Acquire) {
@@ -3174,6 +3204,7 @@ impl<'a> Engine<'a> {
                 Err(error) => Err(error),
             },
         };
+        self.scratch = buffer;
         let bytes = match read_result {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -3182,13 +3213,19 @@ impl<'a> Engine<'a> {
                 return Err(error);
             }
         };
-        let desired_mode = if self.options.preserve_permissions {
+        let mut desired_mode = if self.options.preserve_permissions {
             source.mode & 0o7777
         } else if let Some(meta) = dest {
             meta.mode & 0o7777
         } else {
             source.mode & 0o777 & !self.umask
         };
+        if self.options.preserve_acls && has_acl_access(&source.xattrs) {
+            // chmod derives ACL_MASK from the group triad; keep the
+            // source triad (the source mask) instead of the
+            // umask-masked/retained triad.
+            desired_mode = (desired_mode & !0o070) | (source.mode & 0o070);
+        }
         let metadata_result: Result<(), SyncError> = (|| {
             sync_xattrs_fd(
                 &stage,
@@ -3559,6 +3596,13 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
+        let desired_mode = desired_mode.map(|mode| {
+            if self.options.preserve_acls && has_acl_access(&source.xattrs) {
+                (mode & !0o070) | (source.mode & 0o070)
+            } else {
+                mode
+            }
+        });
         let manage_xattrs = self.options.preserve_xattrs || self.options.preserve_acls;
         let mut temp_changed = false;
         if manage_xattrs {
@@ -3583,7 +3627,12 @@ impl<'a> Engine<'a> {
                 return self.fail_error(error);
             }
         } else if temp_changed {
-            if let Err(error) = fchmod_fd(&dir_fd, original_mode, rel) {
+            let restore_mode = if self.options.preserve_acls && has_acl_access(&source.xattrs) {
+                (original_mode & !0o070) | (source.mode & 0o070)
+            } else {
+                original_mode
+            };
+            if let Err(error) = fchmod_fd(&dir_fd, restore_mode, rel) {
                 return self.fail_error(error);
             }
         }
@@ -3596,6 +3645,12 @@ impl<'a> Engine<'a> {
         }
         true
     }
+}
+
+fn has_acl_access(xattrs: &[(OsString, Vec<u8>)]) -> bool {
+    xattrs
+        .iter()
+        .any(|(name, _)| name.as_os_str() == ACL_XATTR_NAMES[0])
 }
 
 fn times_within(source: &Observed, dest: &Observed, window_seconds: u64) -> bool {

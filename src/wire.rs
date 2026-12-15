@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
 const DIRECTION_PULL: u8 = 0;

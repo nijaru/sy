@@ -2283,6 +2283,47 @@ fn acl_has_nobody(path: &std::path::Path) -> bool {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn acls_mask_preserved_without_perms_under_umask() {
+    let base = tree("acl-mask-umask");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let file = src.join("acl.txt");
+    write(&file, "acl-data");
+    if !acl_probe(&file) {
+        let _ = fs::remove_dir_all(&base);
+        return;
+    }
+    // Narrow the ACL mask; the group triad follows the mask on Linux.
+    let set = Command::new("setfacl")
+        .args(["-m", "g::r--"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(set.success());
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("umask 077; exec \"$0\" -A \"$1\" \"$2\"")
+        .arg(env!("CARGO_BIN_EXE_sy"))
+        .arg(src.to_string_lossy().to_string() + "/")
+        .arg(dst.to_string_lossy().to_string())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let acl = Command::new("getfacl")
+        .arg(dst.join("acl.txt"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&acl.stdout);
+    assert!(text.contains("mask::r--"), "getfacl: {text}");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn acls_preserved_local_and_remote() {
     let base = tree("acls");
     let src = base.join("src");

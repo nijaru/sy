@@ -108,15 +108,16 @@ for the current commit are recorded under Benchmarks below.
 medians of six interleaved runs against rsync on the same fixture. Fresh
 measurements with the current commit (including destination identity checks):
 
-- nested-edit: sy 90.9 ms / 90 cpu vs rsync 131.8 / 113
-- flat-edit: sy 80.2 / 80 vs rsync 125.6 / 94
-- nested-fresh: sy 61.3 / 61 vs rsync 105.6 / 94
-- nested-unchanged: sy 13.9 / 14 vs rsync 64.1 / 26
+- nested-edit: sy 81.0 ms / 80 cpu vs rsync 144.6 / 130
+- flat-edit: sy 76.8 / 76 vs rsync 126.1 / 94
+- nested-fresh: sy 55.1 / 55 vs rsync 104.9 / 93
+- nested-unchanged: sy 12.8 / 13 vs rsync 63.2 / 25
 
 sy leads on both wall time and CPU in every category. Holding destination
 directory FDs down the traversal (instead of re-walking from the root for
-every entry) recovered most of the integrity checks' cost: nested-edit was
-120.6 ms with per-entry re-walks, versus 81 ms before those checks existed.
+every entry) plus cheap identity mixing recovered the integrity checks'
+cost entirely: nested-edit is back to 81 ms (it was 120.6 ms with per-entry
+re-walks; 81 ms before those checks existed).
 
 Evidence preserved from the earlier commit: deep tree (60 levels, warm copy,
 edit all) sy 8 ms vs rsync 55 ms; remote PULL over a process-pipe shim,
@@ -139,9 +140,8 @@ verifies the destination outside timing.
   SIGKILL or abrupt termination may still leave `.sy-stage-*` files, and
   there is no rollback.
 - `-A` only translates Linux `system.posix_acl_*` xattrs; other ACL stores are
-  untouched. With `-A` but without `-p`, the final chmod can overwrite
-  `ACL_MASK` group bits with the umask-masked group triad; ACL entry sync
-  itself is exact.
+  untouched. When ACLs are synced, the group triad is taken from the source
+  so the final chmod does not clobber `ACL_MASK`.
 - `--max-delete` precheck walks the destination tree before the sync walk,
   doubling destination listing cost when the limit is set.
 - No CI run has been observed from this branch yet; the workflow triggers on

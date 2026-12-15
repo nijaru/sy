@@ -216,7 +216,7 @@ Delta streams are not compressed.
 Remote operands use `[user@]host:path`. The client runs
 `ssh -T [-l user] -- host sy __serve`, so `~/.ssh/config` aliases and options
 work. `__serve` is an internal agent entry point; stdout carries a framed
-postcard wire protocol (private version 1) and stderr is inherited. Both
+postcard wire protocol (private version 2) and stderr is inherited. Both
 sides must run the same build. There are no timeout, bandwidth limit, port,
 or extra-SSH-argument flags; use an SSH config alias for connection settings.
 
@@ -253,8 +253,8 @@ The following 0.6.x surfaces are absent:
 Desktop Linux evidence and reproduction notes live in
 [docs/clean-slate.md](docs/clean-slate.md). Fresh interleaved desktop results
 (seven-level nested tree, 700 dirs x 4 files; medians of six runs) beat local
-rsync on wall time in every category: nested-edit 90.9 ms vs 131.8, flat-edit
-80.2 vs 125.6, nested-fresh 61.3 vs 105.6, nested-unchanged 13.9 vs 64.1.
+rsync on wall time in every category: nested-edit 81.0 ms vs 144.6, flat-edit
+76.8 vs 126.1, nested-fresh 55.1 vs 104.9, nested-unchanged 12.8 vs 63.2.
 Remote pipe timings are process-pipe measurements, not live SSH.
 
 ```bash
