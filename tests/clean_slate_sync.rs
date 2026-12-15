@@ -2316,3 +2316,174 @@ fn acls_preserved_local_and_remote() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn backup_dir_inside_destination_survives_second_run() {
+    let base = tree("backup-dir-in-dest");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("keep.txt"), "keep");
+    write(&dst.join("keep.txt"), "old");
+    write(&dst.join("extra.txt"), "extra");
+    let args = [
+        "-a",
+        "--delete",
+        "-b",
+        "--backup-dir=backup",
+        &(src.to_string_lossy().to_string() + "/"),
+        &dst.to_string_lossy(),
+    ];
+    let first = run(&args);
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("keep.txt")).unwrap(), "keep");
+    assert_eq!(
+        fs::read_to_string(dst.join("backup/keep.txt")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("backup/extra.txt")).unwrap(),
+        "extra"
+    );
+    let second = run(&args);
+    assert!(
+        second.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("backup/extra.txt")).unwrap(),
+        "extra"
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("backup/keep.txt")).unwrap(),
+        "old"
+    );
+}
+
+#[test]
+fn suffix_backup_collision_does_not_fail() {
+    let base = tree("suffix-collision");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("foo"), "new");
+    write(&dst.join("foo"), "old");
+    write(&dst.join("foo~"), "ancient");
+    let out = run(&[
+        "-a",
+        "--delete",
+        "-b",
+        &(src.to_string_lossy().to_string() + "/"),
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("foo")).unwrap(), "new");
+    // Backing up foo replaced the stale foo~ backup in the same run.
+    assert_eq!(fs::read_to_string(dst.join("foo~")).unwrap(), "old");
+}
+
+#[test]
+fn hardlink_skipped_first_links_to_destination() {
+    use std::os::unix::fs::MetadataExt;
+    let base = tree("hardlink-skip-first");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "source");
+    fs::hard_link(src.join("a.txt"), src.join("b.txt")).unwrap();
+    write(&dst.join("a.txt"), "dest");
+    let out = run(&[
+        "-a",
+        "-H",
+        "--ignore-existing",
+        &(src.to_string_lossy().to_string() + "/"),
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "dest");
+    assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "dest");
+    let a = fs::metadata(dst.join("a.txt")).unwrap();
+    let b = fs::metadata(dst.join("b.txt")).unwrap();
+    assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+}
+
+#[test]
+fn unreadable_excluded_sibling_with_xattrs_does_not_abort() {
+    let uid_out = Command::new("id").arg("-u").output().unwrap();
+    let uid: u32 = String::from_utf8_lossy(&uid_out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(1);
+    if uid == 0 {
+        return; // Root bypasses permission checks.
+    }
+    let base = tree("unreadable-sibling");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("good.txt"), "good");
+    write(&src.join("secret.txt"), "secret");
+    fs::set_permissions(src.join("secret.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+    let out = run(&[
+        "-a",
+        "-X",
+        "--exclude=secret.txt",
+        &(src.to_string_lossy().to_string() + "/"),
+        &dst.to_string_lossy(),
+    ]);
+    let _ = fs::set_permissions(src.join("secret.txt"), fs::Permissions::from_mode(0o644));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("good.txt")).unwrap(), "good");
+    assert!(!dst.join("secret.txt").exists());
+}
+
+#[test]
+fn symlink_destination_root_max_delete_rejected_without_following() {
+    let base = tree("symlink-dest-max-delete");
+    let src = base.join("src");
+    let real = base.join("real");
+    let link = base.join("dst-link");
+    write(&src.join("f.txt"), "x");
+    write(&real.join("victim.txt"), "victim");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let out = run(&[
+        "-a",
+        "--delete",
+        "--max-delete=0",
+        &(src.to_string_lossy().to_string() + "/"),
+        &link.to_string_lossy(),
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("destination root is a symlink"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(real.join("victim.txt")).unwrap(),
+        "victim"
+    );
+}
+
+#[test]
+fn empty_user_remote_operand_rejected() {
+    let base = tree("empty-user-operand");
+    let dst = base.join("dst");
+    let out = run(&["-a", "@example.invalid:/tmp/src/", &dst.to_string_lossy()]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no user before '@'"), "stderr: {stderr}");
+}

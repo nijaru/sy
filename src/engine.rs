@@ -714,13 +714,24 @@ fn read_dir_fd(
         if (preserve_xattrs || preserve_acls)
             && matches!(observed.kind, Kind::File | Kind::Directory)
         {
-            let child = open_at(
+            match open_at(
                 dir,
                 &name,
                 libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-            .map_err(|error| sync_io_error(rel, "cannot open source entry", &error))?;
-            observed.xattrs = read_xattrs_and_acls_fd(&child, preserve_xattrs, preserve_acls, rel)?;
+            ) {
+                Ok(child) => {
+                    observed.xattrs =
+                        read_xattrs_and_acls_fd(&child, preserve_xattrs, preserve_acls, rel)?;
+                }
+                // An unreadable sibling (often excluded, or merely
+                // sharing a directory with a single-file operand)
+                // must not abort listing; a selected entry fails
+                // again at open/copy time where it belongs.
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(error) => {
+                    return Err(sync_io_error(rel, "cannot open source entry", &error));
+                }
+            }
         }
         entries.push(observed);
     }
@@ -1454,6 +1465,7 @@ fn run_with_source_at(
         error: None,
         stage_counter: AtomicU64::new(0),
         hardlinks: HashMap::new(),
+        backed_up_targets: HashSet::new(),
         dest_root: dest_root.to_path_buf(),
         dest_root_fd: None,
         dest_root_created: false,
@@ -1462,15 +1474,36 @@ fn run_with_source_at(
     };
     if engine.options.delete {
         if let Some(max) = engine.options.max_delete {
-            match engine.count_deletable(rel, dest_root, true) {
-                Ok((count, _)) if count > max => {
-                    engine.fail(dest_root, "maximum number of deletions exceeded");
+            // Count through the held root FD when the destination
+            // already exists as a directory. A missing root has
+            // nothing to delete; a symlink/non-directory root is
+            // rejected by ensure_dest_root below, so counting must
+            // not follow it first.
+            let should_count = match fs::symlink_metadata(dest_root) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                    if !engine.hold_dest_root(dest_root) {
+                        return engine.outcome();
+                    }
+                    true
+                }
+                Ok(_) => false,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    engine.fail_io(dest_root, "cannot inspect destination root", &error);
                     return engine.outcome();
                 }
-                Ok(_) => {}
-                Err(error) => {
-                    engine.fail_error(error);
-                    return engine.outcome();
+            };
+            if should_count {
+                match engine.count_deletable(rel, dest_root, true) {
+                    Ok((count, _)) if count > max => {
+                        engine.fail(dest_root, "maximum number of deletions exceeded");
+                        return engine.outcome();
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        engine.fail_error(error);
+                        return engine.outcome();
+                    }
                 }
             }
         }
@@ -1535,6 +1568,7 @@ fn run_single_file_with_obs(
         error: None,
         stage_counter: AtomicU64::new(0),
         hardlinks: HashMap::new(),
+        backed_up_targets: HashSet::new(),
         dest_root: dest_root.to_path_buf(),
         dest_root_fd: None,
         dest_root_created: false,
@@ -1944,6 +1978,7 @@ struct Engine<'a> {
     error: Option<SyncError>,
     stage_counter: AtomicU64,
     hardlinks: HashMap<[u8; 32], PathBuf>,
+    backed_up_targets: HashSet<PathBuf>,
     dest_root: PathBuf,
     dest_root_fd: Option<File>,
     dest_root_created: bool,
@@ -1984,6 +2019,7 @@ impl<'a> Engine<'a> {
             error: None,
             stage_counter: AtomicU64::new(0),
             hardlinks: HashMap::new(),
+            backed_up_targets: HashSet::new(),
             dest_root: PathBuf::new(),
             dest_root_fd: None,
             dest_root_created: false,
@@ -2319,11 +2355,13 @@ impl<'a> Engine<'a> {
         dest: Option<&Observed>,
     ) -> bool {
         self.stats.files_scanned = self.stats.files_scanned.saturating_add(1);
+        let dest_rel = self.destination_rel(rel, dest_path);
         if self.options.existing_only && dest.is_none() {
             self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
             return true;
         }
         if self.options.ignore_existing && dest.is_some() {
+            self.note_hardlink(source, &dest_rel);
             self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
             return true;
         }
@@ -2336,11 +2374,11 @@ impl<'a> Engine<'a> {
                 );
             }
             if self.options.update_only && meta.modified() > source.modified() {
+                self.note_hardlink(source, &dest_rel);
                 self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
                 return true;
             }
         }
-        let dest_rel = self.destination_rel(rel, dest_path);
 
         let hardlink_identity = if self.options.preserve_hardlinks && source.nlink > 1 {
             source.identity
@@ -2567,8 +2605,7 @@ impl<'a> Engine<'a> {
             return false;
         }
         if self.options.preserve_times
-            && (source.modified_seconds != dest.modified_seconds
-                || source.modified_nanoseconds != dest.modified_nanoseconds)
+            && !times_within(source, dest, self.options.modify_window_seconds)
         {
             return false;
         }
@@ -2619,8 +2656,7 @@ impl<'a> Engine<'a> {
         let xattrs_needed = (self.options.preserve_xattrs || self.options.preserve_acls)
             && !xattrs_match(&source.xattrs, &dest.xattrs);
         let time_needed = self.options.preserve_times
-            && (source.modified_seconds != dest.modified_seconds
-                || source.modified_nanoseconds != dest.modified_nanoseconds);
+            && !times_within(source, dest, self.options.modify_window_seconds);
         if xattrs_needed && (current_mode & 0o200) == 0 {
             fchmod_fd(&file, current_mode | 0o600, rel)?;
             temp_changed = true;
@@ -2705,6 +2741,45 @@ impl<'a> Engine<'a> {
         Ok((current, file_name.to_os_string()))
     }
 
+    fn backup_dest_rel(&self) -> Option<PathBuf> {
+        if !self.options.backup {
+            return None;
+        }
+        let dir = self.options.backup_dir.as_ref()?;
+        if dir.is_relative() {
+            let mut out = PathBuf::new();
+            for component in dir.components() {
+                match component {
+                    Component::Normal(name) => out.push(name),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if !out.pop() {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            if out.as_os_str().is_empty() {
+                return None;
+            }
+            Some(out)
+        } else {
+            match dir.strip_prefix(&self.dest_root) {
+                Ok(rel) if !rel.as_os_str().is_empty() => Some(rel.to_path_buf()),
+                _ => None,
+            }
+        }
+    }
+
+    fn is_protected_backup_dest(&self, dest_rel: &Path) -> bool {
+        let Some(prefix) = self.backup_dest_rel() else {
+            return false;
+        };
+        let rel = dest_rel.strip_prefix(&self.root_rel).unwrap_or(dest_rel);
+        rel == prefix || rel.starts_with(&prefix)
+    }
+
     fn move_to_backup(&mut self, dest_rel: &Path, dest_path: &Path) -> Result<(), SyncError> {
         let Some((dest_parent_fd, dest_name)) = self.dest_parent_fd(dest_rel) else {
             return Err(SyncError::at(dest_rel, "cannot open destination directory"));
@@ -2722,6 +2797,15 @@ impl<'a> Engine<'a> {
             },
         )?;
         self.stats.backups = self.stats.backups.saturating_add(1);
+        let backup_target = if self.options.backup_dir.is_none() {
+            let parent = dest_rel.parent().unwrap_or(Path::new(""));
+            Some(parent.join(&final_name))
+        } else {
+            self.backup_dest_rel().map(|prefix| prefix.join(dest_rel))
+        };
+        if let Some(target) = backup_target {
+            self.backed_up_targets.insert(target);
+        }
         Ok(())
     }
 
@@ -2948,7 +3032,11 @@ impl<'a> Engine<'a> {
         let dest_rel = self.destination_rel(rel, dest_path);
         if let Some(meta) = dest {
             if meta.kind == Kind::Symlink {
-                if fs::read_link(dest_path).ok().as_deref() == Some(target.as_path()) {
+                let existing_target = match self.dest_root_fd.as_ref() {
+                    Some(root) => read_rel_link(root, &dest_rel).ok(),
+                    None => fs::read_link(dest_path).ok(),
+                };
+                if existing_target.as_deref() == Some(target.as_path()) {
                     if self.options.preserve_times
                         && (source.modified_seconds != meta.modified_seconds
                             || source.modified_nanoseconds != meta.modified_nanoseconds)
@@ -3069,6 +3157,17 @@ impl<'a> Engine<'a> {
         if self.excluded(rel, entry.kind == Kind::Directory) && !self.options.delete_excluded {
             return true;
         }
+        if self.is_protected_backup_dest(rel) {
+            // The backup directory inside the destination is ours;
+            // never mirror-delete (or back up) a previous run's stash.
+            return true;
+        }
+        if self.backed_up_targets.contains(rel) {
+            // Backing up an earlier entry already replaced this
+            // snapshot entry (suffix collision); its identity check
+            // would now fail spuriously.
+            return true;
+        }
         if let Err(error) = self.verify_destination(rel, Some(entry), rel) {
             return self.fail_error(error);
         }
@@ -3152,6 +3251,10 @@ impl<'a> Engine<'a> {
         let mut all = true;
         for dest in &dest_entries {
             let child_rel = rel.join(&dest.name);
+            if self.is_protected_backup_dest(&child_rel) {
+                all = false;
+                continue;
+            }
             let source_match = source_entries
                 .as_ref()
                 .and_then(|entries| entries.iter().find(|entry| entry.name == dest.name));
@@ -3468,6 +3571,18 @@ pub(crate) fn scan_delta_ops(
     block: usize,
     signature: &DeltaSignature,
 ) -> Vec<DeltaOp> {
+    if block == 0 {
+        // Wire callers validate block sizes; never spin on a zero
+        // stride if one slips through.
+        return if source.is_empty() {
+            Vec::new()
+        } else {
+            vec![DeltaOp::Data {
+                start: 0,
+                len: source.len(),
+            }]
+        };
+    }
     let mut ops: Vec<DeltaOp> = Vec::new();
     let mut literal_start = 0usize;
     let mut index = 0usize;
@@ -3547,6 +3662,14 @@ pub(crate) fn scan_delta_ops(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_delta_ops_with_zero_block_returns_literal() {
+        let ops = scan_delta_ops(b"abc", 0, &DeltaSignature::new());
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0], DeltaOp::Data { start: 0, len: 3 }));
+        assert!(scan_delta_ops(b"", 0, &DeltaSignature::new()).is_empty());
+    }
 
     #[test]
     fn rolling_weak_matches_direct_computation() {

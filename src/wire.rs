@@ -333,7 +333,13 @@ impl<R: Read, W: Write> FrameIo<R, W> {
         self.writer
             .write_all(&(payload.len() as u32).to_le_bytes())?;
         self.writer.write_all(&payload)?;
-        self.writer.flush()
+        // Streaming payloads rely on the buffered writer flushing
+        // when full and on the terminal frame below flushing; a
+        // flush per 64 KiB chunk was measured as pure syscall cost.
+        match message {
+            Message::Chunk { .. } | Message::DeltaData { .. } | Message::DeltaCopy { .. } => Ok(()),
+            _ => self.writer.flush(),
+        }
     }
 }
 
@@ -704,20 +710,20 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
                 })
             })
             .collect();
-        if self
-            .send(
-                &Message::SendSignature {
-                    rel: path_bytes(rel),
-                    identity: observed.identity,
-                    size: observed.size,
-                    block_size: block as u32,
-                    entries,
-                },
-                rel,
-            )
-            .is_err()
-        {
-            return None;
+        if let Err(error) = self.send(
+            &Message::SendSignature {
+                rel: path_bytes(rel),
+                identity: observed.identity,
+                size: observed.size,
+                block_size: block as u32,
+                entries,
+            },
+            rel,
+        ) {
+            // The stream is broken or desynchronized; falling back
+            // to a whole-file `open_file` would read from a dead
+            // protocol and produce garbage or a hang.
+            return Some(Err(error));
         }
         let mut total: u64 = 0;
         let mut hasher = blake3::Hasher::new();
@@ -922,6 +928,11 @@ fn serve_delta<R: Read, W: Write>(
     block_size: u32,
     entries: Vec<SigEntryWire>,
 ) -> io::Result<()> {
+    if !(1024..=65536).contains(&block_size) {
+        return io.write_message(&Message::FileError {
+            message: "invalid delta block size".into(),
+        });
+    }
     let mut file = match open_root_relative_file(root, rel) {
         Ok(file) => file,
         Err(error) => {
@@ -952,7 +963,10 @@ fn serve_delta<R: Read, W: Write>(
         });
     }
     let mut data = Vec::with_capacity(expected_size as usize);
-    if let Err(error) = file.read_to_end(&mut data) {
+    if let Err(error) = std::io::Read::by_ref(&mut file)
+        .take(expected_size + 1)
+        .read_to_end(&mut data)
+    {
         return io.write_message(&Message::FileError {
             message: format!("cannot read source file: {error}"),
         });
@@ -1312,6 +1326,7 @@ pub fn run_pull(operand: &RemoteOperand, dest_root: &Path, options: Options) -> 
         &options,
         None,
     ) {
+        drop(io);
         finish_child(&mut child);
         return Outcome {
             stats: Stats::default(),
@@ -1422,6 +1437,7 @@ pub fn run_pull_file(
         writer: io::BufWriter::new(stdin),
     };
     if let Err(error) = hello_io(&mut io, DIRECTION_PULL, &parent, &options, None) {
+        drop(io);
         finish_child(&mut child);
         return Outcome {
             stats: Stats::default(),
@@ -1497,6 +1513,7 @@ pub fn run_push(
         .as_ref()
         .map(|(name, dest_name)| (name.as_os_str(), dest_name.as_deref()));
     if let Err(error) = hello_io(&mut io, DIRECTION_PUSH, dest_root, &options, single_arg) {
+        drop(io);
         finish_child(&mut child);
         return Outcome {
             stats: Stats::default(),
@@ -1525,6 +1542,31 @@ pub fn run_push(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_delta_rejects_out_of_range_block_size() {
+        for block_size in [0u32, 512, 65_537, u32::MAX] {
+            let mut io = FrameIo {
+                reader: io::Cursor::new(Vec::new()),
+                writer: io::Cursor::new(Vec::new()),
+            };
+            serve_delta(
+                &mut io,
+                Path::new("/nonexistent"),
+                Path::new("f"),
+                None,
+                0,
+                block_size,
+                Vec::new(),
+            )
+            .unwrap();
+            let bytes = io.writer.into_inner();
+            assert!(
+                String::from_utf8_lossy(&bytes).contains("invalid delta block size"),
+                "block_size {block_size} was not rejected"
+            );
+        }
+    }
 
     fn entry(name: &[u8]) -> EntryWire {
         EntryWire {

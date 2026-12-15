@@ -311,7 +311,12 @@ fn parse_operand(raw: &std::path::Path) -> Result<Operand, String> {
         return Err(format!("remote operand '{text}' has no path after ':'"));
     }
     let (user, alias) = match head.split_once('@') {
-        Some((user, alias)) => (Some(user.to_string()), alias.to_string()),
+        Some((user, alias)) => {
+            if user.is_empty() {
+                return Err(format!("remote operand '{text}' has no user before '@'"));
+            }
+            (Some(user.to_string()), alias.to_string())
+        }
         None => (None, head.to_string()),
     };
     if alias.is_empty() {
