@@ -2,9 +2,11 @@
 
 Build a fast one-way synchronizer for Linux and macOS. Familiar rsync behavior
 matters more than wire compatibility. [README](../README.md) describes delivered
-features and limitations. This document defines the **replacement design**,
-not the behavior of the current binary. The [execution design](bulk-execution.md)
-describes the migration and the existing v5 paths.
+features and limitations, and [clean-slate status](clean-slate.md) lists what
+this branch currently implements. This document defines the target design;
+references to the "current engine", v5 paths, or shipped behavior describe the
+0.6.x baseline on `main`. The [execution design](bulk-execution.md) records
+the migration rationale from that baseline.
 
 ## Performance goals
 

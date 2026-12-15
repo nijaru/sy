@@ -1,10 +1,13 @@
 # Destination-driven execution
 
-**Target design, not implemented.** The [architecture](architecture.md)
-defines the contract, including changes to failure timing and directory
-timestamps. The [current implementation](#current-implementation) uses
-client-side planning and negotiated v5 pages. Those formats are not the
-design constraints for the replacement.
+**Design rationale from the 0.6.x engine.** The
+[architecture](architecture.md) defines the target contract, including
+changes to failure timing and directory timestamps, and
+[clean-slate status](clean-slate.md) tracks what `rewrite/clean-slate`
+currently implements in `src/engine.rs` and `src/wire.rs`. The
+[current-implementation](#current-implementation) notes below describe the old
+client-side planning and negotiated v5 pages on `main`. Those formats are not
+the design constraints for the replacement.
 
 ## Why replace the core?
 

@@ -1,11 +1,15 @@
 # sy vs rsync on Btrfs
 
+**Archive: 0.6.x engine experiments on `main`.** Current
+`rewrite/clean-slate` benchmark evidence and reproduction live in
+[clean-slate.md](clean-slate.md).
+
 These are comparisons at specific revisions, not a scorecard for the latest
 checkout. Start with [nested PULL edits](#batch-nested-pull-directory-finalization)
 and the [descriptor experiment](#descriptor-growth-and-nested-pull-costs)
 for the measurements behind the [replacement design](bulk-execution.md).
-These results are for the existing engine and experiments, not a benchmark
-of the proposed destination-driven engine. See [reproduction](#reproduce)
+These results are for the old engine and experiments, not a benchmark of the
+destination-driven engine on `rewrite/clean-slate`. See [reproduction](#reproduce)
 for the fixtures and limits.
 
 At `da18894`, sy was faster in all 75 local pairs. Over process pipes, rsync

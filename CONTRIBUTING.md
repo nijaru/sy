@@ -1,104 +1,75 @@
 # Contributing to sy
 
-[README.md](README.md) describes current behavior. Read the
-[architecture](docs/architecture.md) for the replacement contract and
-release gates, and [execution design](docs/bulk-execution.md) for the
-migration and current v5 paths. Keep existing behavior covered until its
-replacement is explicitly tested and shipped.
+[README.md](README.md) describes the current branch's behavior. This is the
+`rewrite/clean-slate` branch: the destination-driven core replaces the 0.6.x
+engine on `main`, and old CLI/wire compatibility is not kept unless a
+milestone explicitly adds it. [docs/clean-slate.md](docs/clean-slate.md)
+tracks status and benchmark evidence; [docs/architecture.md](docs/architecture.md)
+holds the behavioral contract and release gates.
 
 ## Build
 
-Use stable Rust and the edition declared in `Cargo.toml`.
+Use stable Rust and the edition declared in `Cargo.toml` (2021). Linux and
+macOS are the supported development platforms.
 
 ```sh
-cargo build
-cargo run -- /source /destination --dry-run
-cargo build --features acl
+cargo build --locked
+cargo run --locked -- /source /destination --dry-run
 ```
 
-The optional ACL feature needs system libraries on Linux: `libacl1-dev` on
-Debian/Ubuntu, `libacl-devel` on Fedora, or `acl` on Arch. Static musl
-artifacts omit ACL support. Linux all-feature tests also need `setfacl` (the
-`acl` package). Object-store features are not implemented.
+POSIX ACL preservation (`-A`) uses the Linux `system.posix_acl_access` and
+`system.posix_acl_default` xattrs, so there is no optional `acl` feature or
+`libacl` dependency. On platforms without those xattrs the feature reads and
+writes nothing.
 
 ## Verification
 
-Run the affected regression tests and repository gates:
+Run the checks before committing:
 
 ```sh
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked
-cargo test --locked --all-features
-cargo deny check
+cargo clippy --offline --locked --all-targets -- -D warnings
+cargo clippy --offline --locked --all-targets --all-features -- -D warnings
+cargo test --offline --locked
 ```
 
-[CI](.github/workflows/ci.yml) owns the platform matrix, security checks, and
-static-musl verification. Test filesystem behavior on Linux and macOS; a
-cross-compile is not a semantic test. Run Linux filesystem tests unprivileged
-with `TMPDIR` on a native filesystem (for example `/var/tmp` on Btrfs/ext4/XFS
-when `/tmp` is `tmpfs`).
+[CI](.github/workflows/ci.yml) owns the Linux/macOS test matrix, static musl
+build check, `cargo deny`, and man-page drift. Test filesystem behavior on
+Linux and macOS; a macOS run does not prove Linux semantics. Use a native disk
+filesystem (for example `/var/tmp`) rather than a temp directory that hides
+rename or sync behavior.
 
-For CLI/help changes, install the matching `usage-cli` version from CI, then:
+For CLI/help changes, install the matching `usage-cli` version used by CI
+(6.12.0) and regenerate the man page:
 
 ```sh
 cargo run --locked --example man-gen
 git diff --exit-code man/sy.1
 ```
 
-Use `cargo bench` for microbenchmarks. Release comparisons also need real CLI
-and SSH workloads, verified output, and recorded CPU/memory/I/O conditions.
-A microbenchmark alone does not establish that sy is faster than rsync.
+## Benchmarks
 
-### Linux resource check
-
-On a Linux host with cgroup v2, a running systemd user manager (systemd 254 or
-later), Python 3.9+, and disk-backed scratch space, run this opt-in gate as an
-ordinary user before release:
+Timed comparisons run on an idle desktop, never on a laptop, after checking
+for competing load. Use disposable `/var/tmp` fixtures, interleave sy and
+rsync runs, and verify destination contents outside timing. Keep reusable
+build caches and remove scratch trees after runs.
 
 ```sh
-cargo build --locked --release --bin sy
-TMPDIR=/var/tmp python3 scripts/check_resources.py --sy-binary target/release/sy
+cargo build --locked --release
+python3 scripts/clean-slate-bench.py
 ```
 
-It checks a local sync with two wide trees and nested copies under a
-32-descriptor limit, then changed blocks over real peer process pipes with
-shared memory and task caps. It
-verifies the applied limits, copied files, and absence of OOM kills. It
-does not require OpenSSH or establish a minimum RAM requirement.
-
-### Linux FUSE retirement check
-
-On an owned scratch directory on a permission-enforcing FUSE filesystem (for
-example a disposable NTFS-3G image mounted with `permissions`), run:
-
-```sh
-SY_TEST_FUSE_ROOT=/path/to/scratch cargo test --locked --test local_fuse_retirement -- --ignored
-```
-
-This exercises the real CLI for linked-file replacement and deletion, source
-removal and refusal when a surviving destination link is outside the sync root.
-It creates its own temporary subdirectory and does not mount or remount anything.
-
-### macOS removable-filesystem check
-
-On macOS with Python 3 and `hdiutil`, exercise FAT and exFAT destination
-refusal before release:
-
-```sh
-cargo build --locked --release --bin sy
-python3 scripts/check_macos_removable.py --sy-binary target/release/sy
-```
-
-This creates disposable disk images and checks preview and apply through local
-copy and process-pipe PUSH/PULL, including a missing root and external backup.
-It also checks that the same volumes can still be used as sources. It does not
-use OpenSSH or touch a mounted user drive.
+The script uses `/var/tmp/sy-clean-bench` by default. Remote measurements use
+real `sy __serve` process pipes or SSH; record that distinction with the
+numbers. `docs/benchmarks.md` and `scripts/benchmark.py` belong to the old
+engine on `main`, not this branch.
 
 ## Changes
 
-Add observable-contract tests for behavior changes. Keep old destinations intact
-on failed regular-file preparation and test cancellation/peer failure through
-the real entry point where helpers miss lifecycle behavior. Update usage docs
-when delivered behavior changes. Use `type(scope): description` commit subjects.
+Add black-box tests in `tests/clean_slate_sync.rs` for observable behavior,
+including partial-progress and failure cases when they define the contract.
+Keep destination behavior safe on errors: staged files stay out of the
+published namespace, published work is not rolled back, and destructive
+actions stay gated. Update `docs/clean-slate.md` and README options when
+delivered behavior changes. Use `type(scope): imperative description` for
+commit subjects.

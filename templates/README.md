@@ -1,5 +1,10 @@
 # sy Ignore Templates
 
+> [!NOTE]
+> This directory and the `--exclude-template` / `.syignore` support it
+> describes belong to the 0.6.x engine on `main`. The `rewrite/clean-slate`
+> branch does not load ignore files or templates yet.
+
 This directory contains example ignore templates for common project types.
 
 ## Usage

@@ -1,5 +1,11 @@
 # Changelog
 
+> [!NOTE]
+> Entries through `0.6.1` describe the old engine on `main`.
+> `rewrite/clean-slate` is unreleased and has no CLI or wire compatibility
+> with these releases; see [README.md](README.md) and
+> [docs/clean-slate.md](docs/clean-slate.md).
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
