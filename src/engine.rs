@@ -887,7 +887,11 @@ pub(crate) fn remove_root_relative_entry(root: &Path, rel: &Path) -> Result<(), 
 
 pub(crate) fn read_rel_link(root: &File, rel: &Path) -> Result<PathBuf, SyncError> {
     let (parent, name) = open_rel_parent_and_name(root, rel)?;
-    let c = c_string(&name, rel)?;
+    read_link_at(&parent, &name, rel)
+}
+
+fn read_link_at(parent: &File, name: &OsStr, rel: &Path) -> Result<PathBuf, SyncError> {
+    let c = c_string(name, rel)?;
     let mut buffer = vec![0u8; 256];
     loop {
         let rc = unsafe {
@@ -1354,6 +1358,7 @@ pub struct LocalAccess {
     root_fd: Option<File>,
     preserve_xattrs: bool,
     preserve_acls: bool,
+    dir_cache: Option<(PathBuf, File)>,
 }
 
 impl LocalAccess {
@@ -1366,6 +1371,7 @@ impl LocalAccess {
             root_fd: open_root_fd(root).ok(),
             preserve_xattrs,
             preserve_acls,
+            dir_cache: None,
         }
     }
 
@@ -1373,6 +1379,31 @@ impl LocalAccess {
         self.root_fd
             .as_ref()
             .ok_or_else(|| SyncError::at(rel, "cannot open source root"))
+    }
+
+    /// Parent directory FD for `rel`, reusing the most recently
+    /// opened parent. Directory processing handles files grouped
+    /// by parent, so this turns per-file O(depth) re-walks into
+    /// one walk per directory. The held FD pins the directory
+    /// inode for the rest of the run.
+    fn parent_fd(&mut self, rel: &Path) -> Result<(File, OsString), SyncError> {
+        let parent = rel.parent().unwrap_or(Path::new(""));
+        if let Some((cached_rel, fd)) = &self.dir_cache {
+            if cached_rel == parent {
+                if let (Ok(cloned), Some(name)) = (fd.try_clone(), rel.file_name()) {
+                    return Ok((cloned, name.to_os_string()));
+                }
+            }
+        }
+        let root = self
+            .root_fd(rel)?
+            .try_clone()
+            .map_err(|error| sync_io_error(rel, "cannot open source root", &error))?;
+        let (fd, name) = open_rel_parent_and_name(&root, rel)?;
+        if let Ok(cloned) = fd.try_clone() {
+            self.dir_cache = Some((parent.to_path_buf(), cloned));
+        }
+        Ok((fd, name))
     }
 }
 
@@ -1447,7 +1478,13 @@ impl SourceAccess for LocalAccess {
         rel: &Path,
         _observed: &Observed,
     ) -> Result<Box<dyn SourceInput>, SyncError> {
-        let file = open_rel_file(self.root_fd(rel)?, rel)?;
+        let (parent, name) = self.parent_fd(rel)?;
+        let file = open_at(
+            &parent,
+            &name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .map_err(|error| sync_io_error(rel, "cannot open source file", &error))?;
         let meta = file
             .metadata()
             .map_err(|error| SyncError::at(rel, format!("cannot inspect source file: {error}")))?;
@@ -1464,7 +1501,8 @@ impl SourceAccess for LocalAccess {
         remove_rel_entry(self.root_fd(rel)?, rel)
     }
     fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError> {
-        read_rel_link(self.root_fd(rel)?, rel)
+        let (parent, name) = self.parent_fd(rel)?;
+        read_link_at(&parent, &name, rel)
     }
 }
 
@@ -1557,6 +1595,7 @@ fn run_with_source_at(
         stage_counter: AtomicU64::new(0),
         hardlinks: HashMap::new(),
         backed_up_targets: HashSet::new(),
+        dest_dir_stack: Vec::new(),
         dest_root: dest_root.to_path_buf(),
         dest_root_fd: None,
         dest_root_created: false,
@@ -1654,6 +1693,7 @@ pub(crate) fn run_single_file_with_obs(
         stage_counter: AtomicU64::new(0),
         hardlinks: HashMap::new(),
         backed_up_targets: HashSet::new(),
+        dest_dir_stack: Vec::new(),
         dest_root: dest_root.to_path_buf(),
         dest_root_fd: None,
         dest_root_created: false,
@@ -2064,6 +2104,7 @@ struct Engine<'a> {
     stage_counter: AtomicU64,
     hardlinks: HashMap<[u8; 32], PathBuf>,
     backed_up_targets: HashSet<PathBuf>,
+    dest_dir_stack: Vec<(PathBuf, File)>,
     dest_root: PathBuf,
     dest_root_fd: Option<File>,
     dest_root_created: bool,
@@ -2105,6 +2146,7 @@ impl<'a> Engine<'a> {
             stage_counter: AtomicU64::new(0),
             hardlinks: HashMap::new(),
             backed_up_targets: HashSet::new(),
+            dest_dir_stack: Vec::new(),
             dest_root: PathBuf::new(),
             dest_root_fd: None,
             dest_root_created: false,
@@ -2184,8 +2226,46 @@ impl<'a> Engine<'a> {
     }
 
     fn dest_dir_fd(&self, rel: &Path) -> Option<File> {
+        if let Some((_, fd)) = self
+            .dest_dir_stack
+            .iter()
+            .rev()
+            .find(|(path, _)| path == rel)
+        {
+            if let Ok(cloned) = fd.try_clone() {
+                return Some(cloned);
+            }
+        }
         let root = self.dest_root_fd.as_ref()?;
         open_rel_dir(root, rel).ok()
+    }
+
+    fn dest_fd_for(&self, rel: &Path) -> Option<File> {
+        if rel == self.root_rel {
+            return self
+                .dest_root_fd
+                .as_ref()
+                .and_then(|fd| fd.try_clone().ok());
+        }
+        if let Some(parent) = rel.parent() {
+            if let Some((_, parent_fd)) = self
+                .dest_dir_stack
+                .iter()
+                .rev()
+                .find(|(path, _)| path == parent)
+            {
+                if let Some(name) = rel.file_name() {
+                    if let Ok(fd) = open_at(
+                        parent_fd,
+                        name,
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    ) {
+                        return Some(fd);
+                    }
+                }
+            }
+        }
+        self.dest_dir_fd(rel)
     }
 
     fn dest_parent_fd(&self, rel: &Path) -> Option<(File, OsString)> {
@@ -2241,6 +2321,25 @@ impl<'a> Engine<'a> {
     }
 
     fn list_dest(&self, rel: &Path, dest_dir: &Path) -> Result<Vec<Observed>, SyncError> {
+        if let Some((_, fd)) = self
+            .dest_dir_stack
+            .iter()
+            .rev()
+            .find(|(path, _)| path == rel)
+        {
+            return match read_dir_fd(
+                fd,
+                rel,
+                self.options.preserve_xattrs,
+                self.options.preserve_acls,
+            ) {
+                Ok(entries) => Ok(entries),
+                Err(error) => match fs::symlink_metadata(dest_dir) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                    _ => Err(error),
+                },
+            };
+        }
         if let Some(root_fd) = &self.dest_root_fd {
             return match list_immediate_fd(
                 root_fd,
@@ -2282,6 +2381,38 @@ impl<'a> Engine<'a> {
 
 impl<'a> Engine<'a> {
     fn process_directory(
+        &mut self,
+        rel: &Path,
+        dest_dir: &Path,
+        source_obs: Option<&Observed>,
+        dest_obs: Option<&Observed>,
+        dest_created: bool,
+    ) -> bool {
+        // Hold this directory's destination FD for the whole
+        // subtree so per-entry parent opens, identity checks,
+        // listings, and finalization are fstatat/openat on the
+        // pinned FD instead of O(depth) re-walks from the root.
+        // Bounded: very deep trees fall back to walks past the cap.
+        let pushed = if self.dest_dir_stack.len() < 64 {
+            match self.dest_fd_for(rel) {
+                Some(fd) => {
+                    self.dest_dir_stack.push((rel.to_path_buf(), fd));
+                    true
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        let result =
+            self.process_directory_inner(rel, dest_dir, source_obs, dest_obs, dest_created);
+        if pushed {
+            self.dest_dir_stack.pop();
+        }
+        result
+    }
+
+    fn process_directory_inner(
         &mut self,
         rel: &Path,
         dest_dir: &Path,
@@ -2622,11 +2753,16 @@ impl<'a> Engine<'a> {
     }
 
     fn current_destination_identity(&self, dest_rel: &Path) -> Result<Option<[u8; 32]>, SyncError> {
-        let root = self
-            .dest_root_fd
-            .as_ref()
-            .ok_or_else(|| SyncError::at(dest_rel, "cannot open destination root"))?;
-        let (parent, name) = open_rel_parent_and_name(root, dest_rel)?;
+        let (parent, name) = match self.dest_parent_fd(dest_rel) {
+            Some(pair) => pair,
+            None => {
+                let root = self
+                    .dest_root_fd
+                    .as_ref()
+                    .ok_or_else(|| SyncError::at(dest_rel, "cannot open destination root"))?;
+                open_rel_parent_and_name(root, dest_rel)?
+            }
+        };
         let c = c_string(&name, dest_rel)?;
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         let rc = unsafe {

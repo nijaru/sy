@@ -108,15 +108,15 @@ for the current commit are recorded under Benchmarks below.
 medians of six interleaved runs against rsync on the same fixture. Fresh
 measurements with the current commit (including destination identity checks):
 
-- nested-edit: sy 120.6 ms / 120 cpu vs rsync 138.9 / 122
-- flat-edit: sy 80.5 / 80 vs rsync 136.5 / 105
-- nested-fresh: sy 92.2 / 92 vs rsync 107.4 / 96
-- nested-unchanged: sy 20.0 / 20 vs rsync 57.6 / 19
+- nested-edit: sy 90.9 ms / 90 cpu vs rsync 131.8 / 113
+- flat-edit: sy 80.2 / 80 vs rsync 125.6 / 94
+- nested-fresh: sy 61.3 / 61 vs rsync 105.6 / 94
+- nested-unchanged: sy 13.9 / 14 vs rsync 64.1 / 26
 
-sy leads on wall time in every category; CPU is at parity on nested-edit and
-nested-unchanged. Earlier results from before the integrity checks were
-faster still (nested-edit 81 ms): held-FD revalidation walks cost real time
-on deep trees and remain the top optimization target.
+sy leads on both wall time and CPU in every category. Holding destination
+directory FDs down the traversal (instead of re-walking from the root for
+every entry) recovered most of the integrity checks' cost: nested-edit was
+120.6 ms with per-entry re-walks, versus 81 ms before those checks existed.
 
 Evidence preserved from the earlier commit: deep tree (60 levels, warm copy,
 edit all) sy 8 ms vs rsync 55 ms; remote PULL over a process-pipe shim,

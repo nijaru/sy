@@ -253,10 +253,9 @@ The following 0.6.x surfaces are absent:
 Desktop Linux evidence and reproduction notes live in
 [docs/clean-slate.md](docs/clean-slate.md). Fresh interleaved desktop results
 (seven-level nested tree, 700 dirs x 4 files; medians of six runs) beat local
-rsync on wall time in every category: nested-edit 120.6 ms vs 138.9, flat-edit
-80.5 vs 136.5, nested-fresh 92.2 vs 107.4, nested-unchanged 20.0 vs 57.6;
-CPU is at parity on nested-edit. Remote pipe timings are process-pipe
-measurements, not live SSH.
+rsync on wall time in every category: nested-edit 90.9 ms vs 131.8, flat-edit
+80.2 vs 125.6, nested-fresh 61.3 vs 105.6, nested-unchanged 13.9 vs 64.1.
+Remote pipe timings are process-pipe measurements, not live SSH.
 
 ```bash
 cargo build --locked --release
