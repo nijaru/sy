@@ -1427,18 +1427,6 @@ fn run_with_source(
     run_with_source_at(access, dest_root, Path::new(""), root_observed, options)
 }
 
-/// Run the engine starting at `rel` inside the source (used for
-/// directory operands without a trailing slash over the wire).
-pub fn run_remote_path(
-    access: &mut dyn SourceAccess,
-    dest_root: &Path,
-    rel: &Path,
-    source_observed: Option<Observed>,
-    options: Options,
-) -> Outcome {
-    run_with_source_at(access, dest_root, rel, source_observed, options)
-}
-
 fn run_with_source_at(
     access: &mut dyn SourceAccess,
     dest_root: &Path,
