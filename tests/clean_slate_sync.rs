@@ -178,6 +178,21 @@ fn overlapping_paths_are_refused_before_writing() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("overlap"));
     assert!(!dest.exists());
+
+    fs::create_dir_all(&dest).unwrap();
+    let out = run(&[
+        "-a",
+        "-b",
+        "--backup-dir=.",
+        &contents,
+        &dest.to_string_lossy(),
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("backup directory"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -1126,6 +1141,203 @@ fn remote_compression_round_trip() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(fs::read(remote_dst.join("zeros.bin")).unwrap(), payload);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn max_delete_zero_refuses_without_writes() {
+    let base = tree("max-delete-zero");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "new");
+    write(&dst.join("a.txt"), "old");
+    write(&dst.join("extra.txt"), "x");
+    let contents = contents_arg(&src);
+    let out = run(&[
+        "--delete",
+        "--max-delete=0",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("maximum number of deletions"));
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+    assert!(dst.join("extra.txt").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn delete_excluded_removes_excluded_source_names() {
+    let base = tree("delete-excl-source");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "a");
+    write(&src.join("keep.log"), "source log");
+    write(&src.join("skipdir/inner.txt"), "inner");
+    write(&dst.join("keep.log"), "old log");
+    write(&dst.join("skipdir/old.txt"), "old dir file");
+    let contents = contents_arg(&src);
+    let out = run(&[
+        "--delete",
+        "--exclude",
+        "*.log",
+        "--exclude",
+        "skipdir/",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dst.join("keep.log").exists());
+    assert!(dst.join("skipdir/old.txt").exists());
+
+    let out = run(&[
+        "--delete",
+        "--delete-excluded",
+        "--exclude",
+        "*.log",
+        "--exclude",
+        "skipdir/",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dst.join("keep.log").exists());
+    assert!(!dst.join("skipdir").exists());
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "a");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn delete_excluded_honors_max_delete() {
+    let base = tree("delete-excl-max");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "a");
+    write(&src.join("ignored.log"), "source");
+    write(&dst.join("ignored.log"), "old");
+    write(&dst.join("a.txt"), "old-a");
+    let contents = contents_arg(&src);
+    let out = run(&[
+        "--delete",
+        "--delete-excluded",
+        "--exclude",
+        "*.log",
+        "--max-delete=0",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("maximum number of deletions"));
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old-a");
+    assert_eq!(fs::read_to_string(dst.join("ignored.log")).unwrap(), "old");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn backups_cover_symlinks_directories_and_hardlinks() {
+    let base = tree("backup-kinds");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "shared-new");
+    fs::hard_link(src.join("a.txt"), src.join("b.txt")).unwrap();
+    std::os::unix::fs::symlink("new-target", src.join("link")).unwrap();
+    write(&dst.join("a.txt"), "old-a");
+    write(&dst.join("b.txt"), "old-b");
+    let target = base.join("outside.txt");
+    write(&target, "outside");
+    std::os::unix::fs::symlink("old-target", dst.join("link")).unwrap();
+    write(&dst.join("gone/file.txt"), "gone");
+    let contents = contents_arg(&src);
+    let out = run(&[
+        "-a",
+        "-H",
+        "-b",
+        "--backup-dir=backup",
+        "--delete",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "shared-new");
+    assert_eq!(
+        fs::read_link(dst.join("link")).unwrap(),
+        Path::new("new-target")
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("backup/a.txt")).unwrap(),
+        "old-a"
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("backup/b.txt")).unwrap(),
+        "old-b"
+    );
+    assert_eq!(
+        fs::read_link(dst.join("backup/link")).unwrap(),
+        Path::new("old-target")
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("backup/gone/file.txt")).unwrap(),
+        "gone"
+    );
+    assert!(!dst.join("gone").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn single_file_backup_uses_destination_name() {
+    let base = tree("backup-single");
+    let src = base.join("file.txt");
+    let dst = base.join("out/renamed.txt");
+    write(&src, "new");
+    write(&dst, "old");
+    let out = run(&["-b", &src.to_string_lossy(), &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&dst).unwrap(), "new");
+    assert_eq!(
+        fs::read_to_string(base.join("out/renamed.txt~")).unwrap(),
+        "old"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn failed_backup_cleans_up_staging_file() {
+    let base = tree("backup-fail");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "new");
+    write(&dst.join("a.txt"), "old");
+    write(&dst.join("backup"), "not a directory");
+    // The configured backup directory path resolves to a regular file.
+    let contents = contents_arg(&src);
+    let out = run(&[
+        "-b",
+        "--backup-dir=backup",
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+    for entry in fs::read_dir(&dst).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(!name.starts_with(".sy-stage-"), "left stage file: {name}");
+    }
     let _ = fs::remove_dir_all(&base);
 }
 

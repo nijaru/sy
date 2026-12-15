@@ -1416,15 +1416,6 @@ fn run_with_source_at(
         dest_root_created: false,
         umask: current_umask(),
     };
-    if !engine.ensure_dest_root(dest_root) {
-        return engine.outcome();
-    }
-    if !engine.hold_dest_root(dest_root) {
-        return engine.outcome();
-    }
-    let dest_root_observed = fs::symlink_metadata(dest_root)
-        .map(|meta| Observed::from_metadata(OsString::new(), &meta))
-        .ok();
     if engine.options.delete {
         if let Some(max) = engine.options.max_delete {
             match engine.count_deletable(rel, dest_root, true) {
@@ -1440,6 +1431,15 @@ fn run_with_source_at(
             }
         }
     }
+    if !engine.ensure_dest_root(dest_root) {
+        return engine.outcome();
+    }
+    if !engine.hold_dest_root(dest_root) {
+        return engine.outcome();
+    }
+    let dest_root_observed = fs::symlink_metadata(dest_root)
+        .map(|meta| Observed::from_metadata(OsString::new(), &meta))
+        .ok();
     let dest_root_created = engine.dest_root_created;
     engine.process_directory(
         rel,
@@ -1893,6 +1893,11 @@ impl<'a> Engine<'a> {
             let dest = dest_entry.filter(|_| take_dest);
             let child_rel = rel.join(&source.name);
             if self.excluded(&child_rel, source.kind == Kind::Directory) {
+                if self.options.delete_excluded {
+                    if let Some(dest) = dest {
+                        dest_only.push(dest.clone());
+                    }
+                }
                 continue;
             }
             let dest_path = dest_dir.join(&source.name);
@@ -2587,13 +2592,12 @@ impl<'a> Engine<'a> {
         true
     }
 
-    fn record_deletion(&mut self, rel: &Path) -> bool {
+    fn check_delete_budget(&mut self, rel: &Path) -> bool {
         if let Some(max) = self.options.max_delete {
             if self.stats.entries_deleted >= max {
                 return self.fail(rel, "maximum number of deletions exceeded");
             }
         }
-        self.stats.entries_deleted = self.stats.entries_deleted.saturating_add(1);
         true
     }
 
@@ -2603,22 +2607,6 @@ impl<'a> Engine<'a> {
         }
         match entry.kind {
             Kind::Directory => {
-                match fs::symlink_metadata(path) {
-                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-                    Ok(_) => {
-                        return self.fail(
-                            rel,
-                            "destination directory changed into a non-directory during deletion",
-                        );
-                    }
-                    Err(error) => {
-                        return self.fail_io(
-                            rel,
-                            "cannot inspect destination directory before deletion",
-                            &error,
-                        );
-                    }
-                }
                 let children = match self.list_dest(rel, path) {
                     Ok(children) => children,
                     Err(error) => return self.fail_error(error),
@@ -2635,14 +2623,14 @@ impl<'a> Engine<'a> {
                     }
                 }
                 if all_removed {
+                    if !self.check_delete_budget(rel) {
+                        return false;
+                    }
                     if !self.options.dry_run {
-                        let removed = match self.dest_parent_fd(rel) {
-                            Some((parent_fd, name)) => {
-                                unlinkat_fd(&parent_fd, &name, libc::AT_REMOVEDIR)
-                            }
-                            None => fs::remove_dir(path),
+                        let Some((parent_fd, name)) = self.dest_parent_fd(rel) else {
+                            return self.fail(rel, "cannot open destination directory");
                         };
-                        if let Err(error) = removed {
+                        if let Err(error) = unlinkat_fd(&parent_fd, &name, libc::AT_REMOVEDIR) {
                             return self.fail_io(
                                 rel,
                                 "cannot remove destination directory",
@@ -2650,29 +2638,30 @@ impl<'a> Engine<'a> {
                             );
                         }
                     }
-                    if !self.record_deletion(rel) {
-                        return false;
-                    }
+                    self.stats.entries_deleted = self.stats.entries_deleted.saturating_add(1);
                 }
                 true
             }
             _ => {
+                if !self.check_delete_budget(rel) {
+                    return false;
+                }
                 if !self.options.dry_run {
                     if self.options.backup {
                         if let Err(error) = self.move_to_backup(rel, path) {
                             return self.fail_error(error);
                         }
                     } else {
-                        let removed = match self.dest_parent_fd(rel) {
-                            Some((parent_fd, name)) => unlinkat_fd(&parent_fd, &name, 0),
-                            None => fs::remove_file(path),
+                        let Some((parent_fd, name)) = self.dest_parent_fd(rel) else {
+                            return self.fail(rel, "cannot open destination directory");
                         };
-                        if let Err(error) = removed {
+                        if let Err(error) = unlinkat_fd(&parent_fd, &name, 0) {
                             return self.fail_io(rel, "cannot remove destination entry", &error);
                         }
                     }
                 }
-                self.record_deletion(rel)
+                self.stats.entries_deleted = self.stats.entries_deleted.saturating_add(1);
+                true
             }
         }
     }
@@ -2683,41 +2672,53 @@ impl<'a> Engine<'a> {
         dest_dir: &Path,
         source_present: bool,
     ) -> Result<(u64, bool), SyncError> {
-        let source_names: HashSet<OsString> = if source_present {
-            self.access
-                .list_dir(rel)?
-                .iter()
-                .map(|entry| entry.name.clone())
-                .collect()
+        let source_entries = if source_present {
+            Some(self.access.list_dir(rel)?)
         } else {
-            HashSet::new()
+            None
         };
         let dest_entries = self.list_dest(rel, dest_dir)?;
         let mut total: u64 = 0;
         let mut all = true;
         for dest in &dest_entries {
             let child_rel = rel.join(&dest.name);
-            if self.excluded(&child_rel, dest.kind == Kind::Directory)
-                && !self.options.delete_excluded
-            {
+            let source_match = source_entries
+                .as_ref()
+                .and_then(|entries| entries.iter().find(|entry| entry.name == dest.name));
+            if let Some(source) = source_match {
+                let source_excluded = self.excluded(&child_rel, source.kind == Kind::Directory);
+                if source_excluded {
+                    if !self.options.delete_excluded {
+                        all = false;
+                        continue;
+                    }
+                } else if dest.kind == Kind::Directory && source.kind == Kind::Directory {
+                    let (count, full) =
+                        self.count_deletable(&child_rel, &dest_dir.join(&dest.name), true)?;
+                    total = total.saturating_add(count);
+                    if !full {
+                        all = false;
+                    }
+                    continue;
+                } else {
+                    continue;
+                }
+            }
+            let dest_excluded = self.excluded(&child_rel, dest.kind == Kind::Directory);
+            if dest_excluded && !self.options.delete_excluded {
                 all = false;
                 continue;
             }
             if dest.kind == Kind::Directory {
-                let matched = source_names.contains(&dest.name);
                 let (count, full) =
-                    self.count_deletable(&child_rel, &dest_dir.join(&dest.name), matched)?;
+                    self.count_deletable(&child_rel, &dest_dir.join(&dest.name), false)?;
                 total = total.saturating_add(count);
-                if matched {
-                    if !full {
-                        all = false;
-                    }
-                } else if full {
+                if full {
                     total = total.saturating_add(1);
                 } else {
                     all = false;
                 }
-            } else if !source_names.contains(&dest.name) {
+            } else {
                 total = total.saturating_add(1);
             }
         }
