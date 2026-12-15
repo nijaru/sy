@@ -10,8 +10,8 @@ use crate::engine::{
     build_signature_map, delta_block_size, list_immediate, metadata_identity,
     open_root_relative_file, parent_or_current, parse_ignore_rules, read_root_ignore_bytes,
     read_root_relative_link, remove_root_relative_entry, run_remote, run_single_file,
-    scan_delta_ops, DeltaOp, DeltaSignature, FilterRule, Kind, Observed, Options, Outcome,
-    SourceAccess, SourceInput, Stats, SyncError,
+    run_single_file_with_obs, scan_delta_ops, DeltaOp, DeltaSignature, FilterRule, Kind, Observed,
+    Options, Outcome, SourceAccess, SourceInput, Stats, SyncError,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -236,6 +236,9 @@ enum Message {
         rel: Vec<u8>,
     },
     ObserveDir {
+        rel: Vec<u8>,
+    },
+    ObserveEntry {
         rel: Vec<u8>,
     },
     ReadIgnore {
@@ -582,6 +585,29 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
         match self.recv(rel)? {
             Message::Observed { entry } => Ok(Some(observed_from_wire(entry, rel, false)?)),
             Message::FileError { message } => Err(SyncError::at(rel, message)),
+            other => Err(SyncError::at(
+                rel,
+                format!("unexpected wire message: {other:?}"),
+            )),
+        }
+    }
+    fn observe_entry(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
+        self.send(
+            &Message::ObserveEntry {
+                rel: path_bytes(rel),
+            },
+            rel,
+        )?;
+        match self.recv(rel)? {
+            Message::Listing { entries, error } => {
+                if let Some(message) = error {
+                    return Err(SyncError::at(rel, message));
+                }
+                match entries.into_iter().next() {
+                    Some(entry) => Ok(Some(entry_from_wire(entry, rel)?)),
+                    None => Ok(None),
+                }
+            }
             other => Err(SyncError::at(
                 rel,
                 format!("unexpected wire message: {other:?}"),
@@ -1053,6 +1079,28 @@ fn serve_loop<R: Read, W: Write>(
                     })?,
                 }
             }
+            Message::ObserveEntry { rel } => {
+                let rel_path = path_from_bytes(&rel);
+                match crate::engine::observe_entry_root_relative(
+                    root,
+                    &rel_path,
+                    preserve_xattrs,
+                    preserve_acls,
+                ) {
+                    Ok(Some(observed)) => io.write_message(&Message::Listing {
+                        entries: vec![entry_to_wire(&observed)],
+                        error: None,
+                    })?,
+                    Ok(None) => io.write_message(&Message::Listing {
+                        entries: Vec::new(),
+                        error: None,
+                    })?,
+                    Err(error) => io.write_message(&Message::Listing {
+                        entries: Vec::new(),
+                        error: Some(error.message),
+                    })?,
+                }
+            }
             Message::ReadIgnore { rel } => {
                 let rel_path = path_from_bytes(&rel);
                 match read_root_ignore_bytes(root, &rel_path) {
@@ -1367,6 +1415,11 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for SubdirAccess<'_, R,
         self.inner.observe(&mapped)
     }
 
+    fn observe_entry(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
+        let mapped = self.mapped(rel);
+        self.inner.observe_entry(&mapped)
+    }
+
     fn root_ignore_rules(&mut self, source_rel: &Path) -> Result<Vec<FilterRule>, SyncError> {
         let mapped = self.mapped(source_rel);
         self.inner.root_ignore_rules(&mapped)
@@ -1445,34 +1498,32 @@ pub fn run_pull_file(
         };
     }
     let mut access = RemoteAccess::new(io.reader, io.writer);
-    let outcome = match access.list_dir(Path::new("")) {
-        Ok(entries) => match entries.iter().find(|entry| entry.name == file_name) {
-            Some(observed) if observed.kind == Kind::Directory => {
-                let observed = observed.clone();
-                let target = match &dest_name {
-                    Some(name) => dest_root.join(name).join(&file_name),
-                    None => dest_root.join(&file_name),
-                };
-                let mut sub = SubdirAccess {
-                    inner: &mut access,
-                    prefix: PathBuf::from(&file_name),
-                };
-                run_remote(&mut sub, &target, Some(observed), options)
-            }
-            Some(_) => run_single_file(
-                &mut access,
-                dest_root,
-                &file_name,
-                dest_name.as_deref(),
-                options,
-            ),
-            None => Outcome {
-                stats: Stats::default(),
-                error: Some(SyncError::at(
-                    Path::new(&file_name),
-                    "remote source entry not found",
-                )),
-            },
+    let outcome = match access.observe_entry(Path::new(&file_name)) {
+        Ok(Some(observed)) if observed.kind == Kind::Directory => {
+            let target = match &dest_name {
+                Some(name) => dest_root.join(name).join(&file_name),
+                None => dest_root.join(&file_name),
+            };
+            let mut sub = SubdirAccess {
+                inner: &mut access,
+                prefix: PathBuf::from(&file_name),
+            };
+            run_remote(&mut sub, &target, Some(observed), options)
+        }
+        Ok(Some(observed)) => run_single_file_with_obs(
+            &mut access,
+            dest_root,
+            &file_name,
+            dest_name.as_deref(),
+            observed,
+            options,
+        ),
+        Ok(None) => Outcome {
+            stats: Stats::default(),
+            error: Some(SyncError::at(
+                Path::new(&file_name),
+                "remote source entry not found",
+            )),
         },
         Err(error) => Outcome {
             stats: Stats::default(),

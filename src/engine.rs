@@ -786,6 +786,63 @@ fn observe_dir_fd(
     Ok(observed)
 }
 
+pub(crate) fn observe_entry_fd(
+    root: &File,
+    rel: &Path,
+    preserve_xattrs: bool,
+    preserve_acls: bool,
+) -> Result<Option<Observed>, SyncError> {
+    validate_rel(rel)?;
+    let (parent, name) = open_rel_parent_and_name(root, rel)?;
+    let c = c_string(&name, rel)?;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            c.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(sync_io_error(rel, "cannot inspect source entry", &error));
+    }
+    let mut observed = observed_from_stat(name, &stat);
+    if (preserve_xattrs || preserve_acls) && matches!(observed.kind, Kind::File | Kind::Directory) {
+        match open_at(
+            &parent,
+            &observed.name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) {
+            Ok(child) => {
+                observed.xattrs =
+                    read_xattrs_and_acls_fd(&child, preserve_xattrs, preserve_acls, rel)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(error) => {
+                return Err(sync_io_error(rel, "cannot open source entry", &error));
+            }
+        }
+    }
+    Ok(Some(observed))
+}
+
+pub(crate) fn observe_entry_root_relative(
+    root: &Path,
+    rel: &Path,
+    preserve_xattrs: bool,
+    preserve_acls: bool,
+) -> Result<Option<Observed>, SyncError> {
+    validate_rel(rel)?;
+    let root_fd = open_root_fd(root)
+        .map_err(|error| sync_io_error(rel, "cannot open source root", &error))?;
+    observe_entry_fd(&root_fd, rel, preserve_xattrs, preserve_acls)
+}
+
 pub(crate) fn observe_root_relative(
     root: &Path,
     rel: &Path,
@@ -1135,6 +1192,20 @@ pub trait SourceInput {
 pub trait SourceAccess {
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError>;
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError>;
+    /// Observe one named entry without listing its parent. The
+    /// default falls back to listing; local and remote sources
+    /// override it so single-file operands stay O(1) in the
+    /// parent directory size and never touch siblings.
+    fn observe_entry(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
+        let Some(name) = rel.file_name() else {
+            return Err(SyncError::at(rel, "source path has no final component"));
+        };
+        let parent = rel.parent().unwrap_or(Path::new(""));
+        Ok(self
+            .list_dir(parent)?
+            .into_iter()
+            .find(|entry| entry.name == name))
+    }
     fn root_ignore_rules(&mut self, _source_rel: &Path) -> Result<Vec<FilterRule>, SyncError> {
         Ok(Vec::new())
     }
@@ -1356,6 +1427,14 @@ impl SourceAccess for LocalAccess {
         let dir = open_rel_dir(self.root_fd(rel)?, rel)?;
         observe_dir_fd(&dir, rel, self.preserve_xattrs, self.preserve_acls).map(Some)
     }
+    fn observe_entry(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
+        observe_entry_fd(
+            self.root_fd(rel)?,
+            rel,
+            self.preserve_xattrs,
+            self.preserve_acls,
+        )
+    }
     fn root_ignore_rules(&mut self, source_rel: &Path) -> Result<Vec<FilterRule>, SyncError> {
         let root = self.root_fd(source_rel)?;
         match read_ignore_at(root, source_rel)? {
@@ -1551,21 +1630,15 @@ pub fn run_single_file(
     options: Options,
 ) -> Outcome {
     let rel = Path::new(file_name);
-    let entries = match access.list_dir(Path::new("")) {
-        Ok(entries) => entries,
+    let source_obs = match access.observe_entry(rel) {
+        Ok(Some(observed)) => observed,
+        Ok(None) => return error_outcome(SyncError::at(rel, "source entry not found")),
         Err(error) => return error_outcome(error),
-    };
-    let Some(source_obs) = entries
-        .iter()
-        .find(|entry| entry.name == file_name)
-        .cloned()
-    else {
-        return error_outcome(SyncError::at(rel, "source entry not found"));
     };
     run_single_file_with_obs(access, dest_root, file_name, dest_name, source_obs, options)
 }
 
-fn run_single_file_with_obs(
+pub(crate) fn run_single_file_with_obs(
     access: &mut dyn SourceAccess,
     dest_root: &Path,
     file_name: &OsStr,

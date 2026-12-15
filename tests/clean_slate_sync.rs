@@ -2224,6 +2224,43 @@ fn remote_single_file_pull_and_push() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn remote_single_file_pull_ignores_unreadable_sibling() {
+    let uid_out = Command::new("id").arg("-u").output().unwrap();
+    let uid: u32 = String::from_utf8_lossy(&uid_out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(1);
+    if uid == 0 {
+        return; // Root bypasses permission checks.
+    }
+    let base = tree("remote-file-sibling");
+    let shim = ssh_shim(&base);
+    let remote_src = base.join("remote-src");
+    let dst = base.join("dst");
+    write(&remote_src.join("want.txt"), "want");
+    write(&remote_src.join("secret.txt"), "secret");
+    fs::set_permissions(
+        remote_src.join("secret.txt"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    let operand = format!("fakehost:{}", remote_src.join("want.txt").display());
+    let out = run_with_shim(&shim, &["-X", &operand, &dst.to_string_lossy()]);
+    let _ = fs::set_permissions(
+        remote_src.join("secret.txt"),
+        fs::Permissions::from_mode(0o644),
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("want.txt")).unwrap(), "want");
+    let _ = fs::remove_dir_all(&base);
+}
+
 fn acl_probe(path: &std::path::Path) -> bool {
     // Only platforms exposing POSIX ACLs as system.posix_acl_*
     // pseudo-xattrs can carry them through this build; elsewhere

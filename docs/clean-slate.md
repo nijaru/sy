@@ -96,7 +96,7 @@ git diff --exit-code man/sy.1
 
 At the last local run: 8 unit tests (CLI spec, engine
 confinement/rolling-hash/relative-validation/delta scan, wire name and
-delta block-size validation) and 73 integration tests pass on macOS. The
+delta block-size validation) and 74 integration tests pass on macOS. The
 same suite passes inside a Debian Bookworm Linux container with Rust 1.99.1
 and `acl` installed (including ACL update/removal and remote tests) and
 natively on the desktop Linux host. Fresh desktop benchmark measurements
@@ -140,8 +140,6 @@ verifies the destination outside timing.
   untouched. With `-A` but without `-p`, the final chmod can overwrite
   `ACL_MASK` group bits with the umask-masked group triad; ACL entry sync
   itself is exact.
-- Remote single-file pull lists the parent directory over the wire to find
-  the entry; there is no dedicated single-entry observe RPC yet.
 - `--max-delete` precheck walks the destination tree before the sync walk,
   doubling destination listing cost when the limit is set.
 - No CI run has been observed from this branch yet; the workflow triggers on
