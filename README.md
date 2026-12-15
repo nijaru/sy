@@ -171,7 +171,8 @@ and a symlink will not replace a directory or special file. Selected special
 files (FIFOs, devices, sockets) fail the run when reached.
 
 `-H` recreates hardlink groups and repairs missing links even when file
-content is unchanged. `-X` syncs the exact non-ACL xattr set (adding, updating,
+content is unchanged. Entries skipped by `-u` or `--ignore-existing` stay
+untouched and never supply the contents of other group members. `-X` syncs the exact non-ACL xattr set (adding, updating,
 and removing extra attributes); `-A` syncs the Linux POSIX ACL xattrs and does
 nothing on platforms without that store. `--remove-source-files` unlinks a
 regular file or symlink only after its publication succeeds (including each
@@ -217,7 +218,8 @@ Remote operands use `[user@]host:path`. The client runs
 `ssh -T [-l user] -- host sy __serve`, so `~/.ssh/config` aliases and options
 work. `__serve` is an internal agent entry point; stdout carries a framed
 postcard wire protocol (private version 2) and stderr is inherited. Both
-sides must run the same build. There are no timeout, bandwidth limit, port,
+sides must run the same build. A nonzero SSH exit fails the run even if the
+files have already been published. There are no timeout, bandwidth limit, port,
 or extra-SSH-argument flags; use an SSH config alias for connection settings.
 
 PUSH runs the destination engine on the remote agent; PULL runs it locally

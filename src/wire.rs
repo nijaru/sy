@@ -1350,8 +1350,23 @@ fn hello_io<R: Read, W: Write>(
     }
 }
 
-fn finish_child(child: &mut Child) {
-    let _ = child.wait();
+fn finish_child(mut child: Child, mut outcome: Outcome) -> Outcome {
+    // Always reap ssh, but retain the more specific transfer error if present.
+    let status = child.wait();
+    if outcome.error.is_none() {
+        outcome.error = match status {
+            Ok(status) if status.success() => None,
+            Ok(status) => Some(SyncError::at(
+                Path::new(""),
+                format!("ssh failed: {status}"),
+            )),
+            Err(error) => Some(SyncError::at(
+                Path::new(""),
+                format!("cannot wait for ssh: {error}"),
+            )),
+        };
+    }
+    outcome
 }
 
 pub fn run_pull(operand: &RemoteOperand, dest_root: &Path, options: Options) -> Outcome {
@@ -1365,8 +1380,7 @@ pub fn run_pull(operand: &RemoteOperand, dest_root: &Path, options: Options) -> 
         }
     };
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        finish_child(&mut child);
-        return error_outcome("ssh pipes unavailable");
+        return finish_child(child, error_outcome("ssh pipes unavailable"));
     };
     let mut io = FrameIo {
         reader: io::BufReader::new(stdout),
@@ -1380,19 +1394,20 @@ pub fn run_pull(operand: &RemoteOperand, dest_root: &Path, options: Options) -> 
         None,
     ) {
         drop(io);
-        finish_child(&mut child);
-        return Outcome {
-            stats: Stats::default(),
-            error: Some(error),
-        };
+        return finish_child(
+            child,
+            Outcome {
+                stats: Stats::default(),
+                error: Some(error),
+            },
+        );
     }
     let mut access = RemoteAccess::new(io.reader, io.writer);
     access.cancelled = options.cancelled.clone();
     let outcome = run_remote(&mut access, dest_root, None, options);
     let _ = access.send(&Message::Close, Path::new(""));
     drop(access);
-    finish_child(&mut child);
-    outcome
+    finish_child(child, outcome)
 }
 
 struct SubdirAccess<'a, R: Read + 'static, W: Write + 'static> {
@@ -1488,8 +1503,7 @@ pub fn run_pull_file(
         }
     };
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        finish_child(&mut child);
-        return error_outcome("ssh pipes unavailable");
+        return finish_child(child, error_outcome("ssh pipes unavailable"));
     };
     let mut io = FrameIo {
         reader: io::BufReader::new(stdout),
@@ -1497,11 +1511,13 @@ pub fn run_pull_file(
     };
     if let Err(error) = hello_io(&mut io, DIRECTION_PULL, &parent, &options, None) {
         drop(io);
-        finish_child(&mut child);
-        return Outcome {
-            stats: Stats::default(),
-            error: Some(error),
-        };
+        return finish_child(
+            child,
+            Outcome {
+                stats: Stats::default(),
+                error: Some(error),
+            },
+        );
     }
     let mut access = RemoteAccess::new(io.reader, io.writer);
     access.cancelled = options.cancelled.clone();
@@ -1539,8 +1555,7 @@ pub fn run_pull_file(
     };
     let _ = access.send(&Message::Close, Path::new(""));
     drop(access);
-    finish_child(&mut child);
-    outcome
+    finish_child(child, outcome)
 }
 
 pub fn run_push(
@@ -1560,8 +1575,7 @@ pub fn run_push(
         }
     };
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        finish_child(&mut child);
-        return error_outcome("ssh pipes unavailable");
+        return finish_child(child, error_outcome("ssh pipes unavailable"));
     };
     let mut io = FrameIo {
         reader: io::BufReader::new(stdout),
@@ -1572,11 +1586,13 @@ pub fn run_push(
         .map(|(name, dest_name)| (name.as_os_str(), dest_name.as_deref()));
     if let Err(error) = hello_io(&mut io, DIRECTION_PUSH, dest_root, &options, single_arg) {
         drop(io);
-        finish_child(&mut child);
-        return Outcome {
-            stats: Stats::default(),
-            error: Some(error),
-        };
+        return finish_child(
+            child,
+            Outcome {
+                stats: Stats::default(),
+                error: Some(error),
+            },
+        );
     }
     let source = source_root.to_path_buf();
     let preserve_xattrs = options.preserve_xattrs;
@@ -1587,14 +1603,13 @@ pub fn run_push(
         serve_loop(&mut io, &source, preserve_xattrs, preserve_acls, compress)
             .map_err(|error| error.to_string())
     });
-    let joined = responder.join();
-    finish_child(&mut child);
-    match joined {
+    let outcome = match responder.join() {
         Ok(Ok(Some(Message::Outcome { stats, error }))) => outcome_from_wire(stats, error),
         Ok(Ok(_)) => error_outcome("push agent ended without an outcome"),
         Ok(Err(message)) => error_outcome(message),
         Err(_) => error_outcome("wire responder panicked"),
-    }
+    };
+    finish_child(child, outcome)
 }
 
 #[cfg(test)]

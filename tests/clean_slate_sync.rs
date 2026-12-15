@@ -807,6 +807,52 @@ fn run_with_shim(shim: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn ssh_exit_failure_after_transfer_is_not_success() {
+    let base = tree("ssh-late-error");
+    let shim = ssh_shim(&base);
+    fs::write(
+        shim.join("ssh"),
+        "#!/bin/sh\n\"$SY_BIN\" __serve || exit 1\nexit 42\n",
+    )
+    .unwrap();
+    let src = base.join("src");
+    write(&src.join("file"), "payload");
+    let from = contents_arg(&src);
+    let remote = format!("host:{from}");
+    for (name, source, prefix) in [
+        ("pull", remote.clone(), ""),
+        ("file", format!("{remote}file"), ""),
+        ("push", from, "host:"),
+    ] {
+        let dst = base.join(name);
+        fs::create_dir(&dst).unwrap();
+        let out = run_with_shim(
+            &shim,
+            &["-a", &source, &format!("{prefix}{}/", dst.display())],
+        );
+        assert_eq!(fs::read_to_string(dst.join("file")).unwrap(), "payload");
+        assert!(!out.status.success(), "{name} ignored ssh exit");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("ssh") && error.contains("42"),
+            "{name}: {error}"
+        );
+    }
+    let out = run_with_shim(
+        &shim,
+        &[
+            "-a",
+            &format!("{remote}missing"),
+            &base.join("missing").to_string_lossy(),
+        ],
+    );
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("not found"), "{error}");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn syignore_file_filters_source_tree() {
     let base = tree("syignore");
     let src = base.join("src");
@@ -2521,31 +2567,87 @@ fn suffix_backup_collision_does_not_fail() {
 }
 
 #[test]
-fn hardlink_skipped_first_links_to_destination() {
+fn hardlink_skipped_first_is_not_a_copy_source() {
     use std::os::unix::fs::MetadataExt;
     let base = tree("hardlink-skip-first");
+    let shim = ssh_shim(&base);
+    for (mode, flag) in [
+        ("local", "--ignore-existing"),
+        ("push", "-u"),
+        ("pull", "--ignore-existing"),
+    ] {
+        let src = base.join(mode).join("src");
+        let dst = base.join(mode).join("dst");
+        write(&src.join("a"), "source");
+        for name in ["b", "c"] {
+            fs::hard_link(src.join("a"), src.join(name)).unwrap();
+        }
+        write(&dst.join("a"), "unrelated");
+        let newer = fs::metadata(src.join("a")).unwrap().modified().unwrap()
+            + std::time::Duration::from_secs(60);
+        set_mtime(&dst.join("a"), newer);
+        let from = if mode == "pull" {
+            format!("host:{}", contents_arg(&src))
+        } else {
+            contents_arg(&src)
+        };
+        let to = if mode == "push" {
+            format!("host:{}", dst.display())
+        } else {
+            dst.display().to_string()
+        };
+        let out = run_with_shim(
+            &shim,
+            &["-a", "-H", flag, "--remove-source-files", &from, &to],
+        );
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read_to_string(dst.join("a")).unwrap(), "unrelated");
+        assert_eq!(fs::read_to_string(src.join("a")).unwrap(), "source");
+        assert_eq!(
+            fs::read_to_string(dst.join("b")).unwrap(),
+            "source",
+            "{mode}"
+        );
+        assert_eq!(
+            fs::metadata(dst.join("b")).unwrap().ino(),
+            fs::metadata(dst.join("c")).unwrap().ino()
+        );
+        assert!(!src.join("b").exists() && !src.join("c").exists());
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn hardlink_last_member_survives_removal_across_directories() {
+    use std::os::unix::fs::MetadataExt;
+    let base = tree("hardlink-last-member");
     let src = base.join("src");
     let dst = base.join("dst");
-    write(&src.join("a.txt"), "source");
-    fs::hard_link(src.join("a.txt"), src.join("b.txt")).unwrap();
-    write(&dst.join("a.txt"), "dest");
+    write(&src.join("a"), "source");
+    fs::create_dir(src.join("sub")).unwrap();
+    fs::hard_link(src.join("a"), src.join("sub/b")).unwrap();
     let out = run(&[
         "-a",
         "-H",
-        "--ignore-existing",
-        &(src.to_string_lossy().to_string() + "/"),
+        "--remove-source-files",
+        &contents_arg(&src),
         &dst.to_string_lossy(),
     ]);
     assert!(
         out.status.success(),
-        "stderr: {}",
+        "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "dest");
-    assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "dest");
-    let a = fs::metadata(dst.join("a.txt")).unwrap();
-    let b = fs::metadata(dst.join("b.txt")).unwrap();
-    assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+    assert_eq!(
+        fs::metadata(dst.join("a")).unwrap().ino(),
+        fs::metadata(dst.join("sub/b")).unwrap().ino()
+    );
+    assert!(!src.join("a").exists() && !src.join("sub/b").exists());
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]

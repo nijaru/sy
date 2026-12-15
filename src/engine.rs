@@ -2649,8 +2649,9 @@ impl<'a> Engine<'a> {
             self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
             return true;
         }
+        // Policy skips say nothing about the destination's content or type.
+        // Never use one as the link source for a later selected member.
         if self.options.ignore_existing && dest.is_some() {
-            self.note_hardlink(source, &dest_rel);
             self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
             return true;
         }
@@ -2663,13 +2664,16 @@ impl<'a> Engine<'a> {
                 );
             }
             if self.options.update_only && meta.modified() > source.modified() {
-                self.note_hardlink(source, &dest_rel);
                 self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
                 return true;
             }
         }
 
-        let hardlink_identity = if self.options.preserve_hardlinks && source.nlink > 1 {
+        // Earlier removals may have left the last member with just one name
+        // by the time its directory is listed. Look up, but don't register, it.
+        let hardlink_identity = if self.options.preserve_hardlinks
+            && (source.nlink > 1 || self.options.remove_source_files)
+        {
             source.identity
         } else {
             None
