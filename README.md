@@ -1,7 +1,7 @@
 # sy
 
-Fast one-way file synchronization in Rust with a small rsync-style CLI and a
-private remote protocol.
+Fast one-way file synchronization in Rust with a small, opinionated rsync-style
+CLI and a private remote protocol.
 
 > [!WARNING]
 > **Rewrite branch, unreleased.** This checkout is
@@ -64,8 +64,10 @@ The last operand is the destination; all earlier operands are sources. See
 
 A trailing slash on a source directory copies its contents; without one, the
 destination gains a child named after the source. The rule applies to local
-copies and both remote directions. Multiple local sources are allowed; only
-one operand may be remote, and both operands cannot be remote.
+copies and both remote directions. A trailing slash on a single-file
+destination treats it as a directory, even when that directory does not exist
+yet. Multiple local sources are allowed; only one operand may be remote, and
+both operands cannot be remote.
 
 | Flag | Behavior |
 |------|----------|
@@ -73,7 +75,7 @@ one operand may be remote, and both operands cannot be remote.
 | `-p, --perms` | Preserve permission bits |
 | `-t, --times` | Preserve modification times |
 | `-H, --hard-links` | Recreate source hardlink groups |
-| `-X, --xattrs` | Copy extended attributes |
+| `-X, --xattrs` | Copy extended attributes (excluding POSIX ACL pseudo-xattrs) |
 | `-A, --acls` | Copy POSIX access and default ACLs (Linux `system.posix_acl_*`) |
 | `-n, --dry-run` | Report changes and counts; write nothing to the destination |
 | `-v, --verbose` | Print each published entry |
@@ -85,16 +87,18 @@ one operand may be remote, and both operands cannot be remote.
 | `--suffix <SUFFIX>` | Backup suffix, default `~` |
 | `--ignore-existing` | Skip files and symlinks that already exist at the destination |
 | `--existing-only` | Skip files and symlinks missing at the destination; directories still merge |
-| `--size-only` | Skip regular files whose size matches |
-| `-I, --ignore-times` | Skip regular files whose size matches, regardless of timestamp |
+| `--size-only` | Skip data transfer for regular files whose size matches |
+| `-I, --ignore-times` | Always copy regular files, even when size and mtime match |
 | `--modify-window <SEC>` | Treat mtimes within `SEC` seconds as equal; default `0` |
 | `--delete` | Remove destination-only entries |
 | `--delete-excluded` | Also remove destination-only entries matching a filter |
 | `--max-delete <N>` | Refuse the run if more than `N` entries would be deleted |
-| `--no-delta` | Disable delta transfer |
-| `--remove-source-files` | Unlink each regular source file after it is published |
+| `--no-delta` | Disable remote delta transfer (local copies are always whole-file) |
+| `--remove-source-files` | Unlink each transferred source file or symlink after publication |
 | `--exclude <PATTERN>` | Exclude matching paths (repeatable, first match wins) |
 | `--include <PATTERN>` | Include matching paths (repeatable, first match wins) |
+| `--exclude-from <FILE>` | Read exclude patterns from `FILE`, one per line (repeatable) |
+| `--include-from <FILE>` | Read include patterns from `FILE`, one per line (repeatable) |
 
 By default only file contents and directory entries are copied. Pass `-a` or
 `-t` to preserve mtimes so repeated runs can skip unchanged files; without
@@ -102,73 +106,107 @@ time preservation a same-size file with a different mtime is copied again.
 
 `SOURCE... DEST` also accepts single files and symlinks. A lone local file
 source copies to `DEST` itself (renaming it) unless `DEST` is an existing
-directory, in which case it lands inside as `DEST/basename`. With several
-sources, file and symlink sources land inside `DEST`. A remote file source
-behaves the same way for PULL. For PUSH of a file, end the remote destination
-with `/` to place it inside that directory; otherwise the remote path is the
-destination file name.
+directory or ends with `/`, in which case it lands inside as
+`DEST/basename`. With several sources, file and symlink sources land inside
+`DEST`. A remote file source behaves the same way for PULL. For PUSH of a
+file, end the remote destination with `/` to place it inside that directory;
+otherwise the remote path is the destination file name.
 
-### Filters
+Several local directory sources form one merged source tree: trailing-slash
+sources merge at the destination root, named directories mount by basename,
+and file/symlink leaves land by basename. Directories with the same name merge
+their children (the last source supplies directory metadata); conflicts
+between non-directory entries fail instead of overwriting. `--delete` and
+backups evaluate the union, not each source separately. Local source,
+destination, and backup-directory overlaps are refused before writing.
 
-`--include` and `--exclude` are evaluated in command-line order and the first
-match decides. Patterns support `*` and `?` within a path component, `**`
-across components, a trailing `/` for directories only, and anchoring with a
-leading `/` or any `/` inside the pattern. Patterns without a slash match the
-final component. Excluded source directories are not descended; excluded
-destination entries are protected from `--delete` unless `--delete-excluded`
-is given.
+### Filters and ignore files
+
+`--include` and `--exclude` are evaluated in command-line order, including
+patterns expanded by `--include-from` and `--exclude-from` at the position of
+their flags. The first match decides; files support `#` comments, blank lines,
+and a leading `!` to negate the default for that file. Patterns support `*`
+and `?` within a path component, `**` across components, a trailing `/` for
+directories only, and anchoring with a leading `/` or any `/` inside the
+pattern. Patterns without a slash match the final component.
+
+A root `.syignore` file in a directory source supplies additional rules after
+CLI rules, using the same pattern syntax and `!` negation. It is read with
+`O_NOFOLLOW`, must be a regular UTF-8 file under 1 MiB, and applies to that
+source's subtree (`.syignore` files in subdirectories are not loaded). For
+named directory sources its rules are scoped to that mount. Excluded source
+directories are not descended; excluded destination entries are protected
+from `--delete` unless `--delete-excluded` is given. `.syignore` does not
+filter explicitly named single-file operands. The `.syignore` file itself is
+copied like any other entry unless a rule excludes it.
 
 ### Comparison and metadata
 
 Regular files are skipped when size and mtime match (within
-`--modify-window`), unless `-p` sees a mode difference. `--size-only` and
-`-I` skip based on size alone; `-u` additionally keeps a newer destination;
-`--ignore-existing` and `--existing-only` limit which entries are written.
+`--modify-window`). When the quick check says unchanged but requested metadata
+differs, the metadata (permissions, times, xattrs/ACLs) is updated in place
+instead of rewriting file data. `--size-only` skips data transfer based on
+size while still applying requested metadata; `-I` forces regular-file copies;
+`-u` keeps a newer destination; `--ignore-existing` and `--existing-only`
+limit which entries are written.
 
 Files are written to a hidden staging name in the destination directory and
 published with one rename. Source identity, size, and mtime are rechecked at
-the end of the read. Symlinks are copied as symlinks; a destination symlink
+the end of the read; destination entry identity is rechecked before backup,
+metadata updates, deletion, and publication so concurrent replacements stop
+the run instead of being silently overwritten.
+
+Without `-p`, new files and directories receive the source mode masked by the
+local umask, while existing destination file modes are retained on update.
+With `-p`, source modes are applied exactly. Newly created directories stay
+writable while their children are populated and receive final modes postorder;
+existing read-only or mode-000 destination entries are temporarily made
+accessible for required metadata updates and restored or finalized afterward.
+Metadata failures fail the run.
+
+Symlinks are copied as symlinks without following them; a destination symlink
 leaf is never followed. Type mismatches are refused: a regular file will not
 replace a directory or symlink, a directory will not replace a non-directory,
-and a symlink will not replace a directory. Selected special files (FIFOs,
-devices, sockets) fail the run when reached. Directories are merged and their
-permissions, xattrs, ACLs, and mtimes (when requested) are applied after their
-children. With `-a` the destination root receives the source root's metadata
-even for a contents copy.
+and a symlink will not replace a directory or special file. Selected special
+files (FIFOs, devices, sockets) fail the run when reached.
 
-`-H` links later members of a source hardlink group to the first published
-copy. `-X` copies all readable xattrs when requested. `-A` copies the Linux
-POSIX ACL xattrs; platforms without them read nothing. `--remove-source-files`
-unlinks a regular file only after its publication succeeds (including each
-extracted hardlink); skipped files, symlinks, and directories stay.
+`-H` recreates hardlink groups and repairs missing links even when file
+content is unchanged. `-X` syncs the exact non-ACL xattr set (adding, updating,
+and removing extra attributes); `-A` syncs the Linux POSIX ACL xattrs and does
+nothing on platforms without that store. `--remove-source-files` unlinks a
+regular file or symlink only after its publication succeeds (including each
+extracted hardlink); skipped entries and directories stay.
 
 ### Mirror deletion and backups
 
 `--delete` removes destination-only entries after processing the source
 entries of a directory. Deletion is recursive for destination-only
 directories. Filters protect matching destination entries unless
-`--delete-excluded` is set. `--max-delete N` counts the deletable entries for
-the whole tree before any destination write and refuses the run when the count
-exceeds `N`; there is no default limit.
+`--delete-excluded` is set; with `--delete-excluded`, destination entries whose
+source counterparts are excluded are also deleted. `--max-delete N` counts the
+deletable entries for the whole tree before creating the destination or any
+destination write and refuses the run when the count exceeds `N`; there is no
+default limit.
 
-Backups use `rename`: regular files replaced by a regular file, and
-non-directory entries removed by `--delete`, move to `name<suffix>` or to
-`--backup-dir` instead of being unlinked. Existing backup targets are
-overwritten, and the backup destination must be on the same filesystem.
-Numbered backups and backing up symlink overwrites or removed directories are
-not implemented.
+Backups use `rename`: regular files replaced by a regular file, symlinks
+replaced by a symlink, hardlink replacements, and non-directory entries removed
+by `--delete` move to `name<suffix>` or to `--backup-dir` (preserving the
+destination-relative path) instead of being unlinked. Existing backup targets
+are overwritten, and the backup destination must be on the same filesystem.
+Directories removed by `--delete` are not backed up themselves (their files
+are). Numbered backups are not implemented. A failed backup removes its
+staged file.
 
 ### Delta transfer and compression
 
-Changed files of at least 1 MiB (and at most 256 MiB) use delta transfer when
-a non-empty regular destination file exists. The receiver builds block
-signatures from the destination, the source streams copy and literal
-operations, and `--no-delta` forces whole-file copies. Local delta verifies
-copied blocks as it writes and falls back to a full rewrite on mismatch;
-remote delta uses BLAKE3 block signatures. Whole-file remote streams are
-verified end to end with BLAKE3 and the source identity/size/mtime checks. On
-local disk delta can cost more than a whole-file copy; it is aimed at slow
-media and remote links.
+Local copies always write whole files; on local disk this beats delta
+processing. Changed remote files of at least 1 MiB (and at most 256 MiB) use
+delta transfer when a non-empty regular destination file exists: the receiver
+builds BLAKE3 block signatures from the destination, the source streams copy
+and literal operations, and the reconstructed result is checked against a
+BLAKE3 digest. `--no-delta` forces whole-file remote copies. Whole-file remote
+streams are verified end to end with BLAKE3 and source identity/size/mtime
+checks.
 
 `-z` applies zstd compression to streamed whole-file chunks on PUSH and PULL.
 Delta streams are not compressed.
@@ -183,50 +221,39 @@ sides must run the same build. There are no timeout, bandwidth limit, port,
 or extra-SSH-argument flags; use an SSH config alias for connection settings.
 
 PUSH runs the destination engine on the remote agent; PULL runs it locally
-against the remote source. Both directions support filters, deletion,
-filter-protected deletion with `--max-delete`, backups on the destination,
-`-H`, `-X`, `-A`, `-z`, source removal, and delta updates. The agent validates
-wire-supplied relative paths against its configured root and refuses path
-escapes.
+against the remote source. Both directions support filters and source
+`.syignore`, deletion, `--max-delete`, destination backups, `-H`, `-X`, `-A`,
+`-z`, source removal, delta updates, and single files or named directories
+without a trailing slash. The agent validates wire-supplied names and relative
+paths against its configured root and refuses path escapes, bounds frame and
+decompressed chunk sizes, and verifies stream/delta digests.
 
 ## Not implemented yet
 
 This branch drops the old engine rather than carrying its features forward.
 The following 0.6.x surfaces are absent:
 
-- profiles/config files, `.syignore`/`--exclude-from`/`--filter`/
-  `--exclude-template`/`--gitignore`, and `--exclude-vcs`
+- profiles/config files, nested `.syignore` files, `--filter`,
+  `--exclude-template`, `--gitignore`, and `--exclude-vcs`
 - `-L`/`--copy-links`, `-j`/`--parallel`, COW cloning (`clonefileat`,
-  `FICLONE`), numbered backups, directory backup, and directory type exchange
+  `FICLONE`), numbered backups, directory backups, and directory type exchange
 - `--checksum`, `--min-size`/`--max-size`, `--verify`, `--json`,
-  `--itemize-changes`, `--stats`/`--perf`, `--bwlimit`, `--timeout`/`--contimeout`,
-  `--no-perms`/`--no-times`/`--no-links`, and Windows compile support
-- general whole-run preflight, signal/cancellation handling, or rollback. A
-  late error stops further admission and reports the error, leaving
-  independent published work in place. Abrupt process termination can leave
-  `.sy-stage-*` files behind.
+  `--itemize-changes`, `--stats`/`--perf`, `--bwlimit`,
+  `--timeout`/`--contimeout`, `--no-perms`/`--no-times`/`--no-links`, and
+  Windows support
+- whole-tree preflight for ordinary sync, remote overlap detection,
+  signal/cancellation handling, or rollback. A late error stops further
+  admission and reports the error, leaving independent published work in
+  place. Abrupt process termination can leave `.sy-stage-*` files behind.
 
 ## Benchmarks
 
-Desktop Linux evidence and the exact fixture/reproduction notes live in
-[docs/clean-slate.md](docs/clean-slate.md). Median warm-cache release timings
-from interleaved runs with rsync on the same fixture:
-
-| Workload | sy | rsync |
-|----------|---:|------:|
-| Nested tree, 10% edits | 81 ms | 143 ms |
-| Flat tree, 10% edits | 77 ms | 131 ms |
-| Nested fresh copy | 53 ms | 109 ms |
-| Nested unchanged | 11 ms | 66 ms |
-| Deep tree (60 levels), all edited | 8 ms | 55 ms |
-
-Over process pipes with an SSH-like shim, nested PULL edits took 129 ms versus
-85 ms for a local sy copy (still ahead of the 143 ms local rsync). Large-file
-local delta (64 MiB, 100 scattered edits) took about 100 ms versus rsync's
-80 ms; whole-file copy took 17 ms. These are process-pipe measurements, not
-live SSH results.
-
-Run the harness on an idle desktop with release builds:
+Desktop Linux evidence and reproduction notes live in
+[docs/clean-slate.md](docs/clean-slate.md). Earlier interleaved warm-cache
+results on desktop (before the final integrity and buffering pass) beat local
+rsync on nested/flat edits, fresh copies, unchanged runs, and deep trees; run
+the harness below on an idle desktop to refresh the numbers for the current
+commit. Remote pipe timings are process-pipe measurements, not live SSH.
 
 ```bash
 cargo build --locked --release
@@ -240,7 +267,7 @@ from `main`, not this branch.
 ## Documentation
 
 - [docs/clean-slate.md](docs/clean-slate.md): branch status, milestones, and
-  current benchmark evidence
+  benchmark evidence
 - [docs/architecture.md](docs/architecture.md): target design and user-contract
   changes the rewrite is converging on
 - [docs/bulk-execution.md](docs/bulk-execution.md): design rationale from the

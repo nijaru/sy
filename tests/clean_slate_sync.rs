@@ -1106,6 +1106,67 @@ fn remote_named_directory_pull_and_push_keep_basename() {
 }
 
 #[test]
+fn remote_dry_run_and_max_delete_leave_destination_untouched() {
+    let base = tree("remote-safe");
+    let shim = ssh_shim(&base);
+    let remote_src = base.join("remote-src");
+    write(&remote_src.join("a.txt"), "new");
+    let dst = base.join("dst");
+    let operand = format!("fakehost:{}/", remote_src.display());
+    let out = run_with_shim(&shim, &["-a", "-n", &operand, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("1 created"));
+    assert!(!dst.exists());
+
+    write(&dst.join("a.txt"), "old");
+    write(&dst.join("extra.txt"), "x");
+    let out = run_with_shim(
+        &shim,
+        &[
+            "-a",
+            "--delete",
+            "--max-delete=0",
+            &operand,
+            &dst.to_string_lossy(),
+        ],
+    );
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+    assert!(dst.join("extra.txt").exists());
+
+    let local_src = base.join("local-src");
+    write(&local_src.join("b.txt"), "b");
+    let remote_dst = base.join("remote-out");
+    let push_operand = format!("fakehost:{}", remote_dst.display());
+    let contents = contents_arg(&local_src);
+    let out = run_with_shim(&shim, &["-a", "-n", &contents, &push_operand]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!remote_dst.exists());
+
+    let new_dir = base.join("remote-file-dir");
+    let push_file = format!("fakehost:{}/", new_dir.display());
+    let out = run_with_shim(
+        &shim,
+        &[&local_src.join("b.txt").to_string_lossy(), &push_file],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(new_dir.join("b.txt")).unwrap(), "b");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn remote_archive_metadata_hardlinks_and_backups() {
     let base = tree("remote-archive");
     let shim = ssh_shim(&base);
@@ -2206,6 +2267,35 @@ fn acls_preserved_local_and_remote() {
         acl_has_nobody(&dst.join("acl.txt")),
         "local ACL not preserved"
     );
+    let set = std::process::Command::new("setfacl")
+        .args(["-x", "u:nobody", "-m", "u:4242:r--"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(set.success());
+    let out = run(&["-A", &contents, &dst.to_string_lossy()]);
+    assert!(out.status.success());
+    let out = std::process::Command::new("getfacl")
+        .arg(dst.join("acl.txt"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("4242"), "ACL update missing: {text}");
+    assert!(!text.contains("nobody"), "stale ACL entry: {text}");
+    let clear = std::process::Command::new("setfacl")
+        .args(["-b"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(clear.success());
+    let out = run(&["-A", &contents, &dst.to_string_lossy()]);
+    assert!(out.status.success());
+    let out = std::process::Command::new("getfacl")
+        .arg(dst.join("acl.txt"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("4242"), "ACL removal failed: {text}");
 
     let shim = ssh_shim(&base);
     let remote_src = base.join("remote-src");
