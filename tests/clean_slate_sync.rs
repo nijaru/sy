@@ -1694,6 +1694,97 @@ fn delta_update_large_file() {
 }
 
 #[test]
+fn push_batch_reports_publication_failure_with_data_in_flight() {
+    let base = tree("batch-backup-error");
+    let shim = ssh_shim(&base);
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a"), "new content");
+    fs::write(src.join("b"), vec![5; 900_000]).unwrap();
+    write(&dst.join("a"), "old");
+    fs::create_dir(dst.join("a~")).unwrap();
+    let out = run_with_shim(
+        &shim,
+        &[
+            "-a",
+            "-b",
+            "--remove-source-files",
+            &contents_arg(&src),
+            &format!("fake:{}", dst.display()),
+        ],
+    );
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("cannot move destination entry to backup"),
+        "{error}"
+    );
+    assert_eq!(fs::read(dst.join("a")).unwrap(), b"old");
+    assert!(!dst.join("b").exists());
+    assert!(!tree_has_stage_files(&dst));
+    assert!(src.join("a").exists() && src.join("b").exists());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn remote_batches_cross_limits_and_respect_selection() {
+    let base = tree("remote-batches");
+    let shim = ssh_shim(&base);
+    let src = base.join("src");
+    fs::create_dir(&src).unwrap();
+    for i in 0..135 {
+        let size = match i {
+            0..=2 => 512 * 1024,
+            3..=70 => 0,
+            _ => i,
+        };
+        fs::write(src.join(format!("f{i:03}")), vec![i as u8; size]).unwrap();
+    }
+    for push in [false, true] {
+        let dst = base.join(if push { "push" } else { "pull" });
+        write(&dst.join("f072"), "keep");
+        write(&dst.join("f072-extra"), "prune");
+        let from = contents_arg(&src);
+        let to = dst.to_string_lossy().into_owned();
+        let (from, to) = if push {
+            (from, format!("fake:{to}"))
+        } else {
+            (format!("fake:{from}"), to)
+        };
+        let result = run_with_shim(
+            &shim,
+            &[
+                "-a",
+                "-z",
+                "--ignore-existing",
+                "--exclude=f074",
+                "--delete",
+                &from,
+                &to,
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!dst.join("f072-extra").exists());
+        for i in 0..135 {
+            let name = format!("f{i:03}");
+            match i {
+                72 => assert_eq!(fs::read(dst.join(&name)).unwrap(), b"keep"),
+                74 => assert!(!dst.join(&name).exists()),
+                _ => assert_eq!(
+                    fs::read(src.join(&name)).unwrap(),
+                    fs::read(dst.join(&name)).unwrap()
+                ),
+            }
+        }
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn remote_delta_pull_and_push() {
     let base = tree("remote-delta");
     let shim = ssh_shim(&base);

@@ -11,10 +11,12 @@ use crate::engine::{
     parent_or_current, parse_ignore_rules, read_root_ignore_bytes, read_root_relative_link,
     remove_root_relative_entry, run_remote, run_single_file, run_single_file_with_obs,
     stream_delta, DeltaOp, DeltaSignature, FileIdentity, FilterRule, Kind, Observed, Options,
-    Outcome, SignatureEntry, SourceAccess, SourceInput, SourceStamp, Stats, SyncError,
+    Outcome, SignatureEntry, SourceAccess, SourceInput, SourceStamp, Stats, SyncError, BATCH_BYTES,
+    BATCH_FILES,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -25,7 +27,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
 const DIRECTION_PULL: u8 = 0;
@@ -213,6 +215,25 @@ struct ErrorWire {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct FileRequest {
+    rel: Vec<u8>,
+    identity: Option<FileIdentity>,
+    size: u64,
+    modified: (i64, u32),
+}
+
+impl FileRequest {
+    fn new(rel: &Path, observed: &Observed) -> Self {
+        Self {
+            rel: path_bytes(rel),
+            identity: observed.identity,
+            size: observed.size,
+            modified: (observed.modified_seconds, observed.modified_nanoseconds),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum Message {
     Hello {
         version: u32,
@@ -248,11 +269,7 @@ enum Message {
         entries: Vec<EntryWire>,
         error: Option<String>,
     },
-    GetFile {
-        rel: Vec<u8>,
-        identity: Option<FileIdentity>,
-        size: u64,
-    },
+    GetFiles(Vec<FileRequest>),
     FileStart {
         identity: FileIdentity,
         size: u64,
@@ -336,7 +353,11 @@ impl<R: Read, W: Write> FrameIo<R, W> {
         // when full and on the terminal frame below flushing; a
         // flush per 64 KiB chunk was measured as pure syscall cost.
         match message {
-            Message::Chunk { .. } | Message::DeltaData { .. } | Message::DeltaCopy { .. } => Ok(()),
+            Message::FileStart { .. }
+            | Message::FileEnd { .. }
+            | Message::Chunk { .. }
+            | Message::DeltaData { .. }
+            | Message::DeltaCopy { .. } => Ok(()),
             _ => self.writer.flush(),
         }
     }
@@ -369,6 +390,7 @@ fn validate_wire_name(bytes: &[u8]) -> Result<OsString, String> {
 struct RemoteAccess<R: Read, W: Write> {
     io: Rc<RefCell<FrameIo<R, W>>>,
     cancelled: Arc<AtomicBool>,
+    requested: VecDeque<PathBuf>,
 }
 
 impl<R: Read, W: Write> RemoteAccess<R, W> {
@@ -376,9 +398,15 @@ impl<R: Read, W: Write> RemoteAccess<R, W> {
         Self {
             io: Rc::new(RefCell::new(FrameIo { reader, writer })),
             cancelled: Arc::new(AtomicBool::new(false)),
+            requested: VecDeque::new(),
         }
     }
     fn send(&self, message: &Message, rel: &Path) -> Result<(), SyncError> {
+        if !self.requested.is_empty()
+            && !matches!(message, Message::Close | Message::Outcome { .. })
+        {
+            return Err(SyncError::at(rel, "unconsumed file replies"));
+        }
         self.io
             .borrow_mut()
             .write_message(message)
@@ -573,6 +601,22 @@ fn entry_to_wire(observed: &Observed) -> EntryWire {
 }
 
 impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> {
+    fn batches_files(&self) -> bool {
+        true
+    }
+
+    fn request_files(&mut self, dir: &Path, files: &[Observed]) -> Result<(), SyncError> {
+        let paths: VecDeque<_> = files.iter().map(|file| dir.join(&file.name)).collect();
+        let requests = paths
+            .iter()
+            .zip(files)
+            .map(|(rel, file)| FileRequest::new(rel, file))
+            .collect();
+        self.send(&Message::GetFiles(requests), dir)?;
+        self.requested = paths;
+        Ok(())
+    }
+
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
         self.send(
             &Message::ObserveDir {
@@ -661,14 +705,16 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
         rel: &Path,
         observed: &Observed,
     ) -> Result<Box<dyn SourceInput>, SyncError> {
-        self.send(
-            &Message::GetFile {
-                rel: path_bytes(rel),
-                identity: observed.identity,
-                size: observed.size,
-            },
-            rel,
-        )?;
+        if let Some(expected) = self.requested.pop_front() {
+            if expected != rel {
+                return Err(SyncError::at(rel, "file reply order mismatch"));
+            }
+        } else {
+            self.send(
+                &Message::GetFiles(vec![FileRequest::new(rel, observed)]),
+                rel,
+            )?;
+        }
         match self.recv(rel)? {
             Message::FileStart {
                 identity,
@@ -874,87 +920,103 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
     }
 }
 
-fn stream_file<R: Read, W: Write>(
+// A source error terminates the request, not just this file. A transport
+// error must propagate without attempting another write on the broken pipe.
+fn stream_files<R: Read, W: Write>(
     io: &mut FrameIo<R, W>,
     root: &Path,
-    rel: &Path,
-    expected_identity: Option<FileIdentity>,
-    expected_size: u64,
+    files: Vec<FileRequest>,
     compress: bool,
 ) -> io::Result<()> {
-    let mut file = match open_root_relative_file(root, rel) {
-        Ok(file) => file,
-        Err(error) => {
-            return io.write_message(&Message::FileError {
-                message: format!("cannot open source file: {}", error.message),
-            });
-        }
-    };
-    let snapshot = match file.metadata() {
-        Ok(meta) => (metadata_identity(&meta), meta.len(), meta.modified().ok()),
-        Err(error) => {
-            return io.write_message(&Message::FileError {
-                message: format!("cannot inspect source file: {error}"),
-            });
-        }
-    };
-    let (identity, size, modified) = snapshot;
-    if size != expected_size || expected_identity.is_some_and(|expected| expected != identity) {
-        return io.write_message(&Message::FileError {
-            message: "source file changed before read".into(),
-        });
+    if files.is_empty()
+        || files.len() > BATCH_FILES
+        || (files.len() > 1
+            && files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size)) > BATCH_BYTES)
+    {
+        return Err(invalid_data("invalid file request batch"));
     }
-    io.write_message(&Message::FileStart {
-        identity,
-        size,
-        compressed: compress,
-    })?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => {
-                let chunk = &buffer[..count];
-                hasher.update(chunk);
-                let payload = if compress {
-                    match zstd::encode_all(chunk, 3) {
-                        Ok(encoded) => encoded,
-                        Err(error) => {
-                            return io.write_message(&Message::FileError {
-                                message: format!("cannot compress chunk: {error}"),
-                            });
-                        }
-                    }
-                } else {
-                    chunk.to_vec()
-                };
-                io.write_message(&Message::Chunk { data: payload })?;
-            }
+    let mut buffer = vec![0u8; MAX_CHUNK_BYTES];
+    for request in files {
+        let rel = path_from_bytes(&request.rel);
+        let mut file = match open_root_relative_file(root, &rel) {
+            Ok(file) => file,
             Err(error) => {
+                return io.write_message(&Message::FileError {
+                    message: error.message,
+                })
+            }
+        };
+        let snapshot = |file: &File| {
+            let meta = file.metadata()?;
+            Ok::<_, io::Error>((
+                metadata_identity(&meta),
+                meta.len(),
+                crate::engine::time_parts(meta.modified()?),
+                meta.is_file(),
+            ))
+        };
+        let before = match snapshot(&file) {
+            Ok(meta) => meta,
+            Err(error) => {
+                return io.write_message(&Message::FileError {
+                    message: format!("cannot inspect source file: {error}"),
+                })
+            }
+        };
+        let (identity, size, modified, regular) = before;
+        if !regular
+            || size != request.size
+            || modified != request.modified
+            || request
+                .identity
+                .is_some_and(|expected| expected != identity)
+        {
+            return io.write_message(&Message::FileError {
+                message: "source file changed before read".into(),
+            });
+        }
+        io.write_message(&Message::FileStart {
+            identity,
+            size,
+            compressed: compress,
+        })?;
+        let mut hasher = blake3::Hasher::new();
+        let mut remaining = size;
+        while remaining > 0 {
+            let count = remaining.min(buffer.len() as u64) as usize;
+            let chunk = &mut buffer[..count];
+            if let Err(error) = file.read_exact(chunk) {
                 return io.write_message(&Message::FileError {
                     message: format!("cannot read source file: {error}"),
                 });
             }
+            remaining -= count as u64;
+            hasher.update(chunk);
+            let data = if compress {
+                match zstd::encode_all(&chunk[..], 3) {
+                    Ok(encoded) => encoded,
+                    Err(error) => {
+                        return io.write_message(&Message::FileError {
+                            message: format!("cannot compress chunk: {error}"),
+                        })
+                    }
+                }
+            } else {
+                chunk.to_vec()
+            };
+            io.write_message(&Message::Chunk { data })?;
         }
-    }
-    let finished = match file.metadata() {
-        Ok(meta) => (metadata_identity(&meta), meta.len(), meta.modified().ok()),
-        Err(error) => {
+        if snapshot(&file).ok() != Some(before) {
             return io.write_message(&Message::FileError {
-                message: format!("cannot re-inspect source file: {error}"),
+                message: "source file changed during read".into(),
             });
         }
-    };
-    if finished != (identity, size, modified) {
-        return io.write_message(&Message::FileError {
-            message: "source file changed during read".into(),
-        });
+        io.write_message(&Message::FileEnd {
+            identity,
+            hash: *hasher.finalize().as_bytes(),
+        })?;
     }
-    io.write_message(&Message::FileEnd {
-        identity,
-        hash: *hasher.finalize().as_bytes(),
-    })
+    io.writer.flush()
 }
 
 fn serve_delta<R: Read, W: Write>(
@@ -1139,11 +1201,7 @@ fn serve_loop<R: Read, W: Write>(
                     })?,
                 }
             }
-            Message::GetFile {
-                rel,
-                identity,
-                size,
-            } => stream_file(io, root, &path_from_bytes(&rel), identity, size, compress)?,
+            Message::GetFiles(files) => stream_files(io, root, files, compress)?,
             Message::SendSignature {
                 rel,
                 identity,
@@ -1309,7 +1367,22 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
                 ),
                 None => run_remote(&mut access, &root_path, None, options),
             };
-            let _ = access.send(&outcome_message(&outcome), Path::new(""));
+            if access
+                .send(&outcome_message(&outcome), Path::new(""))
+                .is_ok()
+                && outcome.error.is_some()
+                && !access.requested.is_empty()
+            {
+                // The PUSH source can still be writing a batch. Let it finish
+                // and read our outcome instead of masking it with EPIPE.
+                // Allow room for framing and zstd overhead, but never drain
+                // an arbitrary amount of data from a misbehaving peer.
+                let mut io = access.io.borrow_mut();
+                let _ = io::copy(
+                    &mut io.reader.by_ref().take(2 * BATCH_BYTES),
+                    &mut io::sink(),
+                );
+            }
             Ok(())
         }
         _ => {
@@ -1455,6 +1528,14 @@ impl<R: Read + 'static, W: Write + 'static> SubdirAccess<'_, R, W> {
 }
 
 impl<R: Read + 'static, W: Write + 'static> SourceAccess for SubdirAccess<'_, R, W> {
+    fn batches_files(&self) -> bool {
+        true
+    }
+
+    fn request_files(&mut self, dir: &Path, files: &[Observed]) -> Result<(), SyncError> {
+        self.inner.request_files(&self.mapped(dir), files)
+    }
+
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
         let mapped = self.mapped(rel);
         self.inner.list_dir(&mapped)
@@ -1741,6 +1822,67 @@ mod tests {
             }
         }
         assert!(receiver.reader.is_empty());
+    }
+
+    #[test]
+    fn batch_preserves_publication_order_on_source_change() {
+        let root = std::env::temp_dir().join(format!("sy-batch-change-{}", std::process::id()));
+        let dest = root.join("dest");
+        std::fs::create_dir(&root).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let entries = list_immediate(&root, Path::new(""), false, false).unwrap();
+        let requests = entries
+            .iter()
+            .map(|entry| FileRequest::new(Path::new(&entry.name), entry))
+            .collect();
+        let mut replies = FrameIo {
+            reader: io::empty(),
+            writer: Vec::new(),
+        };
+        replies
+            .write_message(&Message::IgnoreFile { data: None })
+            .unwrap();
+        replies
+            .write_message(&Message::Listing {
+                entries: entries.iter().map(entry_to_wire).collect(),
+                error: None,
+            })
+            .unwrap();
+        File::open(root.join("b"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        stream_files(&mut replies, &root, requests, false).unwrap();
+        let mut access = RemoteAccess::new(io::Cursor::new(replies.writer), Vec::new());
+        let root_entry =
+            crate::engine::observe_root_relative(&root, Path::new(""), false, false).unwrap();
+        let outcome = run_remote(&mut access, &dest, Some(root_entry), Options::default());
+        let error = outcome.error.unwrap();
+        assert_eq!(error.path, Path::new("b"));
+        assert!(error.message.contains("changed before read"));
+        assert_eq!(outcome.stats.files_created, 1);
+        assert_eq!(std::fs::read(dest.join("a")).unwrap(), b"a");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+        let sent = access.io.borrow();
+        let mut wire = FrameIo {
+            reader: sent.writer.as_slice(),
+            writer: io::sink(),
+        };
+        assert!(matches!(
+            wire.read_message().unwrap(),
+            Message::ReadIgnore { .. }
+        ));
+        assert!(matches!(
+            wire.read_message().unwrap(),
+            Message::ListDir { .. }
+        ));
+        assert!(
+            matches!(wire.read_message().unwrap(), Message::GetFiles(files) if files.len() == 3)
+        );
+        assert!(wire.reader.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn entry(name: &[u8]) -> EntryWire {

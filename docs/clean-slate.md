@@ -66,10 +66,14 @@ released; there is no wire or CLI compatibility with 0.6.x.
 - Backups: `-b`, `--backup-dir`, `--suffix` via rename for regular-file,
   symlink, and hardlink replacements and non-directory deletions; failed
   backups clean their staged files.
-- Remote transfer: private framed protocol version 3 over external OpenSSH
+- Remote transfer: private framed protocol version 4 over external OpenSSH
   (`ssh -T [-l user] -- host sy __serve`), buffered I/O, BLAKE3 verification
   for whole files and remote delta reconstruction, bounded decompression, and
-  validation of wire names/paths.
+  validation of wire names/paths. PUSH and PULL batch adjacent selected
+  regular files below 1 MiB in one directory, up to 64 names and 1 MiB
+  total. The receiver consumes each reply in order and publishes it before
+  reading the next. Skips, preserved hardlink groups and delta candidates
+  break the run. Directory listings still require separate requests.
 - Delta only for remote copies of 1–256 MiB files with a non-empty regular
   basis up to 256 MiB, with `--no-delta` opt-out. The sender retains a
   256 KiB scan buffer plus up to one block of overlap, a 128 KiB prefilter
@@ -101,8 +105,8 @@ cargo run --locked --example man-gen
 git diff --exit-code man/sy.1
 ```
 
-The latest local checks passed 11 unit tests and 84 integration tests on
-macOS, and 11 unit tests and 85 integration tests on desktop Linux. The extra
+The latest local checks passed 12 unit tests and 86 integration tests on
+macOS, and 12 unit tests and 87 integration tests on desktop Linux. The extra
 Linux test covers ACL masks under a restrictive umask.
 
 ## Benchmarks
@@ -127,6 +131,26 @@ ran each ordering of sy, the previous build and rsync once. At `6b3e1e8`,
 preflight searched the source list from the start for each destination name.
 That build took 379.1 ms (377.7–381.8); the sorted merge took 24.9 ms
 (24.0–28.7). rsync took 79.2 ms (77.8–86.6).
+
+### Small-file requests over process pipes
+
+Fresh `-a` copies of random 4 KiB files, six alternating runs per build.
+The same desktop ran both peers. A Python shim delayed each framed
+destination-to-source message by 2 ms and counted file requests. Replies
+went directly through a pipe. The no-delay runs used a shell shim that
+executed the agent directly. Output verification ran outside timing.
+
+| Fixture | File requests before → after | PULL ms before → after | PUSH ms before → after |
+| --- | ---: | ---: | ---: |
+| 256 flat, 2 ms delay | 256 → 4 | 671.2 → 66.4 | 680.6 → 80.6 |
+| 16 × 16, 2 ms delay | 256 → 16 | 688.6 → 138.6 | 694.3 → 141.2 |
+| 4,096 flat, no delay | — | 130.2 → 83.6 | 137.0 → 92.2 |
+| 64 × 64, no delay | — | 130.3 → 82.5 | 131.3 → 87.9 |
+
+Times are medians against `9899ef4`, not live SSH measurements. The delayed
+runs include interpreter startup and scheduler overhead. An earlier run
+of the flat delayed case took 590.4 → 42.1 ms PULL and 600.9 → 43.9 ms
+PUSH. Request counts were identical across runs.
 
 ### Streaming delta over process pipes
 

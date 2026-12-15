@@ -1250,6 +1250,16 @@ fn new_entry_mode(source_mode: u32, preserve_permissions: bool, umask: u32) -> u
 }
 
 pub const DELTA_MIN_BYTES: u64 = 1024 * 1024;
+pub(crate) const BATCH_FILES: usize = 64;
+pub(crate) const BATCH_BYTES: u64 = 1024 * 1024;
+
+#[derive(PartialEq, Eq)]
+enum FileAction {
+    Skip,
+    Conflict,
+    QuickMatch,
+    Copy,
+}
 
 pub trait SourceInput {
     fn read_chunk(&mut self, buffer: &mut [u8]) -> Result<usize, SyncError>;
@@ -1257,6 +1267,14 @@ pub trait SourceInput {
 }
 
 pub trait SourceAccess {
+    /// Request these whole files together. The next opens consume them in
+    /// order, with the normal per-file checks and publication boundaries.
+    fn request_files(&mut self, _dir: &Path, _files: &[Observed]) -> Result<(), SyncError> {
+        Ok(())
+    }
+    fn batches_files(&self) -> bool {
+        false
+    }
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError>;
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError>;
     /// Observe one named entry without listing its parent. The
@@ -2574,6 +2592,8 @@ impl<'a> Engine<'a> {
         };
         let previous_deletes = self.deletes.len();
         let mut dest_only = Vec::new();
+        let batch = !self.options.dry_run && self.access.batches_files();
+        let mut requested_until = 0;
         let mut source_index = 0usize;
         let mut dest_index = 0usize;
         while source_index < source_entries.len() || dest_index < dest_entries.len() {
@@ -2581,7 +2601,8 @@ impl<'a> Engine<'a> {
                 break;
             }
             let source_entry = source_entries.get(source_index);
-            let dest_entry = dest_entries.get(dest_index);
+            let remaining_dest = &dest_entries[dest_index..];
+            let dest_entry = remaining_dest.first();
             let take_source = match (source_entry, dest_entry) {
                 (Some(source), Some(dest)) => source.name.as_bytes() <= dest.name.as_bytes(),
                 (Some(_), None) => true,
@@ -2613,6 +2634,19 @@ impl<'a> Engine<'a> {
                     }
                 }
                 continue;
+            }
+            if batch && source_index > requested_until && source.kind == Kind::File {
+                let start = source_index - 1;
+                let count = self.batch_len(rel, &source_entries[start..], remaining_dest);
+                if count > 1 {
+                    requested_until = start + count;
+                    if let Err(error) = self
+                        .access
+                        .request_files(rel, &source_entries[start..requested_until])
+                    {
+                        return self.fail_error(error);
+                    }
+                }
             }
             let dest_path = dest_dir.join(&source.name);
             let handled = match source.kind {
@@ -2714,6 +2748,63 @@ impl<'a> Engine<'a> {
         self.process_directory(rel, dest_path, Some(source), dest, created)
     }
 
+    fn batch_len(&self, dir: &Path, sources: &[Observed], destinations: &[Observed]) -> usize {
+        let mut remaining = BATCH_BYTES;
+        let mut dest = destinations.iter().peekable();
+        let mut count = 0;
+        for source in sources.iter().take(BATCH_FILES) {
+            if source.kind != Kind::File
+                || source.size >= DELTA_MIN_BYTES
+                || source.size > remaining
+                || (self.options.preserve_hardlinks && source.nlink > 1)
+                || (count > 0 && self.excluded(&dir.join(&source.name), false))
+            {
+                break;
+            }
+            while dest
+                .peek()
+                .is_some_and(|entry| entry.name.as_bytes() < source.name.as_bytes())
+            {
+                dest.next();
+            }
+            let existing = dest.next_if(|entry| entry.name == source.name);
+            if self.file_action(source, existing) != FileAction::Copy {
+                break;
+            }
+            remaining -= source.size;
+            count += 1;
+        }
+        count
+    }
+
+    fn file_action(&self, source: &Observed, dest: Option<&Observed>) -> FileAction {
+        let Some(meta) = dest else {
+            return if self.options.existing_only {
+                FileAction::Skip
+            } else {
+                FileAction::Copy
+            };
+        };
+        if self.options.ignore_existing {
+            return FileAction::Skip;
+        }
+        if meta.kind != Kind::File {
+            return FileAction::Conflict;
+        }
+        if self.options.update_only && meta.modified() > source.modified() {
+            return FileAction::Skip;
+        }
+        if !self.options.ignore_times
+            && meta.size == source.size
+            && (self.options.size_only
+                || times_within(source, meta, self.options.modify_window_seconds))
+        {
+            FileAction::QuickMatch
+        } else {
+            FileAction::Copy
+        }
+    }
+
     fn handle_file(
         &mut self,
         rel: &Path,
@@ -2723,29 +2814,19 @@ impl<'a> Engine<'a> {
     ) -> bool {
         self.stats.files_scanned = self.stats.files_scanned.saturating_add(1);
         let dest_rel = self.destination_rel(rel, dest_path);
-        if self.options.existing_only && dest.is_none() {
+        let action = self.file_action(source, dest);
+        // Policy skips never supply bytes for a later hardlink.
+        if action == FileAction::Skip {
             self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
             return true;
         }
-        // Policy skips say nothing about the destination's content or type.
-        // Never use one as the link source for a later selected member.
-        if self.options.ignore_existing && dest.is_some() {
-            self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
-            return true;
+        if action == FileAction::Conflict {
+            return self.fail(
+                rel,
+                "destination entry is not a regular file; refusing to replace it",
+            );
         }
         let existed = dest.is_some();
-        if let Some(meta) = dest {
-            if meta.kind != Kind::File {
-                return self.fail(
-                    rel,
-                    "destination entry is not a regular file; refusing to replace it",
-                );
-            }
-            if self.options.update_only && meta.modified() > source.modified() {
-                self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
-                return true;
-            }
-        }
 
         let hardlink_identity = if self.options.preserve_hardlinks && source.nlink > 1 {
             source.identity
@@ -2791,15 +2872,7 @@ impl<'a> Engine<'a> {
         }
 
         if let Some(meta) = dest {
-            let quick_match = if self.options.ignore_times {
-                false
-            } else if self.options.size_only {
-                meta.size == source.size
-            } else {
-                meta.size == source.size
-                    && times_within(source, meta, self.options.modify_window_seconds)
-            };
-            if quick_match {
+            if action == FileAction::QuickMatch {
                 if !self.metadata_matches(source, meta) {
                     if self.options.dry_run {
                         self.stats.files_updated = self.stats.files_updated.saturating_add(1);
