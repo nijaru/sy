@@ -1775,6 +1775,62 @@ fn remote_directory_pages_resume_after_files_and_deep_subtrees() {
 }
 
 #[test]
+fn fresh_sibling_batches_stop_at_existing_files_links_and_byte_limits() {
+    use std::os::unix::fs::MetadataExt;
+
+    let base = tree("fresh-siblings");
+    let shim = ssh_shim(&base);
+    let src = base.join("src");
+    for name in ["a", "b", "c", "d", "e", "f", "g"] {
+        write(&src.join(name).join("file"), name);
+    }
+    for name in ["a", "b", "c"] {
+        fs::write(
+            src.join(name).join("file"),
+            vec![name.as_bytes()[0]; 512 * 1024],
+        )
+        .unwrap();
+    }
+    fs::hard_link(src.join("e/file"), src.join("f/alias")).unwrap();
+    std::os::unix::fs::symlink("../f/file", src.join("g/link")).unwrap();
+
+    for push in [false, true] {
+        let dst = base.join(if push { "push" } else { "pull" });
+        write(&dst.join("d/file"), "keep");
+        let from = contents_arg(&src);
+        let to = dst.to_string_lossy().into_owned();
+        let (from, to) = if push {
+            (from, format!("fake:{to}"))
+        } else {
+            (format!("fake:{from}"), to)
+        };
+        let out = run_with_shim(&shim, &["-a", "-H", "-z", "--ignore-existing", &from, &to]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for name in ["a", "b", "c", "e", "f", "g"] {
+            let path = Path::new(name).join("file");
+            assert_eq!(
+                fs::read(dst.join(&path)).unwrap(),
+                fs::read(src.join(path)).unwrap()
+            );
+        }
+        assert_eq!(fs::read(dst.join("d/file")).unwrap(), b"keep");
+        assert_eq!(
+            fs::metadata(dst.join("e/file")).unwrap().ino(),
+            fs::metadata(dst.join("f/alias")).unwrap().ino()
+        );
+        assert_eq!(
+            fs::read_link(dst.join("g/link")).unwrap(),
+            Path::new("../f/file")
+        );
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn remote_batches_cross_limits_and_respect_selection() {
     let base = tree("remote-batches");
     let shim = ssh_shim(&base);

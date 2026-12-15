@@ -1275,6 +1275,18 @@ pub trait SourceAccess {
     fn batches_files(&self) -> bool {
         false
     }
+    fn files_pending(&self) -> bool {
+        false
+    }
+    /// Inspect upcoming listings without advancing the walk or surfacing a
+    /// later discovery failure. Only complete, successful listings qualify.
+    fn prefetched_dir(&self, _index: usize, _rel: &Path) -> Option<&[Observed]> {
+        None
+    }
+    /// Request every file in the next count listings, in traversal order.
+    fn request_prefetched_files(&mut self, _count: usize) -> Result<(), SyncError> {
+        Ok(())
+    }
     /// The normal unfiltered walk visits every source directory in raw-name
     /// depth-first order. Only then may a source read ahead across listings.
     fn enable_directory_readahead(&mut self) {}
@@ -2599,7 +2611,11 @@ impl<'a> Engine<'a> {
         let previous_deletes = self.deletes.len();
         let mut dest_only = Vec::new();
         let batch = !self.options.dry_run && self.access.batches_files();
-        let mut requested_until = 0;
+        // Cross-directory requests assume empty, newly created directories.
+        // Don't silently skip a queued reply if another writer arrived.
+        if batch && self.access.files_pending() && !dest_entries.is_empty() {
+            return self.fail(rel, "destination directory changed during sync");
+        }
         let mut source_index = 0usize;
         let mut dest_index = 0usize;
         while source_index < source_entries.len() || dest_index < dest_entries.len() {
@@ -2641,16 +2657,21 @@ impl<'a> Engine<'a> {
                 }
                 continue;
             }
-            if batch && source_index > requested_until && source.kind == Kind::File {
-                let start = source_index - 1;
-                let count = self.batch_len(rel, &source_entries[start..], remaining_dest);
-                if count > 1 {
-                    requested_until = start + count;
-                    if let Err(error) = self
-                        .access
-                        .request_files(rel, &source_entries[start..requested_until])
-                    {
-                        return self.fail_error(error);
+            if batch && !self.access.files_pending() {
+                let siblings = &source_entries[source_index - 1..];
+                if source.kind == Kind::File {
+                    let (count, _) = self.file_batch(rel, siblings, remaining_dest, BATCH_BYTES);
+                    if count > 1 {
+                        if let Err(error) = self.access.request_files(rel, &siblings[..count]) {
+                            return self.fail_error(error);
+                        }
+                    }
+                } else if source.kind == Kind::Directory && dest.is_none() {
+                    let count = self.fresh_directory_batch(rel, siblings, remaining_dest);
+                    if count > 1 {
+                        if let Err(error) = self.access.request_prefetched_files(count) {
+                            return self.fail_error(error);
+                        }
                     }
                 }
             }
@@ -2754,8 +2775,50 @@ impl<'a> Engine<'a> {
         self.process_directory(rel, dest_path, Some(source), dest, created)
     }
 
-    fn batch_len(&self, dir: &Path, sources: &[Observed], destinations: &[Observed]) -> usize {
-        let mut remaining = BATCH_BYTES;
+    // Only combine complete leaf directories already in the current page.
+    // This guarantees the walk won't need another RPC between file replies.
+    fn fresh_directory_batch(
+        &self,
+        dir: &Path,
+        sources: &[Observed],
+        destinations: &[Observed],
+    ) -> usize {
+        let mut remaining_files = BATCH_FILES;
+        let mut remaining_bytes = BATCH_BYTES;
+        let mut count = 0;
+        for source in sources {
+            if source.kind != Kind::Directory
+                || destinations
+                    .first()
+                    .is_some_and(|dest| dest.name.as_bytes() <= source.name.as_bytes())
+            {
+                break;
+            }
+            let rel = dir.join(&source.name);
+            let Some(files) = self.access.prefetched_dir(count, &rel) else {
+                break;
+            };
+            if files.is_empty() || files.len() > remaining_files {
+                break;
+            }
+            let (selected, left) = self.file_batch(&rel, files, &[], remaining_bytes);
+            if selected != files.len() {
+                break;
+            }
+            remaining_bytes = left;
+            remaining_files -= files.len();
+            count += 1;
+        }
+        count
+    }
+
+    fn file_batch(
+        &self,
+        dir: &Path,
+        sources: &[Observed],
+        destinations: &[Observed],
+        mut remaining: u64,
+    ) -> (usize, u64) {
         let mut dest = destinations.iter().peekable();
         let mut count = 0;
         for source in sources.iter().take(BATCH_FILES) {
@@ -2763,7 +2826,7 @@ impl<'a> Engine<'a> {
                 || source.size >= DELTA_MIN_BYTES
                 || source.size > remaining
                 || (self.options.preserve_hardlinks && source.nlink > 1)
-                || (count > 0 && self.excluded(&dir.join(&source.name), false))
+                || (!self.options.rules.is_empty() && self.excluded(&dir.join(&source.name), false))
             {
                 break;
             }
@@ -2780,7 +2843,7 @@ impl<'a> Engine<'a> {
             remaining -= source.size;
             count += 1;
         }
-        count
+        (count, remaining)
     }
 
     fn file_action(&self, source: &Observed, dest: Option<&Observed>) -> FileAction {

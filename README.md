@@ -237,10 +237,13 @@ or extra-SSH-argument flags; use an SSH config alias for connection settings.
 PUSH runs the destination engine on the remote agent; PULL runs it locally
 against the remote source. On unfiltered walks without a deletion-count
 precheck, the source sends up to 64 directory listings per request. It
-stops after the listing that brings the reply to 1 MiB. Both directions
-request adjacent small files together
-(up to 64 files or 1 MiB per request) but verify and publish each file
-separately. A later failure leaves earlier published files in place.
+stops after the listing that brings the reply to 1 MiB.
+
+Both directions request adjacent small files together (up to 64 files or
+1 MiB per request). A request can span new sibling directories when all
+their entries are regular files selected for copying. Each file is verified
+and published separately. A later failure leaves earlier published files
+in place.
 
 Both directions support filters and source
 `.syignore`, deletion, `--max-delete`, destination backups, `-H`, `-X`, `-A`,

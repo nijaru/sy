@@ -225,9 +225,9 @@ struct FileRequest {
 }
 
 impl FileRequest {
-    fn new(rel: &Path, observed: &Observed) -> Self {
+    fn new(rel: PathBuf, observed: &Observed) -> Self {
         Self {
-            rel: path_bytes(rel),
+            rel: rel.into_os_string().into_vec(),
             identity: observed.identity,
             size: observed.size,
             modified: (observed.modified_seconds, observed.modified_nanoseconds),
@@ -409,7 +409,7 @@ struct RemoteAccess<R: Read, W: Write> {
     cancelled: Arc<AtomicBool>,
     requested: VecDeque<PathBuf>,
     readahead: bool,
-    directories: VecDeque<(PathBuf, Result<Vec<EntryWire>, String>)>,
+    directories: VecDeque<(PathBuf, Result<Vec<Observed>, SyncError>)>,
 }
 
 impl<R: Read, W: Write> RemoteAccess<R, W> {
@@ -422,6 +422,16 @@ impl<R: Read, W: Write> RemoteAccess<R, W> {
             directories: VecDeque::new(),
         }
     }
+    fn send_files(&mut self, requests: Vec<FileRequest>, dir: &Path) -> Result<(), SyncError> {
+        let paths = requests
+            .iter()
+            .map(|file| path_from_bytes(&file.rel))
+            .collect();
+        self.send(&Message::GetFiles(requests), dir)?;
+        self.requested = paths;
+        Ok(())
+    }
+
     fn send(&self, message: &Message, rel: &Path) -> Result<(), SyncError> {
         if !self.requested.is_empty()
             && !matches!(message, Message::Close | Message::Outcome { .. })
@@ -597,6 +607,19 @@ fn entry_from_wire(entry: EntryWire, rel: &Path) -> Result<Observed, SyncError> 
     observed_from_wire(entry, rel, true)
 }
 
+fn decode_listing(
+    rel: &Path,
+    listing: Result<Vec<EntryWire>, String>,
+) -> Result<Vec<Observed>, SyncError> {
+    let entries = listing.map_err(|message| SyncError::at(rel, message))?;
+    let mut observed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        observed.push(entry_from_wire(entry, rel)?);
+    }
+    observed.sort_by(|l, r| l.name.as_bytes().cmp(r.name.as_bytes()));
+    Ok(observed)
+}
+
 fn entry_to_wire(observed: &Observed) -> EntryWire {
     let kind = match observed.kind {
         Kind::File => 0,
@@ -627,15 +650,36 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
     }
 
     fn request_files(&mut self, dir: &Path, files: &[Observed]) -> Result<(), SyncError> {
-        let paths: VecDeque<_> = files.iter().map(|file| dir.join(&file.name)).collect();
-        let requests = paths
+        let requests = files
             .iter()
-            .zip(files)
-            .map(|(rel, file)| FileRequest::new(rel, file))
+            .map(|file| FileRequest::new(dir.join(&file.name), file))
             .collect();
-        self.send(&Message::GetFiles(requests), dir)?;
-        self.requested = paths;
-        Ok(())
+        self.send_files(requests, dir)
+    }
+
+    fn files_pending(&self) -> bool {
+        !self.requested.is_empty()
+    }
+
+    fn prefetched_dir(&self, index: usize, rel: &Path) -> Option<&[Observed]> {
+        let (path, listing) = self.directories.get(index)?;
+        if path != rel {
+            return None;
+        }
+        listing.as_deref().ok()
+    }
+
+    fn request_prefetched_files(&mut self, count: usize) -> Result<(), SyncError> {
+        let mut requests = Vec::new();
+        for (dir, listing) in self.directories.iter().take(count) {
+            let entries = listing.as_ref().map_err(Clone::clone)?;
+            requests.extend(
+                entries
+                    .iter()
+                    .map(|file| FileRequest::new(dir.join(&file.name), file)),
+            );
+        }
+        self.send_files(requests, Path::new(""))
     }
 
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
@@ -725,8 +769,9 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
                             && (self.readahead || self.directories.is_empty()) =>
                     {
                         bytes += len;
-                        self.directories
-                            .push_back((PathBuf::from(OsString::from_vec(path)), listing));
+                        let path = PathBuf::from(OsString::from_vec(path));
+                        let listing = decode_listing(&path, listing);
+                        self.directories.push_back((path, listing));
                     }
                     _ => return Err(SyncError::at(rel, "invalid directory page")),
                 }
@@ -739,13 +784,7 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             return Err(SyncError::at(rel, "directory reply order mismatch"));
         }
         // Surface a later discovery error only when the engine reaches it.
-        let entries = listing.map_err(|message| SyncError::at(rel, message))?;
-        let mut observed = Vec::with_capacity(entries.len());
-        for entry in entries {
-            observed.push(entry_from_wire(entry, rel)?);
-        }
-        observed.sort_by(|l, r| l.name.as_bytes().cmp(r.name.as_bytes()));
-        Ok(observed)
+        listing
     }
     fn open_file(
         &mut self,
@@ -758,7 +797,7 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             }
         } else {
             self.send(
-                &Message::GetFiles(vec![FileRequest::new(rel, observed)]),
+                &Message::GetFiles(vec![FileRequest::new(rel.to_owned(), observed)]),
                 rel,
             )?;
         }
@@ -1633,6 +1672,18 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for SubdirAccess<'_, R,
         self.inner.request_files(&self.mapped(dir), files)
     }
 
+    fn files_pending(&self) -> bool {
+        self.inner.files_pending()
+    }
+
+    fn prefetched_dir(&self, index: usize, rel: &Path) -> Option<&[Observed]> {
+        self.inner.prefetched_dir(index, &self.mapped(rel))
+    }
+
+    fn request_prefetched_files(&mut self, count: usize) -> Result<(), SyncError> {
+        self.inner.request_prefetched_files(count)
+    }
+
     fn enable_directory_readahead(&mut self) {
         self.inner.enable_directory_readahead();
     }
@@ -2002,17 +2053,19 @@ mod tests {
 
     #[test]
     fn batch_preserves_publication_order_on_source_change() {
+        check_batch_failure(["a", "b", "c"]);
+        check_batch_failure(["a/x", "b/y", "c/z"]);
+    }
+
+    fn check_batch_failure(names: [&str; 3]) {
         let root = std::env::temp_dir().join(format!("sy-batch-change-{}", std::process::id()));
         let dest = root.join("dest");
         std::fs::create_dir(&root).unwrap();
-        for name in ["a", "b", "c"] {
-            std::fs::write(root.join(name), name).unwrap();
+        for name in names {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, name).unwrap();
         }
-        let entries = list_immediate(&root, Path::new(""), false, false).unwrap();
-        let requests = entries
-            .iter()
-            .map(|entry| FileRequest::new(Path::new(&entry.name), entry))
-            .collect();
         let mut replies = FrameIo {
             reader: io::empty(),
             writer: Vec::new(),
@@ -2020,14 +2073,30 @@ mod tests {
         replies
             .write_message(&Message::IgnoreFile { data: None })
             .unwrap();
-        replies
-            .write_message(&Message::Directory {
-                rel: Vec::new(),
-                listing: Ok(entries.iter().map(entry_to_wire).collect()),
-            })
-            .unwrap();
+        let mut requests = Vec::new();
+        let dirs = std::iter::once(Path::new("")).chain(
+            names
+                .iter()
+                .filter_map(|name| Path::new(name).parent())
+                .filter(|path| !path.as_os_str().is_empty()),
+        );
+        for dir in dirs {
+            let entries = list_immediate(&root, dir, false, false).unwrap();
+            replies
+                .write_message(&Message::Directory {
+                    rel: path_bytes(dir),
+                    listing: Ok(entries.iter().map(entry_to_wire).collect()),
+                })
+                .unwrap();
+            requests.extend(
+                entries
+                    .iter()
+                    .filter(|e| e.kind == Kind::File)
+                    .map(|entry| FileRequest::new(dir.join(&entry.name), entry)),
+            );
+        }
         replies.write_message(&Message::DirectoryEnd).unwrap();
-        File::open(root.join("b"))
+        File::open(root.join(names[1]))
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH)
             .unwrap();
@@ -2037,11 +2106,19 @@ mod tests {
             crate::engine::observe_root_relative(&root, Path::new(""), false, false).unwrap();
         let outcome = run_remote(&mut access, &dest, Some(root_entry), Options::default());
         let error = outcome.error.unwrap();
-        assert_eq!(error.path, Path::new("b"));
+        assert_eq!(error.path, Path::new(names[1]));
         assert!(error.message.contains("changed before read"));
         assert_eq!(outcome.stats.files_created, 1);
-        assert_eq!(std::fs::read(dest.join("a")).unwrap(), b"a");
-        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(dest.join(names[0])).unwrap(),
+            names[0].as_bytes()
+        );
+        assert!(!dest.join(names[1]).exists());
+        assert!(!dest.join("c").exists());
+        let failed_parent = dest.join(names[1]).parent().unwrap().to_owned();
+        for entry in std::fs::read_dir(failed_parent).unwrap() {
+            assert_eq!(entry.unwrap().path(), dest.join(names[0]));
+        }
         let sent = access.io.borrow();
         let mut wire = FrameIo {
             reader: sent.writer.as_slice(),
@@ -2056,7 +2133,8 @@ mod tests {
             Message::ListDir { .. }
         ));
         assert!(
-            matches!(wire.read_message().unwrap(), Message::GetFiles(files) if files.len() == 3)
+            matches!(wire.read_message().unwrap(), Message::GetFiles(files)
+                if files.iter().map(|file| file.rel.as_slice()).eq(names.map(str::as_bytes)))
         );
         assert!(wire.reader.is_empty());
         std::fs::remove_dir_all(root).unwrap();
