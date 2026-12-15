@@ -3011,6 +3011,9 @@ impl<'a> Engine<'a> {
                     let mut buffer = vec![0u8; 64 * 1024];
                     let mut total: u64 = 0;
                     loop {
+                        if self.options.cancelled.load(Ordering::Acquire) {
+                            return Err(SyncError::at(rel, "cancelled"));
+                        }
                         let read = input.read_chunk(&mut buffer)?;
                         if read == 0 {
                             break;

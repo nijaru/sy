@@ -242,9 +242,11 @@ The following 0.6.x surfaces are absent:
   `--timeout`/`--contimeout`, `--no-perms`/`--no-times`/`--no-links`, and
   Windows support
 - whole-tree preflight for ordinary sync, remote overlap detection,
-  signal/cancellation handling, or rollback. A late error stops further
-  admission and reports the error, leaving independent published work in
-  place. Abrupt process termination can leave `.sy-stage-*` files behind.
+  or rollback. A late error stops further admission and reports the error,
+  leaving independent published work in place. The first SIGINT/SIGTERM
+  stops gracefully at the next entry/chunk boundary (staging files are
+  cleaned up); abrupt termination (e.g. SIGKILL) can leave `.sy-stage-*`
+  files behind.
 
 ## Benchmarks
 

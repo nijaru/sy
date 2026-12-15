@@ -1,8 +1,43 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use sy::engine::{parent_or_current, FilterRule, Options};
 use sy::wire::{run_pull, run_pull_file, run_push, RemoteOperand};
+
+static CANCELLED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static CANCEL_PRESSES: AtomicU8 = AtomicU8::new(0);
+
+/// First SIGINT/SIGTERM asks the engine to stop at the next
+/// entry/chunk boundary (already-published work stays, staging
+/// files are cleaned up). A second signal exits immediately with
+/// the conventional 128+2 status; `_exit` is async-signal-safe.
+extern "C" fn on_cancel_signal(_signal: libc::c_int) {
+    if CANCEL_PRESSES.fetch_add(1, Ordering::SeqCst) >= 1 {
+        unsafe { libc::_exit(130) };
+    }
+    if let Some(flag) = CANCELLED.get() {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
+fn install_cancel_handler() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let _ = CANCELLED.set(flag.clone());
+    let registered = CANCELLED.get().cloned().unwrap_or_else(|| flag.clone());
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            on_cancel_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            on_cancel_signal as *const () as libc::sighandler_t,
+        );
+    }
+    registered
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -43,6 +78,7 @@ fn run() -> Result<ExitCode, String> {
         max_delete: args.max_delete,
         delta: !args.no_delta,
         remove_source_files: args.remove_source_files,
+        cancelled: install_cancel_handler(),
         ..Options::default()
     };
     if let Some(suffix) = args.suffix {

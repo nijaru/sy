@@ -23,7 +23,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const VERSION: u32 = 1;
@@ -372,12 +372,14 @@ fn validate_wire_name(bytes: &[u8]) -> Result<OsString, String> {
 
 struct RemoteAccess<R: Read, W: Write> {
     io: Rc<RefCell<FrameIo<R, W>>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl<R: Read, W: Write> RemoteAccess<R, W> {
     fn new(reader: R, writer: W) -> Self {
         Self {
             io: Rc::new(RefCell::new(FrameIo { reader, writer })),
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
     fn send(&self, message: &Message, rel: &Path) -> Result<(), SyncError> {
@@ -754,6 +756,9 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
         let mut total: u64 = 0;
         let mut hasher = blake3::Hasher::new();
         let result = loop {
+            if self.cancelled.load(Ordering::Acquire) {
+                break Err(SyncError::at(rel, "cancelled"));
+            }
             match self.recv(rel) {
                 Ok(Message::DeltaData { data }) => {
                     if data.len() > MAX_CHUNK_BYTES {
@@ -1382,6 +1387,7 @@ pub fn run_pull(operand: &RemoteOperand, dest_root: &Path, options: Options) -> 
         };
     }
     let mut access = RemoteAccess::new(io.reader, io.writer);
+    access.cancelled = options.cancelled.clone();
     let outcome = run_remote(&mut access, dest_root, None, options);
     let _ = access.send(&Message::Close, Path::new(""));
     drop(access);
@@ -1498,6 +1504,7 @@ pub fn run_pull_file(
         };
     }
     let mut access = RemoteAccess::new(io.reader, io.writer);
+    access.cancelled = options.cancelled.clone();
     let outcome = match access.observe_entry(Path::new(&file_name)) {
         Ok(Some(observed)) if observed.kind == Kind::Directory => {
             let target = match &dest_name {

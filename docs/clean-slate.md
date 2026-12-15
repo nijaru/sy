@@ -96,7 +96,7 @@ git diff --exit-code man/sy.1
 
 At the last local run: 8 unit tests (CLI spec, engine
 confinement/rolling-hash/relative-validation/delta scan, wire name and
-delta block-size validation) and 74 integration tests pass on macOS. The
+delta block-size validation) and 75 integration tests pass on macOS. The
 same suite passes inside a Debian Bookworm Linux container with Rust 1.99.1
 and `acl` installed (including ACL update/removal and remote tests) and
 natively on the desktop Linux host. Fresh desktop benchmark measurements
@@ -134,8 +134,10 @@ verifies the destination outside timing.
   bandwidth/timeout flags, `--verify`, JSON, itemized output, and
   `--stats`/`--perf` are intentionally not carried over.
 - No whole-tree preflight for ordinary sync and no remote overlap detection.
-- No signal/cancellation handler or rollback; abrupt termination may leave
-  `.sy-stage-*` files.
+- First SIGINT/SIGTERM stops gracefully at the next entry/chunk boundary
+  (staging files are cleaned up); a second signal exits 130 immediately.
+  SIGKILL or abrupt termination may still leave `.sy-stage-*` files, and
+  there is no rollback.
 - `-A` only translates Linux `system.posix_acl_*` xattrs; other ACL stores are
   untouched. With `-A` but without `-p`, the final chmod can overwrite
   `ACL_MASK` group bits with the umask-masked group triad; ACL entry sync

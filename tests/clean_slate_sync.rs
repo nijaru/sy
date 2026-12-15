@@ -2524,3 +2524,81 @@ fn empty_user_remote_operand_rejected() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("no user before '@'"), "stderr: {stderr}");
 }
+
+fn tree_has_stage_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        let is_stage = path
+            .file_name()
+            .map(|name| name.to_string_lossy().starts_with(".sy-stage"))
+            .unwrap_or(false);
+        is_stage || (path.is_dir() && tree_has_stage_files(&path))
+    })
+}
+
+#[test]
+fn sigint_cancels_without_leaving_stage_files() {
+    use std::time::{Duration, Instant};
+    let base = tree("sigint-cancel");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    fs::create_dir_all(&src).unwrap();
+    let payload = vec![0u8; 16 * 1024 * 1024];
+    for index in 0..12 {
+        fs::write(src.join(format!("big-{index:02}.bin")), &payload).unwrap();
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sy"))
+        .args([
+            "-a",
+            &(src.to_string_lossy().to_string() + "/"),
+            &dst.to_string_lossy(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut interrupted = false;
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        if !interrupted {
+            let started = fs::read_dir(&dst)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false);
+            if started {
+                let _ = Command::new("kill")
+                    .arg("-INT")
+                    .arg(child.id().to_string())
+                    .status();
+                interrupted = true;
+            }
+        }
+        if Instant::now() > deadline {
+            let _ = Command::new("kill")
+                .arg("-9")
+                .arg(child.id().to_string())
+                .status();
+            panic!("child did not exit after SIGINT");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(interrupted, "copy finished before SIGINT could be sent");
+    assert!(
+        !output.status.success(),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cancelled"), "stderr: {stderr}");
+    assert!(
+        !tree_has_stage_files(&dst),
+        "staging files left behind after cancellation"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
