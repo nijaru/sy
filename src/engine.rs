@@ -469,17 +469,28 @@ fn stat_at(dir: &File, name: &OsStr, rel: &Path) -> Result<libc::stat, SyncError
     Ok(stat)
 }
 
+/// `st_dev` is `i32` on macOS and `u64` on Linux; the cast is
+/// load-bearing on one platform and linted as unnecessary on the other.
+#[allow(clippy::unnecessary_cast)]
+fn stat_dev_key(stat: &libc::stat) -> u64 {
+    stat.st_dev as u64
+}
+
+// `st_mode`/`st_nlink` widths differ per platform; `From`
+// conversions are load-bearing on macOS and linted as useless
+// on Linux.
+#[allow(clippy::useless_conversion)]
 fn observed_from_stat(name: OsString, stat: &libc::stat) -> Observed {
-    let mode = stat.st_mode as u32;
-    let kind = match mode & libc::S_IFMT as u32 {
-        x if x == libc::S_IFDIR as u32 => Kind::Directory,
-        x if x == libc::S_IFREG as u32 => Kind::File,
-        x if x == libc::S_IFLNK as u32 => Kind::Symlink,
+    let mode = u32::from(stat.st_mode);
+    let kind = match mode & u32::from(libc::S_IFMT) {
+        x if x == u32::from(libc::S_IFDIR) => Kind::Directory,
+        x if x == u32::from(libc::S_IFREG) => Kind::File,
+        x if x == u32::from(libc::S_IFLNK) => Kind::Symlink,
         _ => Kind::Special,
     };
     let (seconds, nanos) = (stat.st_mtime, stat.st_mtime_nsec as u32);
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&(stat.st_dev as u64).to_le_bytes());
+    hasher.update(&(stat_dev_key(stat)).to_le_bytes());
     hasher.update(&(stat.st_ino).to_le_bytes());
     Observed {
         name,
@@ -492,7 +503,7 @@ fn observed_from_stat(name: OsString, stat: &libc::stat) -> Observed {
         modified_seconds: seconds,
         modified_nanoseconds: nanos,
         mode,
-        nlink: stat.st_nlink as u64,
+        nlink: u64::from(stat.st_nlink),
         xattrs: Vec::new(),
         identity: Some(*hasher.finalize().as_bytes()),
     }
@@ -788,10 +799,11 @@ pub(crate) fn observe_root_relative(
     observe_dir_fd(&dir, rel, preserve_xattrs, preserve_acls)
 }
 
+#[allow(clippy::useless_conversion)]
 pub(crate) fn remove_rel_entry(root: &File, rel: &Path) -> Result<(), SyncError> {
     let (parent, name) = open_rel_parent_and_name(root, rel)?;
     let stat = stat_at(&parent, &name, rel)?;
-    if stat.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
+    if u32::from(stat.st_mode) & u32::from(libc::S_IFMT) == u32::from(libc::S_IFDIR) {
         return Err(SyncError::at(
             rel,
             "refusing to remove a directory as a source file",
@@ -2509,6 +2521,7 @@ impl<'a> Engine<'a> {
             .unwrap_or_else(|_| rel.to_path_buf())
     }
 
+    #[allow(clippy::useless_conversion)]
     fn destination_inode(&self, dest_rel: &Path) -> Option<[u8; 32]> {
         let root = self.dest_root_fd.as_ref()?;
         let (parent, name) = open_rel_parent_and_name(root, dest_rel).ok()?;
@@ -2525,12 +2538,12 @@ impl<'a> Engine<'a> {
         if rc != 0 {
             return None;
         }
-        let mode = stat.st_mode as u32;
-        if mode & libc::S_IFMT as u32 != libc::S_IFREG as u32 {
+        let mode = u32::from(stat.st_mode);
+        if mode & u32::from(libc::S_IFMT) != u32::from(libc::S_IFREG) {
             return None;
         }
         let mut hasher = blake3::Hasher::new();
-        hasher.update(&(stat.st_dev as u64).to_le_bytes());
+        hasher.update(&(stat_dev_key(&stat)).to_le_bytes());
         hasher.update(&stat.st_ino.to_le_bytes());
         Some(*hasher.finalize().as_bytes())
     }
@@ -2563,7 +2576,7 @@ impl<'a> Engine<'a> {
             ));
         }
         let mut hasher = blake3::Hasher::new();
-        hasher.update(&(stat.st_dev as u64).to_le_bytes());
+        hasher.update(&(stat_dev_key(&stat)).to_le_bytes());
         hasher.update(&stat.st_ino.to_le_bytes());
         Ok(Some(*hasher.finalize().as_bytes()))
     }
