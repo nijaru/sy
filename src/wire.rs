@@ -9,9 +9,9 @@
 use crate::engine::{
     build_signature_map, delta_block_size, list_immediate, metadata_identity,
     open_root_relative_file, parent_or_current, parse_ignore_rules, read_root_ignore_bytes,
-    read_root_relative_link, remove_root_relative_entry, run_remote, run_remote_path,
-    run_single_file, scan_delta_ops, DeltaOp, DeltaSignature, FilterRule, Kind, Observed, Options,
-    Outcome, SourceAccess, SourceInput, Stats, SyncError,
+    read_root_relative_link, remove_root_relative_entry, run_remote, run_single_file,
+    scan_delta_ops, DeltaOp, DeltaSignature, FilterRule, Kind, Observed, Options, Outcome,
+    SourceAccess, SourceInput, Stats, SyncError,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -20,7 +20,6 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -29,6 +28,7 @@ use std::sync::Arc;
 
 const VERSION: u32 = 1;
 const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
+const MAX_CHUNK_BYTES: usize = 64 * 1024;
 const DIRECTION_PULL: u8 = 0;
 const DIRECTION_PUSH: u8 = 1;
 
@@ -287,6 +287,7 @@ enum Message {
     },
     DeltaEnd {
         total: u64,
+        hash: [u8; 32],
     },
     RemoveSource {
         rel: Vec<u8>,
@@ -348,6 +349,18 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(OsString::from_vec(bytes.to_vec()))
 }
 
+fn validate_wire_name(bytes: &[u8]) -> Result<OsString, String> {
+    if bytes.is_empty()
+        || bytes == b"."
+        || bytes == b".."
+        || bytes.contains(&b'/')
+        || bytes.contains(&0)
+    {
+        return Err("invalid single-file name in wire hello".to_string());
+    }
+    Ok(OsString::from_vec(bytes.to_vec()))
+}
+
 struct RemoteAccess<R: Read, W: Write> {
     io: Rc<RefCell<FrameIo<R, W>>>,
 }
@@ -402,10 +415,32 @@ impl<R: Read, W: Write> SourceInput for RemoteInput<R, W> {
             match message {
                 Message::Chunk { data } => {
                     let raw = if self.compressed {
-                        zstd::decode_all(&data[..]).map_err(|error| {
-                            SyncError::at(&self.rel, format!("cannot decompress chunk: {error}"))
-                        })?
+                        let mut decoder =
+                            zstd::stream::read::Decoder::new(&data[..]).map_err(|error| {
+                                SyncError::at(
+                                    &self.rel,
+                                    format!("cannot decompress chunk: {error}"),
+                                )
+                            })?;
+                        let mut raw = Vec::new();
+                        decoder
+                            .by_ref()
+                            .take(MAX_CHUNK_BYTES as u64 + 1)
+                            .read_to_end(&mut raw)
+                            .map_err(|error| {
+                                SyncError::at(
+                                    &self.rel,
+                                    format!("cannot decompress chunk: {error}"),
+                                )
+                            })?;
+                        if raw.len() > MAX_CHUNK_BYTES {
+                            return Err(SyncError::at(&self.rel, "compressed chunk exceeds limit"));
+                        }
+                        raw
                     } else {
+                        if data.len() > MAX_CHUNK_BYTES {
+                            return Err(SyncError::at(&self.rel, "wire chunk exceeds limit"));
+                        }
                         data
                     };
                     self.hasher.update(&raw);
@@ -456,16 +491,38 @@ impl<R: Read, W: Write> SourceInput for RemoteInput<R, W> {
     }
 }
 
-fn entry_from_wire(entry: EntryWire, rel: &Path) -> Result<Observed, SyncError> {
+fn observed_from_wire(
+    entry: EntryWire,
+    rel: &Path,
+    require_name: bool,
+) -> Result<Observed, SyncError> {
     let kind = match entry.kind {
         0 => Kind::File,
         1 => Kind::Directory,
         2 => Kind::Symlink,
         _ => Kind::Special,
     };
-    let name = OsString::from_vec(entry.name);
-    if name.as_os_str().as_bytes().contains(&0) || name.as_os_str().as_bytes().contains(&b'/') {
+    let raw_name = entry.name;
+    if require_name
+        && (raw_name.is_empty()
+            || raw_name == b"."
+            || raw_name == b".."
+            || raw_name.contains(&b'/')
+            || raw_name.contains(&0))
+    {
         return Err(SyncError::at(rel, "invalid name in listing"));
+    }
+    let name = if require_name {
+        OsString::from_vec(raw_name)
+    } else {
+        OsString::new()
+    };
+    let mut xattrs = Vec::with_capacity(entry.xattrs.len());
+    for (name, value) in entry.xattrs {
+        if name.is_empty() || name.contains(&0) {
+            return Err(SyncError::at(rel, "invalid extended attribute name"));
+        }
+        xattrs.push((OsString::from_vec(name), value));
     }
     Ok(Observed {
         name,
@@ -475,13 +532,13 @@ fn entry_from_wire(entry: EntryWire, rel: &Path) -> Result<Observed, SyncError> 
         modified_nanoseconds: entry.modified_nanoseconds,
         mode: entry.mode,
         nlink: entry.nlink,
-        xattrs: entry
-            .xattrs
-            .into_iter()
-            .map(|(name, value)| (OsString::from_vec(name), value))
-            .collect(),
+        xattrs,
         identity: entry.identity,
     })
+}
+
+fn entry_from_wire(entry: EntryWire, rel: &Path) -> Result<Observed, SyncError> {
+    observed_from_wire(entry, rel, true)
 }
 
 fn entry_to_wire(observed: &Observed) -> EntryWire {
@@ -517,11 +574,7 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             rel,
         )?;
         match self.recv(rel)? {
-            Message::Observed { entry } => {
-                let mut observed = entry_from_wire(entry, rel)?;
-                observed.name = OsString::new();
-                Ok(Some(observed))
-            }
+            Message::Observed { entry } => Ok(Some(observed_from_wire(entry, rel, false)?)),
             Message::FileError { message } => Err(SyncError::at(rel, message)),
             other => Err(SyncError::at(
                 rel,
@@ -621,25 +674,23 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             )),
         }
     }
+    fn supports_delta(&self) -> bool {
+        true
+    }
     fn try_delta(
         &mut self,
         rel: &Path,
         observed: &Observed,
-        dest_path: &Path,
+        basis: &mut File,
         stage: &mut File,
     ) -> Option<Result<u64, SyncError>> {
-        let mut dest = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dest_path)
-            .ok()?;
-        let dest_meta = dest.metadata().ok()?;
+        let dest_meta = basis.metadata().ok()?;
         let dest_len = dest_meta.len();
         if !dest_meta.is_file() || dest_len == 0 || observed.size > 256 * 1024 * 1024 {
             return None;
         }
         let block = delta_block_size(dest_len);
-        let signature = match build_signature_map(&mut dest, block, rel, true) {
+        let signature = match build_signature_map(basis, block, rel) {
             Ok(signature) => signature,
             Err(error) => return Some(Err(error)),
         };
@@ -669,38 +720,68 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             return None;
         }
         let mut total: u64 = 0;
+        let mut hasher = blake3::Hasher::new();
         let result = loop {
             match self.recv(rel) {
                 Ok(Message::DeltaData { data }) => {
+                    if data.len() > MAX_CHUNK_BYTES {
+                        break Err(SyncError::at(rel, "delta chunk exceeds limit"));
+                    }
                     if let Err(error) = stage.write_all(&data) {
                         break Err(SyncError::at(rel, format!("delta write failed: {error}")));
                     }
+                    hasher.update(&data);
                     total = total.saturating_add(data.len() as u64);
                 }
                 Ok(Message::DeltaCopy { offset, len }) => {
                     if offset.checked_add(len).is_none_or(|end| end > dest_len) {
                         break Err(SyncError::at(rel, "delta copy range out of bounds"));
                     }
-                    if let Err(error) = dest.seek(SeekFrom::Start(offset)) {
+                    if let Err(error) = basis.seek(SeekFrom::Start(offset)) {
                         break Err(SyncError::at(rel, format!("delta seek failed: {error}")));
                     }
-                    match io::copy(&mut Read::take(&mut dest, len), &mut *stage) {
-                        Ok(copied) if copied == len => {
-                            total = total.saturating_add(len);
+                    let mut remaining = len;
+                    let mut buffer = vec![0u8; MAX_CHUNK_BYTES];
+                    let mut copy_error = None;
+                    while remaining > 0 {
+                        let want = remaining.min(buffer.len() as u64) as usize;
+                        let read = match basis.read(&mut buffer[..want]) {
+                            Ok(0) => {
+                                copy_error =
+                                    Some(SyncError::at(rel, "delta copy range changed size"));
+                                break;
+                            }
+                            Ok(read) => read,
+                            Err(error) => {
+                                copy_error =
+                                    Some(SyncError::at(rel, format!("delta read failed: {error}")));
+                                break;
+                            }
+                        };
+                        if let Err(error) = stage.write_all(&buffer[..read]) {
+                            copy_error =
+                                Some(SyncError::at(rel, format!("delta write failed: {error}")));
+                            break;
                         }
-                        Ok(_) => {
-                            break Err(SyncError::at(rel, "delta copy range changed size"));
-                        }
-                        Err(error) => {
-                            break Err(SyncError::at(rel, format!("delta write failed: {error}")));
-                        }
+                        hasher.update(&buffer[..read]);
+                        remaining -= read as u64;
                     }
+                    if let Some(error) = copy_error {
+                        break Err(error);
+                    }
+                    total = total.saturating_add(len);
                 }
-                Ok(Message::DeltaEnd { total: expected }) => {
-                    break if expected == observed.size && total == expected {
+                Ok(Message::DeltaEnd {
+                    total: expected,
+                    hash,
+                }) => {
+                    break if expected == observed.size
+                        && total == expected
+                        && hash == *hasher.finalize().as_bytes()
+                    {
                         Ok(total)
                     } else {
-                        Err(SyncError::at(rel, "source file changed during read"))
+                        Err(SyncError::at(rel, "source file digest or size mismatch"))
                     };
                 }
                 Ok(Message::FileError { message }) => break Err(SyncError::at(rel, message)),
@@ -766,14 +847,14 @@ fn stream_file<R: Read, W: Write>(
         }
     };
     let snapshot = match file.metadata() {
-        Ok(meta) => (metadata_identity(&meta), meta.len()),
+        Ok(meta) => (metadata_identity(&meta), meta.len(), meta.modified().ok()),
         Err(error) => {
             return io.write_message(&Message::FileError {
                 message: format!("cannot inspect source file: {error}"),
             });
         }
     };
-    let (identity, size) = snapshot;
+    let (identity, size, modified) = snapshot;
     if size != expected_size || expected_identity.is_some_and(|expected| expected != identity) {
         return io.write_message(&Message::FileError {
             message: "source file changed before read".into(),
@@ -814,14 +895,14 @@ fn stream_file<R: Read, W: Write>(
         }
     }
     let finished = match file.metadata() {
-        Ok(meta) => (metadata_identity(&meta), meta.len()),
+        Ok(meta) => (metadata_identity(&meta), meta.len(), meta.modified().ok()),
         Err(error) => {
             return io.write_message(&Message::FileError {
                 message: format!("cannot re-inspect source file: {error}"),
             });
         }
     };
-    if finished != (identity, size) {
+    if finished != (identity, size, modified) {
         return io.write_message(&Message::FileError {
             message: "source file changed during read".into(),
         });
@@ -864,6 +945,7 @@ fn serve_delta<R: Read, W: Write>(
             message: "source file changed before read".into(),
         });
     }
+    let before_modified = before.modified().ok();
     if expected_size > 256 * 1024 * 1024 {
         return io.write_message(&Message::FileError {
             message: "file too large for delta transfer".into(),
@@ -878,7 +960,8 @@ fn serve_delta<R: Read, W: Write>(
     match file.metadata() {
         Ok(after)
             if metadata_identity(&after) == metadata_identity(&before)
-                && after.len() == before.len() => {}
+                && after.len() == before.len()
+                && after.modified().ok() == before_modified => {}
         _ => {
             return io.write_message(&Message::FileError {
                 message: "source file changed during read".into(),
@@ -892,7 +975,7 @@ fn serve_delta<R: Read, W: Write>(
             .or_default()
             .push((entry.offset, entry.strong));
     }
-    let ops = scan_delta_ops(&data, block_size as usize, &signature, true);
+    let ops = scan_delta_ops(&data, block_size as usize, &signature);
     for op in ops {
         match op {
             DeltaOp::Data { start, len } => {
@@ -909,6 +992,7 @@ fn serve_delta<R: Read, W: Write>(
     }
     io.write_message(&Message::DeltaEnd {
         total: data.len() as u64,
+        hash: *blake3::hash(&data).as_bytes(),
     })
 }
 
@@ -1043,8 +1127,8 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut io = FrameIo {
-        reader: stdin.lock(),
-        writer: stdout.lock(),
+        reader: io::BufReader::new(stdin.lock()),
+        writer: io::BufWriter::new(stdout.lock()),
     };
     let hello = io.read_message()?;
     let Message::Hello {
@@ -1067,6 +1151,26 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
         })?;
         return Ok(());
     }
+    let single_file = match single_file {
+        Some(bytes) => match validate_wire_name(&bytes) {
+            Ok(name) => Some(name),
+            Err(message) => {
+                io.write_message(&Message::Error { message })?;
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+    let dest_file_name = match dest_file_name {
+        Some(bytes) => match validate_wire_name(&bytes) {
+            Ok(name) => Some(name),
+            Err(message) => {
+                io.write_message(&Message::Error { message })?;
+                return Ok(());
+            }
+        },
+        None => None,
+    };
     let root_path = path_from_bytes(&root);
     let options = Options::from(&options);
     match direction {
@@ -1100,17 +1204,13 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
             io.write_message(&Message::HelloOk)?;
             let mut access = RemoteAccess::new(io.reader, io.writer);
             let outcome = match single_file {
-                Some(name_bytes) => {
-                    let name = OsString::from_vec(name_bytes);
-                    let dest_name = dest_file_name.map(OsString::from_vec);
-                    run_single_file(
-                        &mut access,
-                        &root_path,
-                        &name,
-                        dest_name.as_deref(),
-                        options,
-                    )
-                }
+                Some(name) => run_single_file(
+                    &mut access,
+                    &root_path,
+                    &name,
+                    dest_file_name.as_deref(),
+                    options,
+                ),
                 None => run_remote(&mut access, &root_path, None, options),
             };
             let _ = access.send(&outcome_message(&outcome), Path::new(""));
@@ -1202,8 +1302,8 @@ pub fn run_pull(operand: &RemoteOperand, dest_root: &Path, options: Options) -> 
         return error_outcome("ssh pipes unavailable");
     };
     let mut io = FrameIo {
-        reader: stdout,
-        writer: stdin,
+        reader: io::BufReader::new(stdout),
+        writer: io::BufWriter::new(stdin),
     };
     if let Err(error) = hello_io(
         &mut io,
@@ -1224,6 +1324,72 @@ pub fn run_pull(operand: &RemoteOperand, dest_root: &Path, options: Options) -> 
     drop(access);
     finish_child(&mut child);
     outcome
+}
+
+struct SubdirAccess<'a, R: Read + 'static, W: Write + 'static> {
+    inner: &'a mut RemoteAccess<R, W>,
+    prefix: PathBuf,
+}
+
+impl<R: Read + 'static, W: Write + 'static> SubdirAccess<'_, R, W> {
+    fn mapped(&self, rel: &Path) -> PathBuf {
+        if rel.as_os_str().is_empty() {
+            self.prefix.clone()
+        } else {
+            self.prefix.join(rel)
+        }
+    }
+}
+
+impl<R: Read + 'static, W: Write + 'static> SourceAccess for SubdirAccess<'_, R, W> {
+    fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
+        let mapped = self.mapped(rel);
+        self.inner.list_dir(&mapped)
+    }
+
+    fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
+        let mapped = self.mapped(rel);
+        self.inner.observe(&mapped)
+    }
+
+    fn root_ignore_rules(&mut self, source_rel: &Path) -> Result<Vec<FilterRule>, SyncError> {
+        let mapped = self.mapped(source_rel);
+        self.inner.root_ignore_rules(&mapped)
+    }
+
+    fn open_file(
+        &mut self,
+        rel: &Path,
+        observed: &Observed,
+    ) -> Result<Box<dyn SourceInput>, SyncError> {
+        let mapped = self.mapped(rel);
+        self.inner.open_file(&mapped, observed)
+    }
+
+    fn supports_delta(&self) -> bool {
+        self.inner.supports_delta()
+    }
+
+    fn try_delta(
+        &mut self,
+        rel: &Path,
+        observed: &Observed,
+        basis: &mut File,
+        stage: &mut File,
+    ) -> Option<Result<u64, SyncError>> {
+        let mapped = self.mapped(rel);
+        self.inner.try_delta(&mapped, observed, basis, stage)
+    }
+
+    fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError> {
+        let mapped = self.mapped(rel);
+        self.inner.read_link(&mapped)
+    }
+
+    fn remove_source_file(&mut self, rel: &Path) -> Result<(), SyncError> {
+        let mapped = self.mapped(rel);
+        self.inner.remove_source_file(&mapped)
+    }
 }
 
 pub fn run_pull_file(
@@ -1252,8 +1418,8 @@ pub fn run_pull_file(
         return error_outcome("ssh pipes unavailable");
     };
     let mut io = FrameIo {
-        reader: stdout,
-        writer: stdin,
+        reader: io::BufReader::new(stdout),
+        writer: io::BufWriter::new(stdin),
     };
     if let Err(error) = hello_io(&mut io, DIRECTION_PULL, &parent, &options, None) {
         finish_child(&mut child);
@@ -1267,13 +1433,15 @@ pub fn run_pull_file(
         Ok(entries) => match entries.iter().find(|entry| entry.name == file_name) {
             Some(observed) if observed.kind == Kind::Directory => {
                 let observed = observed.clone();
-                run_remote_path(
-                    &mut access,
-                    dest_root,
-                    Path::new(&file_name),
-                    Some(observed),
-                    options,
-                )
+                let target = match &dest_name {
+                    Some(name) => dest_root.join(name).join(&file_name),
+                    None => dest_root.join(&file_name),
+                };
+                let mut sub = SubdirAccess {
+                    inner: &mut access,
+                    prefix: PathBuf::from(&file_name),
+                };
+                run_remote(&mut sub, &target, Some(observed), options)
             }
             Some(_) => run_single_file(
                 &mut access,
@@ -1322,8 +1490,8 @@ pub fn run_push(
         return error_outcome("ssh pipes unavailable");
     };
     let mut io = FrameIo {
-        reader: stdout,
-        writer: stdin,
+        reader: io::BufReader::new(stdout),
+        writer: io::BufWriter::new(stdin),
     };
     let single_arg = single
         .as_ref()
@@ -1351,5 +1519,46 @@ pub fn run_push(
         Ok(Ok(_)) => error_outcome("push agent ended without an outcome"),
         Ok(Err(message)) => error_outcome(message),
         Err(_) => error_outcome("wire responder panicked"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &[u8]) -> EntryWire {
+        EntryWire {
+            name: name.to_vec(),
+            kind: 0,
+            size: 1,
+            modified_seconds: 0,
+            modified_nanoseconds: 0,
+            mode: 0o644,
+            nlink: 1,
+            xattrs: Vec::new(),
+            identity: None,
+        }
+    }
+
+    #[test]
+    fn wire_entry_names_reject_traversal() {
+        for bad in [b"".as_slice(), b".", b"..", b"a/b", b"a\0b"] {
+            assert!(
+                entry_from_wire(entry(bad), Path::new("")).is_err(),
+                "accepted invalid name {bad:?}"
+            );
+        }
+        assert!(entry_from_wire(entry(b"ok.txt"), Path::new("")).is_ok());
+    }
+
+    #[test]
+    fn wire_single_file_names_reject_traversal() {
+        for bad in [b"".as_slice(), b".", b"..", b"a/b", b"a\0b"] {
+            assert!(validate_wire_name(bad).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(
+            validate_wire_name(b"ok.txt").unwrap(),
+            OsString::from("ok.txt")
+        );
     }
 }

@@ -964,6 +964,79 @@ fn remote_roots_preserve_directory_metadata() {
 }
 
 #[test]
+fn remote_named_directory_pull_and_push_keep_basename() {
+    let base = tree("remote-named-dir");
+    let shim = ssh_shim(&base);
+    let remote_src = base.join("remote-src");
+    write(&remote_src.join("sub/a.txt"), "a");
+    write(&remote_src.join("drop.log"), "drop");
+    write(&remote_src.join(".syignore"), "*.log\n");
+    fs::set_permissions(&remote_src, fs::Permissions::from_mode(0o700)).unwrap();
+    let dst = base.join("dst");
+    fs::create_dir_all(&dst).unwrap();
+    let operand = format!("fakehost:{}", remote_src.display());
+    let out = run_with_shim(&shim, &["-a", &operand, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("remote-src/sub/a.txt")).unwrap(),
+        "a"
+    );
+    assert!(!dst.join("remote-src/drop.log").exists());
+    assert_eq!(
+        fs::metadata(dst.join("remote-src"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    let new_dest = base.join("new-dest");
+    let out = run_with_shim(&shim, &["-a", &operand, &new_dest.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(new_dest.join("remote-src/sub/a.txt")).unwrap(),
+        "a"
+    );
+
+    let local_src = base.join("local-src");
+    write(&local_src.join("sub/b.txt"), "b");
+    write(&local_src.join("drop.log"), "drop");
+    write(&local_src.join(".syignore"), "*.log\n");
+    fs::set_permissions(&local_src, fs::Permissions::from_mode(0o700)).unwrap();
+    let remote_dst = base.join("remote-dst");
+    let push_operand = format!("fakehost:{}", remote_dst.display());
+    let out = run_with_shim(&shim, &["-a", &local_src.to_string_lossy(), &push_operand]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(remote_dst.join("local-src/sub/b.txt")).unwrap(),
+        "b"
+    );
+    assert!(!remote_dst.join("local-src/drop.log").exists());
+    assert_eq!(
+        fs::metadata(remote_dst.join("local-src"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn both_operands_remote_rejected() {
     let out = run(&["a:/x/", "b:/y"]);
     assert_eq!(out.status.code(), Some(2));

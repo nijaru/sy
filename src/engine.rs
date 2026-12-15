@@ -11,11 +11,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1120,11 +1120,14 @@ pub trait SourceAccess {
     fn remove_source_file(&mut self, _rel: &Path) -> Result<(), SyncError> {
         Ok(())
     }
+    fn supports_delta(&self) -> bool {
+        false
+    }
     fn try_delta(
         &mut self,
         _rel: &Path,
         _observed: &Observed,
-        _dest_path: &Path,
+        _basis: &mut File,
         _stage: &mut File,
     ) -> Option<Result<u64, SyncError>> {
         None
@@ -1350,55 +1353,6 @@ impl SourceAccess for LocalAccess {
             modified: meta.modified().ok(),
             rel: rel.to_path_buf(),
         }))
-    }
-    fn try_delta(
-        &mut self,
-        rel: &Path,
-        observed: &Observed,
-        dest_path: &Path,
-        stage: &mut File,
-    ) -> Option<Result<u64, SyncError>> {
-        let mut dest = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dest_path)
-            .ok()?;
-        let dest_meta = dest.metadata().ok()?;
-        if !dest_meta.is_file() || dest_meta.len() == 0 {
-            return None;
-        }
-        let Ok(root_fd) = self.root_fd(rel) else {
-            return None;
-        };
-        let mut source_file = open_rel_file(root_fd, rel).ok()?;
-        let before = source_file.metadata().ok()?;
-        if before.len() != observed.size || observed.size > 256 * 1024 * 1024 {
-            return None;
-        }
-        let mut source_data = Vec::with_capacity(observed.size as usize);
-        if source_file.read_to_end(&mut source_data).is_err() {
-            return None;
-        }
-        let after = match source_file.metadata() {
-            Ok(meta) => meta,
-            Err(_) => {
-                return Some(Err(SyncError::at(rel, "source file changed during read")));
-            }
-        };
-        if after.dev() != before.dev()
-            || after.ino() != before.ino()
-            || after.len() != before.len()
-            || after.modified().ok() != before.modified().ok()
-        {
-            return Some(Err(SyncError::at(rel, "source file changed during read")));
-        }
-        Some(delta_write(
-            &mut dest,
-            dest_meta.len(),
-            &source_data,
-            stage,
-            rel,
-        ))
     }
     fn remove_source_file(&mut self, rel: &Path) -> Result<(), SyncError> {
         remove_rel_entry(self.root_fd(rel)?, rel)
@@ -2789,8 +2743,19 @@ impl<'a> Engine<'a> {
         let cleanup = |name: &OsStr| {
             let _ = unlinkat_fd(&parent_fd, name, 0);
         };
-        let delta_result = if self.options.delta && source.size >= DELTA_MIN_BYTES {
-            self.access.try_delta(rel, source, dest_path, &mut stage)
+        let delta_result = if self.options.delta
+            && source.size >= DELTA_MIN_BYTES
+            && self.access.supports_delta()
+            && dest.is_some()
+        {
+            match open_at(
+                &parent_fd,
+                &dest_name,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            ) {
+                Ok(mut basis) => self.access.try_delta(rel, source, &mut basis, &mut stage),
+                Err(_) => None,
+            }
         } else {
             None
         };
@@ -3298,43 +3263,6 @@ pub(crate) fn delta_block_size(dest_len: u64) -> usize {
     block
 }
 
-/// Fast 64-bit block hash for the local delta path. Collisions
-/// are possible in principle, so the local writer verifies the
-/// staged result byte-for-byte and rewrites on mismatch.
-pub(crate) fn strong_fast(window: &[u8]) -> u64 {
-    // Four independent FNV-style lanes over 32-byte groups keep
-    // four multiply chains in flight; lanes combine at the end.
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut lanes: [u64; 4] = [
-        0xcbf2_9ce4_8422_2325,
-        0x8422_2325_cbf2_9ce4,
-        0x9ce4_8422_2325_cbf2,
-        0x2325_cbf2_9ce4_8422,
-    ];
-    let (groups, remainder) = window.as_chunks::<32>();
-    for group in groups {
-        for (lane, slot) in lanes.iter_mut().zip(group.as_chunks::<8>().0) {
-            *lane ^= u64::from_le_bytes(*slot);
-            *lane = lane.wrapping_mul(PRIME);
-        }
-    }
-    let mut hash =
-        lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(34) ^ lanes[3].rotate_left(51);
-    for chunk in remainder.chunks(8) {
-        let mut bytes = [0u8; 8];
-        bytes[..chunk.len()].copy_from_slice(chunk);
-        hash ^= u64::from_le_bytes(bytes);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    hash ^= window.len() as u64;
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    hash ^= hash >> 33;
-    hash
-}
-
-/// Cryptographic block hash (truncated BLAKE3) for wire delta,
-/// where no byte-for-byte retry is available.
 pub(crate) fn strong_crypto(window: &[u8]) -> u64 {
     let digest = blake3::hash(window);
     u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"))
@@ -3344,7 +3272,6 @@ pub(crate) fn build_signature_map(
     dest: &mut File,
     block: usize,
     rel: &Path,
-    crypto: bool,
 ) -> Result<DeltaSignature, SyncError> {
     let mut signature: DeltaSignature = HashMap::new();
     dest.seek(SeekFrom::Start(0))
@@ -3366,11 +3293,7 @@ pub(crate) fn build_signature_map(
             break;
         }
         let weak = weak_of(&buffer);
-        let strong = if crypto {
-            strong_crypto(&buffer)
-        } else {
-            strong_fast(&buffer)
-        };
+        let strong = strong_crypto(&buffer);
         signature.entry(weak).or_default().push((offset, strong));
         offset += block as u64;
     }
@@ -3381,7 +3304,6 @@ pub(crate) fn scan_delta_ops(
     source: &[u8],
     block: usize,
     signature: &DeltaSignature,
-    crypto: bool,
 ) -> Vec<DeltaOp> {
     let mut ops: Vec<DeltaOp> = Vec::new();
     let mut literal_start = 0usize;
@@ -3416,11 +3338,7 @@ pub(crate) fn scan_delta_ops(
             }
             let matched = signature.get(&weak).and_then(|candidates| {
                 let window = &source[index..index + block];
-                let strong = if crypto {
-                    strong_crypto(window)
-                } else {
-                    strong_fast(window)
-                };
+                let strong = strong_crypto(window);
                 candidates
                     .iter()
                     .find(|(_, candidate)| *candidate == strong)
@@ -3461,74 +3379,6 @@ pub(crate) fn scan_delta_ops(
         });
     }
     ops
-}
-
-fn delta_write(
-    dest: &mut File,
-    dest_len: u64,
-    source: &[u8],
-    stage: &mut File,
-    rel: &Path,
-) -> Result<u64, SyncError> {
-    let block = delta_block_size(dest_len);
-    let signature = build_signature_map(dest, block, rel, false)?;
-    let ops = scan_delta_ops(source, block, &signature, false);
-    let mut total: u64 = 0;
-    let mut source_pos = 0usize;
-    let mut verified = true;
-    for op in ops {
-        match op {
-            DeltaOp::Copy { offset, len } => {
-                dest.seek(SeekFrom::Start(offset))
-                    .map_err(|error| SyncError::at(rel, format!("delta seek failed: {error}")))?;
-                let expected = &source[source_pos..source_pos + len as usize];
-                let mut remaining = len;
-                let mut expected_offset = 0usize;
-                let mut buffer = vec![0u8; 64 * 1024];
-                while remaining > 0 {
-                    let want = remaining.min(buffer.len() as u64) as usize;
-                    let read = dest.read(&mut buffer[..want]).map_err(|error| {
-                        SyncError::at(rel, format!("delta write failed: {error}"))
-                    })?;
-                    if read == 0 {
-                        return Err(SyncError::at(rel, "delta copy range changed size"));
-                    }
-                    if buffer[..read] != expected[expected_offset..expected_offset + read] {
-                        verified = false;
-                    }
-                    stage.write_all(&buffer[..read]).map_err(|error| {
-                        SyncError::at(rel, format!("delta write failed: {error}"))
-                    })?;
-                    remaining -= read as u64;
-                    expected_offset += read;
-                }
-                source_pos += len as usize;
-                total = total.saturating_add(len);
-            }
-            DeltaOp::Data { start, len } => {
-                debug_assert_eq!(start, source_pos);
-                stage
-                    .write_all(&source[start..start + len])
-                    .map_err(|error| SyncError::at(rel, format!("delta write failed: {error}")))?;
-                source_pos += len;
-                total = total.saturating_add(len as u64);
-            }
-        }
-    }
-    // The fast block hash can collide; copied blocks were
-    // compared against the source as they streamed through, and
-    // any mismatch falls back to a whole-file write.
-    if verified && source_pos == source.len() {
-        return Ok(total);
-    }
-    stage
-        .set_len(0)
-        .and_then(|()| stage.seek(SeekFrom::Start(0)))
-        .map_err(|error| SyncError::at(rel, format!("delta rewrite failed: {error}")))?;
-    stage
-        .write_all(source)
-        .map_err(|error| SyncError::at(rel, format!("delta rewrite failed: {error}")))?;
-    Ok(source.len() as u64)
 }
 
 #[cfg(test)]
