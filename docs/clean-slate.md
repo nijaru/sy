@@ -94,31 +94,36 @@ cargo run --locked --example man-gen
 git diff --exit-code man/sy.1
 ```
 
-At the last local run: 6 unit tests (CLI spec, engine confinement/rolling
-hash/relative validation, wire name validation) and 67 integration tests pass
-on macOS. The same integration suite passes inside a Debian Bookworm Linux
-container with Rust 1.99.1 and `acl` installed (including ACL update/removal
-and remote tests). Fresh desktop benchmark measurements for the current commit
-are still outstanding before merge.
+At the last local run: 8 unit tests (CLI spec, engine
+confinement/rolling-hash/relative-validation/delta scan, wire name and
+delta block-size validation) and 73 integration tests pass on macOS. The
+same suite passes inside a Debian Bookworm Linux container with Rust 1.99.1
+and `acl` installed (including ACL update/removal and remote tests) and
+natively on the desktop Linux host. Fresh desktop benchmark measurements
+for the current commit are recorded under Benchmarks below.
 
 ## Benchmarks
 
 `scripts/clean-slate-bench.py` on an idle desktop with release builds, `-a`,
-medians of six interleaved runs against rsync on the same fixture, produced
-these early local results before the latest integrity checks and buffered wire
-changes:
+medians of six interleaved runs against rsync on the same fixture. Fresh
+measurements with the current commit (including destination identity checks):
 
-- nested-edit: sy 81 ms / 80 cpu vs rsync 143 / 127
-- flat-edit: sy 77 / 76 vs rsync 131 / 100
-- nested-fresh: sy 53 / 52 vs rsync 109 / 98
-- nested-unchanged: sy 11 / 11 vs rsync 66 / 29
-- deep tree (60 levels, warm copy, edit all): sy 8 ms vs rsync 55 ms
-- remote PULL over a process-pipe shim, nested-edit: sy 129 / 133 vs local
-  85 / 85 (still ahead of rsync-local 143 ms; not live SSH)
+- nested-edit: sy 120.6 ms / 120 cpu vs rsync 138.9 / 122
+- flat-edit: sy 80.5 / 80 vs rsync 136.5 / 105
+- nested-fresh: sy 92.2 / 92 vs rsync 107.4 / 96
+- nested-unchanged: sy 20.0 / 20 vs rsync 57.6 / 19
+
+sy leads on wall time in every category; CPU is at parity on nested-edit and
+nested-unchanged. Earlier results from before the integrity checks were
+faster still (nested-edit 81 ms): held-FD revalidation walks cost real time
+on deep trees and remain the top optimization target.
+
+Evidence preserved from the earlier commit: deep tree (60 levels, warm copy,
+edit all) sy 8 ms vs rsync 55 ms; remote PULL over a process-pipe shim,
+nested-edit sy 129 / 133 vs local 85 / 85 (not live SSH).
 
 The old local delta benchmark's regression is addressed by making local copies
-whole-file. Refresh these numbers on desktop with the current commit before
-merging/releasing; the harness writes `/var/tmp/sy-clean-bench` by default and
+whole-file. The harness writes `/var/tmp/sy-clean-bench` by default and
 verifies the destination outside timing.
 
 ## Deferred and known gaps
@@ -132,7 +137,13 @@ verifies the destination outside timing.
 - No signal/cancellation handler or rollback; abrupt termination may leave
   `.sy-stage-*` files.
 - `-A` only translates Linux `system.posix_acl_*` xattrs; other ACL stores are
-  untouched.
+  untouched. With `-A` but without `-p`, the final chmod can overwrite
+  `ACL_MASK` group bits with the umask-masked group triad; ACL entry sync
+  itself is exact.
+- Remote single-file pull lists the parent directory over the wire to find
+  the entry; there is no dedicated single-entry observe RPC yet.
+- `--max-delete` precheck walks the destination tree before the sync walk,
+  doubling destination listing cost when the limit is set.
 - No CI run has been observed from this branch yet; the workflow triggers on
   `rewrite/clean-slate` once pushed.
 
