@@ -1727,6 +1727,54 @@ fn push_batch_reports_publication_failure_with_data_in_flight() {
 }
 
 #[test]
+fn remote_directory_pages_resume_after_files_and_deep_subtrees() {
+    let base = tree("remote-directory-pages");
+    let shim = ssh_shim(&base);
+    let src = base.join("src");
+    let deep = PathBuf::from("a/").join("d/".repeat(70));
+    write(&src.join("a/0"), "before descent");
+    write(&src.join(&deep).join("leaf"), "deep");
+    for i in 0..70 {
+        write(&src.join(format!("s{i:02}/file")), &i.to_string());
+    }
+    for push in [false, true] {
+        let dst = base.join(if push { "push" } else { "pull" });
+        let from = contents_arg(&src);
+        let to = dst.to_string_lossy().into_owned();
+        let (from, to) = if push {
+            (from, format!("fake:{to}"))
+        } else {
+            (format!("fake:{from}"), to)
+        };
+        for extra in [None, Some("--exclude=a/")] {
+            let mut args = vec!["-a"];
+            args.extend(extra);
+            args.extend([from.as_str(), to.as_str()]);
+            let result = run_with_shim(&shim, &args);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            if extra.is_none() {
+                assert_eq!(fs::read(dst.join("a/0")).unwrap(), b"before descent");
+                assert_eq!(fs::read(dst.join(&deep).join("leaf")).unwrap(), b"deep");
+                fs::remove_dir_all(dst.join("a")).unwrap();
+            } else {
+                assert!(!dst.join("a").exists());
+            }
+            for i in 0..70 {
+                assert_eq!(
+                    fs::read_to_string(dst.join(format!("s{i:02}/file"))).unwrap(),
+                    i.to_string()
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn remote_batches_cross_limits_and_respect_selection() {
     let base = tree("remote-batches");
     let shim = ssh_shim(&base);

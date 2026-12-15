@@ -27,7 +27,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
+const DIRECTORY_PAGE: usize = 64;
+const DIRECTORY_BYTES: usize = 1024 * 1024;
 const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
 const DIRECTION_PULL: u8 = 0;
@@ -249,7 +251,13 @@ enum Message {
     },
     ListDir {
         rel: Vec<u8>,
+        readahead: bool,
     },
+    Directory {
+        rel: Vec<u8>,
+        listing: Result<Vec<EntryWire>, String>,
+    },
+    DirectoryEnd,
     ObserveDir {
         rel: Vec<u8>,
     },
@@ -329,6 +337,9 @@ struct FrameIo<R: Read, W: Write> {
 
 impl<R: Read, W: Write> FrameIo<R, W> {
     fn read_message(&mut self) -> io::Result<Message> {
+        self.read_sized().map(|(message, _)| message)
+    }
+    fn read_sized(&mut self) -> io::Result<(Message, usize)> {
         let mut header = [0u8; 4];
         self.reader.read_exact(&mut header)?;
         let len = u32::from_le_bytes(header);
@@ -338,9 +349,13 @@ impl<R: Read, W: Write> FrameIo<R, W> {
         let mut payload = vec![0u8; len as usize];
         self.reader.read_exact(&mut payload)?;
         postcard::from_bytes(&payload)
+            .map(|message| (message, payload.len()))
             .map_err(|error| invalid_data(format!("invalid wire frame: {error}")))
     }
     fn write_message(&mut self, message: &Message) -> io::Result<()> {
+        self.write_sized(message).map(|_| ())
+    }
+    fn write_sized(&mut self, message: &Message) -> io::Result<usize> {
         let payload = postcard::to_allocvec(message)
             .map_err(|error| invalid_data(format!("cannot encode wire frame: {error}")))?;
         if payload.len() > MAX_FRAME_BYTES as usize {
@@ -353,13 +368,15 @@ impl<R: Read, W: Write> FrameIo<R, W> {
         // when full and on the terminal frame below flushing; a
         // flush per 64 KiB chunk was measured as pure syscall cost.
         match message {
-            Message::FileStart { .. }
+            Message::Directory { .. }
+            | Message::FileStart { .. }
             | Message::FileEnd { .. }
             | Message::Chunk { .. }
             | Message::DeltaData { .. }
             | Message::DeltaCopy { .. } => Ok(()),
             _ => self.writer.flush(),
-        }
+        }?;
+        Ok(payload.len())
     }
 }
 
@@ -391,6 +408,8 @@ struct RemoteAccess<R: Read, W: Write> {
     io: Rc<RefCell<FrameIo<R, W>>>,
     cancelled: Arc<AtomicBool>,
     requested: VecDeque<PathBuf>,
+    readahead: bool,
+    directories: VecDeque<(PathBuf, Result<Vec<EntryWire>, String>)>,
 }
 
 impl<R: Read, W: Write> RemoteAccess<R, W> {
@@ -399,6 +418,8 @@ impl<R: Read, W: Write> RemoteAccess<R, W> {
             io: Rc::new(RefCell::new(FrameIo { reader, writer })),
             cancelled: Arc::new(AtomicBool::new(false)),
             requested: VecDeque::new(),
+            readahead: false,
+            directories: VecDeque::new(),
         }
     }
     fn send(&self, message: &Message, rel: &Path) -> Result<(), SyncError> {
@@ -675,30 +696,56 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             )),
         }
     }
+    fn enable_directory_readahead(&mut self) {
+        self.readahead = true;
+    }
+
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
-        self.send(
-            &Message::ListDir {
-                rel: path_bytes(rel),
-            },
-            rel,
-        )?;
-        match self.recv(rel)? {
-            Message::Listing { entries, error } => {
-                if let Some(message) = error {
-                    return Err(SyncError::at(rel, message));
-                }
-                let mut observed = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    observed.push(entry_from_wire(entry, rel)?);
-                }
-                observed.sort_by(|l, r| l.name.as_bytes().cmp(r.name.as_bytes()));
-                Ok(observed)
-            }
-            other => Err(SyncError::at(
+        if self.directories.is_empty() {
+            self.send(
+                &Message::ListDir {
+                    rel: path_bytes(rel),
+                    readahead: self.readahead,
+                },
                 rel,
-                format!("unexpected wire message: {other:?}"),
-            )),
+            )?;
+            // Drain the complete page before any intervening file request.
+            // A single wide directory may cross the byte target, but only
+            // the last frame can do so and the frame limit still applies.
+            let mut bytes = 0;
+            loop {
+                let (reply, len) = self.io.borrow_mut().read_sized().map_err(|error| {
+                    SyncError::at(rel, format!("cannot read directory page: {error}"))
+                })?;
+                match reply {
+                    Message::DirectoryEnd => break,
+                    Message::Directory { rel: path, listing }
+                        if bytes < DIRECTORY_BYTES
+                            && self.directories.len() < DIRECTORY_PAGE
+                            && (self.readahead || self.directories.is_empty()) =>
+                    {
+                        bytes += len;
+                        self.directories
+                            .push_back((PathBuf::from(OsString::from_vec(path)), listing));
+                    }
+                    _ => return Err(SyncError::at(rel, "invalid directory page")),
+                }
+            }
         }
+        let Some((path, listing)) = self.directories.pop_front() else {
+            return Err(SyncError::at(rel, "empty directory page"));
+        };
+        if path != rel {
+            return Err(SyncError::at(rel, "directory reply order mismatch"));
+        }
+        // Surface a later discovery error only when the engine reaches it.
+        let entries = listing.map_err(|message| SyncError::at(rel, message))?;
+        let mut observed = Vec::with_capacity(entries.len());
+        for entry in entries {
+            observed.push(entry_from_wire(entry, rel)?);
+        }
+        observed.sort_by(|l, r| l.name.as_bytes().cmp(r.name.as_bytes()));
+        Ok(observed)
     }
     fn open_file(
         &mut self,
@@ -1126,6 +1173,40 @@ fn serve_delta<R: Read, W: Write>(
     })
 }
 
+// Retain only a bounded prefix of the next DFS paths between requests.
+// Dropping the tail costs a request, never a listing: the destination
+// supplies the next path whenever the prediction runs out.
+#[derive(Default)]
+struct DirectoryWalk {
+    pending: VecDeque<PathBuf>,
+    bytes: usize,
+}
+
+impl DirectoryWalk {
+    fn pop(&mut self) -> Option<PathBuf> {
+        let path = self.pending.pop_back()?;
+        self.bytes -= path.as_os_str().len();
+        Some(path)
+    }
+
+    fn descend(&mut self, rel: &Path, entries: &[Observed]) {
+        for entry in entries.iter().rev().filter(|e| e.kind == Kind::Directory) {
+            let path = rel.join(&entry.name);
+            let len = path.as_os_str().len();
+            while self.bytes + len > DIRECTORY_BYTES || self.pending.len() == 4096 {
+                let Some(last) = self.pending.pop_front() else {
+                    break;
+                };
+                self.bytes -= last.as_os_str().len();
+            }
+            if len <= DIRECTORY_BYTES {
+                self.bytes += len;
+                self.pending.push_back(path);
+            }
+        }
+    }
+}
+
 fn serve_loop<R: Read, W: Write>(
     io: &mut FrameIo<R, W>,
     root: &Path,
@@ -1134,6 +1215,7 @@ fn serve_loop<R: Read, W: Write>(
     compress: bool,
     allow_removal: bool,
 ) -> io::Result<Option<Message>> {
+    let mut walk = DirectoryWalk::default();
     loop {
         let message = match io.read_message() {
             Ok(message) => message,
@@ -1141,18 +1223,33 @@ fn serve_loop<R: Read, W: Write>(
             Err(error) => return Err(error),
         };
         match message {
-            Message::ListDir { rel } => {
-                let rel_path = path_from_bytes(&rel);
-                match list_immediate(root, &rel_path, preserve_xattrs, preserve_acls) {
-                    Ok(entries) => io.write_message(&Message::Listing {
-                        entries: entries.iter().map(entry_to_wire).collect(),
-                        error: None,
-                    })?,
-                    Err(error) => io.write_message(&Message::Listing {
-                        entries: Vec::new(),
-                        error: Some(error.message),
-                    })?,
+            Message::ListDir { rel, readahead } => {
+                let mut path = path_from_bytes(&rel);
+                if !readahead || walk.pop().as_ref() != Some(&path) {
+                    walk = DirectoryWalk::default();
                 }
+                let mut bytes = 0;
+                for index in 0..DIRECTORY_PAGE {
+                    let listing = list_immediate(root, &path, preserve_xattrs, preserve_acls)
+                        .map(|entries| {
+                            if readahead {
+                                walk.descend(&path, &entries);
+                            }
+                            entries.iter().map(entry_to_wire).collect()
+                        })
+                        .map_err(|error| error.message);
+                    let failed = listing.is_err();
+                    bytes += io.write_sized(&Message::Directory {
+                        rel: path_bytes(&path),
+                        listing,
+                    })?;
+                    if failed || bytes >= DIRECTORY_BYTES || index + 1 == DIRECTORY_PAGE {
+                        break;
+                    }
+                    let Some(next) = walk.pop() else { break };
+                    path = next;
+                }
+                io.write_message(&Message::DirectoryEnd)?;
             }
             Message::ObserveDir { rel } => {
                 let rel_path = path_from_bytes(&rel);
@@ -1536,6 +1633,10 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for SubdirAccess<'_, R,
         self.inner.request_files(&self.mapped(dir), files)
     }
 
+    fn enable_directory_readahead(&mut self) {
+        self.inner.enable_directory_readahead();
+    }
+
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
         let mapped = self.mapped(rel);
         self.inner.list_dir(&mapped)
@@ -1825,6 +1926,81 @@ mod tests {
     }
 
     #[test]
+    fn directory_requests_continue_at_the_page_boundary() {
+        let root = std::env::temp_dir().join(format!("sy-dir-pages-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..DIRECTORY_PAGE + 1 {
+            std::fs::create_dir(root.join(format!("d{i:03}"))).unwrap();
+        }
+        let mut requests = FrameIo {
+            reader: io::empty(),
+            writer: Vec::new(),
+        };
+        // The first page includes the root itself.
+        for rel in [String::new(), format!("d{:03}", DIRECTORY_PAGE - 1)] {
+            requests
+                .write_message(&Message::ListDir {
+                    rel: rel.into_bytes(),
+                    readahead: true,
+                })
+                .unwrap();
+        }
+        requests.write_message(&Message::Close).unwrap();
+        let mut server = FrameIo {
+            reader: requests.writer.as_slice(),
+            writer: Vec::new(),
+        };
+        serve_loop(&mut server, &root, false, false, false, false).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        let mut access = RemoteAccess::new(io::Cursor::new(server.writer), Vec::new());
+        access.enable_directory_readahead();
+        let entries = access.list_dir(Path::new("")).unwrap();
+        assert_eq!(entries.len(), DIRECTORY_PAGE + 1);
+        for entry in entries {
+            assert!(access.list_dir(Path::new(&entry.name)).unwrap().is_empty());
+        }
+        access.send(&Message::Close, Path::new("")).unwrap();
+        assert_eq!(access.io.borrow().writer, requests.writer);
+    }
+
+    #[test]
+    fn directory_page_defers_late_errors_and_requires_a_terminal_frame() {
+        let mut replies = FrameIo {
+            reader: io::empty(),
+            writer: Vec::new(),
+        };
+        let mut child = entry(b"child");
+        child.kind = 1;
+        replies
+            .write_message(&Message::Directory {
+                rel: vec![],
+                listing: Ok(vec![child]),
+            })
+            .unwrap();
+        replies
+            .write_message(&Message::Directory {
+                rel: b"child".to_vec(),
+                listing: Err("late discovery failure".into()),
+            })
+            .unwrap();
+        let mut truncated = RemoteAccess::new(io::Cursor::new(replies.writer.clone()), Vec::new());
+        truncated.enable_directory_readahead();
+        assert!(truncated.list_dir(Path::new("")).is_err());
+
+        replies.write_message(&Message::DirectoryEnd).unwrap();
+        let mut access = RemoteAccess::new(io::Cursor::new(replies.writer), Vec::new());
+        access.enable_directory_readahead();
+        let entries = access.list_dir(Path::new("")).unwrap();
+        assert_eq!(entries[0].name, "child");
+        let sent = access.io.borrow().writer.len();
+        let error = access.list_dir(Path::new("child")).unwrap_err();
+        assert_eq!(error.path, Path::new("child"));
+        assert_eq!(error.message, "late discovery failure");
+        assert_eq!(access.io.borrow().writer.len(), sent);
+    }
+
+    #[test]
     fn batch_preserves_publication_order_on_source_change() {
         let root = std::env::temp_dir().join(format!("sy-batch-change-{}", std::process::id()));
         let dest = root.join("dest");
@@ -1845,11 +2021,12 @@ mod tests {
             .write_message(&Message::IgnoreFile { data: None })
             .unwrap();
         replies
-            .write_message(&Message::Listing {
-                entries: entries.iter().map(entry_to_wire).collect(),
-                error: None,
+            .write_message(&Message::Directory {
+                rel: Vec::new(),
+                listing: Ok(entries.iter().map(entry_to_wire).collect()),
             })
             .unwrap();
+        replies.write_message(&Message::DirectoryEnd).unwrap();
         File::open(root.join("b"))
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH)

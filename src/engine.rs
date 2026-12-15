@@ -1275,6 +1275,9 @@ pub trait SourceAccess {
     fn batches_files(&self) -> bool {
         false
     }
+    /// The normal unfiltered walk visits every source directory in raw-name
+    /// depth-first order. Only then may a source read ahead across listings.
+    fn enable_directory_readahead(&mut self) {}
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError>;
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError>;
     /// Observe one named entry without listing its parent. The
@@ -1668,6 +1671,9 @@ fn run_with_source_at(
     };
     let mut options = options;
     options.rules.extend(ignore_rules);
+    if options.rules.is_empty() && !(options.delete && options.max_delete.is_some()) {
+        access.enable_directory_readahead();
+    }
     let mut engine = Engine::new(access, options, dest_root, rel);
     if engine.options.delete {
         if let Some(max) = engine.options.max_delete {

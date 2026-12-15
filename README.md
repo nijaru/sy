@@ -229,13 +229,16 @@ Delta streams are not compressed.
 Remote operands use `[user@]host:path`. The client runs
 `ssh -T [-l user] -- host sy __serve`, so `~/.ssh/config` aliases and options
 work. `__serve` is an internal agent entry point; stdout carries a framed
-postcard wire protocol (private version 4) and stderr is inherited. Both
+postcard wire protocol (private version 5) and stderr is inherited. Both
 sides must run the same build. A nonzero SSH exit fails the run even if the
 files have already been published. There are no timeout, bandwidth limit, port,
 or extra-SSH-argument flags; use an SSH config alias for connection settings.
 
 PUSH runs the destination engine on the remote agent; PULL runs it locally
-against the remote source. Both request adjacent small files together
+against the remote source. On unfiltered walks without a deletion-count
+precheck, the source sends up to 64 directory listings per request. It
+stops after the listing that brings the reply to 1 MiB. Both directions
+request adjacent small files together
 (up to 64 files or 1 MiB per request) but verify and publish each file
 separately. A later failure leaves earlier published files in place.
 
