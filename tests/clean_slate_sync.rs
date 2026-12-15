@@ -330,6 +330,75 @@ fn existing_read_only_destination_dir_is_finalized_with_archive() {
 }
 
 #[test]
+fn metadata_update_handles_read_only_and_unreadable_files() {
+    let base = tree("meta-readonly-update");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let src_file = src.join("a.txt");
+    let dst_file = dst.join("a.txt");
+    write(&src_file, "data");
+    xattr::set(&src_file, "user.sytest", b"one").unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["-a", "-X", &contents, &dst.to_string_lossy()]);
+    assert!(out.status.success());
+    fs::set_permissions(&dst_file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&src_file, fs::Permissions::from_mode(0o644)).unwrap();
+    xattr::set(&src_file, "user.sytest", b"two").unwrap();
+    let out = run(&["-a", "-X", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&dst_file).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert_eq!(
+        xattr::get(&dst_file, "user.sytest").unwrap(),
+        Some(b"two".to_vec())
+    );
+
+    // A mode-only update must open a mode-000 destination temporarily.
+    fs::set_permissions(&dst_file, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&dst_file).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn archive_sync_enters_mode_zero_destination_directory() {
+    let base = tree("dest-mode-zero");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("sub/new.txt"), "new");
+    fs::set_permissions(src.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(dst.join("sub")).unwrap();
+    fs::set_permissions(dst.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("sub/new.txt")).unwrap(), "new");
+    assert_eq!(
+        fs::metadata(dst.join("sub")).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn contents_copy_applies_root_directory_metadata() {
     let base = tree("root-meta");
     let src = base.join("src");
@@ -1032,6 +1101,84 @@ fn remote_named_directory_pull_and_push_keep_basename() {
             .mode()
             & 0o777,
         0o700
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn remote_archive_metadata_hardlinks_and_backups() {
+    let base = tree("remote-archive");
+    let shim = ssh_shim(&base);
+    let remote_src = base.join("remote-src");
+    write(&remote_src.join("a.txt"), "shared");
+    fs::hard_link(remote_src.join("a.txt"), remote_src.join("b.txt")).unwrap();
+    xattr::set(remote_src.join("a.txt"), "user.sytest", b"remote").unwrap();
+    std::os::unix::fs::symlink("a.txt", remote_src.join("link")).unwrap();
+    let dst = base.join("dst");
+    let operand = format!("fakehost:{}/", remote_src.display());
+    let out = run_with_shim(&shim, &["-a", "-H", "-X", &operand, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        fs::metadata(dst.join("a.txt")).unwrap().ino(),
+        fs::metadata(dst.join("b.txt")).unwrap().ino()
+    );
+    assert_eq!(
+        xattr::get(dst.join("a.txt"), "user.sytest").unwrap(),
+        Some(b"remote".to_vec())
+    );
+    assert_eq!(fs::read_link(dst.join("link")).unwrap(), Path::new("a.txt"));
+
+    write(&dst.join("extra.txt"), "gone");
+    let out = run_with_shim(
+        &shim,
+        &[
+            "-a",
+            "-H",
+            "-X",
+            "--delete",
+            "-b",
+            "--backup-dir=backup",
+            &operand,
+            &dst.to_string_lossy(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dst.join("extra.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dst.join("backup/extra.txt")).unwrap(),
+        "gone"
+    );
+
+    // Push the same tree shape into a remote destination.
+    let local_src = base.join("local-src");
+    write(&local_src.join("a.txt"), "pushed");
+    fs::hard_link(local_src.join("a.txt"), local_src.join("b.txt")).unwrap();
+    xattr::set(local_src.join("a.txt"), "user.sytest", b"pushed").unwrap();
+    let remote_dst = base.join("remote-dst");
+    let push_operand = format!("fakehost:{}", remote_dst.display());
+    let contents = contents_arg(&local_src);
+    let out = run_with_shim(&shim, &["-a", "-H", "-X", &contents, &push_operand]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(remote_dst.join("a.txt")).unwrap().ino(),
+        fs::metadata(remote_dst.join("b.txt")).unwrap().ino()
+    );
+    assert_eq!(
+        xattr::get(remote_dst.join("a.txt"), "user.sytest").unwrap(),
+        Some(b"pushed".to_vec())
     );
     let _ = fs::remove_dir_all(&base);
 }
@@ -1828,6 +1975,128 @@ fn multiple_sources_accept_file_leaves_and_remove_sources() {
     assert_eq!(fs::read_to_string(dst.join("leaf.txt")).unwrap(), "leaf");
     assert!(!dir.join("a.txt").exists());
     assert!(!leaf.exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn single_file_into_missing_trailing_slash_directory() {
+    let base = tree("single-file-slash");
+    let src = base.join("file.txt");
+    write(&src, "data");
+    let new_dir = base.join("newdir");
+    let arg = format!("{}/", new_dir.display());
+    let out = run(&[&src.to_string_lossy(), &arg]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(fs::metadata(&new_dir).unwrap().is_dir());
+    assert_eq!(
+        fs::read_to_string(new_dir.join("file.txt")).unwrap(),
+        "data"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn remote_file_pull_into_missing_trailing_slash_directory() {
+    let base = tree("remote-file-slash");
+    let shim = ssh_shim(&base);
+    let remote_src = base.join("remote-src");
+    write(&remote_src.join("file.txt"), "pulled");
+    let new_dir = base.join("newdir");
+    let operand = format!("fakehost:{}", remote_src.join("file.txt").display());
+    let arg = format!("{}/", new_dir.display());
+    let out = run_with_shim(&shim, &[&operand, &arg]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(fs::metadata(&new_dir).unwrap().is_dir());
+    assert_eq!(
+        fs::read_to_string(new_dir.join("file.txt")).unwrap(),
+        "pulled"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn symlink_times_are_preserved_and_repaired() {
+    let base = tree("symlink-times");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "a");
+    std::os::unix::fs::symlink("a.txt", src.join("link")).unwrap();
+    let status = Command::new("touch")
+        .args([
+            "-h",
+            "-t",
+            "202001010101",
+            &src.join("link").to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let contents = contents_arg(&src);
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    use std::os::unix::fs::MetadataExt;
+    let src_link = fs::symlink_metadata(src.join("link")).unwrap();
+    let dst_link = fs::symlink_metadata(dst.join("link")).unwrap();
+    assert_eq!(dst_link.mtime(), src_link.mtime());
+    assert_eq!(dst_link.mtime_nsec(), src_link.mtime_nsec());
+
+    // Same target but stale symlink timestamp is repaired in place.
+    let status = Command::new("touch")
+        .args([
+            "-h",
+            "-t",
+            "201901010101",
+            &dst.join("link").to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("1 updated"),
+        "stdout: {}",
+        stdout(&out)
+    );
+    let dst_link = fs::symlink_metadata(dst.join("link")).unwrap();
+    assert_eq!(dst_link.mtime(), src_link.mtime());
+    assert_eq!(dst_link.mtime_nsec(), src_link.mtime_nsec());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn remove_source_files_removes_transferred_symlinks() {
+    let base = tree("remove-symlink");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("a.txt"), "a");
+    std::os::unix::fs::symlink("a.txt", src.join("link")).unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["--remove-source-files", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_link(dst.join("link")).unwrap(), Path::new("a.txt"));
+    assert!(!src.join("link").exists());
+    assert!(!src.join("a.txt").exists());
     let _ = fs::remove_dir_all(&base);
 }
 

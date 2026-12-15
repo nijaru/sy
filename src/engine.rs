@@ -119,7 +119,11 @@ impl SyncError {
 
 impl std::fmt::Display for SyncError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}: {}", self.path.display(), self.message)
+        if self.path.as_os_str().is_empty() {
+            write!(formatter, "{}", self.message)
+        } else {
+            write!(formatter, "{}: {}", self.path.display(), self.message)
+        }
     }
 }
 
@@ -1571,7 +1575,7 @@ fn run_single_file_with_obs(
             engine.handle_file(rel, &dest_path, &source_obs, dest_obs.as_ref());
         }
         Kind::Symlink => {
-            engine.handle_symlink(rel, &dest_path, dest_obs.as_ref());
+            engine.handle_symlink(rel, &dest_path, &source_obs, dest_obs.as_ref());
         }
         Kind::Directory => {
             engine.fail(rel, "source entry is a directory");
@@ -1936,6 +1940,9 @@ fn single_file_dest_name(dest: &Path, sole_source: bool) -> Option<OsString> {
     if !sole_source {
         return None;
     }
+    if dest.as_os_str().as_bytes().ends_with(b"/") {
+        return None;
+    }
     match fs::symlink_metadata(dest) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => None,
         _ => dest.file_name().map(|name| name.to_os_string()),
@@ -2170,7 +2177,7 @@ impl<'a> Engine<'a> {
         rel: &Path,
         dest_dir: &Path,
         source_obs: Option<&Observed>,
-        _dest_obs: Option<&Observed>,
+        dest_obs: Option<&Observed>,
         dest_created: bool,
     ) -> bool {
         if !self.check_cancelled(rel) {
@@ -2229,7 +2236,7 @@ impl<'a> Engine<'a> {
             let handled = match source.kind {
                 Kind::Directory => self.handle_directory(&child_rel, &dest_path, source, dest),
                 Kind::File => self.handle_file(&child_rel, &dest_path, source, dest),
-                Kind::Symlink => self.handle_symlink(&child_rel, &dest_path, dest),
+                Kind::Symlink => self.handle_symlink(&child_rel, &dest_path, source, dest),
                 Kind::Special => self.fail(
                     &child_rel,
                     "special file entries are not supported by this build",
@@ -2254,7 +2261,7 @@ impl<'a> Engine<'a> {
         if self.error.is_some() {
             return false;
         }
-        self.finalize_directory(dest_dir, rel, source_obs, dest_created)
+        self.finalize_directory(dest_dir, rel, source_obs, dest_obs, dest_created)
     }
 
     fn handle_directory(
@@ -2267,14 +2274,21 @@ impl<'a> Engine<'a> {
         let mut created = false;
         match dest {
             Some(meta) if meta.kind == Kind::Directory => {
+                if !self.options.dry_run {
+                    if let Err(error) = self.verify_destination(rel, Some(meta), rel) {
+                        return self.fail_error(error);
+                    }
+                }
                 if self.options.preserve_permissions
                     && !self.options.dry_run
                     && (meta.mode & 0o700) != 0o700
                 {
-                    let Some(dir_fd) = self.dest_dir_fd(rel) else {
+                    let Some((parent_fd, name)) = self.dest_parent_fd(rel) else {
                         return self.fail(rel, "cannot open destination directory");
                     };
-                    if let Err(error) = fchmod_fd(&dir_fd, (meta.mode & 0o7777) | 0o700, rel) {
+                    if let Err(error) =
+                        fchmodat_fd(&parent_fd, &name, (meta.mode & 0o7777) | 0o700, rel)
+                    {
                         return self.fail_error(error);
                     }
                 }
@@ -2495,6 +2509,61 @@ impl<'a> Engine<'a> {
         Some(*hasher.finalize().as_bytes())
     }
 
+    fn current_destination_identity(&self, dest_rel: &Path) -> Result<Option<[u8; 32]>, SyncError> {
+        let root = self
+            .dest_root_fd
+            .as_ref()
+            .ok_or_else(|| SyncError::at(dest_rel, "cannot open destination root"))?;
+        let (parent, name) = open_rel_parent_and_name(root, dest_rel)?;
+        let c = c_string(&name, dest_rel)?;
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                c.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(sync_io_error(
+                dest_rel,
+                "cannot inspect destination entry",
+                &error,
+            ));
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&(stat.st_dev as u64).to_le_bytes());
+        hasher.update(&stat.st_ino.to_le_bytes());
+        Ok(Some(*hasher.finalize().as_bytes()))
+    }
+
+    fn verify_destination(
+        &self,
+        dest_rel: &Path,
+        expected: Option<&Observed>,
+        rel: &Path,
+    ) -> Result<(), SyncError> {
+        let current = self.current_destination_identity(dest_rel)?;
+        match (expected, current) {
+            (None, None) => Ok(()),
+            (None, Some(_)) => Err(SyncError::at(rel, "destination entry appeared during sync")),
+            (Some(_), None) => Err(SyncError::at(
+                rel,
+                "destination entry disappeared during sync",
+            )),
+            (Some(expected), Some(current)) => match expected.identity {
+                Some(identity) if identity == current => Ok(()),
+                Some(_) => Err(SyncError::at(rel, "destination entry changed during sync")),
+                None => Ok(()),
+            },
+        }
+    }
+
     fn same_destination_inode(&self, left_rel: &Path, right_rel: &Path) -> bool {
         match (
             self.destination_inode(left_rel),
@@ -2533,6 +2602,12 @@ impl<'a> Engine<'a> {
         let Some((parent_fd, name)) = self.dest_parent_fd(dest_rel) else {
             return Err(SyncError::at(rel, "cannot open destination directory"));
         };
+        let original_mode = dest.mode & 0o7777;
+        let mut temp_changed = false;
+        if (original_mode & 0o400) == 0 {
+            fchmodat_fd(&parent_fd, &name, original_mode | 0o600, rel)?;
+            temp_changed = true;
+        }
         let file = open_at(
             &parent_fd,
             &name,
@@ -2542,19 +2617,23 @@ impl<'a> Engine<'a> {
         let meta = file
             .metadata()
             .map_err(|error| sync_io_error(rel, "cannot inspect destination file", &error))?;
+        if let Some(expected) = dest.identity {
+            if metadata_identity(&meta) != expected {
+                return Err(SyncError::at(rel, "destination entry changed during sync"));
+            }
+        }
         let current_mode = meta.mode() & 0o7777;
         let target_mode = if self.options.preserve_permissions {
             source.mode & 0o7777
         } else {
-            current_mode
+            original_mode
         };
         let xattrs_needed = (self.options.preserve_xattrs || self.options.preserve_acls)
             && !xattrs_match(&source.xattrs, &dest.xattrs);
         let time_needed = self.options.preserve_times
             && (source.modified_seconds != dest.modified_seconds
                 || source.modified_nanoseconds != dest.modified_nanoseconds);
-        let mut temp_changed = false;
-        if xattrs_needed && (current_mode & 0o200) == 0 && (target_mode & 0o200) == 0 {
+        if xattrs_needed && (current_mode & 0o200) == 0 {
             fchmod_fd(&file, current_mode | 0o600, rel)?;
             temp_changed = true;
         }
@@ -2698,8 +2777,16 @@ impl<'a> Engine<'a> {
                 }
             }
         };
+        if let Err(error) = self.verify_destination(dest_rel, dest, rel) {
+            let _ = unlinkat_fd(&dest_parent_fd, &stage_name, 0);
+            return Err(error);
+        }
         if self.options.backup && dest.is_some() {
             if let Err(error) = self.move_to_backup(dest_rel, dest_path) {
+                let _ = unlinkat_fd(&dest_parent_fd, &stage_name, 0);
+                return Err(error);
+            }
+            if let Err(error) = self.verify_destination(dest_rel, None, rel) {
                 let _ = unlinkat_fd(&dest_parent_fd, &stage_name, 0);
                 return Err(error);
             }
@@ -2826,8 +2913,16 @@ impl<'a> Engine<'a> {
             return Err(error);
         }
         drop(stage);
+        if let Err(error) = self.verify_destination(dest_rel, dest, rel) {
+            cleanup(&stage_name);
+            return Err(error);
+        }
         if self.options.backup && dest.is_some() {
             if let Err(error) = self.move_to_backup(dest_rel, dest_path) {
+                cleanup(&stage_name);
+                return Err(error);
+            }
+            if let Err(error) = self.verify_destination(dest_rel, None, rel) {
                 cleanup(&stage_name);
                 return Err(error);
             }
@@ -2842,7 +2937,13 @@ impl<'a> Engine<'a> {
         Ok(bytes)
     }
 
-    fn handle_symlink(&mut self, rel: &Path, dest_path: &Path, dest: Option<&Observed>) -> bool {
+    fn handle_symlink(
+        &mut self,
+        rel: &Path,
+        dest_path: &Path,
+        source: &Observed,
+        dest: Option<&Observed>,
+    ) -> bool {
         self.stats.files_scanned = self.stats.files_scanned.saturating_add(1);
         if self.options.existing_only && dest.is_none() {
             self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
@@ -2856,9 +2957,35 @@ impl<'a> Engine<'a> {
             Ok(target) => target,
             Err(error) => return self.fail_error(error),
         };
+        let dest_rel = self.destination_rel(rel, dest_path);
         if let Some(meta) = dest {
             if meta.kind == Kind::Symlink {
                 if fs::read_link(dest_path).ok().as_deref() == Some(target.as_path()) {
+                    if self.options.preserve_times
+                        && (source.modified_seconds != meta.modified_seconds
+                            || source.modified_nanoseconds != meta.modified_nanoseconds)
+                    {
+                        if self.options.dry_run {
+                            self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+                            return true;
+                        }
+                        if let Err(error) = self.verify_destination(&dest_rel, dest, rel) {
+                            return self.fail_error(error);
+                        }
+                        let Some((parent_fd, dest_name)) = self.dest_parent_fd(&dest_rel) else {
+                            return self.fail(rel, "cannot open destination directory");
+                        };
+                        if let Err(error) =
+                            utimensat_fd(&parent_fd, &dest_name, source.modified(), rel)
+                        {
+                            return self.fail_error(error);
+                        }
+                        self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+                        if self.options.verbose {
+                            println!("update {} -> {}", rel.display(), target.display());
+                        }
+                        return true;
+                    }
                     self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
                     return true;
                 }
@@ -2880,7 +3007,6 @@ impl<'a> Engine<'a> {
             }
             return true;
         }
-        let dest_rel = self.destination_rel(rel, dest_path);
         let Some((parent_fd, dest_name)) = self.dest_parent_fd(&dest_rel) else {
             return self.fail(rel, "cannot open destination directory");
         };
@@ -2894,8 +3020,22 @@ impl<'a> Engine<'a> {
                 Err(error) => return self.fail_io(rel, "cannot create staging symlink", &error),
             }
         };
+        if self.options.preserve_times {
+            if let Err(error) = utimensat_fd(&parent_fd, &stage_name, source.modified(), rel) {
+                let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
+                return self.fail_error(error);
+            }
+        }
+        if let Err(error) = self.verify_destination(&dest_rel, dest, rel) {
+            let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
+            return self.fail_error(error);
+        }
         if self.options.backup && dest.is_some() {
             if let Err(error) = self.move_to_backup(&dest_rel, dest_path) {
+                let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
+                return self.fail_error(error);
+            }
+            if let Err(error) = self.verify_destination(&dest_rel, None, rel) {
                 let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
                 return self.fail_error(error);
             }
@@ -2941,6 +3081,9 @@ impl<'a> Engine<'a> {
         if self.excluded(rel, entry.kind == Kind::Directory) && !self.options.delete_excluded {
             return true;
         }
+        if let Err(error) = self.verify_destination(rel, Some(entry), rel) {
+            return self.fail_error(error);
+        }
         match entry.kind {
             Kind::Directory => {
                 let children = match self.list_dest(rel, path) {
@@ -2963,6 +3106,9 @@ impl<'a> Engine<'a> {
                         return false;
                     }
                     if !self.options.dry_run {
+                        if let Err(error) = self.verify_destination(rel, Some(entry), rel) {
+                            return self.fail_error(error);
+                        }
                         let Some((parent_fd, name)) = self.dest_parent_fd(rel) else {
                             return self.fail(rel, "cannot open destination directory");
                         };
@@ -3066,7 +3212,8 @@ impl<'a> Engine<'a> {
         _dest_dir: &Path,
         rel: &Path,
         source_obs: Option<&Observed>,
-        dest_created: bool,
+        dest_obs: Option<&Observed>,
+        _dest_created: bool,
     ) -> bool {
         if self.options.dry_run {
             return true;
@@ -3081,10 +3228,17 @@ impl<'a> Engine<'a> {
             Ok(meta) => meta,
             Err(error) => return self.fail_io(rel, "cannot inspect destination directory", &error),
         };
+        if let Some(expected) = dest_obs {
+            if let Some(identity) = expected.identity {
+                if metadata_identity(&meta) != identity {
+                    return self.fail(rel, "destination directory changed during sync");
+                }
+            }
+        }
         let original_mode = meta.mode() & 0o7777;
         let desired_mode = if self.options.preserve_permissions {
             Some(source.mode & 0o7777)
-        } else if dest_created {
+        } else if _dest_created {
             Some(source.mode & 0o777 & !self.umask)
         } else {
             None
@@ -3092,8 +3246,7 @@ impl<'a> Engine<'a> {
         let manage_xattrs = self.options.preserve_xattrs || self.options.preserve_acls;
         let mut temp_changed = false;
         if manage_xattrs {
-            let target = desired_mode.unwrap_or(original_mode);
-            if (original_mode & 0o200) == 0 && (target & 0o200) == 0 {
+            if (original_mode & 0o200) == 0 {
                 if let Err(error) = fchmod_fd(&dir_fd, original_mode | 0o600, rel) {
                     return self.fail_error(error);
                 }
@@ -3224,6 +3377,28 @@ fn futimens_fd(fd: std::os::fd::RawFd, time: SystemTime) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+fn utimensat_fd(dir: &File, name: &OsStr, time: SystemTime, rel: &Path) -> Result<(), SyncError> {
+    let c = c_string(name, rel)?;
+    let times = [omit_timespec(), system_time_timespec(time)];
+    let rc = unsafe {
+        libc::utimensat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        Err(sync_io_error(
+            rel,
+            "cannot apply timestamp",
+            &io::Error::last_os_error(),
+        ))
+    } else {
+        Ok(())
     }
 }
 

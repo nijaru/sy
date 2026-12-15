@@ -90,18 +90,20 @@ fn run() -> Result<ExitCode, String> {
                 if source.path.ends_with('/') {
                     run_pull(source, &destination, options)
                 } else {
-                    match std::fs::symlink_metadata(&destination) {
-                        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
-                            run_pull_file(source, &destination, None, options)
-                        }
-                        _ => {
-                            let name = destination
-                                .file_name()
-                                .ok_or_else(|| "destination has no final component".to_string())?
-                                .to_os_string();
-                            let parent = parent_or_current(&destination).to_path_buf();
-                            run_pull_file(source, &parent, Some(name), options)
-                        }
+                    let destination_is_dir =
+                        destination.to_str().is_some_and(|text| text.ends_with('/'))
+                            || std::fs::symlink_metadata(&destination)
+                                .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+                                .unwrap_or(false);
+                    if destination_is_dir {
+                        run_pull_file(source, &destination, None, options)
+                    } else {
+                        let name = destination
+                            .file_name()
+                            .ok_or_else(|| "destination has no final component".to_string())?
+                            .to_os_string();
+                        let parent = parent_or_current(&destination).to_path_buf();
+                        run_pull_file(source, &parent, Some(name), options)
                     }
                 }
             } else {
