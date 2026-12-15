@@ -55,7 +55,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/google-chrome*
           sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="20"
-          sudo apt-get install -y --no-install-recommends acl libacl1-dev
+          sudo apt-get install -y --no-install-recommends acl
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -140,7 +140,6 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/google-chrome*
           sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="20"
-          sudo apt-get install -y --no-install-recommends libacl1-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -152,7 +151,7 @@ jobs:
 
       - name: Build release binary
         run: |
-          cargo build --locked --release --bin sy --features acl --target ${{ matrix.target }}
+          cargo build --locked --release --bin sy --target ${{ matrix.target }}
           mkdir -p dist
           cp target/${{ matrix.target }}/release/sy dist/
 
@@ -185,7 +184,8 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      # musl artifacts intentionally omit ACLs: no dynamic libacl dependency.
+      # ACL support goes through xattr syscalls, so static musl
+      # artifacts carry the same feature set as the glibc builds.
       - name: Build static release binary
         run: |
           cargo build --locked --release --bin sy --target ${{ matrix.target }}
@@ -299,7 +299,6 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/google-chrome*
           sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="20"
-          sudo apt-get install -y --no-install-recommends libacl1-dev
 
       - uses: dtolnay/rust-toolchain@stable
         if: steps.check.outputs.skip != 'true'
