@@ -212,10 +212,12 @@ staged file.
 
 Local copies always write whole files; on local disk this beats delta
 processing. Changed remote files of at least 1 MiB (and at most 256 MiB) use
-delta transfer when a non-empty regular destination file exists: the receiver
-builds BLAKE3 block signatures from the destination, the source streams copy
-and literal operations, and the reconstructed result is checked against a
-BLAKE3 digest. `--no-delta` forces whole-file remote copies. Whole-file remote
+delta transfer when the destination is a non-empty regular file no larger
+than 256 MiB. The receiver sends block signatures. The sender scans a
+bounded window and streams copy instructions and literal bytes. The receiver
+checks the reconstructed size and BLAKE3 digest before publication.
+`--no-delta` forces whole-file remote copies and can be faster on fast links
+when the files share little data. Whole-file remote
 streams are verified end to end with BLAKE3 and source identity/size/mtime
 checks.
 

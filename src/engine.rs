@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -3941,9 +3941,16 @@ fn utimensat_fd(dir: &File, name: &OsStr, time: SystemTime, rel: &Path) -> Resul
 
 pub(crate) type DeltaSignature = HashMap<u32, Vec<(u64, u64)>>;
 
-pub(crate) enum DeltaOp {
+pub(crate) enum DeltaOp<'a> {
     Copy { offset: u64, len: u64 },
-    Data { start: usize, len: usize },
+    Data(&'a [u8]),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SignatureEntry {
+    pub weak: u32,
+    pub offset: u64,
+    pub strong: u64,
 }
 
 fn weak_of(window: &[u8]) -> u32 {
@@ -3980,58 +3987,46 @@ pub(crate) fn strong_crypto(window: &[u8]) -> u64 {
     u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
-pub(crate) fn build_signature_map(
+pub(crate) fn build_signature(
     dest: &mut File,
+    size: u64,
     block: usize,
     rel: &Path,
-) -> Result<DeltaSignature, SyncError> {
-    let mut signature: DeltaSignature = HashMap::new();
-    dest.seek(SeekFrom::Start(0))
-        .map_err(|error| SyncError::at(rel, format!("delta seek failed: {error}")))?;
+    cancelled: &AtomicBool,
+) -> Result<Vec<SignatureEntry>, SyncError> {
+    let count = size / block as u64;
+    let mut entries = Vec::with_capacity(count as usize);
     let mut buffer = vec![0u8; block];
-    let mut offset: u64 = 0;
-    loop {
-        let mut filled = 0usize;
-        while filled < block {
-            match dest.read(&mut buffer[filled..]) {
-                Ok(0) => break,
-                Ok(count) => filled += count,
-                Err(error) => {
-                    return Err(SyncError::at(rel, format!("delta read failed: {error}")));
-                }
-            }
+    for i in 0..count {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(SyncError::at(rel, "cancelled"));
         }
-        if filled < block {
-            break;
-        }
-        let weak = weak_of(&buffer);
-        let strong = strong_crypto(&buffer);
-        signature.entry(weak).or_default().push((offset, strong));
-        offset += block as u64;
+        dest.read_exact(&mut buffer)
+            .map_err(|e| sync_io_error(rel, "delta read failed", &e))?;
+        entries.push(SignatureEntry {
+            weak: weak_of(&buffer),
+            offset: i * block as u64,
+            strong: strong_crypto(&buffer),
+        });
     }
-    Ok(signature)
+    Ok(entries)
 }
 
-pub(crate) fn scan_delta_ops(
-    source: &[u8],
+const SCAN_BYTES: usize = 256 * 1024;
+
+pub(crate) fn stream_delta(
+    source: &mut impl Read,
+    size: u64,
     block: usize,
     signature: &DeltaSignature,
-) -> Vec<DeltaOp> {
-    if block == 0 {
-        // Wire callers validate block sizes; never spin on a zero
-        // stride if one slips through.
-        return if source.is_empty() {
-            Vec::new()
-        } else {
-            vec![DeltaOp::Data {
-                start: 0,
-                len: source.len(),
-            }]
-        };
+    mut emit: impl FnMut(DeltaOp<'_>) -> io::Result<()>,
+) -> io::Result<blake3::Hash> {
+    if !(1..=SCAN_BYTES).contains(&block) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid delta block size",
+        ));
     }
-    let mut ops: Vec<DeltaOp> = Vec::new();
-    let mut literal_start = 0usize;
-    let mut index = 0usize;
     // Bitset prefilter over signature weaks: slide positions
     // almost never match, and a bit test is far cheaper than a
     // hash-map probe per byte.
@@ -4041,68 +4036,75 @@ pub(crate) fn scan_delta_ops(
         let slot = (*weak).wrapping_mul(0x9E37_79B1) as usize & (PREFILTER_BITS - 1);
         prefilter[slot / 64] |= 1u64 << (slot % 64);
     }
-    if source.len() >= block {
-        let mut factor: u32 = 1;
-        for _ in 1..block {
-            factor = factor.wrapping_mul(257);
-        }
-        let mut weak = weak_of(&source[..block]);
-        while index + block <= source.len() {
-            let slot = weak.wrapping_mul(0x9E37_79B1) as usize & (PREFILTER_BITS - 1);
-            if prefilter[slot / 64] & (1u64 << (slot % 64)) == 0 {
-                if index + block >= source.len() {
-                    break;
+    let factor = 257u32.wrapping_pow(block as u32 - 1);
+    let mut buffer = vec![0; SCAN_BYTES + block - 1];
+    let mut hasher = blake3::Hasher::new();
+    let mut carry = 0;
+    let mut remaining = size;
+    while remaining > 0 {
+        let read = remaining.min((buffer.len() - carry) as u64) as usize;
+        let filled = carry + read;
+        source.read_exact(&mut buffer[carry..filled])?;
+        hasher.update(&buffer[carry..filled]);
+        remaining -= read as u64;
+        let mut index = 0;
+        let mut copy = None::<(u64, u64)>;
+        while index + block <= filled {
+            let start = index;
+            let mut weak = weak_of(&buffer[index..index + block]);
+            // Keep the common byte-at-a-time miss path independent of
+            // pending output and only recompute the hash after a match.
+            let matched = loop {
+                let slot = weak.wrapping_mul(0x9E37_79B1) as usize & (PREFILTER_BITS - 1);
+                if prefilter[slot / 64] & (1u64 << (slot % 64)) != 0 {
+                    if let Some(candidates) = signature.get(&weak) {
+                        let strong = strong_crypto(&buffer[index..index + block]);
+                        if let Some(&(offset, _)) =
+                            candidates.iter().find(|(_, hash)| *hash == strong)
+                        {
+                            break Some(offset);
+                        }
+                    }
+                }
+                if index + block == filled {
+                    index += 1;
+                    break None;
                 }
                 weak = weak
-                    .wrapping_sub((source[index] as u32).wrapping_mul(factor))
+                    .wrapping_sub((buffer[index] as u32).wrapping_mul(factor))
                     .wrapping_mul(257)
-                    .wrapping_add(source[index + block] as u32);
+                    .wrapping_add(buffer[index + block] as u32);
                 index += 1;
-                continue;
-            }
-            let matched = signature.get(&weak).and_then(|candidates| {
-                let window = &source[index..index + block];
-                let strong = strong_crypto(window);
-                candidates
-                    .iter()
-                    .find(|(_, candidate)| *candidate == strong)
-                    .map(|(candidate_offset, _)| *candidate_offset)
-            });
-            if let Some(candidate_offset) = matched {
-                if literal_start < index {
-                    ops.push(DeltaOp::Data {
-                        start: literal_start,
-                        len: index - literal_start,
-                    });
+            };
+            if let Some((offset, len)) = copy.take() {
+                if start == index && offset.checked_add(len) == matched && matched.is_some() {
+                    copy = Some((offset, len + block as u64));
+                    index += block;
+                    continue;
                 }
-                ops.push(DeltaOp::Copy {
-                    offset: candidate_offset,
-                    len: block as u64,
-                });
+                emit(DeltaOp::Copy { offset, len })?;
+            }
+            if start < index {
+                emit(DeltaOp::Data(&buffer[start..index]))?;
+            }
+            if let Some(offset) = matched {
+                copy = Some((offset, block as u64));
                 index += block;
-                literal_start = index;
-                if index + block <= source.len() {
-                    weak = weak_of(&source[index..index + block]);
-                }
-            } else {
-                if index + block >= source.len() {
-                    break;
-                }
-                weak = weak
-                    .wrapping_sub((source[index] as u32).wrapping_mul(factor))
-                    .wrapping_mul(257)
-                    .wrapping_add(source[index + block] as u32);
-                index += 1;
             }
         }
+        if let Some((offset, len)) = copy {
+            emit(DeltaOp::Copy { offset, len })?;
+        }
+        // Preserve every incomplete window across refills. Only new bytes
+        // enter the digest; the final incomplete window is literal data.
+        if remaining == 0 && index < filled {
+            emit(DeltaOp::Data(&buffer[index..filled]))?;
+            break;
+        }
+        carry = filled - index;
+        buffer.copy_within(index..filled, 0);
     }
-    if literal_start < source.len() {
-        ops.push(DeltaOp::Data {
-            start: literal_start,
-            len: source.len() - literal_start,
-        });
-    }
-    ops
+    Ok(hasher.finalize())
 }
 
 #[cfg(test)]
@@ -4110,11 +4112,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scan_delta_ops_with_zero_block_returns_literal() {
-        let ops = scan_delta_ops(b"abc", 0, &DeltaSignature::new());
-        assert_eq!(ops.len(), 1);
-        assert!(matches!(ops[0], DeltaOp::Data { start: 0, len: 3 }));
-        assert!(scan_delta_ops(b"", 0, &DeltaSignature::new()).is_empty());
+    fn delta_carries_shifted_windows_and_coalesces_adjacent_matches() {
+        let block = 1024;
+        let mut input = vec![1; SCAN_BYTES + 13];
+        let mut signature = DeltaSignature::new();
+        for (i, value) in [2, 3].into_iter().enumerate() {
+            let bytes = vec![value; block];
+            signature
+                .entry(weak_of(&bytes))
+                .or_default()
+                .push(((i * block) as u64, strong_crypto(&bytes)));
+            input.extend(bytes);
+        }
+        input.extend(b"tail");
+        let mut copies = Vec::new();
+        let mut literals = Vec::new();
+        let hash = stream_delta(
+            &mut input.as_slice(),
+            input.len() as u64,
+            block,
+            &signature,
+            |op| {
+                match op {
+                    DeltaOp::Data(data) => literals.extend_from_slice(data),
+                    DeltaOp::Copy { offset, len } => copies.push((literals.len(), offset, len)),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(hash, blake3::hash(&input));
+        assert_eq!(copies, [(SCAN_BYTES + 13, 0, 2048)]);
+        assert_eq!(&literals[SCAN_BYTES + 13..], b"tail");
+    }
+
+    #[test]
+    fn delta_stops_on_truncation_or_failed_output() {
+        let sig = DeltaSignature::new();
+        let mut input = &[0u8; 3][..];
+        assert!(stream_delta(&mut input, 3, 0, &sig, |_| Ok(())).is_err());
+        assert_eq!(
+            stream_delta(&mut input, 4, 1024, &sig, |_| Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let mut source = io::repeat(0).take(4 * SCAN_BYTES as u64);
+        assert!(
+            stream_delta(&mut source, 4 * SCAN_BYTES as u64, 1024, &sig, |_| Err(
+                io::ErrorKind::BrokenPipe.into()
+            ))
+            .is_err()
+        );
+        assert!(source.limit() > 2 * SCAN_BYTES as u64);
     }
 
     #[test]

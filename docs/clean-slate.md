@@ -71,7 +71,11 @@ released; there is no wire or CLI compatibility with 0.6.x.
   for whole files and remote delta reconstruction, bounded decompression, and
   validation of wire names/paths.
 - Delta only for remote copies of 1–256 MiB files with a non-empty regular
-  basis, with `--no-delta` opt-out. Local copies always use whole-file writes.
+  basis up to 256 MiB, with `--no-delta` opt-out. The sender retains a
+  256 KiB scan buffer plus up to one block of overlap, a 128 KiB prefilter
+  and a signature index. It combines adjacent copy ranges and checks source
+  metadata again before sending the terminal digest. The receiver bounds
+  each operation by the remaining output size. Local copies are whole-file.
   `-z` uses zstd on streamed remote chunks; delta streams are uncompressed.
 - Held-FD confinement on both sides: source and destination listings, opens,
   link reads, removes, staging, publication, deletion, backup moves, and
@@ -97,8 +101,8 @@ cargo run --locked --example man-gen
 git diff --exit-code man/sy.1
 ```
 
-The latest local checks passed 9 unit tests and 84 integration tests on
-macOS, and 9 unit tests and 85 integration tests on desktop Linux. The extra
+The latest local checks passed 11 unit tests and 84 integration tests on
+macOS, and 11 unit tests and 85 integration tests on desktop Linux. The extra
 Linux test covers ACL masks under a restrictive umask.
 
 ## Benchmarks
@@ -123,6 +127,29 @@ ran each ordering of sy, the previous build and rsync once. At `6b3e1e8`,
 preflight searched the source list from the start for each destination name.
 That build took 379.1 ms (377.7–381.8); the sorted merge took 24.9 ms
 (24.0–28.7). rsync took 79.2 ms (77.8–86.6).
+
+### Streaming delta over process pipes
+
+On the same desktop, a local `ssh` shim ran the matching binary's `__serve`
+over pipes. For each direction we restored a 128 MiB random basis before
+each `-a -I` run and verified the result with `cmp` afterward. The shifted
+source prepended five bytes to the basis. The unrelated source contained
+128 MiB of independent random bytes. Each ordering of the three builds or
+modes ran once. Median wall times in milliseconds:
+
+| Source | Direction | Buffered (`c9aa55d`) | Streaming | `--no-delta` |
+| --- | --- | ---: | ---: | ---: |
+| Shifted | PULL | 300.4 | 194.3 | 186.9 |
+| Shifted | PUSH | 279.4 | 185.1 | 146.1 |
+| Unrelated | PULL | 411.0 | 364.5 | 154.3 |
+| Unrelated | PUSH | 394.7 | 365.2 | 142.8 |
+
+Median peak RSS reported by Linux `wait4` fell from 131.7–132.1 MiB to
+16.6 MiB (also 16.6 MiB for whole-file). This is a high-water mark, not
+the sum of both peers' memory. Whole-file transfer won on these local
+pipes; they do not model SSH latency or bandwidth limits.
+
+### Earlier measurements
 
 Evidence preserved from the earlier commit: deep tree (60 levels, warm copy,
 edit all) sy 8 ms vs rsync 55 ms; remote PULL over a process-pipe shim,
