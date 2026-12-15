@@ -1502,6 +1502,129 @@ fn multiple_local_sources() {
 }
 
 #[test]
+fn multiple_sources_delete_uses_union() {
+    let base = tree("multi-delete");
+    let src1 = base.join("src1");
+    let src2 = base.join("src2");
+    let dst = base.join("dst");
+    write(&src1.join("a.txt"), "a");
+    write(&src2.join("b.txt"), "b");
+    let first = run(&[
+        "-a",
+        &format!("{}/", src1.display()),
+        &src2.to_string_lossy(),
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    write(&dst.join("extra.txt"), "extra");
+    let second = run(&[
+        "-a",
+        "--delete",
+        "-b",
+        "--backup-dir=backup",
+        &format!("{}/", src1.display()),
+        &src2.to_string_lossy(),
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        second.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "a");
+    assert_eq!(fs::read_to_string(dst.join("src2/b.txt")).unwrap(), "b");
+    assert!(!dst.join("extra.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dst.join("backup/extra.txt")).unwrap(),
+        "extra"
+    );
+    assert!(!dst.join("backup/b.txt").exists());
+    assert!(
+        stdout(&second).contains("1 deleted"),
+        "stdout: {}",
+        stdout(&second)
+    );
+    assert!(
+        stdout(&second).contains("0 updated"),
+        "stdout: {}",
+        stdout(&second)
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn multiple_sources_merge_directories_and_reject_collisions() {
+    let base = tree("multi-merge");
+    let src1 = base.join("src1");
+    let src2 = base.join("src2");
+    let dst = base.join("dst");
+    write(&src1.join("sub/a.txt"), "a");
+    write(&src1.join("x.txt"), "x1");
+    write(&src2.join("sub/b.txt"), "b");
+    let out = run(&[
+        "-a",
+        &format!("{}/", src1.display()),
+        &format!("{}/", src2.display()),
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("sub/a.txt")).unwrap(), "a");
+    assert_eq!(fs::read_to_string(dst.join("sub/b.txt")).unwrap(), "b");
+    assert_eq!(fs::read_to_string(dst.join("x.txt")).unwrap(), "x1");
+
+    let src3 = base.join("src3");
+    write(&src3.join("x.txt"), "x2");
+    let out = run(&[
+        "-a",
+        &format!("{}/", src1.display()),
+        &format!("{}/", src3.display()),
+        &dst.to_string_lossy(),
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("different entries"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("x.txt")).unwrap(), "x1");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn multiple_sources_accept_file_leaves_and_remove_sources() {
+    let base = tree("multi-leaves");
+    let dir = base.join("dir");
+    let leaf = base.join("leaf.txt");
+    let dst = base.join("dst");
+    write(&dir.join("a.txt"), "a");
+    write(&leaf, "leaf");
+    let out = run(&[
+        "--remove-source-files",
+        &format!("{}/", dir.display()),
+        &leaf.to_string_lossy(),
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "a");
+    assert_eq!(fs::read_to_string(dst.join("leaf.txt")).unwrap(), "leaf");
+    assert!(!dir.join("a.txt").exists());
+    assert!(!leaf.exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn single_file_to_new_dest_path_and_into_dir() {
     let base = tree("single-file");
     let src = base.join("file.txt");

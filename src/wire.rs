@@ -500,7 +500,7 @@ fn entry_to_wire(observed: &Observed) -> EntryWire {
 }
 
 impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> {
-    fn observe(&mut self, rel: &Path) -> Result<Observed, SyncError> {
+    fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
         self.send(
             &Message::ObserveDir {
                 rel: path_bytes(rel),
@@ -511,7 +511,7 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             Message::Observed { entry } => {
                 let mut observed = entry_from_wire(entry, rel)?;
                 observed.name = OsString::new();
-                Ok(observed)
+                Ok(Some(observed))
             }
             Message::FileError { message } => Err(SyncError::at(rel, message)),
             other => Err(SyncError::at(

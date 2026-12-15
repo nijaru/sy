@@ -387,9 +387,12 @@ fn normal_components(rel: &Path) -> Vec<OsString> {
 
 fn open_rel_dir(root: &File, rel: &Path) -> Result<File, SyncError> {
     validate_rel(rel)?;
-    let mut current = root
-        .try_clone()
-        .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
+    let mut current = open_at(
+        root,
+        OsStr::new("."),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+    .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
     for name in normal_components(rel) {
         current = open_at(
             &current,
@@ -1101,7 +1104,7 @@ pub trait SourceInput {
 
 pub trait SourceAccess {
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError>;
-    fn observe(&mut self, rel: &Path) -> Result<Observed, SyncError>;
+    fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError>;
     fn open_file(
         &mut self,
         rel: &Path,
@@ -1238,9 +1241,9 @@ impl SourceAccess for LocalAccess {
             self.preserve_acls,
         )
     }
-    fn observe(&mut self, rel: &Path) -> Result<Observed, SyncError> {
+    fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
         let dir = open_rel_dir(self.root_fd(rel)?, rel)?;
-        observe_dir_fd(&dir, rel, self.preserve_xattrs, self.preserve_acls)
+        observe_dir_fd(&dir, rel, self.preserve_xattrs, self.preserve_acls).map(Some)
     }
     fn open_file(
         &mut self,
@@ -1400,7 +1403,7 @@ fn run_with_source_at(
     let root_observed = match root_observed {
         Some(observed) => Some(observed),
         None => match access.observe(rel) {
-            Ok(observed) => Some(observed),
+            Ok(observed) => observed,
             Err(error) => return error_outcome(error),
         },
     };
@@ -1573,38 +1576,294 @@ pub fn sync_many(
     dest: &Path,
     options: &Options,
 ) -> Outcome {
-    let mut merged = Outcome {
-        stats: Stats::default(),
-        error: None,
-    };
-    for (index, source) in sources.iter().enumerate() {
+    if sources.len() == 1 {
+        let source = &sources[0];
+        let contents = contents.first().copied().unwrap_or(false);
         let meta = fs::symlink_metadata(source);
         let is_dir = meta
             .as_ref()
             .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
             .unwrap_or(false);
-        let outcome = if is_dir {
-            sync(
-                source,
-                dest,
-                contents.get(index).copied().unwrap_or(false),
-                options.clone(),
-            )
-        } else {
-            let dest_name = single_file_dest_name(dest, sources.len() == 1);
-            let (dest_dir, dest_name) = match &dest_name {
-                Some(name) => (parent_or_current(dest), Some(name.as_os_str())),
-                None => (dest, None),
-            };
-            sync_file(source, dest_dir, dest_name, options.clone())
+        if is_dir {
+            return sync(source, dest, contents, options.clone());
+        }
+        let dest_name = single_file_dest_name(dest, true);
+        let (dest_dir, dest_name) = match &dest_name {
+            Some(name) => (parent_or_current(dest), Some(name.as_os_str())),
+            None => (dest, None),
         };
-        add_stats(&mut merged.stats, &outcome.stats);
-        if let Some(error) = outcome.error {
-            merged.error = Some(error);
-            break;
+        return sync_file(source, dest_dir, dest_name, options.clone());
+    }
+
+    let mut mounts = Vec::with_capacity(sources.len());
+    for (index, source) in sources.iter().enumerate() {
+        let meta = match fs::symlink_metadata(source) {
+            Ok(meta) => meta,
+            Err(error) => {
+                return error_outcome(SyncError::at(
+                    source,
+                    format!("cannot inspect source root: {error}"),
+                ));
+            }
+        };
+        let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
+        if is_dir {
+            let contents = contents.get(index).copied().unwrap_or(false);
+            let named = if contents {
+                None
+            } else {
+                let Some(name) = source.file_name().map(OsStr::to_os_string) else {
+                    return error_outcome(SyncError::at(source, "source has no final component"));
+                };
+                Some(name)
+            };
+            let target = match &named {
+                Some(name) => dest.join(name),
+                None => dest.to_path_buf(),
+            };
+            if let Err(error) = ensure_no_overlap(source, &target, dest, options) {
+                return error_outcome(error);
+            }
+            let mut access =
+                LocalAccess::with_acls(source, options.preserve_xattrs, options.preserve_acls);
+            let mut root_entry = match access.observe(Path::new("")) {
+                Ok(Some(observed)) => observed,
+                Ok(None) => {
+                    return error_outcome(SyncError::at(source, "source root is not readable"))
+                }
+                Err(error) => return error_outcome(error),
+            };
+            match named {
+                None => mounts.push(SourceMount {
+                    access,
+                    kind: MountKind::Contents,
+                    root_entry: Some(root_entry),
+                }),
+                Some(name) => {
+                    root_entry.name = name.clone();
+                    mounts.push(SourceMount {
+                        access,
+                        kind: MountKind::Named(name),
+                        root_entry: Some(root_entry),
+                    });
+                }
+            }
+        } else {
+            let Some(file_name) = source.file_name().map(OsStr::to_os_string) else {
+                return error_outcome(SyncError::at(source, "source has no final component"));
+            };
+            let parent = parent_or_current(source);
+            let target = dest.join(&file_name);
+            if let Err(error) = ensure_no_overlap(source, &target, dest, options) {
+                return error_outcome(error);
+            }
+            let mut access =
+                LocalAccess::with_acls(parent, options.preserve_xattrs, options.preserve_acls);
+            let entries = match access.list_dir(Path::new("")) {
+                Ok(entries) => entries,
+                Err(error) => return error_outcome(error),
+            };
+            let Some(mut root_entry) = entries.into_iter().find(|entry| entry.name == file_name)
+            else {
+                return error_outcome(SyncError::at(source, "source entry not found"));
+            };
+            root_entry.name = file_name.clone();
+            mounts.push(SourceMount {
+                access,
+                kind: MountKind::Leaf(file_name),
+                root_entry: Some(root_entry),
+            });
         }
     }
-    merged
+    let mut composite = CompositeAccess {
+        mounts,
+        dir_mounts: HashMap::new(),
+        routes: HashMap::new(),
+    };
+    if let Err(error) = composite.list_dir(Path::new("")) {
+        return error_outcome(error);
+    }
+    run_remote(&mut composite, dest, None, options.clone())
+}
+
+#[derive(Clone)]
+enum MountKind {
+    Contents,
+    Named(OsString),
+    Leaf(OsString),
+}
+
+struct SourceMount {
+    access: LocalAccess,
+    kind: MountKind,
+    root_entry: Option<Observed>,
+}
+
+struct CompositeAccess {
+    mounts: Vec<SourceMount>,
+    dir_mounts: HashMap<PathBuf, Vec<usize>>,
+    routes: HashMap<PathBuf, usize>,
+}
+
+fn mount_underlying_rel(kind: &MountKind, rel: &Path) -> Option<PathBuf> {
+    match kind {
+        MountKind::Contents => Some(rel.to_path_buf()),
+        MountKind::Named(name) => {
+            if rel.as_os_str().is_empty() {
+                None
+            } else if rel == Path::new(name) {
+                Some(PathBuf::new())
+            } else {
+                rel.strip_prefix(name).ok().map(Path::to_path_buf)
+            }
+        }
+        MountKind::Leaf(name) => {
+            if rel == Path::new(name) {
+                Some(PathBuf::from(name))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl CompositeAccess {
+    fn clear_directory_children(&mut self, rel: &Path) {
+        self.routes
+            .retain(|path, _| path.parent().unwrap_or(Path::new("")) != rel);
+        self.dir_mounts
+            .retain(|path, _| path.parent().unwrap_or(Path::new("")) != rel);
+    }
+
+    fn merge_entries(
+        &mut self,
+        parent: &Path,
+        mount_index: usize,
+        entries: Vec<Observed>,
+        merged: &mut HashMap<OsString, Observed>,
+    ) -> Result<(), SyncError> {
+        for entry in entries {
+            let child_rel = parent.join(&entry.name);
+            if let Some(existing) = merged.get(&entry.name) {
+                if existing.kind == Kind::Directory && entry.kind == Kind::Directory {
+                    merged.insert(entry.name.clone(), entry);
+                    let members = self.dir_mounts.entry(child_rel).or_default();
+                    if !members.contains(&mount_index) {
+                        members.push(mount_index);
+                    }
+                    continue;
+                }
+                return Err(SyncError::at(
+                    &child_rel,
+                    "multiple sources provide different entries for the same path",
+                ));
+            }
+            if entry.kind == Kind::Directory {
+                self.dir_mounts.insert(child_rel, vec![mount_index]);
+            } else {
+                self.routes.insert(child_rel, mount_index);
+            }
+            merged.insert(entry.name.clone(), entry);
+        }
+        Ok(())
+    }
+}
+
+impl SourceAccess for CompositeAccess {
+    fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
+        validate_rel(rel)?;
+        self.clear_directory_children(rel);
+        let mut merged: HashMap<OsString, Observed> = HashMap::new();
+        if rel.as_os_str().is_empty() {
+            for index in 0..self.mounts.len() {
+                let kind = self.mounts[index].kind.clone();
+                match kind {
+                    MountKind::Contents => {
+                        let entries = self.mounts[index].access.list_dir(Path::new(""))?;
+                        self.merge_entries(rel, index, entries, &mut merged)?;
+                    }
+                    MountKind::Named(name) => {
+                        let Some(mut entry) = self.mounts[index].root_entry.clone() else {
+                            continue;
+                        };
+                        entry.name = name;
+                        self.merge_entries(rel, index, vec![entry], &mut merged)?;
+                    }
+                    MountKind::Leaf(name) => {
+                        let Some(mut entry) = self.mounts[index].root_entry.clone() else {
+                            continue;
+                        };
+                        entry.name = name;
+                        self.merge_entries(rel, index, vec![entry], &mut merged)?;
+                    }
+                }
+            }
+        } else {
+            let Some(members) = self.dir_mounts.get(rel).cloned() else {
+                return Err(SyncError::at(rel, "source directory not found"));
+            };
+            for index in members {
+                let kind = self.mounts[index].kind.clone();
+                let Some(underlying) = mount_underlying_rel(&kind, rel) else {
+                    continue;
+                };
+                let entries = self.mounts[index].access.list_dir(&underlying)?;
+                self.merge_entries(rel, index, entries, &mut merged)?;
+            }
+        }
+        let mut entries: Vec<Observed> = merged.into_values().collect();
+        entries.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+        Ok(entries)
+    }
+
+    fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
+        if !rel.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        for mount in self.mounts.iter().rev() {
+            if matches!(mount.kind, MountKind::Contents) {
+                return Ok(mount.root_entry.clone());
+            }
+        }
+        Ok(None)
+    }
+
+    fn open_file(
+        &mut self,
+        rel: &Path,
+        observed: &Observed,
+    ) -> Result<Box<dyn SourceInput>, SyncError> {
+        let index = *self
+            .routes
+            .get(rel)
+            .ok_or_else(|| SyncError::at(rel, "source entry not found"))?;
+        let kind = self.mounts[index].kind.clone();
+        let underlying = mount_underlying_rel(&kind, rel)
+            .ok_or_else(|| SyncError::at(rel, "source entry not found"))?;
+        self.mounts[index].access.open_file(&underlying, observed)
+    }
+
+    fn read_link(&mut self, rel: &Path) -> Result<PathBuf, SyncError> {
+        let index = *self
+            .routes
+            .get(rel)
+            .ok_or_else(|| SyncError::at(rel, "source entry not found"))?;
+        let kind = self.mounts[index].kind.clone();
+        let underlying = mount_underlying_rel(&kind, rel)
+            .ok_or_else(|| SyncError::at(rel, "source entry not found"))?;
+        self.mounts[index].access.read_link(&underlying)
+    }
+
+    fn remove_source_file(&mut self, rel: &Path) -> Result<(), SyncError> {
+        let index = *self
+            .routes
+            .get(rel)
+            .ok_or_else(|| SyncError::at(rel, "source entry not found"))?;
+        let kind = self.mounts[index].kind.clone();
+        let underlying = mount_underlying_rel(&kind, rel)
+            .ok_or_else(|| SyncError::at(rel, "source entry not found"))?;
+        self.mounts[index].access.remove_source_file(&underlying)
+    }
 }
 
 fn single_file_dest_name(dest: &Path, sole_source: bool) -> Option<OsString> {
@@ -1615,20 +1874,6 @@ fn single_file_dest_name(dest: &Path, sole_source: bool) -> Option<OsString> {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => None,
         _ => dest.file_name().map(|name| name.to_os_string()),
     }
-}
-
-fn add_stats(into: &mut Stats, other: &Stats) {
-    into.files_scanned = into.files_scanned.saturating_add(other.files_scanned);
-    into.files_created = into.files_created.saturating_add(other.files_created);
-    into.files_updated = into.files_updated.saturating_add(other.files_updated);
-    into.files_skipped = into.files_skipped.saturating_add(other.files_skipped);
-    into.entries_deleted = into.entries_deleted.saturating_add(other.entries_deleted);
-    into.backups = into.backups.saturating_add(other.backups);
-    into.sources_removed = into.sources_removed.saturating_add(other.sources_removed);
-    into.dirs_created = into.dirs_created.saturating_add(other.dirs_created);
-    into.bytes_transferred = into
-        .bytes_transferred
-        .saturating_add(other.bytes_transferred);
 }
 
 struct Engine<'a> {
@@ -1653,7 +1898,7 @@ impl<'a> Engine<'a> {
             fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
                 Err(SyncError::at(rel, "no source access"))
             }
-            fn observe(&mut self, rel: &Path) -> Result<Observed, SyncError> {
+            fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
                 Err(SyncError::at(rel, "no source access"))
             }
             fn open_file(
