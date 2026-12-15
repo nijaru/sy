@@ -1620,6 +1620,8 @@ fn run_with_source_at(
         backed_up_targets: HashSet::new(),
         dest_dir_stack: Vec::new(),
         scratch: Vec::new(),
+        source_listings: HashMap::new(),
+        dest_listings: HashMap::new(),
         dest_root: dest_root.to_path_buf(),
         dest_root_fd: None,
         dest_root_created: false,
@@ -1719,6 +1721,8 @@ pub(crate) fn run_single_file_with_obs(
         backed_up_targets: HashSet::new(),
         dest_dir_stack: Vec::new(),
         scratch: Vec::new(),
+        source_listings: HashMap::new(),
+        dest_listings: HashMap::new(),
         dest_root: dest_root.to_path_buf(),
         dest_root_fd: None,
         dest_root_created: false,
@@ -2131,6 +2135,8 @@ struct Engine<'a> {
     backed_up_targets: HashSet<PathBuf>,
     dest_dir_stack: Vec<(PathBuf, File)>,
     scratch: Vec<u8>,
+    source_listings: HashMap<PathBuf, Vec<Observed>>,
+    dest_listings: HashMap<PathBuf, Vec<Observed>>,
     dest_root: PathBuf,
     dest_root_fd: Option<File>,
     dest_root_created: bool,
@@ -2174,6 +2180,8 @@ impl<'a> Engine<'a> {
             backed_up_targets: HashSet::new(),
             dest_dir_stack: Vec::new(),
             scratch: Vec::new(),
+            source_listings: HashMap::new(),
+            dest_listings: HashMap::new(),
             dest_root: PathBuf::new(),
             dest_root_fd: None,
             dest_root_created: false,
@@ -2347,6 +2355,44 @@ impl<'a> Engine<'a> {
         Ok(Some(observed))
     }
 
+    // With --max-delete, the precheck walks both trees before the
+    // sync walk lists them again (over the wire, that doubles the
+    // RPCs). Cache those listings and hand the identical snapshots
+    // to the sync walk: nothing mutates between the two phases
+    // except destination-root creation, which only happens when
+    // the precheck was skipped (missing root) and so left no cache.
+    fn list_source(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
+        if self.options.max_delete.is_some() {
+            if let Some(entries) = self.source_listings.get(rel) {
+                return Ok(entries.clone());
+            }
+            let entries = self.access.list_dir(rel)?;
+            self.source_listings
+                .insert(rel.to_path_buf(), entries.clone());
+            Ok(entries)
+        } else {
+            self.access.list_dir(rel)
+        }
+    }
+
+    fn list_dest_cached(
+        &mut self,
+        rel: &Path,
+        dest_dir: &Path,
+    ) -> Result<Vec<Observed>, SyncError> {
+        if self.options.max_delete.is_some() {
+            if let Some(entries) = self.dest_listings.get(rel) {
+                return Ok(entries.clone());
+            }
+            let entries = self.list_dest(rel, dest_dir)?;
+            self.dest_listings
+                .insert(rel.to_path_buf(), entries.clone());
+            Ok(entries)
+        } else {
+            self.list_dest(rel, dest_dir)
+        }
+    }
+
     fn list_dest(&self, rel: &Path, dest_dir: &Path) -> Result<Vec<Observed>, SyncError> {
         if let Some((_, fd)) = self
             .dest_dir_stack
@@ -2450,11 +2496,11 @@ impl<'a> Engine<'a> {
         if !self.check_cancelled(rel) {
             return false;
         }
-        let source_entries = match self.access.list_dir(rel) {
+        let source_entries = match self.list_source(rel) {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
-        let dest_entries = match self.list_dest(rel, dest_dir) {
+        let dest_entries = match self.list_dest_cached(rel, dest_dir) {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
@@ -3504,11 +3550,11 @@ impl<'a> Engine<'a> {
         source_present: bool,
     ) -> Result<(u64, bool), SyncError> {
         let source_entries = if source_present {
-            Some(self.access.list_dir(rel)?)
+            Some(self.list_source(rel)?)
         } else {
             None
         };
-        let dest_entries = self.list_dest(rel, dest_dir)?;
+        let dest_entries = self.list_dest_cached(rel, dest_dir)?;
         let mut total: u64 = 0;
         let mut all = true;
         for dest in &dest_entries {

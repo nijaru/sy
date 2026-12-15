@@ -96,7 +96,7 @@ git diff --exit-code man/sy.1
 
 At the last local run: 8 unit tests (CLI spec, engine
 confinement/rolling-hash/relative-validation/delta scan, wire name and
-delta block-size validation) and 75 integration tests pass on macOS. The
+delta block-size validation) and 76 integration tests pass on macOS. The
 same suite passes inside a Debian Bookworm Linux container with Rust 1.99.1
 and `acl` installed (including ACL update/removal and remote tests) and
 natively on the desktop Linux host. Fresh desktop benchmark measurements
@@ -142,8 +142,8 @@ verifies the destination outside timing.
 - `-A` only translates Linux `system.posix_acl_*` xattrs; other ACL stores are
   untouched. When ACLs are synced, the group triad is taken from the source
   so the final chmod does not clobber `ACL_MASK`.
-- `--max-delete` precheck walks the destination tree before the sync walk,
-  doubling destination listing cost when the limit is set.
+- When `--max-delete` is set, precheck listings of both trees are cached
+  and reused by the sync walk (memory proportional to total entries).
 - No CI run has been observed from this branch yet; the workflow triggers on
   `rewrite/clean-slate` once pushed.
 

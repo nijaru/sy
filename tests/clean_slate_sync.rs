@@ -1336,6 +1336,59 @@ fn delete_protects_excluded_entries_unless_delete_excluded() {
 }
 
 #[test]
+fn max_delete_exact_boundary_nested() {
+    let base = tree("max-delete-boundary");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("keep.txt"), "keep");
+    write(&dst.join("keep.txt"), "keep");
+    write(&dst.join("sub/a.txt"), "a");
+    write(&dst.join("sub/b.txt"), "b");
+    write(&dst.join("sub/deep/c.txt"), "c");
+    write(&dst.join("top.txt"), "t");
+    // Deletable: top.txt, sub/a.txt, sub/b.txt, sub/deep/c.txt,
+    // sub/deep/, sub/ = 6 entries. The precheck listings are
+    // reused by the sync walk when a limit is set.
+    let args = |max: &str| {
+        [
+            "-a".to_string(),
+            "--delete".to_string(),
+            format!("--max-delete={max}"),
+            src.to_string_lossy().to_string() + "/",
+            dst.to_string_lossy().to_string(),
+        ]
+    };
+    let six = args("6");
+    let six_refs: Vec<&str> = six.iter().map(String::as_str).collect();
+    let out = run(&six_refs);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("keep.txt")).unwrap(), "keep");
+    assert!(!dst.join("sub").exists());
+    assert!(!dst.join("top.txt").exists());
+
+    write(&src.join("keep.txt"), "changed");
+    write(&dst.join("sub/x.txt"), "x");
+    write(&dst.join("top.txt"), "t");
+    // Deletable now: sub/x.txt, sub/, top.txt = 3 > 2: refuse
+    // before any writes.
+    let two = args("2");
+    let two_refs: Vec<&str> = two.iter().map(String::as_str).collect();
+    let out = run(&two_refs);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("maximum number of deletions exceeded"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(fs::read_to_string(dst.join("keep.txt")).unwrap(), "keep");
+    assert_eq!(fs::read_to_string(dst.join("top.txt")).unwrap(), "t");
+}
+
+#[test]
 fn max_delete_exceeded_writes_nothing() {
     let base = tree("max-delete");
     let src = base.join("src");
