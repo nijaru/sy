@@ -53,6 +53,9 @@ pub struct Options {
 pub struct FilterRule {
     pub include: bool,
     pub pattern: String,
+    /// Path prefix relative to the sync root where this rule applies;
+    /// empty applies everywhere. Used by per-mount ignore files.
+    pub scope: PathBuf,
 }
 
 impl Default for Options {
@@ -1105,6 +1108,9 @@ pub trait SourceInput {
 pub trait SourceAccess {
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError>;
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError>;
+    fn root_ignore_rules(&mut self, _source_rel: &Path) -> Result<Vec<FilterRule>, SyncError> {
+        Ok(Vec::new())
+    }
     fn open_file(
         &mut self,
         rel: &Path,
@@ -1130,6 +1136,81 @@ pub trait SourceAccess {
 /// and are skipped) or use a different store this build does not
 /// translate.
 pub const ACL_XATTR_NAMES: [&str; 2] = ["system.posix_acl_access", "system.posix_acl_default"];
+
+const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn parse_ignore_rules(data: &[u8], path: &Path) -> Result<Vec<FilterRule>, SyncError> {
+    let text = std::str::from_utf8(data)
+        .map_err(|_| SyncError::at(path, "ignore file is not valid UTF-8"))?;
+    let mut rules = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (include, pattern) = match line.strip_prefix('!') {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, line),
+        };
+        if pattern.is_empty() {
+            return Err(SyncError::at(path, "ignore pattern is empty"));
+        }
+        rules.push(FilterRule {
+            include,
+            pattern: pattern.to_string(),
+            scope: PathBuf::new(),
+        });
+    }
+    Ok(rules)
+}
+
+fn read_ignore_at(root: &File, rel: &Path) -> Result<Option<Vec<u8>>, SyncError> {
+    let dir = open_rel_dir(root, rel)?;
+    let ignore_rel = rel.join(".syignore");
+    let file = match open_at(
+        &dir,
+        OsStr::new(".syignore"),
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    ) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(sync_io_error(
+                &ignore_rel,
+                "cannot open ignore file",
+                &error,
+            ))
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| sync_io_error(&ignore_rel, "cannot inspect ignore file", &error))?;
+    if !meta.is_file() {
+        return Err(SyncError::at(
+            &ignore_rel,
+            "ignore file is not a regular file",
+        ));
+    }
+    let mut buffer = Vec::new();
+    let mut limited = file.take(MAX_IGNORE_BYTES + 1);
+    limited
+        .read_to_end(&mut buffer)
+        .map_err(|error| sync_io_error(&ignore_rel, "cannot read ignore file", &error))?;
+    if buffer.len() as u64 > MAX_IGNORE_BYTES {
+        return Err(SyncError::at(&ignore_rel, "ignore file is too large"));
+    }
+    Ok(Some(buffer))
+}
+
+pub(crate) fn read_root_ignore_bytes(
+    root: &Path,
+    rel: &Path,
+) -> Result<Option<Vec<u8>>, SyncError> {
+    validate_rel(rel)?;
+    let root_fd = open_root_fd(root)
+        .map_err(|error| sync_io_error(rel, "cannot open source root", &error))?;
+    read_ignore_at(&root_fd, rel)
+}
 
 pub fn list_immediate(
     root: &Path,
@@ -1244,6 +1325,13 @@ impl SourceAccess for LocalAccess {
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
         let dir = open_rel_dir(self.root_fd(rel)?, rel)?;
         observe_dir_fd(&dir, rel, self.preserve_xattrs, self.preserve_acls).map(Some)
+    }
+    fn root_ignore_rules(&mut self, source_rel: &Path) -> Result<Vec<FilterRule>, SyncError> {
+        let root = self.root_fd(source_rel)?;
+        match read_ignore_at(root, source_rel)? {
+            Some(data) => parse_ignore_rules(&data, &source_rel.join(".syignore")),
+            None => Ok(Vec::new()),
+        }
     }
     fn open_file(
         &mut self,
@@ -1407,6 +1495,12 @@ fn run_with_source_at(
             Err(error) => return error_outcome(error),
         },
     };
+    let ignore_rules = match access.root_ignore_rules(rel) {
+        Ok(rules) => rules,
+        Err(error) => return error_outcome(error),
+    };
+    let mut options = options;
+    options.rules.extend(ignore_rules);
     let mut engine = Engine {
         access,
         options,
@@ -1418,6 +1512,7 @@ fn run_with_source_at(
         dest_root_fd: None,
         dest_root_created: false,
         umask: current_umask(),
+        root_rel: rel.to_path_buf(),
     };
     if engine.options.delete {
         if let Some(max) = engine.options.max_delete {
@@ -1498,6 +1593,7 @@ fn run_single_file_with_obs(
         dest_root_fd: None,
         dest_root_created: false,
         umask: current_umask(),
+        root_rel: PathBuf::new(),
     };
     if !engine.ensure_dest_root(dest_root) {
         return engine.outcome();
@@ -1828,6 +1924,22 @@ impl SourceAccess for CompositeAccess {
         Ok(None)
     }
 
+    fn root_ignore_rules(&mut self, _source_rel: &Path) -> Result<Vec<FilterRule>, SyncError> {
+        let mut rules = Vec::new();
+        for mount in self.mounts.iter_mut() {
+            let scope = match &mount.kind {
+                MountKind::Contents => PathBuf::new(),
+                MountKind::Named(name) => PathBuf::from(name),
+                MountKind::Leaf(_) => continue,
+            };
+            for mut rule in mount.access.root_ignore_rules(Path::new(""))? {
+                rule.scope = scope.clone();
+                rules.push(rule);
+            }
+        }
+        Ok(rules)
+    }
+
     fn open_file(
         &mut self,
         rel: &Path,
@@ -1887,6 +1999,7 @@ struct Engine<'a> {
     dest_root_fd: Option<File>,
     dest_root_created: bool,
     umask: u32,
+    root_rel: PathBuf,
 }
 
 impl<'a> Engine<'a> {
@@ -1926,6 +2039,7 @@ impl<'a> Engine<'a> {
             dest_root_fd: None,
             dest_root_created: false,
             umask: 0,
+            root_rel: PathBuf::new(),
         }
     }
     fn outcome(self) -> Outcome {
@@ -2075,8 +2189,20 @@ impl<'a> Engine<'a> {
     }
 
     fn excluded(&self, rel: &Path, is_dir: bool) -> bool {
+        let relative = rel.strip_prefix(&self.root_rel).unwrap_or(rel);
         for rule in &self.options.rules {
-            if pattern_matches(&rule.pattern, rel, is_dir) {
+            let candidate = if rule.scope.as_os_str().is_empty() {
+                relative
+            } else {
+                let Ok(rest) = relative.strip_prefix(&rule.scope) else {
+                    continue;
+                };
+                if rest.as_os_str().is_empty() {
+                    continue;
+                }
+                rest
+            };
+            if pattern_matches(&rule.pattern, candidate, is_dir) {
                 return !rule.include;
             }
         }

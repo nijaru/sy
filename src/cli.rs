@@ -128,6 +128,14 @@ pub struct Arguments {
     /// Include matching paths (first match wins; repeatable)
     #[usage(display_order = 240, long)]
     pub include: Vec<String>,
+
+    /// Read exclude patterns from FILE, one per line (repeatable)
+    #[usage(display_order = 250, long = "exclude-from")]
+    pub exclude_from: Vec<PathBuf>,
+
+    /// Read include patterns from FILE, one per line (repeatable)
+    #[usage(display_order = 260, long = "include-from")]
+    pub include_from: Vec<PathBuf>,
 }
 
 #[cfg(test)]
@@ -146,6 +154,8 @@ mod tests {
             "--backup-dir",
             "--remove-source-files",
             "--no-delta",
+            "--exclude-from",
+            "--include-from",
         ] {
             assert!(kdl.contains(flag), "{flag} missing from generated spec");
         }

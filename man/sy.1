@@ -51,7 +51,7 @@ Put backups under DIR (relative to DEST); implies \-\-backup
 Backup suffix (default: tilde)
 .TP
 \fB\-I, \-\-ignore\-times\fR
-Compare by size only (like \-\-size\-only plus relaxed times)
+Always copy regular files
 .TP
 \fB\-\-size\-only\fR
 Skip files of equal size
@@ -85,6 +85,12 @@ Exclude matching paths (first match wins; repeatable)
 .TP
 \fB\-\-include\fR \fI<INCLUDE>\fR
 Include matching paths (first match wins; repeatable)
+.TP
+\fB\-\-exclude\-from\fR \fI<EXCLUDE_FROM>\fR
+Read exclude patterns from FILE, one per line (repeatable)
+.TP
+\fB\-\-include\-from\fR \fI<INCLUDE_FROM>\fR
+Read include patterns from FILE, one per line (repeatable)
 .TP
 \fB\-h, \-\-help\fR
 Print help

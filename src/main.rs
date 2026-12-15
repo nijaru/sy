@@ -196,6 +196,36 @@ enum Operand {
 /// Re-derive filter rules in argv order: first match wins across
 /// `--include` and `--exclude`, which two independent vectors
 /// cannot express.
+fn load_pattern_file(
+    path: &std::path::Path,
+    default_include: bool,
+) -> Result<Vec<FilterRule>, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("cannot read filter file {}: {error}", path.display()))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| format!("filter file {} is not valid UTF-8", path.display()))?;
+    let mut rules = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (include, pattern) = match line.strip_prefix('!') {
+            Some(rest) => (!default_include, rest.trim_start()),
+            None => (default_include, line),
+        };
+        if pattern.is_empty() {
+            return Err(format!("empty pattern in filter file {}", path.display()));
+        }
+        rules.push(FilterRule {
+            include,
+            pattern: pattern.to_string(),
+            scope: PathBuf::new(),
+        });
+    }
+    Ok(rules)
+}
+
 fn ordered_filter_rules(raw_args: &[OsString]) -> Result<Vec<FilterRule>, String> {
     const VALUE_OPTIONS: [&str; 4] = [
         "--backup-dir",
@@ -221,7 +251,19 @@ fn ordered_filter_rules(raw_args: &[OsString]) -> Result<Vec<FilterRule>, String
             rules.push(FilterRule {
                 include: text == "--include",
                 pattern: value.to_string(),
+                scope: PathBuf::new(),
             });
+            index += 2;
+            continue;
+        }
+        if text == "--exclude-from" || text == "--include-from" {
+            let value = raw_args
+                .get(index + 1)
+                .ok_or_else(|| format!("{text} requires a file argument"))?;
+            rules.extend(load_pattern_file(
+                std::path::Path::new(value),
+                text == "--include-from",
+            )?);
             index += 2;
             continue;
         }
@@ -229,15 +271,21 @@ fn ordered_filter_rules(raw_args: &[OsString]) -> Result<Vec<FilterRule>, String
             index += 2;
             continue;
         }
-        if let Some(pattern) = text.strip_prefix("--exclude=") {
+        if let Some(path) = text.strip_prefix("--exclude-from=") {
+            rules.extend(load_pattern_file(std::path::Path::new(path), false)?);
+        } else if let Some(path) = text.strip_prefix("--include-from=") {
+            rules.extend(load_pattern_file(std::path::Path::new(path), true)?);
+        } else if let Some(pattern) = text.strip_prefix("--exclude=") {
             rules.push(FilterRule {
                 include: false,
                 pattern: pattern.to_string(),
+                scope: PathBuf::new(),
             });
         } else if let Some(pattern) = text.strip_prefix("--include=") {
             rules.push(FilterRule {
                 include: true,
                 pattern: pattern.to_string(),
+                scope: PathBuf::new(),
             });
         }
         index += 1;

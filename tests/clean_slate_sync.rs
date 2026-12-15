@@ -738,6 +738,103 @@ fn run_with_shim(shim: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn syignore_file_filters_source_tree() {
+    let base = tree("syignore");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write(&src.join("keep.log"), "keep");
+    write(&src.join("drop.log"), "drop");
+    write(&src.join("a.txt"), "a");
+    write(&src.join(".syignore"), "!keep.log\n*.log\n");
+    let contents = contents_arg(&src);
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dst.join("keep.log")).unwrap(), "keep");
+    assert!(!dst.join("drop.log").exists());
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "a");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn syignore_symlink_is_refused() {
+    let base = tree("syignore-link");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let outside = base.join("outside");
+    write(&outside, "*\n");
+    write(&src.join("a.txt"), "a");
+    std::os::unix::fs::symlink(&outside, src.join(".syignore")).unwrap();
+    let contents = contents_arg(&src);
+    let out = run(&["-a", &contents, &dst.to_string_lossy()]);
+    assert!(!out.status.success());
+    assert!(!dst.exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn exclude_from_participates_in_argv_order() {
+    let base = tree("filter-file");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let list = base.join("patterns.txt");
+    write(&src.join("keep.tmp"), "keep");
+    write(&src.join("drop.tmp"), "drop");
+    write(&src.join("a.txt"), "a");
+    write(&list, "# comment\n*.tmp\n");
+    let contents = contents_arg(&src);
+    let out = run(&[
+        "-a",
+        "--include",
+        "keep.tmp",
+        "--exclude-from",
+        &list.to_string_lossy(),
+        &contents,
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dst.join("keep.tmp").exists());
+    assert!(!dst.join("drop.tmp").exists());
+    assert!(dst.join("a.txt").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn syignore_in_named_source_is_scoped_to_that_mount() {
+    let base = tree("syignore-mount");
+    let src1 = base.join("src1");
+    let src2 = base.join("src2");
+    let dst = base.join("dst");
+    write(&src1.join("root.log"), "root");
+    write(&src1.join("a.txt"), "a");
+    write(&src2.join("drop.log"), "drop");
+    write(&src2.join("b.txt"), "b");
+    write(&src2.join(".syignore"), "*.log\n");
+    let out = run(&[
+        "-a",
+        &format!("{}/", src1.display()),
+        &src2.to_string_lossy(),
+        &dst.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dst.join("root.log").exists());
+    assert!(!dst.join("src2/drop.log").exists());
+    assert!(dst.join("src2/b.txt").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn remote_pull_over_pipe() {
     let base = tree("pull");
     let shim = ssh_shim(&base);
@@ -756,6 +853,43 @@ fn remote_pull_over_pipe() {
     assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "pulled");
     assert_eq!(fs::read_to_string(dst.join("sub/b.txt")).unwrap(), "nested");
     assert_eq!(fs::read_link(dst.join("link")).unwrap(), Path::new("a.txt"));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn remote_sync_applies_syignore_in_both_directions() {
+    let base = tree("remote-syignore");
+    let shim = ssh_shim(&base);
+    let remote_src = base.join("remote-src");
+    let dst = base.join("dst");
+    write(&remote_src.join("keep.log"), "keep");
+    write(&remote_src.join("drop.log"), "drop");
+    write(&remote_src.join(".syignore"), "drop.log\n");
+    let operand = format!("fakehost:{}/", remote_src.display());
+    let out = run_with_shim(&shim, &["-a", &operand, &dst.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dst.join("keep.log").exists());
+    assert!(!dst.join("drop.log").exists());
+
+    let local_src = base.join("local-src");
+    let remote_dst = base.join("remote-dst");
+    write(&local_src.join("keep.log"), "keep");
+    write(&local_src.join("drop.log"), "drop");
+    write(&local_src.join(".syignore"), "drop.log\n");
+    let push_operand = format!("fakehost:{}", remote_dst.display());
+    let contents = contents_arg(&local_src);
+    let out = run_with_shim(&shim, &["-a", &contents, &push_operand]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(remote_dst.join("keep.log").exists());
+    assert!(!remote_dst.join("drop.log").exists());
     let _ = fs::remove_dir_all(&base);
 }
 

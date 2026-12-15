@@ -8,10 +8,10 @@
 
 use crate::engine::{
     build_signature_map, delta_block_size, list_immediate, metadata_identity,
-    open_root_relative_file, parent_or_current, read_root_relative_link,
-    remove_root_relative_entry, run_remote, run_remote_path, run_single_file, scan_delta_ops,
-    DeltaOp, DeltaSignature, FilterRule, Kind, Observed, Options, Outcome, SourceAccess,
-    SourceInput, Stats, SyncError,
+    open_root_relative_file, parent_or_current, parse_ignore_rules, read_root_ignore_bytes,
+    read_root_relative_link, remove_root_relative_entry, run_remote, run_remote_path,
+    run_single_file, scan_delta_ops, DeltaOp, DeltaSignature, FilterRule, Kind, Observed, Options,
+    Outcome, SourceAccess, SourceInput, Stats, SyncError,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -62,6 +62,7 @@ struct WireOptions {
 struct RuleWire {
     include: bool,
     pattern: String,
+    scope: Vec<u8>,
 }
 
 impl From<&Options> for WireOptions {
@@ -97,6 +98,7 @@ impl From<&Options> for WireOptions {
                 .map(|rule| RuleWire {
                     include: rule.include,
                     pattern: rule.pattern.clone(),
+                    scope: rule.scope.as_os_str().as_bytes().to_vec(),
                 })
                 .collect(),
         }
@@ -137,6 +139,7 @@ impl From<&WireOptions> for Options {
                 .map(|rule| FilterRule {
                     include: rule.include,
                     pattern: rule.pattern.clone(),
+                    scope: path_from_bytes(&rule.scope),
                 })
                 .collect(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -234,6 +237,12 @@ enum Message {
     },
     ObserveDir {
         rel: Vec<u8>,
+    },
+    ReadIgnore {
+        rel: Vec<u8>,
+    },
+    IgnoreFile {
+        data: Option<Vec<u8>>,
     },
     Observed {
         entry: EntryWire,
@@ -516,6 +525,25 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             Message::FileError { message } => Err(SyncError::at(rel, message)),
             other => Err(SyncError::at(
                 rel,
+                format!("unexpected wire message: {other:?}"),
+            )),
+        }
+    }
+    fn root_ignore_rules(&mut self, source_rel: &Path) -> Result<Vec<FilterRule>, SyncError> {
+        self.send(
+            &Message::ReadIgnore {
+                rel: source_rel.as_os_str().as_bytes().to_vec(),
+            },
+            source_rel,
+        )?;
+        match self.recv(source_rel)? {
+            Message::IgnoreFile { data } => match data {
+                Some(bytes) => parse_ignore_rules(&bytes, &source_rel.join(".syignore")),
+                None => Ok(Vec::new()),
+            },
+            Message::FileError { message } => Err(SyncError::at(source_rel, message)),
+            other => Err(SyncError::at(
+                source_rel,
                 format!("unexpected wire message: {other:?}"),
             )),
         }
@@ -922,6 +950,15 @@ fn serve_loop<R: Read, W: Write>(
                     Ok(observed) => io.write_message(&Message::Observed {
                         entry: entry_to_wire(&observed),
                     })?,
+                    Err(error) => io.write_message(&Message::FileError {
+                        message: error.message,
+                    })?,
+                }
+            }
+            Message::ReadIgnore { rel } => {
+                let rel_path = path_from_bytes(&rel);
+                match read_root_ignore_bytes(root, &rel_path) {
+                    Ok(data) => io.write_message(&Message::IgnoreFile { data })?,
                     Err(error) => io.write_message(&Message::FileError {
                         message: error.message,
                     })?,
