@@ -248,6 +248,12 @@ verifies the destination outside timing.
 
 ## Deferred and known gaps
 
+- **Release blocker:** remote whole-file and delta transfers hash incoming
+  or reconstructed bytes, not the staged file. This does not detect incorrect
+  bytes stored in the stage. The [verification contract](architecture.md#changes-to-the-user-contract)
+  requires a staged reread for deltas and keeps it for whole files pending
+  an explicit decision. Source removal checks the published file separately.
+
 - Profiles/config files, nested `.syignore`, `--filter`, ignore templates,
   `--gitignore`, `--exclude-vcs`, `-L` follow links, `-j` parallelism, COW
   cloning, numbered/directory backups, directory type exchange, checksum mode,

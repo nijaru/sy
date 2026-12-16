@@ -13,9 +13,9 @@ use std::path::PathBuf;
 #[usage(
     bin = "sy",
     version,
-    about = "Fast file synchronization in Rust",
+    about = "Fast one-way file synchronization",
     completion,
-    long_about = "Fast one-way file synchronization. With a trailing slash on a source directory, its contents are copied into the destination; otherwise the destination gains a child named after the source. One operand may be remote: [user@]host:path",
+    long_about = "Copy SOURCE... to DEST. Use src/ for the contents or src for the directory itself. Use -a to preserve permissions and modification times. A late error can leave earlier changes in place. Remote sync takes one source and one destination, with one remote operand ([user@]host:path). Run the same sy revision on both hosts.",
     unknown_flags = "error",
     args_override_self = false
 )]
@@ -45,15 +45,15 @@ pub struct Arguments {
     #[usage(display_order = 40, short = 'X', long)]
     pub xattrs: bool,
 
-    /// Preserve POSIX ACLs (access and default)
+    /// Preserve Linux POSIX access and default ACLs
     #[usage(display_order = 45, short = 'A', long = "acls")]
     pub acls: bool,
 
-    /// Report what would change; write nothing
+    /// Preview changes without modifying either tree
     #[usage(display_order = 50, short = 'n', long = "dry-run")]
     pub dry_run: bool,
 
-    /// Print each published file
+    /// Print file and link changes on local copies and pulls
     #[usage(display_order = 60, short = 'v', long)]
     pub verbose: bool,
 
@@ -65,7 +65,7 @@ pub struct Arguments {
     #[usage(display_order = 80, short = 'u', long)]
     pub update: bool,
 
-    /// Compress file data on remote transfers
+    /// Compress remote whole-file data with zstd, not deltas
     #[usage(display_order = 90, short = 'z', long)]
     pub compress: bool,
 
@@ -73,7 +73,7 @@ pub struct Arguments {
     #[usage(display_order = 100, short = 'b', long)]
     pub backup: bool,
 
-    /// Put backups under DIR (relative to DEST); implies --backup
+    /// Store backups in DIR; relative paths start at DEST. Implies --backup
     #[usage(display_order = 110, long = "backup-dir")]
     pub backup_dir: Option<PathBuf>,
 
@@ -81,11 +81,11 @@ pub struct Arguments {
     #[usage(display_order = 120, long)]
     pub suffix: Option<String>,
 
-    /// Always copy regular files
+    /// Bypass the size and time quick check for regular files
     #[usage(display_order = 130, short = 'I', long = "ignore-times")]
     pub ignore_times: bool,
 
-    /// Skip files of equal size
+    /// Skip data transfer when regular file sizes match
     #[usage(display_order = 140, long = "size-only")]
     pub size_only: bool,
 
@@ -93,7 +93,7 @@ pub struct Arguments {
     #[usage(display_order = 150, long = "ignore-existing")]
     pub ignore_existing: bool,
 
-    /// Never create new files
+    /// Skip missing files and links; still merge directories
     #[usage(display_order = 160, long = "existing-only")]
     pub existing_only: bool,
 
@@ -105,15 +105,15 @@ pub struct Arguments {
     #[usage(display_order = 180, long)]
     pub delete: bool,
 
-    /// Delete even filter-excluded entries
+    /// With --delete, remove excluded destination entries too
     #[usage(display_order = 190, long = "delete-excluded")]
     pub delete_excluded: bool,
 
-    /// Refuse to delete more than N entries
+    /// With --delete, refuse before writing if deletions exceed N
     #[usage(display_order = 200, long = "max-delete")]
     pub max_delete: Option<u64>,
 
-    /// Never use delta transfer for large files
+    /// Send whole files instead of remote deltas
     #[usage(display_order = 210, long = "no-delta")]
     pub no_delta: bool,
 

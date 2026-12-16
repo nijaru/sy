@@ -1,10 +1,10 @@
 .TH SY 1
 .SH NAME
-sy \- Fast file synchronization in Rust
+sy \- Fast one\-way file synchronization
 .SH SYNOPSIS
 \fBsy\fR [OPTIONS] [<OPERANDS>] ...
 .SH DESCRIPTION
-Fast one\-way file synchronization. With a trailing slash on a source directory, its contents are copied into the destination; otherwise the destination gains a child named after the source. One operand may be remote: [user@]host:path
+Copy SOURCE... to DEST. Use src/ for the contents or src for the directory itself. Use \-a to preserve permissions and modification times. A late error can leave earlier changes in place. Remote sync takes one source and one destination, with one remote operand ([user@]host:path). Run the same sy revision on both hosts.
 .PP
 .SH OPTIONS
 .TP
@@ -24,13 +24,13 @@ Preserve hardlink groups
 Preserve extended attributes
 .TP
 \fB\-A, \-\-acls\fR
-Preserve POSIX ACLs (access and default)
+Preserve Linux POSIX access and default ACLs
 .TP
 \fB\-n, \-\-dry\-run\fR
-Report what would change; write nothing
+Preview changes without modifying either tree
 .TP
 \fB\-v, \-\-verbose\fR
-Print each published file
+Print file and link changes on local copies and pulls
 .TP
 \fB\-l, \-\-links\fR
 Copy symlinks as symlinks (the default)
@@ -39,28 +39,28 @@ Copy symlinks as symlinks (the default)
 Skip files that are newer at the destination
 .TP
 \fB\-z, \-\-compress\fR
-Compress file data on remote transfers
+Compress remote whole\-file data with zstd, not deltas
 .TP
 \fB\-b, \-\-backup\fR
 Back up replaced or deleted files
 .TP
 \fB\-\-backup\-dir\fR \fI<BACKUP_DIR>\fR
-Put backups under DIR (relative to DEST); implies \-\-backup
+Store backups in DIR; relative paths start at DEST. Implies \-\-backup
 .TP
 \fB\-\-suffix\fR \fI<SUFFIX>\fR
 Backup suffix (default: tilde)
 .TP
 \fB\-I, \-\-ignore\-times\fR
-Always copy regular files
+Bypass the size and time quick check for regular files
 .TP
 \fB\-\-size\-only\fR
-Skip files of equal size
+Skip data transfer when regular file sizes match
 .TP
 \fB\-\-ignore\-existing\fR
 Never overwrite existing files
 .TP
 \fB\-\-existing\-only\fR
-Never create new files
+Skip missing files and links; still merge directories
 .TP
 \fB\-\-modify\-window\fR \fI<MODIFY_WINDOW>\fR
 Tolerate timestamps within SEC seconds
@@ -69,13 +69,13 @@ Tolerate timestamps within SEC seconds
 Remove destination\-only entries (mirror)
 .TP
 \fB\-\-delete\-excluded\fR
-Delete even filter\-excluded entries
+With \-\-delete, remove excluded destination entries too
 .TP
 \fB\-\-max\-delete\fR \fI<MAX_DELETE>\fR
-Refuse to delete more than N entries
+With \-\-delete, refuse before writing if deletions exceed N
 .TP
 \fB\-\-no\-delta\fR
-Never use delta transfer for large files
+Send whole files instead of remote deltas
 .TP
 \fB\-\-remove\-source\-files\fR
 Remove verified source files after destination work succeeds

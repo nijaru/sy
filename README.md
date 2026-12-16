@@ -8,29 +8,26 @@ CLI and a private remote protocol.
 > not CLI or wire compatible with released builds. Use the same revision on
 > both ends of SSH and test on disposable copies before relying on it.
 
-## Build
+## Build from source
 
-Linux and macOS only, with stable Rust (edition 2021). Remote sync also needs
-`ssh` and a matching `sy` on the remote host's `PATH`.
+Use stable Rust on Linux or macOS. Build from this checkout:
+`cargo install sy --locked` still gets the old engine from crates.io.
 
-The release workflow builds these binaries:
-
-- **Linux x86-64:** prefer `linux-gnu` on recent glibc systems, especially
-  for large directory scans.
-- **Linux x86-64 and ARM64:** choose `linux-musl` for a portable static
-  binary that needs no system libc. Use it on Alpine, older distributions
-  or remote hosts where you don't know the libc version.
-- **macOS Apple silicon:** use `aarch64-apple-darwin`.
-
-The two SSH endpoints can use different builds of the same revision.
-
-```bash
+```sh
 cargo build --locked --release
 ./target/release/sy --help
 ```
 
-So far the branch is local-build only: `cargo install sy --locked` still
-installs the old engine from crates.io.
+The examples below assume the resulting `sy` is on your `PATH`. For SSH,
+the initiating host needs `ssh`, and the remote shell must find `sy` on its
+`PATH`. Build both from the same revision. The binaries can target different
+platforms. Until the release version changes, `sy --version` alone cannot
+distinguish this checkout from 0.6.1.
+
+The release workflow targets Linux x86-64 (GNU and static musl), Linux
+ARM64 (static musl), and Apple silicon (macOS). On recent x86-64 glibc
+systems, prefer the GNU build for large directory scans. The static Linux
+builds need no system libc.
 
 ## Quick start
 
@@ -48,8 +45,8 @@ sy -a -n --delete /source/ /destination
 sy -a --delete /source/ /destination
 
 # Remote push and pull over SSH
-sy -a /local user@host:/remote
-sy -a user@host:/remote /local
+sy -a /local/ user@host:/remote
+sy -a user@host:/remote/ /local
 ```
 
 Each invocation runs once and prints a summary line to stdout:
@@ -58,9 +55,9 @@ Each invocation runs once and prints a summary line to stdout:
 42 created, 0 updated, 7 skipped, 3 deleted, 1 backups, 2 dirs, 1048576 bytes, 0 sources removed
 ```
 
-`-v` also prints each create, update, or hardlink line. Exit status is `0` on
-success, `1` after a sync error (already-published work remains), and `2` for
-an operand or command-line error.
+`-v` lists file and link changes for local copies and pulls. Pushes print
+only the summary. Exit status is `0` on success, `1` after a sync error
+(already-published work remains), and `2` for an operand or command-line error.
 
 ## Usage
 
@@ -75,8 +72,8 @@ A trailing slash on a source directory copies its contents; without one, the
 destination gains a child named after the source. The rule applies to local
 copies and both remote directions. A trailing slash on a single-file
 destination treats it as a directory, even when that directory does not exist
-yet. Multiple local sources are allowed; only one operand may be remote, and
-both operands cannot be remote.
+yet. Multiple sources require a local destination and local sources. SSH
+takes one source and one destination, exactly one of them remote.
 
 | Flag | Behavior |
 |------|----------|
@@ -87,10 +84,10 @@ both operands cannot be remote.
 | `-X, --xattrs` | Copy extended attributes (excluding POSIX ACL pseudo-xattrs) |
 | `-A, --acls` | Copy POSIX access and default ACLs (Linux `system.posix_acl_*`) |
 | `-n, --dry-run` | Report changes and counts; write nothing to the destination |
-| `-v, --verbose` | Print each published entry |
+| `-v, --verbose` | List file and link changes for local copies and pulls |
 | `-l, --links` | Copy symlinks as symlinks (already the default) |
 | `-u, --update` | Skip a file when the destination is newer |
-| `-z, --compress` | Compress streamed file data on remote transfers with zstd |
+| `-z, --compress` | Compress remote whole-file data with zstd, not deltas |
 | `-b, --backup` | Move replaced or deleted entries aside |
 | `--backup-dir <DIR>` | Put backups under `DIR` (relative to `DEST` unless absolute); implies `--backup` |
 | `--suffix <SUFFIX>` | Backup suffix, default `~` |
@@ -100,8 +97,8 @@ both operands cannot be remote.
 | `-I, --ignore-times` | Always copy regular files, even when size and mtime match |
 | `--modify-window <SEC>` | Treat mtimes within `SEC` seconds as equal; default `0` |
 | `--delete` | Remove destination-only entries |
-| `--delete-excluded` | Also remove destination-only entries matching a filter |
-| `--max-delete <N>` | Refuse the run if more than `N` entries would be deleted |
+| `--delete-excluded` | With `--delete`, remove excluded destination entries too |
+| `--max-delete <N>` | With `--delete`, refuse before writing if deletions exceed `N` |
 | `--no-delta` | Disable remote delta transfer (local copies are always whole-file) |
 | `--remove-source-files` | Remove verified source files and symlinks after destination work succeeds |
 | `--exclude <PATTERN>` | Exclude matching paths (repeatable, first match wins) |
@@ -109,9 +106,11 @@ both operands cannot be remote.
 | `--exclude-from <FILE>` | Read exclude patterns from `FILE`, one per line (repeatable) |
 | `--include-from <FILE>` | Read include patterns from `FILE`, one per line (repeatable) |
 
-By default only file contents and directory entries are copied. Pass `-a` or
-`-t` to preserve mtimes so repeated runs can skip unchanged files; without
-time preservation a same-size file with a different mtime is copied again.
+Use `-a` or `-t` to preserve mtimes so repeated runs can skip unchanged
+files. Without time preservation, sy copies a same-size file again if its
+mtime differs.
+sy applies a directory's scanned mtime after processing its children.
+If the source directory changes during the copy, run sy again.
 
 `SOURCE... DEST` also accepts single files and symlinks. A lone local file
 source copies to `DEST` itself (renaming it) unless `DEST` is an existing
@@ -242,7 +241,10 @@ checks the reconstructed size and BLAKE3 digest before publication.
 `--no-delta` forces whole-file remote copies and can be faster on fast links
 when the files share little data. Whole-file remote
 streams are verified end to end with BLAKE3 and source identity/size/mtime
-checks.
+checks. Both paths hash the bytes as they arrive or are reconstructed.
+They do not reread the staged file to verify what the filesystem stored.
+`--remove-source-files` separately rereads the published destination before
+removing a source.
 
 A full 64 KiB chunk of zeros can be sent as a marker and left unwritten in
 the new file. The logical size and contents are unchanged. This can save
@@ -282,10 +284,13 @@ without a trailing slash. The agent validates wire-supplied names and relative
 paths against its configured root and refuses path escapes, bounds frame and
 decompressed chunk sizes, and verifies stream/delta digests.
 
-## Not implemented yet
+## Moving from 0.6.x
 
-The rewrite does not yet support all features of the old engine.
-The following 0.6.x surfaces are absent:
+Update both SSH endpoints together. Check scripts against `sy --help` and
+preview mirrors with `sy -an --delete SOURCE/ DEST` before applying them.
+Archive mode means `-pt`; add `-H`, `-X` or `-A` separately if needed.
+
+The rewrite omits these 0.6.x features:
 
 - profiles/config files, nested `.syignore` files, `--filter`,
   `--exclude-template`, `--gitignore`, and `--exclude-vcs`
@@ -295,12 +300,12 @@ The following 0.6.x surfaces are absent:
   `--itemize-changes`, `--stats`/`--perf`, `--bwlimit`,
   `--timeout`/`--contimeout`, `--no-perms`/`--no-times`/`--no-links`, and
   Windows support
-- whole-tree preflight for ordinary sync, remote overlap detection,
-  or rollback. A late error stops further admission and reports the error,
-  leaving independent published work in place. The first SIGINT/SIGTERM
-  stops gracefully at the next entry/chunk boundary (staging files are
-  cleaned up); abrupt termination (e.g. SIGKILL) can leave `.sy-stage-*`
-  files behind.
+
+Ordinary sync does not preflight the whole tree, detect remote overlap or
+roll back changes. A late error leaves earlier published work in place.
+The first SIGINT or SIGTERM requests a stop at an entry or chunk boundary
+and cleanup of staged files. Abrupt termination (e.g. SIGKILL) can leave
+`.sy-stage-*` files behind.
 
 ## Benchmarks
 
@@ -325,7 +330,7 @@ See [how to run the benchmarks](CONTRIBUTING.md#benchmarks).
 - [docs/bulk-execution.md](docs/bulk-execution.md): design rationale from the
   old engine's costs
 - [CONTRIBUTING.md](CONTRIBUTING.md): build and verification commands
-- [CHANGELOG.md](CHANGELOG.md): release history for `main` up to 0.6.1
+- [CHANGELOG.md](CHANGELOG.md): release history and unreleased changes
 
 ## License
 

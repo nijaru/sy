@@ -1,10 +1,8 @@
 # Changelog
 
 > [!NOTE]
-> Entries through `0.6.1` describe the old engine on `main`.
-> `rewrite/clean-slate` is unreleased and has no CLI or wire compatibility
-> with these releases; see [README.md](README.md) and
-> [docs/clean-slate.md](docs/clean-slate.md).
+> Entries through `0.6.1` describe the old engine. See the
+> [migration notes](README.md#moving-from-06x) before trying the rewrite.
 
 All notable changes to this project will be documented in this file.
 
@@ -15,10 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Preserve modification times by default on local copies and SSH pushes and
-  pulls. Repeated copies can now skip unchanged files without `-t`. Use
-  `--no-times` for the previous behavior. Size-only and nonzero-window quick
-  checks still require `-t` or `-a` to preserve times.
+- **Breaking:** the new CLI and SSH protocol are incompatible with 0.6.x.
+  Use the same revision on both hosts. Pass `-t` to preserve modification
+  times or `-a` for times and permissions.
+- Ordinary copies now process one directory at a time. A late error can
+  leave earlier changes in place. With `--delete --max-delete N`, sy still
+  checks the limit before writing.
+- With `-t`, sy applies the directory timestamp observed during the scan
+  after processing its children. Changes during a run may need another sync.
 
 ## [0.6.1]
 

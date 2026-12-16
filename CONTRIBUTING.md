@@ -1,9 +1,7 @@
 # Contributing to sy
 
-[README.md](README.md) describes the current branch's behavior. This is the
-`rewrite/clean-slate` branch: the destination-driven core replaces the 0.6.x
-engine on `main`, and old CLI/wire compatibility is not kept unless a
-milestone explicitly adds it. [docs/clean-slate.md](docs/clean-slate.md)
+[README.md](README.md) describes the unreleased rewrite. Its CLI and wire
+protocol are incompatible with 0.6.x. [docs/clean-slate.md](docs/clean-slate.md)
 tracks status and benchmark evidence; [docs/architecture.md](docs/architecture.md)
 holds the behavioral contract and release gates.
 
