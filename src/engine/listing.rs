@@ -10,7 +10,7 @@ const RUN_ENTRIES: usize = 32768;
 pub(crate) const WINDOW_ENTRIES: usize = 1024;
 
 type Run = Deferred<Observed>;
-type Stream = Box<dyn Iterator<Item = Result<Observed, SyncError>>>;
+type Stream = Box<super::deferred::Reader<Observed>>;
 
 fn cost(entry: &Observed) -> usize {
     std::mem::size_of::<Observed>()
@@ -171,6 +171,14 @@ impl Listing {
             None => Ok(self.entries),
         }
     }
+    pub(super) fn rewind(&mut self) -> Result<(), SyncError> {
+        if let Some(reader) = &mut self.stream {
+            reader.rewind()?;
+            self.entries = Vec::new();
+        }
+        Ok(())
+    }
+
     pub(crate) fn spilled(&self) -> bool {
         self.stream.is_some()
     }
@@ -232,6 +240,10 @@ mod tests {
         }
         let mut listing = sorter.finish(&cancelled).unwrap();
         assert!(listing.spilled());
+        // A deletion precheck can stop in the middle of a source window.
+        listing.refill(&mut 0).unwrap();
+        assert!(!listing.entries.is_empty());
+        listing.rewind().unwrap();
         let mut index = 0;
         for n in 0..COUNT {
             listing.refill(&mut index).unwrap();

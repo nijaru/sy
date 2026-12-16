@@ -241,6 +241,8 @@ verifies the destination outside timing.
   so the final chmod does not clobber `ACL_MASK`.
 - `--max-delete` retains precheck listings up to an estimated 8 MiB and
   re-lists uncached directories. It skips caching with `-A` or `-X`.
+  Rewound spill files count as 2 MiB each against that budget, limiting
+  the cache to four open files. Replay checks each page again.
   Ordinary local scans and destination listings sort runs at 32,768 entries
   or an estimated 4 MiB, then merge using anonymous files. Replay windows
   hold up to 1,024 entries. Nested wide directories retain resources per

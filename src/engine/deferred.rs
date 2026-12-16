@@ -1,4 +1,4 @@
-//! Single-pass FIFO for post-traversal work. Keep small plans entirely in RAM.
+//! Paged FIFO for deferred work and sorted listings. Small plans stay in RAM.
 use super::{File, Path, Read, SyncError, Write};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{self, Seek};
@@ -10,6 +10,7 @@ const MAX_RECORD: usize = 64 * PAGE;
 
 pub(super) struct Deferred<T> {
     data: Vec<u8>,
+    scratch: Vec<u8>,
     file: Option<File>,
     pages: u64,
     count: u64,
@@ -32,6 +33,7 @@ impl<T: Serialize + DeserializeOwned> Deferred<T> {
     pub(super) fn new() -> Self {
         Self {
             data: Vec::new(),
+            scratch: Vec::new(),
             file: None,
             pages: 0,
             count: 0,
@@ -44,7 +46,8 @@ impl<T: Serialize + DeserializeOwned> Deferred<T> {
     }
 
     pub(super) fn push(&mut self, item: T) -> Result<(), SyncError> {
-        let bytes = postcard::to_allocvec(&item).map_err(error)?;
+        let mut bytes =
+            postcard::to_extend(&item, std::mem::take(&mut self.scratch)).map_err(error)?;
         if bytes.len() > MAX_RECORD {
             return Err(error("record too large"));
         }
@@ -62,6 +65,10 @@ impl<T: Serialize + DeserializeOwned> Deferred<T> {
                 self.data.reserve_exact(PAGE - self.data.len());
             }
             self.data.extend_from_slice(&bytes);
+            if bytes.capacity() <= 4096 {
+                bytes.clear();
+                self.scratch = bytes;
+            }
         }
         self.count += 1;
         Ok(())
@@ -112,21 +119,57 @@ impl<T: Serialize + DeserializeOwned> Deferred<T> {
         file.rewind().map_err(error)
     }
 
-    pub(super) fn drain(&mut self) -> impl Iterator<Item = Result<T, SyncError>> {
-        let mut plan = std::mem::replace(self, Self::new());
-        let mut page = 0;
-        let mut offset = 0;
-        (0..plan.count).map(move |_| {
-            if offset == plan.data.len() {
-                let file = plan.file.as_mut().ok_or_else(|| error("missing page"))?;
-                read_page(file, page, &mut plan.data)?;
-                page += 1;
-                offset = 0;
-            }
-            let (item, rest) = postcard::take_from_bytes(&plan.data[offset..]).map_err(error)?;
-            offset = plan.data.len() - rest.len();
-            Ok(item)
-        })
+    pub(super) fn drain(&mut self) -> Reader<T> {
+        Reader {
+            remaining: self.count,
+            plan: std::mem::replace(self, Self::new()),
+            page: 0,
+            offset: 0,
+        }
+    }
+}
+
+pub(super) struct Reader<T> {
+    plan: Deferred<T>,
+    remaining: u64,
+    page: u64,
+    offset: usize,
+}
+
+impl<T> Reader<T> {
+    pub(super) fn rewind(&mut self) -> Result<(), SyncError> {
+        if let Some(file) = self.plan.file.as_mut() {
+            file.rewind().map_err(error)?;
+            self.plan.data = Vec::new();
+        }
+        self.remaining = self.plan.count;
+        self.page = 0;
+        self.offset = 0;
+        Ok(())
+    }
+}
+
+impl<T: DeserializeOwned> Reader<T> {
+    fn read_item(&mut self) -> Result<T, SyncError> {
+        let plan = &mut self.plan;
+        if self.offset == plan.data.len() {
+            let file = plan.file.as_mut().ok_or_else(|| error("missing page"))?;
+            read_page(file, self.page, &mut plan.data)?;
+            self.page += 1;
+            self.offset = 0;
+        }
+        let (item, rest) = postcard::take_from_bytes(&plan.data[self.offset..]).map_err(error)?;
+        self.offset = plan.data.len() - rest.len();
+        Ok(item)
+    }
+}
+
+impl<T: DeserializeOwned> Iterator for Reader<T> {
+    type Item = Result<T, SyncError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        Some(self.read_item())
     }
 }
 
@@ -171,6 +214,19 @@ mod tests {
         for (index, item) in queue.drain().enumerate() {
             assert!(item.unwrap() == OsString::from_vec(vec![255 - index as u8; PAGE / 3]));
         }
+    }
+
+    #[test]
+    fn rewind_discards_buffered_bytes_and_checks_the_page_again() {
+        let mut queue = spilled();
+        queue.prepare(&AtomicBool::new(false)).unwrap();
+        let mut reader = queue.drain();
+        let first = reader.next().unwrap().unwrap();
+        reader.rewind().unwrap();
+        assert!(reader.next().unwrap().unwrap() == first);
+        reader.plan.file.as_ref().unwrap().set_len(0).unwrap();
+        reader.rewind().unwrap();
+        assert!(reader.next().unwrap().is_err());
     }
 
     #[test]

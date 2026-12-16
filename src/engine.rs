@@ -2327,8 +2327,8 @@ struct Engine<'a> {
     removals: Deferred<PendingRemoval>,
     deletes: Deferred<PendingDelete>,
     finalizers: Deferred<PendingDirectory>,
-    source_listings: HashMap<PathBuf, Vec<Observed>>,
-    dest_listings: HashMap<PathBuf, Vec<Observed>>,
+    source_listings: HashMap<PathBuf, Listing>,
+    dest_listings: HashMap<PathBuf, Listing>,
     cached_bytes: usize,
     dest_root: PathBuf,
     dest_root_fd: Option<File>,
@@ -2670,13 +2670,24 @@ impl<'a> Engine<'a> {
 
     // Retain small preflight listings by moving, not cloning, them. Cache
     // both sides together or neither; a miss re-lists on the execution pass.
-    fn cache_preflight(&mut self, rel: &Path, source: Option<Vec<Observed>>, dest: Vec<Observed>) {
+    fn cache_preflight(
+        &mut self,
+        rel: &Path,
+        mut source: Option<Listing>,
+        mut dest: Listing,
+    ) -> Result<(), SyncError> {
         const BUDGET: usize = 8 * 1024 * 1024;
         if self.options.preserve_xattrs || self.options.preserve_acls || self.cached_bytes >= BUDGET
         {
-            return;
+            return Ok(());
         }
-        let cost = |entries: &Vec<Observed>| {
+        let cost = |listing: &Listing| {
+            // A rewound spill retains one descriptor. Charge a quarter
+            // of the cache so preflight can never pin more than four.
+            if listing.spilled() {
+                return BUDGET / 4;
+            }
+            let entries = &listing.entries;
             128 + rel.as_os_str().len()
                 + entries.capacity() * std::mem::size_of::<Observed>()
                 + entries
@@ -2686,17 +2697,22 @@ impl<'a> Engine<'a> {
         };
         let bytes = cost(&dest) + source.as_ref().map_or(0, cost);
         if bytes <= BUDGET - self.cached_bytes {
+            if let Some(listing) = &mut source {
+                listing.rewind()?;
+            }
+            dest.rewind()?;
             self.cached_bytes += bytes;
             if let Some(entries) = source {
                 self.source_listings.insert(rel.to_path_buf(), entries);
             }
             self.dest_listings.insert(rel.to_path_buf(), dest);
         }
+        Ok(())
     }
 
     fn take_dest_listing(&mut self, rel: &Path, dest_dir: &Path) -> Result<Listing, SyncError> {
         match self.dest_listings.remove(rel) {
-            Some(entries) => Ok(Listing::memory(entries)),
+            Some(entries) => Ok(entries),
             None => self.list_dest(rel, dest_dir),
         }
     }
@@ -2836,10 +2852,11 @@ impl<'a> Engine<'a> {
             return false;
         }
         let batch = !self.options.dry_run && self.access.batches_files();
-        let mut sources = match self.source_listings.remove(rel).map_or_else(
-            || self.access.listing(rel, &self.options.cancelled),
-            |entries| Ok(Listing::memory(entries)),
-        ) {
+        let mut sources = match self
+            .source_listings
+            .remove(rel)
+            .map_or_else(|| self.access.listing(rel, &self.options.cancelled), Ok)
+        {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
@@ -3131,7 +3148,7 @@ impl<'a> Engine<'a> {
             // Execute against the same observations used for selection. The
             // walk still verifies each directory and each publication.
             if let Some(entries) = listing {
-                self.dest_listings.insert(rel, entries);
+                self.dest_listings.insert(rel, Listing::memory(entries));
             }
             if !complete {
                 break;
@@ -4220,13 +4237,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if !sources.spilled() && !destinations.spilled() {
-            self.cache_preflight(
-                rel,
-                source_present.then_some(sources.entries),
-                destinations.entries,
-            );
-        }
+        self.cache_preflight(rel, source_present.then_some(sources), destinations)?;
         Ok((total, all))
     }
 
