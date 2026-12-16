@@ -830,17 +830,23 @@ fn ssh_shim(base: &Path) -> PathBuf {
 }
 
 fn run_with_shim(shim: &Path, args: &[&str]) -> Output {
+    shim_command(shim, args).output().unwrap()
+}
+
+fn shim_command(shim: &Path, args: &[&str]) -> Command {
     let path_env = format!(
         "{}:{}",
         shim.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    Command::new(env!("CARGO_BIN_EXE_sy"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sy"));
+    command
         .args(args)
         .env("SY_BIN", env!("CARGO_BIN_EXE_sy"))
         .env("PATH", path_env)
-        .output()
-        .unwrap()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    command
 }
 
 #[test]
@@ -3154,6 +3160,60 @@ fn tree_has_stage_files(dir: &Path) -> bool {
 }
 
 #[test]
+fn truncated_remote_payload_aborts_publication_and_destructive_work() {
+    use std::time::{Duration, Instant};
+    let base = tree("remote-truncated");
+    let src = base.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let payload = vec![42u8; 1024 * 1024];
+    for push in [true, false] {
+        let dst = base.join(if push { "push" } else { "pull" });
+        write(&dst.join("extra"), "keep");
+        write(&dst.join("payload"), "old");
+        fs::write(src.join("payload"), &payload).unwrap();
+        let source = format!("{}{}/", if push { "" } else { "peer:" }, src.display());
+        let target = format!("{}{}", if push { "peer:" } else { "" }, dst.display());
+        let args = ["-a", "--delete", "--remove-source-files", &source, &target];
+        let shim = ssh_shim(&base);
+        // Cut the source stream inside the second chunk. Both processes
+        // stay alive to handle EOF / broken pipe and clean up normally.
+        // Forward even short handshake frames immediately.
+        let cut = "dd bs=1 count=131072 2>/dev/null";
+        let agent = r#""$SY_BIN" __serve"#;
+        let (first, second) = if push { (cut, agent) } else { (agent, cut) };
+        fs::write(shim.join("ssh"), format!("#!/bin/sh\n{first} | {second}\n")).unwrap();
+        let mut child = shim_command(&shim, &args).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("truncated transfer stalled");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Broken pipe") || stderr.contains("cannot read wire reply"),
+            "{stderr}"
+        );
+        assert!(!tree_has_stage_files(&dst));
+        assert_eq!(fs::read(dst.join("payload")).unwrap(), b"old");
+        assert_eq!(fs::read(dst.join("extra")).unwrap(), b"keep");
+        assert_eq!(fs::read(src.join("payload")).unwrap(), payload);
+
+        let retry = run_with_shim(&ssh_shim(&base), &args);
+        assert!(retry.status.success(), "{retry:?}");
+        assert_eq!(fs::read(dst.join("payload")).unwrap(), payload);
+        assert!(!dst.join("extra").exists());
+        assert!(!src.join("payload").exists());
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn interrupted_remote_copy_preserves_old_file_and_retries() {
     use std::time::{Duration, Instant};
     let base = tree("remote-interrupt");
@@ -3168,16 +3228,7 @@ fn interrupted_remote_copy_preserves_old_file_and_retries() {
         let source = format!("{}{}/", if push { "" } else { "peer:" }, src.display());
         let target = format!("{}{}", if push { "peer:" } else { "" }, dst.display());
         let args = ["-a", &source, &target];
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sy"))
-            .args(args)
-            .env("SY_BIN", env!("CARGO_BIN_EXE_sy"))
-            .env(
-                "PATH",
-                format!("{}:{}", shim.display(), std::env::var("PATH").unwrap()),
-            )
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = shim_command(&shim, &args).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut interrupted = false;
         while child.try_wait().unwrap().is_none() {
