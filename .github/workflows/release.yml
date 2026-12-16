@@ -132,9 +132,11 @@ jobs:
         run: |
           cargo build --locked --release --bin sy --target aarch64-apple-darwin
           mkdir dist
-          tar czf dist/sy-aarch64-apple-darwin.tar.gz -C target/aarch64-apple-darwin/release sy
+          COPYFILE_DISABLE=1 tar czf dist/sy-aarch64-apple-darwin.tar.gz -C target/aarch64-apple-darwin/release sy
           cd dist
           shasum -a 256 sy-aarch64-apple-darwin.tar.gz > sy-aarch64-apple-darwin.tar.gz.sha256
+          tar xzf sy-aarch64-apple-darwin.tar.gz sy
+          ./sy --version
       - uses: actions/upload-artifact@v4
         with:
           name: sy-aarch64-apple-darwin
@@ -147,13 +149,38 @@ jobs:
     with:
       package: true
 
+  verify-artifacts:
+    name: Verify release archives
+    needs: [build-macos, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Check archive names, contents and checksums
+        working-directory: artifacts
+        shell: bash
+        run: |
+          targets=(aarch64-apple-darwin x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
+          files=(*)
+          [[ ${#files[@]} -eq 2*${#targets[@]} ]]
+          for target in "${targets[@]}"; do
+            archive="sy-$target.tar.gz"
+            echo "Checking $archive"
+            sha256sum "$archive" | diff -u "$archive.sha256" -
+            contents=$(tar tzf "$archive")
+            [[ $contents == sy ]]
+          done
+
   # ============================================================================
   # STAGE 3: Create GitHub Release (stays draft until manually published)
   # ============================================================================
 
   create-release:
     name: Create GitHub Release
-    needs: [verify, verify-macos, build-macos, build-linux]
+    needs: [verify, verify-artifacts]
     permissions:
       contents: write
     if: startsWith(github.ref, 'refs/tags/') && !inputs.dry-run
@@ -188,7 +215,7 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    needs: [verify, verify-macos, build-macos, build-linux]
+    needs: [verify, verify-artifacts]
     if: startsWith(github.ref, 'refs/tags/') && !inputs.dry-run
     runs-on: ubuntu-latest
     timeout-minutes: 15

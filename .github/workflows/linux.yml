@@ -63,6 +63,8 @@ jobs:
           tar czf "dist/sy-$CARGO_BUILD_TARGET.tar.gz" -C "target/$CARGO_BUILD_TARGET/release" sy
           cd dist
           sha256sum "sy-$CARGO_BUILD_TARGET.tar.gz" > "sy-$CARGO_BUILD_TARGET.tar.gz.sha256"
+          tar xzf "sy-$CARGO_BUILD_TARGET.tar.gz" sy
+          ./sy --version
       - uses: actions/upload-artifact@v4
         if: inputs.package
         with:
