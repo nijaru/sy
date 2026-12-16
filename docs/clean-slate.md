@@ -65,7 +65,7 @@ released; there is no wire or CLI compatibility with 0.6.x.
 - Backups: `-b`, `--backup-dir`, `--suffix` via rename for regular-file,
   symlink, and hardlink replacements and non-directory deletions; failed
   backups clean their staged files.
-- Remote transfer: private framed protocol version 7 over external OpenSSH
+- Remote transfer: private framed protocol version 8 over external OpenSSH
   (`ssh -T [-l user] -- host sy __serve`), buffered I/O, BLAKE3 verification
   for whole files and remote delta reconstruction, bounded decompression, and
   validation of wire names/paths. For a directory tree, the source sends
@@ -74,7 +74,10 @@ released; there is no wire or CLI compatibility with 0.6.x.
   A batch holds at most 4,096 files, 4 MiB of payload and 1 MiB of relative
   paths before adding any named source prefix. On unfiltered walks without
   a deletion-count precheck, each directory page holds at most 1,024
-  listings and ends after the listing that reaches 1 MiB.
+  listings and ends after the listing that reaches 1 MiB or a streamed
+  listing. Streamed listings use chunks of at most 1,024 entries. The
+  receiver checks raw name order, the final count and both end markers
+  before admitting any work in that directory.
   A file request can span sibling leaves on that page. The receiver verifies
   and publishes each file in order. PULL requires a close acknowledgement;
   PUSH requires the destination outcome. Both require a successful SSH exit.
@@ -241,9 +244,9 @@ verifies the destination outside timing.
   Ordinary local scans and destination listings sort runs at 32,768 entries
   or an estimated 4 MiB, then merge using anonymous files. Replay windows
   hold up to 1,024 entries. Nested wide directories retain resources per
-  active ancestor. Remote sources and composite operands can still materialize
-  a complete listing. Deletions,
-  directory finalizers and source removals each use a 1 MiB page and spill
+  active ancestor. Composite operands can still materialize a complete
+  listing. Deletions, directory finalizers and source removals each use
+  a 1 MiB page and spill
   to anonymous files. Oversized records use a separate page (64 MiB limit).
   Disk space grows with the plan; page checksums cover order and contents.
 

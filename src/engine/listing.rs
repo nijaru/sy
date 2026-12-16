@@ -1,10 +1,13 @@
 //! External merge sort for directory observations. Small directories never
 //! serialize. Binary carries keep one sorted run per occupied size class.
 use super::{Deferred, Observed, SyncError};
+use std::ffi::OsString;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 const RUN_BYTES: usize = 4 * 1024 * 1024;
 const RUN_ENTRIES: usize = 32768;
+pub(crate) const WINDOW_ENTRIES: usize = 1024;
 
 type Run = Deferred<Observed>;
 type Stream = Box<dyn Iterator<Item = Result<Observed, SyncError>>>;
@@ -82,12 +85,7 @@ impl Sorter {
                 None => run,
             });
         }
-        let mut run = tail.unwrap();
-        run.prepare(cancelled)?;
-        Ok(Listing {
-            entries: Vec::new(),
-            stream: Some(Box::new(run.drain())),
-        })
+        Listing::from_run(tail.unwrap(), cancelled)
     }
 }
 
@@ -112,29 +110,71 @@ fn merge(mut a: Run, mut b: Run, cancelled: &AtomicBool) -> Result<Run, SyncErro
     Ok(out)
 }
 
+/// Already sorted by the sending endpoint. Check order across frame
+/// boundaries instead of sorting again or retaining a set of names.
+pub(crate) struct OrderedListing {
+    run: Run,
+    last: Option<OsString>,
+}
+
+impl OrderedListing {
+    pub(crate) fn new() -> Self {
+        Self {
+            run: Run::new(),
+            last: None,
+        }
+    }
+    pub(crate) fn push(&mut self, rel: &Path, entry: Observed) -> Result<(), SyncError> {
+        if self.last.as_ref().is_some_and(|last| last >= &entry.name) {
+            return Err(SyncError::at(rel, "unordered or duplicate directory entry"));
+        }
+        self.last = Some(entry.name.clone());
+        self.run.push(entry)
+    }
+    pub(crate) fn finish(
+        self,
+        rel: &Path,
+        count: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Listing, SyncError> {
+        if count == 0 || count != self.run.len() {
+            return Err(SyncError::at(rel, "directory entry count mismatch"));
+        }
+        Listing::from_run(self.run, cancelled)
+    }
+}
+
 /// A complete directory snapshot with a bounded lookahead window.
 pub struct Listing {
-    pub(super) entries: Vec<Observed>,
+    pub(crate) entries: Vec<Observed>,
     stream: Option<Stream>,
 }
 
 impl Listing {
-    pub(super) fn memory(entries: Vec<Observed>) -> Self {
+    fn from_run(mut run: Run, cancelled: &AtomicBool) -> Result<Self, SyncError> {
+        run.prepare(cancelled)?;
+        Ok(Self {
+            entries: Vec::new(),
+            stream: Some(Box::new(run.drain())),
+        })
+    }
+
+    pub(crate) fn memory(entries: Vec<Observed>) -> Self {
         Self {
             entries,
             stream: None,
         }
     }
-    pub(super) fn collect(self) -> Result<Vec<Observed>, SyncError> {
+    pub(crate) fn collect(self) -> Result<Vec<Observed>, SyncError> {
         match self.stream {
             Some(s) => s.collect(),
             None => Ok(self.entries),
         }
     }
-    pub(super) fn spilled(&self) -> bool {
+    pub(crate) fn spilled(&self) -> bool {
         self.stream.is_some()
     }
-    pub(super) fn refill(&mut self, index: &mut usize) -> Result<(), SyncError> {
+    pub(crate) fn refill(&mut self, index: &mut usize) -> Result<(), SyncError> {
         if *index < self.entries.len() {
             return Ok(());
         }
@@ -144,7 +184,7 @@ impl Listing {
         self.entries.clear();
         *index = 0;
         let mut bytes = 0;
-        for item in stream.take(1024) {
+        for item in stream.take(WINDOW_ENTRIES) {
             let entry = item?;
             bytes += cost(&entry);
             self.entries.push(entry);

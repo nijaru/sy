@@ -12,7 +12,8 @@
 mod deferred;
 mod listing;
 use deferred::Deferred;
-use listing::{Listing, Sorter};
+use listing::Sorter;
+pub(crate) use listing::{Listing, OrderedListing, WINDOW_ENTRIES};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
@@ -1471,17 +1472,27 @@ pub fn list_immediate(
     preserve_xattrs: bool,
     preserve_acls: bool,
 ) -> Result<Vec<Observed>, SyncError> {
-    validate_rel(rel)?;
-    let root_fd =
-        open_root_fd(root).map_err(|error| sync_io_error(rel, "cannot list directory", &error))?;
-    list_immediate_fd(
-        &root_fd,
+    scan_immediate(
+        root,
         rel,
         preserve_xattrs,
         preserve_acls,
         &AtomicBool::new(false),
     )?
     .collect()
+}
+
+pub(crate) fn scan_immediate(
+    root: &Path,
+    rel: &Path,
+    preserve_xattrs: bool,
+    preserve_acls: bool,
+    cancelled: &AtomicBool,
+) -> Result<Listing, SyncError> {
+    validate_rel(rel)?;
+    let root_fd =
+        open_root_fd(root).map_err(|error| sync_io_error(rel, "cannot list directory", &error))?;
+    list_immediate_fd(&root_fd, rel, preserve_xattrs, preserve_acls, cancelled)
 }
 
 fn list_local(dir: &Path, rel: &Path) -> Result<Vec<Observed>, SyncError> {

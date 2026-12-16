@@ -134,6 +134,8 @@ def check_case(root, binary, case, memory, tasks, fds):
     launcher.chmod(0o700)
     args = [str(binary), '-a']
     wire = root / 'wire'
+    direction = case.removeprefix('wide-')
+    wide = case.startswith('wide-')
     source_arg, dest_arg = f'{source}/', str(destination)
     if case == 'local':
         local_fixture(source, destination)
@@ -151,10 +153,25 @@ def check_case(root, binary, case, memory, tasks, fds):
             (source / name / 'new').write_bytes(b'x')
             (destination / name / 'extra').write_bytes(b'y')
     else:
-        delta_fixture(source, destination)
+        if wide:
+            # Shift matching names across window boundaries and exercise
+            # prefetch before a streamed listing and resumption after it.
+            args.append('--delete')
+            for parent in (source, destination):
+                for name in ('a', 'wide', 'z'):
+                    (parent / name).mkdir()
+            for i in range(33000):
+                for parent in (source, destination):
+                    path = parent / 'wide' / f'{i:05}'
+                    path.write_bytes(b'old' if parent == destination and i % 1000 == 0 else b'x')
+                    stamp(path)
+            (destination / 'wide' / '00000-extra').touch()
+            (source / 'z' / 'after').write_bytes(b'end')
+        else:
+            delta_fixture(source, destination)
         # Count source-to-destination protocol bytes inside the same cgroup.
         # The CLI summary reports reconstructed bytes, not wire traffic.
-        if case == 'push':
+        if direction == 'push':
             dest_arg = f'resource-peer:{dest_arg}'
         else:
             source_arg = f'resource-peer:{source_arg}'
@@ -171,7 +188,7 @@ def check_case(root, binary, case, memory, tasks, fds):
         # No real ssh on PATH, even if the fixture shim cannot be executed.
         '/usr/bin/env', '-i', 'LC_ALL=C', f'PATH={bin_dir}',
         f'HOME={root}', f'XDG_CONFIG_HOME={root / "config"}', f'TMPDIR={scratch}',
-        f'SY_DIRECTION={case}', f'SY_WIRE={wire}', f'SY_RESOURCE_BINARY={binary}', '/bin/sh', '-c', RUNNER, 'resource-check',
+        f'SY_DIRECTION={direction}', f'SY_WIRE={wire}', f'SY_RESOURCE_BINARY={binary}', '/bin/sh', '-c', RUNNER, 'resource-check',
         str(memory), str(tasks), str(fds), str(metrics), *args, source_arg, dest_arg,
     ]
     print(f'{case}: {memory // MIB} MiB, no swap, {tasks} tasks, {fds} FDs', flush=True)
@@ -203,6 +220,9 @@ def check_case(root, binary, case, memory, tasks, fds):
     if case == 'local':
         counts = '132 created, 0 updated, 70000 skipped'
         dirs, size = 132, 132 * len(b'nested')
+    elif wide:
+        counts = '1 created, 33 updated, 32967 skipped'
+        dirs, size = 0, 36
     else:
         counts = f'0 created, {DELTA_FILES} updated, 0 skipped'
         dirs, size = 0, DELTA_FILES * FILE_SIZE
@@ -210,7 +230,7 @@ def check_case(root, binary, case, memory, tasks, fds):
         print(f'{case}: {sent} source wire bytes', flush=True)
         require(DELTA_FILES * EDIT_SIZE <= sent < FILE_SIZE,
                 f'{case}: expected delta traffic smaller than one whole file')
-    deleted = 3 if case == 'local' else 0
+    deleted = 3 if case == 'local' else int(wide)
     summary = (f'{counts}, {deleted} deleted, 0 backups, {dirs} dirs, '
                f'{size} bytes, 0 sources removed')
     require(result.stdout.strip() == summary, f'{case}: unexpected summary: {result.stdout!r}')
@@ -241,6 +261,8 @@ def main():
             check_case(root / 'deferred', binary, 'deferred', 32 * MIB, 24, 32)
             for direction in ('push', 'pull'):
                 check_case(root / direction, binary, direction, 32 * MIB, 24, 64)
+                wide = f'wide-{direction}'
+                check_case(root / wide, binary, wide, 32 * MIB, 24, 32)
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
         parser.exit(1, f'resource check failed: {error}\n')
     print('All default-concurrency resource checks passed.')

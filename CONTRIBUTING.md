@@ -59,10 +59,10 @@ TMPDIR=/var/tmp python3 scripts/check_resources.py --sy-binary target/release/sy
 
 The local case combines 70,000 matching files, 132 nested directories and
 three prechecked deletions under 32 MiB and 32 descriptors. A second local
-case forces all three deferred
-queues to spill across 6,000 directories under 32 MiB and 32 descriptors.
-PUSH and PULL each share 32 MiB across
-the client, agent and counting pipe, with 64 descriptors per process.
+case forces all three deferred queues to spill across 6,000 directories
+under the same limits. PUSH and PULL each share 32 MiB across the client,
+agent and counting pipe. The delta cases allow 64 descriptors per process;
+the 33,000-entry sparse update and deletion cases allow 32.
 The check compares manifests and summaries and requires source traffic for
 eight edited files to stay below the size of one whole file. Cgroup peaks
 include file cache, not just process RSS.
