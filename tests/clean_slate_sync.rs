@@ -302,7 +302,10 @@ fn read_only_directories_sync_with_archive() {
             & 0o777,
         0o555
     );
-    let _ = fs::remove_dir_all(&base);
+    for root in [&src, &dst] {
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]
