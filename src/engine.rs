@@ -4395,7 +4395,7 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
 fn system_time_timespec(time: SystemTime) -> libc::timespec {
     let (seconds, nanos) = time_parts(time);
     libc::timespec {
-        tv_sec: seconds as libc::time_t,
+        tv_sec: seconds as _,
         tv_nsec: nanos as libc::c_long,
     }
 }
