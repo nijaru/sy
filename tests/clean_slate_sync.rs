@@ -3154,6 +3154,61 @@ fn tree_has_stage_files(dir: &Path) -> bool {
 }
 
 #[test]
+fn interrupted_remote_copy_preserves_old_file_and_retries() {
+    use std::time::{Duration, Instant};
+    let base = tree("remote-interrupt");
+    let shim = ssh_shim(&base);
+    let src = base.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let file = src.join("payload");
+    for push in [true, false] {
+        fs::File::create(&file).unwrap().set_len(128 << 20).unwrap();
+        let dst = base.join(if push { "push" } else { "pull" });
+        write(&dst.join("payload"), "old");
+        let source = format!("{}{}/", if push { "" } else { "peer:" }, src.display());
+        let target = format!("{}{}", if push { "peer:" } else { "" }, dst.display());
+        let args = ["-a", &source, &target];
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sy"))
+            .args(args)
+            .env("SY_BIN", env!("CARGO_BIN_EXE_sy"))
+            .env(
+                "PATH",
+                format!("{}:{}", shim.display(), std::env::var("PATH").unwrap()),
+            )
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut interrupted = false;
+        while child.try_wait().unwrap().is_none() {
+            if !interrupted && tree_has_stage_files(&dst) {
+                assert_eq!(unsafe { libc::kill(child.id() as _, libc::SIGTERM) }, 0);
+                interrupted = true;
+            }
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("remote cancellation stalled");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(interrupted && !output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("cancelled"),
+            "{output:?}"
+        );
+        assert!(!tree_has_stage_files(&dst));
+        assert_eq!(fs::read(dst.join("payload")).unwrap(), b"old");
+        write(&file, "replacement");
+        let retry = run_with_shim(&shim, &args);
+        assert!(retry.status.success(), "{retry:?}");
+        assert_eq!(fs::read(dst.join("payload")).unwrap(), b"replacement");
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn sigint_cancels_without_leaving_stage_files() {
     use std::time::{Duration, Instant};
     let base = tree("sigint-cancel");

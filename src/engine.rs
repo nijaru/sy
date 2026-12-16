@@ -3656,6 +3656,10 @@ impl<'a> Engine<'a> {
             return Err(error);
         }
         drop(stage);
+        if self.options.cancelled.load(Ordering::Acquire) {
+            cleanup(&stage_name);
+            return Err(SyncError::at(rel, "cancelled"));
+        }
         if let Err(error) = self.verify_destination(dest_rel, dest, rel) {
             cleanup(&stage_name);
             return Err(error);

@@ -1261,7 +1261,11 @@ fn serve_loop<R: Read, W: Write>(
     }
     let mut walk = DirectoryWalk::default();
     loop {
-        match io.read_message()? {
+        let request = io.read_message()?;
+        if options.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::other("cancelled"));
+        }
+        match request {
             Message::ListDir { rel, readahead } => {
                 let mut path = path_from_bytes(&rel);
                 if !readahead || walk.pop().as_ref() != Some(&path) {
@@ -1803,6 +1807,26 @@ pub fn run_pull_file(
     finish_child(child, outcome)
 }
 
+// During PUSH the engine runs on the peer. Stop producing frames on
+// cancellation so it sees EOF instead of a publishable file terminator.
+struct PushWriter<'a, W> {
+    inner: W,
+    cancelled: &'a AtomicBool,
+}
+
+impl<W: Write> Write for PushWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::other("cancelled"));
+        }
+        self.inner.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub fn run_push(
     source_root: &Path,
     operand: &RemoteOperand,
@@ -1824,7 +1848,10 @@ pub fn run_push(
     };
     let mut io = FrameIo {
         reader: io::BufReader::new(stdout),
-        writer: io::BufWriter::new(stdin),
+        writer: io::BufWriter::new(PushWriter {
+            inner: stdin,
+            cancelled: &options.cancelled,
+        }),
     };
     let single_arg = single
         .as_ref()
