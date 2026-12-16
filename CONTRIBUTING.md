@@ -57,12 +57,14 @@ build caches and remove scratch trees after runs.
 ```sh
 cargo build --locked --release
 python3 scripts/clean-slate-bench.py
+TMPDIR=/var/tmp python3 scripts/benchmark_pipe.py --iterations 4 --delay-ms 0 2 --output pipe.json
 ```
 
-The script uses `/var/tmp/sy-clean-bench` by default. Remote measurements use
-real `sy __serve` process pipes or SSH; record that distinction with the
-numbers. `docs/benchmarks.md` and `scripts/benchmark.py` belong to the old
-engine on `main`, not this branch.
+The local script uses `/var/tmp/sy-clean-bench` by default. The pipe runner
+uses a temporary SSH stand-in to launch `sy __serve` and `rsync --server`.
+Choose a new output path for each run. Report pipe timings separately from
+live SSH. See [the benchmark notes](docs/clean-slate.md#benchmarks) for
+fixtures and checks.
 
 ## Changes
 

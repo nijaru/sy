@@ -1,8 +1,7 @@
 # Clean-slate rewrite
 
-Status: **pre-release rewrite** on branch `rewrite/clean-slate`.
-`main` keeps the 0.6.x engine until this branch is merged; this branch
-rebuilds `sy` from the design in [architecture.md](architecture.md)
+Status: **unreleased rewrite**. This version rebuilds `sy` from the design in
+[architecture.md](architecture.md)
 ("Decision: reconcile at the destination") and
 [bulk-execution.md](bulk-execution.md), without carrying the old planner,
 controller, namespace catalogue, or wire protocol forward. Nothing here is
@@ -66,14 +65,16 @@ released; there is no wire or CLI compatibility with 0.6.x.
 - Backups: `-b`, `--backup-dir`, `--suffix` via rename for regular-file,
   symlink, and hardlink replacements and non-directory deletions; failed
   backups clean their staged files.
-- Remote transfer: private framed protocol version 4 over external OpenSSH
+- Remote transfer: private framed protocol version 6 over external OpenSSH
   (`ssh -T [-l user] -- host sy __serve`), buffered I/O, BLAKE3 verification
   for whole files and remote delta reconstruction, bounded decompression, and
-  validation of wire names/paths. PUSH and PULL batch adjacent selected
-  regular files below 1 MiB in one directory, up to 64 names and 1 MiB
-  total. The receiver consumes each reply in order and publishes it before
-  reading the next. Skips, preserved hardlink groups and delta candidates
-  break the run. Directory listings still require separate requests.
+  validation of wire names/paths. PUSH and PULL request up to 1,024 small
+  files or 1 MiB of payload at a time, skipping unchanged files. On
+  unfiltered walks without a deletion-count precheck, each directory page
+  holds at most 512 listings and ends after the listing that reaches 1 MiB.
+  A file request can span sibling leaves on that page. The receiver verifies
+  and publishes each file in order. PULL requires a close acknowledgement;
+  PUSH requires the destination outcome. Both require a successful SSH exit.
 - Delta only for remote copies of 1–256 MiB files with a non-empty regular
   basis up to 256 MiB, with `--no-delta` opt-out. The sender retains a
   256 KiB scan buffer plus up to one block of overlap, a 128 KiB prefilter
@@ -132,7 +133,37 @@ preflight searched the source list from the start for each destination name.
 That build took 379.1 ms (377.7–381.8); the sorted merge took 24.9 ms
 (24.0–28.7). rsync took 79.2 ms (77.8–86.6).
 
-### Small-file requests over process pipes
+### Small-file comparison over process pipes
+
+Run on Linux 7.3.9, Btrfs, i9-13900KF, with rsync 3.5.2 and the release
+build of sy using protocol 6. Each cell shows **sy / rsync** median elapsed
+milliseconds over four alternating pairs. Both tools used `-a`. The shim
+executes the peer directly at zero delay. At 2 ms it delays output from
+the remote process to the client, not traffic in both directions. Timings
+include shim startup but not fixture resets or verification.
+
+| 2,800 × 1 KiB | PUSH 0 ms | PULL 0 ms | PUSH 2 ms | PULL 2 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh | 65.3 / 125.1 | 63.3 / 100.1 | 92.8 / 169.6 | 88.4 / 105.5 |
+| Unchanged | 31.3 / 82.8 | 27.3 / 53.0 | 61.5 / 108.1 | 39.1 / 66.1 |
+| 70 edits | 37.1 / 92.0 | 34.5 / 61.2 | 47.6 / 89.7 | 49.8 / 86.8 |
+| 70 edits, flat | 24.3 / 68.6 | 28.8 / 58.5 | 38.5 / 81.3 | 52.9 / 73.7 |
+
+The first three fixtures use 700 sibling directories. The runner checks
+names, contents, modes, mtimes, source integrity and sy's summary against
+the fixture. Unchanged runs also check file identities and rsync itemization.
+These are local pipes, not measurements of live SSH or bandwidth limits.
+
+```sh
+export TMPDIR=/var/tmp
+findmnt -T "$TMPDIR"
+cargo build --locked --release --bin sy
+python3 scripts/benchmark_pipe.py --iterations 4 --delay-ms 0 2 --output pipe.json \
+  --case push-fresh --case pull-fresh --case push-unchanged --case pull-unchanged \
+  --case push-edit --case pull-edit --case push-flat-sparse --case pull-flat-sparse
+```
+
+### Earlier small-file requests over process pipes
 
 Fresh `-a` copies of random 4 KiB files, six alternating runs per build.
 The same desktop ran both peers. A Python shim delayed each framed

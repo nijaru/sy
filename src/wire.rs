@@ -10,9 +10,9 @@ use crate::engine::{
     build_signature, delta_block_size, list_immediate, metadata_identity, open_root_relative_file,
     parent_or_current, parse_ignore_rules, read_root_ignore_bytes, read_root_relative_link,
     remove_root_relative_entry, run_remote, run_single_file, run_single_file_with_obs,
-    stream_delta, DeltaOp, DeltaSignature, FileIdentity, FilterRule, Kind, Observed, Options,
-    Outcome, SignatureEntry, SourceAccess, SourceInput, SourceStamp, Stats, SyncError, BATCH_BYTES,
-    BATCH_FILES,
+    stream_delta, DeltaOp, DeltaSignature, FileIdentity, FileRequest, FilterRule, Kind, Observed,
+    Options, Outcome, SignatureEntry, SourceAccess, SourceInput, SourceStamp, Stats, SyncError,
+    BATCH_BYTES, BATCH_FILES,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -27,8 +27,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const VERSION: u32 = 5;
-const DIRECTORY_PAGE: usize = 64;
+const VERSION: u32 = 6;
+const DIRECTORY_PAGE: usize = 512;
 const DIRECTORY_BYTES: usize = 1024 * 1024;
 const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
@@ -217,25 +217,6 @@ struct ErrorWire {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct FileRequest {
-    rel: Vec<u8>,
-    identity: Option<FileIdentity>,
-    size: u64,
-    modified: (i64, u32),
-}
-
-impl FileRequest {
-    fn new(rel: PathBuf, observed: &Observed) -> Self {
-        Self {
-            rel: rel.into_os_string().into_vec(),
-            identity: observed.identity,
-            size: observed.size,
-            modified: (observed.modified_seconds, observed.modified_nanoseconds),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 enum Message {
     Hello {
         version: u32,
@@ -348,9 +329,12 @@ impl<R: Read, W: Write> FrameIo<R, W> {
         }
         let mut payload = vec![0u8; len as usize];
         self.reader.read_exact(&mut payload)?;
-        postcard::from_bytes(&payload)
-            .map(|message| (message, payload.len()))
-            .map_err(|error| invalid_data(format!("invalid wire frame: {error}")))
+        let (message, trailing) = postcard::take_from_bytes(&payload)
+            .map_err(|error| invalid_data(format!("invalid wire frame: {error}")))?;
+        if !trailing.is_empty() {
+            return Err(invalid_data("trailing bytes in wire frame"));
+        }
+        Ok((message, payload.len()))
     }
     fn write_message(&mut self, message: &Message) -> io::Result<()> {
         self.write_sized(message).map(|_| ())
@@ -422,16 +406,6 @@ impl<R: Read, W: Write> RemoteAccess<R, W> {
             directories: VecDeque::new(),
         }
     }
-    fn send_files(&mut self, requests: Vec<FileRequest>, dir: &Path) -> Result<(), SyncError> {
-        let paths = requests
-            .iter()
-            .map(|file| path_from_bytes(&file.rel))
-            .collect();
-        self.send(&Message::GetFiles(requests), dir)?;
-        self.requested = paths;
-        Ok(())
-    }
-
     fn send(&self, message: &Message, rel: &Path) -> Result<(), SyncError> {
         if !self.requested.is_empty()
             && !matches!(message, Message::Close | Message::Outcome { .. })
@@ -443,6 +417,23 @@ impl<R: Read, W: Write> RemoteAccess<R, W> {
             .write_message(message)
             .map_err(|error| SyncError::at(rel, format!("cannot send wire request: {error}")))
     }
+    fn close_pull(&self, mut outcome: Outcome) -> Outcome {
+        let root = Path::new("");
+        // A failure can leave payload in flight. Never wait for a close
+        // reply behind that payload or replace the original error.
+        let sent = self.send(&Message::Close, root);
+        if outcome.error.is_none() {
+            outcome.error = match sent.and_then(|()| self.recv(root)) {
+                Ok(Message::Close) if self.requested.is_empty() && self.directories.is_empty() => {
+                    None
+                }
+                Ok(_) => Some(SyncError::at(root, "unexpected end of pull session")),
+                Err(error) => Some(error),
+            };
+        }
+        outcome
+    }
+
     fn recv(&self, rel: &Path) -> Result<Message, SyncError> {
         self.io
             .borrow_mut()
@@ -649,12 +640,14 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
         true
     }
 
-    fn request_files(&mut self, dir: &Path, files: &[Observed]) -> Result<(), SyncError> {
-        let requests = files
+    fn request_files(&mut self, dir: &Path, files: Vec<FileRequest>) -> Result<(), SyncError> {
+        let paths = files
             .iter()
-            .map(|file| FileRequest::new(dir.join(&file.name), file))
+            .map(|file| path_from_bytes(&file.rel))
             .collect();
-        self.send_files(requests, dir)
+        self.send(&Message::GetFiles(files), dir)?;
+        self.requested = paths;
+        Ok(())
     }
 
     fn files_pending(&self) -> bool {
@@ -667,16 +660,6 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             return None;
         }
         listing.as_deref().ok()
-    }
-
-    fn request_prefetched_files(&mut self, selected: &[(usize, usize)]) -> Result<(), SyncError> {
-        let mut requests = Vec::with_capacity(selected.len());
-        for &(directory, index) in selected {
-            let (dir, listing) = &self.directories[directory];
-            let file = &listing.as_ref().map_err(Clone::clone)?[index];
-            requests.push(FileRequest::new(dir.join(&file.name), file));
-        }
-        self.send_files(requests, Path::new(""))
     }
 
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
@@ -1253,12 +1236,7 @@ fn serve_loop<R: Read, W: Write>(
 ) -> io::Result<Option<Message>> {
     let mut walk = DirectoryWalk::default();
     loop {
-        let message = match io.read_message() {
-            Ok(message) => message,
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        match message {
+        match io.read_message()? {
             Message::ListDir { rel, readahead } => {
                 let mut path = path_from_bytes(&rel);
                 if !readahead || walk.pop().as_ref() != Some(&path) {
@@ -1477,14 +1455,19 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
                 }
             }
             io.write_message(&Message::HelloOk)?;
-            serve_loop(
+            if serve_loop(
                 &mut io,
                 &root_path,
                 options.preserve_xattrs,
                 options.preserve_acls,
                 options.compress,
                 options.remove_source_files && !options.dry_run,
-            )?;
+            )?
+            .is_some()
+            {
+                return Err(invalid_data("expected pull close").into());
+            }
+            io.write_message(&Message::Close)?;
             Ok(())
         }
         DIRECTION_PUSH => {
@@ -1500,12 +1483,10 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
                 ),
                 None => run_remote(&mut access, &root_path, None, options),
             };
-            if access
+            access
                 .send(&outcome_message(&outcome), Path::new(""))
-                .is_ok()
-                && outcome.error.is_some()
-                && !access.requested.is_empty()
-            {
+                .map_err(|error| io::Error::other(error.message))?;
+            if outcome.error.is_some() && !access.requested.is_empty() {
                 // The PUSH source can still be writing a batch. Let it finish
                 // and read our outcome instead of masking it with EPIPE.
                 // Allow room for framing and zstd overhead, but never drain
@@ -1640,7 +1621,7 @@ pub fn run_pull(operand: &RemoteOperand, dest_root: &Path, options: Options) -> 
     let mut access = RemoteAccess::new(io.reader, io.writer);
     access.cancelled = options.cancelled.clone();
     let outcome = run_remote(&mut access, dest_root, None, options);
-    let _ = access.send(&Message::Close, Path::new(""));
+    let outcome = access.close_pull(outcome);
     drop(access);
     finish_child(child, outcome)
 }
@@ -1665,7 +1646,13 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for SubdirAccess<'_, R,
         true
     }
 
-    fn request_files(&mut self, dir: &Path, files: &[Observed]) -> Result<(), SyncError> {
+    fn request_files(&mut self, dir: &Path, mut files: Vec<FileRequest>) -> Result<(), SyncError> {
+        for file in &mut files {
+            file.rel = self
+                .mapped(std::ffi::OsStr::from_bytes(&file.rel).as_ref())
+                .into_os_string()
+                .into_vec();
+        }
         self.inner.request_files(&self.mapped(dir), files)
     }
 
@@ -1675,10 +1662,6 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for SubdirAccess<'_, R,
 
     fn prefetched_dir(&self, index: usize, rel: &Path) -> Option<&[Observed]> {
         self.inner.prefetched_dir(index, &self.mapped(rel))
-    }
-
-    fn request_prefetched_files(&mut self, selected: &[(usize, usize)]) -> Result<(), SyncError> {
-        self.inner.request_prefetched_files(selected)
     }
 
     fn enable_directory_readahead(&mut self) {
@@ -1817,7 +1800,7 @@ pub fn run_pull_file(
             error: Some(error),
         },
     };
-    let _ = access.send(&Message::Close, Path::new(""));
+    let outcome = access.close_pull(outcome);
     drop(access);
     finish_child(child, outcome)
 }
@@ -1974,6 +1957,42 @@ mod tests {
     }
 
     #[test]
+    fn pull_requires_a_clean_terminal_frame() {
+        let mut frame = FrameIo {
+            reader: io::empty(),
+            writer: Vec::new(),
+        };
+        frame.write_message(&Message::Close).unwrap();
+        let close = frame.writer;
+        let mut trailing = close.clone();
+        trailing.push(0);
+        let length = (trailing.len() - 4) as u32;
+        trailing[..4].copy_from_slice(&length.to_le_bytes());
+        for reply in [
+            &[][..],
+            &close[..2],
+            &close[..close.len() - 1],
+            &trailing,
+            &close,
+        ] {
+            let access = RemoteAccess::new(reply, Vec::new());
+            let outcome = access.close_pull(Outcome {
+                stats: Stats::default(),
+                error: None,
+            });
+            assert_eq!(outcome.error.is_none(), reply == close);
+            let mut source = FrameIo {
+                reader: reply,
+                writer: io::sink(),
+            };
+            assert_eq!(
+                serve_loop(&mut source, Path::new(""), false, false, false, false).is_ok(),
+                reply == close
+            );
+        }
+    }
+
+    #[test]
     fn directory_requests_continue_at_the_page_boundary() {
         let root = std::env::temp_dir().join(format!("sy-dir-pages-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
@@ -2050,12 +2069,13 @@ mod tests {
 
     #[test]
     fn batch_preserves_publication_order_on_source_change() {
-        check_batch_failure(["a", "b", "c"], false);
-        check_batch_failure(["a/x", "b/y", "c/z"], false);
-        check_batch_failure(["a/x", "b/y", "c/z"], true);
+        check_batch_failure(["a", "b", "c"], &[]);
+        check_batch_failure(["a", "m", "z"], &["keep"]);
+        check_batch_failure(["a/x", "b/y", "c/z"], &[]);
+        check_batch_failure(["a/x", "b/y", "c/z"], &["a/keep", "b/keep"]);
     }
 
-    fn check_batch_failure(names: [&str; 3], sparse: bool) {
+    fn check_batch_failure(names: [&str; 3], skipped: &[&str]) {
         let root = std::env::temp_dir().join(format!("sy-batch-change-{}", std::process::id()));
         let dest = root.join("dest");
         std::fs::create_dir(&root).unwrap();
@@ -2064,10 +2084,8 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, name).unwrap();
         }
-        if sparse {
-            for dir in ["a", "b", "c"] {
-                std::fs::write(root.join(dir).join("keep"), b"same").unwrap();
-            }
+        for name in skipped {
+            std::fs::write(root.join(name), b"same").unwrap();
         }
         let mut replies = FrameIo {
             reader: io::empty(),
@@ -2107,14 +2125,13 @@ mod tests {
         let mut access = RemoteAccess::new(io::Cursor::new(replies.writer), Vec::new());
         let root_entry =
             crate::engine::observe_root_relative(&root, Path::new(""), false, false).unwrap();
-        if sparse {
-            for dir in ["a", "b", "c"] {
-                std::fs::create_dir_all(dest.join(dir)).unwrap();
-                std::fs::write(dest.join(dir).join("keep"), b"same").unwrap();
-            }
+        for name in skipped {
+            let path = dest.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"same").unwrap();
         }
         let options = Options {
-            size_only: sparse,
+            size_only: !skipped.is_empty(),
             ..Options::default()
         };
         let outcome = run_remote(&mut access, &dest, Some(root_entry), options);
@@ -2127,16 +2144,14 @@ mod tests {
             names[0].as_bytes()
         );
         assert!(!dest.join(names[1]).exists());
-        if sparse {
-            assert!(!dest.join(names[2]).exists());
-            assert_eq!(outcome.stats.files_skipped, 2);
-        } else {
-            assert!(!dest.join("c").exists());
-        }
+        assert!(!dest.join(names[2].split('/').next().unwrap()).exists());
+        assert_eq!(outcome.stats.files_skipped, skipped.len() as u64);
         let failed_parent = dest.join(names[1]).parent().unwrap().to_owned();
         for entry in std::fs::read_dir(failed_parent).unwrap() {
-            let expected = if sparse { "b/keep" } else { names[0] };
-            assert_eq!(entry.unwrap().path(), dest.join(expected));
+            let path = entry.unwrap().path();
+            assert!(
+                path == dest.join(names[0]) || skipped.iter().any(|name| path == dest.join(name))
+            );
         }
         let sent = access.io.borrow();
         let mut wire = FrameIo {

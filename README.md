@@ -4,11 +4,9 @@ Fast one-way file synchronization in Rust with a small, opinionated rsync-style
 CLI and a private remote protocol.
 
 > [!WARNING]
-> **Rewrite branch, unreleased.** This checkout is
-> `rewrite/clean-slate`, a from-zero replacement of the 0.6.x engine. It has
-> no CLI or wire compatibility with released `sy` builds or `main`, and `sy`
-> over SSH requires the same build on both ends. No release is cut from this
-> branch; use disposable copies until it ships.
+> **Unreleased rewrite.** This checkout replaces the 0.6.x engine and is
+> not CLI or wire compatible with released builds. Use the same build on
+> both ends of SSH and test on disposable copies before relying on it.
 
 ## Build
 
@@ -229,17 +227,17 @@ Delta streams are not compressed.
 Remote operands use `[user@]host:path`. The client runs
 `ssh -T [-l user] -- host sy __serve`, so `~/.ssh/config` aliases and options
 work. `__serve` is an internal agent entry point; stdout carries a framed
-postcard wire protocol (private version 5) and stderr is inherited. Both
+postcard wire protocol (private version 6) and stderr is inherited. Both
 sides must run the same build. A nonzero SSH exit fails the run even if the
 files have already been published. There are no timeout, bandwidth limit, port,
 or extra-SSH-argument flags; use an SSH config alias for connection settings.
 
 PUSH runs the destination engine on the remote agent; PULL runs it locally
 against the remote source. On unfiltered walks without a deletion-count
-precheck, the source sends up to 64 directory listings per request. It
+precheck, the source sends up to 512 directory listings per request. It
 stops after the listing that brings the reply to 1 MiB.
 
-Both directions request small files together (up to 64 files or 1 MiB per
+Both directions request small files together (up to 1,024 files or 1 MiB per
 request). A request can span new or existing sibling directories that contain
 only regular files. Unchanged files and policy skips need no payload.
 Each requested file is verified and published separately. A later failure
@@ -254,7 +252,7 @@ decompressed chunk sizes, and verifies stream/delta digests.
 
 ## Not implemented yet
 
-This branch drops the old engine rather than carrying its features forward.
+The rewrite does not yet support all features of the old engine.
 The following 0.6.x surfaces are absent:
 
 - profiles/config files, nested `.syignore` files, `--filter`,
@@ -285,11 +283,11 @@ Remote pipe timings are process-pipe measurements, not live SSH.
 ```bash
 cargo build --locked --release
 python3 scripts/clean-slate-bench.py
+TMPDIR=/var/tmp python3 scripts/benchmark_pipe.py --iterations 4 --delay-ms 0 2 --output pipe.json
 ```
 
 [scripts/benchmark.py](scripts/benchmark.py) and
-[docs/benchmarks.md](docs/benchmarks.md) record the old engine's experiments
-from `main`, not this branch.
+[docs/benchmarks.md](docs/benchmarks.md) record experiments with the old engine.
 
 ## Documentation
 

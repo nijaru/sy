@@ -1250,7 +1250,7 @@ fn new_entry_mode(source_mode: u32, preserve_permissions: bool, umask: u32) -> u
 }
 
 pub const DELTA_MIN_BYTES: u64 = 1024 * 1024;
-pub(crate) const BATCH_FILES: usize = 64;
+pub(crate) const BATCH_FILES: usize = 1024;
 pub(crate) const BATCH_BYTES: u64 = 1024 * 1024;
 
 #[derive(PartialEq, Eq)]
@@ -1264,6 +1264,30 @@ enum FileAction {
 pub trait SourceInput {
     fn read_chunk(&mut self, buffer: &mut [u8]) -> Result<usize, SyncError>;
     fn finish(&mut self, observed: &Observed) -> Result<(), SyncError>;
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FileRequest {
+    pub(crate) rel: Vec<u8>,
+    pub(crate) identity: Option<FileIdentity>,
+    pub(crate) size: u64,
+    pub(crate) modified: (i64, u32),
+}
+
+impl FileRequest {
+    pub(crate) fn new(rel: PathBuf, observed: &Observed) -> Self {
+        Self {
+            rel: rel.into_os_string().into_vec(),
+            identity: observed.identity,
+            size: observed.size,
+            modified: (observed.modified_seconds, observed.modified_nanoseconds),
+        }
+    }
+}
+
+struct FileBatch {
+    files: Vec<FileRequest>,
+    remaining: u64,
 }
 
 fn matching_entry<'a>(
@@ -1282,7 +1306,7 @@ fn matching_entry<'a>(
 pub trait SourceAccess {
     /// Request these whole files together. The next opens consume them in
     /// order, with the normal per-file checks and publication boundaries.
-    fn request_files(&mut self, _dir: &Path, _files: &[Observed]) -> Result<(), SyncError> {
+    fn request_files(&mut self, _dir: &Path, _files: Vec<FileRequest>) -> Result<(), SyncError> {
         Ok(())
     }
     fn batches_files(&self) -> bool {
@@ -1295,10 +1319,6 @@ pub trait SourceAccess {
     /// later discovery failure. Only complete, successful listings qualify.
     fn prefetched_dir(&self, _index: usize, _rel: &Path) -> Option<&[Observed]> {
         None
-    }
-    /// Request (listing, entry) indices from the current page in walk order.
-    fn request_prefetched_files(&mut self, _selected: &[(usize, usize)]) -> Result<(), SyncError> {
-        Ok(())
     }
     /// The normal unfiltered walk visits every source directory in raw-name
     /// depth-first order. Only then may a source read ahead across listings.
@@ -2625,28 +2645,6 @@ impl<'a> Engine<'a> {
             return false;
         }
         let batch = !self.options.dry_run && self.access.batches_files();
-        // Plan before popping a successful listing from the page. Otherwise
-        // retain normal source-first discovery and error ordering.
-        let planned = match siblings {
-            Some(siblings)
-                if batch
-                    && !self.access.files_pending()
-                    && self.access.prefetched_dir(0, rel).is_some() =>
-            {
-                let entries = match self.take_dest_listing(rel, dest_dir) {
-                    Ok(entries) => entries,
-                    Err(error) => return self.fail_error(error),
-                };
-                let selected = self.directory_batch(siblings, &entries);
-                if selected.len() > 1 {
-                    if let Err(error) = self.access.request_prefetched_files(&selected) {
-                        return self.fail_error(error);
-                    }
-                }
-                Some(entries)
-            }
-            _ => None,
-        };
         let source_entries = match self
             .source_listings
             .remove(rel)
@@ -2655,12 +2653,9 @@ impl<'a> Engine<'a> {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
-        let dest_entries = match planned {
-            Some(entries) => entries,
-            None => match self.take_dest_listing(rel, dest_dir) {
-                Ok(entries) => entries,
-                Err(error) => return self.fail_error(error),
-            },
+        let dest_entries = match self.take_dest_listing(rel, dest_dir) {
+            Ok(entries) => entries,
+            Err(error) => return self.fail_error(error),
         };
         let previous_deletes = self.deletes.len();
         let mut dest_only = Vec::new();
@@ -2710,11 +2705,16 @@ impl<'a> Engine<'a> {
                 }
                 continue;
             }
-            let siblings = &source_entries[source_index - 1..];
-            if batch && source.kind == Kind::File && !self.access.files_pending() {
-                let count = self.file_batch(rel, siblings, remaining_dest);
-                if count > 1 {
-                    if let Err(error) = self.access.request_files(rel, &siblings[..count]) {
+            let remaining_sources = &source_entries[source_index - 1..];
+            if batch
+                && source.kind == Kind::File
+                && !self.access.files_pending()
+                && self.file_action(source, dest) == FileAction::Copy
+            {
+                let files =
+                    self.file_batch(rel, remaining_sources, remaining_dest, siblings.as_ref());
+                if files.len() > 1 {
+                    if let Err(error) = self.access.request_files(rel, files) {
                         return self.fail_error(error);
                     }
                 }
@@ -2728,8 +2728,8 @@ impl<'a> Engine<'a> {
                     dest,
                     Siblings {
                         parent: rel,
-                        sources: siblings,
-                        destinations: remaining_dest,
+                        sources: &source_entries[source_index..],
+                        destinations: &dest_entries[dest_index..],
                     },
                 ),
                 Kind::File => self.handle_file(&child_rel, &dest_path, source, dest),
@@ -2830,38 +2830,38 @@ impl<'a> Engine<'a> {
         self.process_directory(rel, dest_path, Some(source), dest, created, Some(siblings))
     }
 
-    // Only combine complete leaf directories already in the current page.
-    // This guarantees the walk won't need another RPC between file replies.
-    fn directory_batch(
+    fn file_batch(
         &mut self,
-        siblings: Siblings<'_>,
-        current: &[Observed],
-    ) -> Vec<(usize, usize)> {
-        let Siblings {
-            parent,
-            sources,
-            destinations,
-        } = siblings;
-        let mut selected = Vec::new();
-        let mut remaining = BATCH_BYTES;
-        let mut dest = destinations.iter().peekable();
+        dir: &Path,
+        sources: &[Observed],
+        destinations: &[Observed],
+        siblings: Option<&Siblings<'_>>,
+    ) -> Vec<FileRequest> {
+        let mut batch = FileBatch {
+            files: Vec::new(),
+            remaining: BATCH_BYTES,
+        };
+        if !self.extend_batch(&mut batch, dir, sources, destinations) {
+            return batch.files;
+        }
+        let Some(siblings) = siblings else {
+            return batch.files;
+        };
+        let mut dest = siblings.destinations.iter().peekable();
         // Bound retained destination listings independently of the source page.
         let mut slots = 4096;
-        for (directory, source) in sources.iter().enumerate() {
+        for (index, source) in siblings.sources.iter().enumerate() {
             if source.kind != Kind::Directory || self.options.cancelled.load(Ordering::Acquire) {
                 break;
             }
-            let rel = parent.join(&source.name);
-            let Some(files) = self.access.prefetched_dir(directory, &rel) else {
+            let rel = siblings.parent.join(&source.name);
+            let Some(files) = self.access.prefetched_dir(index, &rel) else {
                 break;
             };
             if files.iter().any(|file| file.kind != Kind::File) {
                 break;
             }
-            let existing = matching_entry(&mut dest, source);
-            let listing = if directory == 0 {
-                None
-            } else if let Some(entry) = existing {
+            let listing = if let Some(entry) = matching_entry(&mut dest, source) {
                 if entry.kind != Kind::Directory
                     || self.dest_listings.contains_key(&rel)
                     || self.options.preserve_xattrs
@@ -2885,60 +2885,57 @@ impl<'a> Engine<'a> {
             } else {
                 None
             };
-            let targets = if directory == 0 {
-                current
-            } else {
-                listing.as_deref().unwrap_or_default()
-            };
-            let mut entries = targets.iter().peekable();
-            let complete = files.iter().enumerate().all(|(index, file)| {
-                if self.options.preserve_hardlinks && file.nlink > 1 {
-                    return false;
-                }
-                match self.file_action(file, matching_entry(&mut entries, file)) {
-                    FileAction::QuickMatch | FileAction::Skip => true,
-                    FileAction::Copy if file.size < DELTA_MIN_BYTES && file.size <= remaining => {
-                        selected.push((directory, index));
-                        remaining -= file.size;
-                        selected.len() < BATCH_FILES
-                    }
-                    _ => false,
-                }
-            });
-            // Reuse this exact observation for execution, including skips.
-            // The normal walk still verifies each directory and publication.
+            let complete = self.extend_batch(
+                &mut batch,
+                &rel,
+                files,
+                listing.as_deref().unwrap_or_default(),
+            );
+            // Execute against the same observations used for selection. The
+            // walk still verifies each directory and each publication.
             if let Some(entries) = listing {
                 self.dest_listings.insert(rel, entries);
             }
-            // An unchanged leaf should not trigger speculative sibling opens.
-            if !complete || selected.is_empty() {
+            if !complete {
                 break;
             }
         }
-        selected
+        batch.files
     }
 
-    fn file_batch(&self, dir: &Path, sources: &[Observed], destinations: &[Observed]) -> usize {
-        let mut remaining = BATCH_BYTES;
+    // Continue only across entries that cannot need another source RPC.
+    fn extend_batch(
+        &self,
+        batch: &mut FileBatch,
+        dir: &Path,
+        sources: &[Observed],
+        destinations: &[Observed],
+    ) -> bool {
         let mut dest = destinations.iter().peekable();
-        let mut count = 0;
-        for source in sources.iter().take(BATCH_FILES) {
-            if source.kind != Kind::File
-                || source.size >= DELTA_MIN_BYTES
-                || source.size > remaining
-                || (self.options.preserve_hardlinks && source.nlink > 1)
-                || (!self.options.rules.is_empty() && self.excluded(&dir.join(&source.name), false))
-            {
-                break;
+        for source in sources {
+            if source.kind != Kind::File || (self.options.preserve_hardlinks && source.nlink > 1) {
+                return false;
             }
-            let existing = matching_entry(&mut dest, source);
-            if self.file_action(source, existing) != FileAction::Copy {
-                break;
+            if !self.options.rules.is_empty() && self.excluded(&dir.join(&source.name), false) {
+                continue;
             }
-            remaining -= source.size;
-            count += 1;
+            match self.file_action(source, matching_entry(&mut dest, source)) {
+                FileAction::QuickMatch | FileAction::Skip => continue,
+                FileAction::Copy
+                    if source.size < DELTA_MIN_BYTES && source.size <= batch.remaining =>
+                {
+                    batch
+                        .files
+                        .push(FileRequest::new(dir.join(&source.name), source));
+                    batch.remaining -= source.size;
+                    if batch.files.len() == BATCH_FILES {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
         }
-        count
+        true
     }
 
     fn file_action(&self, source: &Observed, dest: Option<&Observed>) -> FileAction {
@@ -4420,6 +4417,34 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn file_batches_bound_empty_files_and_payload_separately() {
+        let root = Path::new(".");
+        let mut access = LocalAccess::new(root, false);
+        let mut engine = Engine::new(&mut access, Options::default(), root, root);
+        let mut sources: Vec<_> = (0..=BATCH_FILES)
+            .map(|index| Observed {
+                name: format!("f{index:04}").into(),
+                kind: Kind::File,
+                size: 0,
+                modified_seconds: 0,
+                modified_nanoseconds: 0,
+                mode: 0o644,
+                nlink: 1,
+                xattrs: vec![],
+                identity: None,
+            })
+            .collect();
+        let batch = engine.file_batch(root, &sources, &[], None);
+        assert_eq!(batch.len(), BATCH_FILES);
+        sources[0].size = BATCH_BYTES / 2;
+        sources[1].size = BATCH_BYTES / 2;
+        sources[3].size = 1;
+        let batch = engine.file_batch(root, &sources, &[], None);
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.iter().map(|file| file.size).sum::<u64>(), BATCH_BYTES);
+    }
+
     #[test]
     fn validate_rel_rejects_escapes() {
         for rel in ["../x", "a/../../x", "/etc/passwd", "a/../b"] {

@@ -1835,15 +1835,15 @@ fn sparse_sibling_updates_cross_directory_pages_in_both_directions() {
     let base = tree("sparse-siblings");
     let shim = ssh_shim(&base);
     let src = base.join("src");
-    for i in 0..75 {
-        let dir = src.join(format!("d{i:02}"));
+    for i in 0..525 {
+        let dir = src.join(format!("d{i:03}"));
         write(&dir.join("a"), "same");
         write(&dir.join("b"), "new");
     }
     for push in [false, true] {
         let dst = base.join(if push { "push" } else { "pull" });
-        for i in 0..75 {
-            let dir = dst.join(format!("d{i:02}"));
+        for i in 0..525 {
+            let dir = dst.join(format!("d{i:03}"));
             write(&dir.join("a"), "keep");
             write(&dir.join("aa"), "extra");
             write(&dir.join("b"), if i % 3 == 0 { "old!" } else { "new" });
@@ -1863,12 +1863,12 @@ fn sparse_sibling_updates_cross_directory_pages_in_both_directions() {
         );
         let summary = String::from_utf8_lossy(&out.stdout);
         assert!(
-            summary.contains("25 updated, 125 skipped, 75 deleted"),
+            summary.contains("175 updated, 875 skipped, 525 deleted"),
             "{summary}"
         );
-        assert!(summary.contains(", 75 bytes,"), "{summary}");
-        for i in 0..75 {
-            let dir = dst.join(format!("d{i:02}"));
+        assert!(summary.contains(", 525 bytes,"), "{summary}");
+        for i in 0..525 {
+            let dir = dst.join(format!("d{i:03}"));
             assert_eq!(fs::read(dir.join("a")).unwrap(), b"keep");
             assert_eq!(fs::read(dir.join("b")).unwrap(), b"new");
             assert!(!dir.join("aa").exists());
