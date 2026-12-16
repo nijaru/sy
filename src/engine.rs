@@ -9,6 +9,8 @@
 //! but keeps already-published independent work. See
 //! `docs/clean-slate.md` for the milestone plan.
 
+mod deferred;
+use deferred::Deferred;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
@@ -133,7 +135,7 @@ pub struct Outcome {
     pub error: Option<SyncError>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     File,
     Directory,
@@ -141,7 +143,7 @@ pub enum Kind {
     Special,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Observed {
     pub name: OsString,
     pub kind: Kind,
@@ -2210,14 +2212,16 @@ fn single_file_dest_name(dest: &Path, sole_source: bool) -> Option<OsString> {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct PendingDelete {
-    rel: PathBuf,
+    rel: OsString,
     identity: FileIdentity,
     directory: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct PendingDirectory {
-    rel: PathBuf,
+    rel: OsString,
     source: Option<Observed>,
     identity: Option<FileIdentity>,
     created: bool,
@@ -2239,9 +2243,9 @@ struct Engine<'a> {
     backed_up_targets: HashSet<PathBuf>,
     dest_dir_stack: Vec<(PathBuf, File)>,
     scratch: Vec<u8>,
-    removals: Vec<(PathBuf, PathBuf, SourceStamp)>,
-    deletes: Vec<PendingDelete>,
-    finalizers: Vec<PendingDirectory>,
+    removals: Deferred<(OsString, OsString, SourceStamp)>,
+    deletes: Deferred<PendingDelete>,
+    finalizers: Deferred<PendingDirectory>,
     source_listings: HashMap<PathBuf, Vec<Observed>>,
     dest_listings: HashMap<PathBuf, Vec<Observed>>,
     cached_bytes: usize,
@@ -2269,9 +2273,9 @@ impl<'a> Engine<'a> {
             backed_up_targets: HashSet::new(),
             dest_dir_stack: Vec::new(),
             scratch: Vec::new(),
-            removals: Vec::new(),
-            deletes: Vec::new(),
-            finalizers: Vec::new(),
+            removals: Deferred::new(),
+            deletes: Deferred::new(),
+            finalizers: Deferred::new(),
             source_listings: HashMap::new(),
             dest_listings: HashMap::new(),
             cached_bytes: 0,
@@ -2290,13 +2294,16 @@ impl<'a> Engine<'a> {
         let Some(stamp) = SourceStamp::capture(source) else {
             return self.fail(rel, "missing source identity for removal");
         };
-        self.removals
-            .push((rel.to_path_buf(), dest.to_path_buf(), stamp));
-        true
+        match self.removals.push((rel.into(), dest.into(), stamp)) {
+            Ok(()) => true,
+            Err(error) => self.fail_error(error),
+        }
     }
 
     fn finish_removals(&mut self) -> Result<(), SyncError> {
-        for (source, dest, stamp) in std::mem::take(&mut self.removals) {
+        for item in self.removals.drain() {
+            let (source, dest, stamp) = item?;
+            let (source, dest) = (PathBuf::from(source), PathBuf::from(dest));
             let (parent, name) = self
                 .dest_parent_fd(&dest)
                 .ok_or_else(|| SyncError::at(&dest, "cannot open destination for removal check"))?;
@@ -2311,22 +2318,38 @@ impl<'a> Engine<'a> {
     }
 
     fn finish(mut self) -> Outcome {
-        if self.error.is_none() && !self.deletes.is_empty() {
-            self.error = self.finish_deletes().err();
+        if self.error.is_none() {
+            let cancelled = &self.options.cancelled;
+            self.error = self
+                .deletes
+                .prepare(cancelled)
+                .and_then(|()| self.finalizers.prepare(cancelled))
+                .and_then(|()| self.removals.prepare(cancelled))
+                .and_then(|()| self.finish_deletes())
+                .err();
         }
         if self.error.is_none() {
-            for dir in std::mem::take(&mut self.finalizers) {
-                if !self.finalize_directory(
-                    &dir.rel,
-                    dir.source.as_ref(),
-                    dir.identity,
-                    dir.created,
-                ) {
+            for item in self.finalizers.drain() {
+                let dir = match item {
+                    Ok(dir) => dir,
+                    Err(error) => {
+                        self.fail_error(error);
+                        break;
+                    }
+                };
+                if !self.check_cancelled(Path::new(&dir.rel))
+                    || !self.finalize_directory(
+                        Path::new(&dir.rel),
+                        dir.source.as_ref(),
+                        dir.identity,
+                        dir.created,
+                    )
+                {
                     break;
                 }
             }
         }
-        if self.error.is_none() && !self.removals.is_empty() {
+        if self.error.is_none() {
             self.error = self.finish_removals().err();
         }
         self.outcome()
@@ -2759,12 +2782,14 @@ impl<'a> Engine<'a> {
         if self.deletes.len() != previous_deletes {
             // Keep ancestors accessible until postorder deletes are complete,
             // and set directory mtimes only after the final namespace change.
-            self.finalizers.push(PendingDirectory {
-                rel: rel.to_path_buf(),
+            if let Err(error) = self.finalizers.push(PendingDirectory {
+                rel: rel.into(),
                 source: source_obs.cloned(),
                 identity,
                 created: dest_created,
-            });
+            }) {
+                return self.fail_error(error);
+            }
             return true;
         }
         self.finalize_directory(rel, source_obs, identity, dest_created)
@@ -3844,24 +3869,25 @@ impl<'a> Engine<'a> {
         if self
             .options
             .max_delete
-            .is_some_and(|max| self.deletes.len() as u64 >= max)
+            .is_some_and(|max| self.deletes.len() >= max)
         {
             return Err(SyncError::at(rel, "maximum number of deletions exceeded"));
         }
         self.deletes.push(PendingDelete {
-            rel: rel.to_path_buf(),
+            rel: rel.into(),
             identity: entry
                 .identity
                 .ok_or_else(|| SyncError::at(rel, "missing deletion identity"))?,
             directory,
-        });
+        })?;
         // A suffix backup leaves a new name in the same parent.
         Ok(directory || !self.options.backup || self.options.backup_dir.is_some())
     }
 
     fn finish_deletes(&mut self) -> Result<(), SyncError> {
-        for item in std::mem::take(&mut self.deletes) {
-            let rel = &item.rel;
+        for item in self.deletes.drain() {
+            let item = item?;
+            let rel = Path::new(&item.rel);
             if self.options.cancelled.load(Ordering::Acquire) {
                 return Err(SyncError::at(rel, "cancelled"));
             }

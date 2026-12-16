@@ -15,6 +15,7 @@ MIB = 1024 * 1024
 FILE_SIZE = 16 * MIB
 EDIT_SIZE = 64 * 1024
 DELTA_FILES = 8
+DEFERRED_DIRS = 6000
 MTIME = 1_700_000_000_000_000_000
 
 # Run inside the transient service. Refuse to execute unless the kernel reports
@@ -136,6 +137,15 @@ def check_case(root, binary, case, memory, tasks, fds):
     source_arg, dest_arg = f'{source}/', str(destination)
     if case == 'local':
         local_fixture(source, destination)
+    elif case == 'deferred':
+        # Even the shortest queue holds over 1 MiB of path bytes.
+        args.extend(('--delete', '--remove-source-files'))
+        for i in range(DEFERRED_DIRS):
+            name = f'{i:0190d}'
+            for parent in (source, destination):
+                (parent / name).mkdir()
+            (source / name / 'new').write_bytes(b'x')
+            (destination / name / 'extra').write_bytes(b'y')
     else:
         delta_fixture(source, destination)
         # Count source-to-destination protocol bytes inside the same cgroup.
@@ -174,9 +184,18 @@ def check_case(root, binary, case, memory, tasks, fds):
     counters = {key: int(value) for key, value in map(str.split, observed.splitlines())}
     require(counters['memory_oom_kill'] == 0, f'{case}: a process was OOM-killed')
     require(counters['pids_max'] == 0, f'{case}: process creation was refused')
-    require(manifest(source) == expected, f'{case}: source was modified')
+    remaining = expected
+    if case == 'deferred':
+        remaining = {name: meta for name, meta in expected.items() if len(meta) == 1}
+    require(manifest(source) == remaining, f'{case}: unexpected source contents')
     require(manifest(destination) == expected, f'{case}: destination differs from source')
     require(not any(scratch.iterdir()), f'{case}: scratch was not cleaned up')
+    if case == 'deferred':
+        n = DEFERRED_DIRS
+        summary = (f'{n} created, 0 updated, 0 skipped, {n} deleted, 0 backups, '
+                   f'0 dirs, {n} bytes, {n} sources removed')
+        require(result.stdout.strip() == summary, f'{case}: unexpected summary: {result.stdout!r}')
+        return
     if case == 'local':
         counts = '132 created, 0 updated, 70000 skipped'
         dirs, size = 132, 132 * len(b'nested')
@@ -214,6 +233,7 @@ def main():
             require(filesystem not in ('tmpfs', 'ramfs'), 'set TMPDIR to a disk-backed directory')
             print(f'{binary} (SHA-256 {digest(binary)}); fixture filesystem: {filesystem}', flush=True)
             check_case(root / 'local', binary, 'local', 64 * MIB, 24, 32)
+            check_case(root / 'deferred', binary, 'deferred', 32 * MIB, 24, 32)
             for direction in ('push', 'pull'):
                 check_case(root / direction, binary, direction, 32 * MIB, 24, 64)
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:

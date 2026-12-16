@@ -238,9 +238,10 @@ verifies the destination outside timing.
   so the final chmod does not clobber `ACL_MASK`.
 - `--max-delete` retains precheck listings up to an estimated 8 MiB and
   re-lists uncached directories. It skips caching with `-A` or `-X`.
-  This budget does not bound active directory listings, queued deletions,
-  affected directory metadata, or pending source removals. Those queues
-  grow with the number of affected paths.
+  Active directory listings can still grow with directory width. Deletions,
+  directory finalizers and source removals each use a 1 MiB page and spill
+  to anonymous files. Oversized records use a separate page (64 MiB limit).
+  Disk space grows with the plan; page checksums cover order and contents.
 
 ## Parity gates
 
