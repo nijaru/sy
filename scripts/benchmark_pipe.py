@@ -95,7 +95,11 @@ def advance_time(path):
 
 def snapshot(root):
     manifest = benchmark.tree_manifest(str(root))
-    return manifest, {name: (root / name).stat().st_mtime_ns for name in manifest}
+    metadata = {}
+    for name in manifest:
+        stat = (root / name).stat()
+        metadata[name] = (stat.st_mtime_ns, stat.st_mode)
+    return manifest, metadata
 
 
 def verify_output(tool, operation, stdout, manifest, basis):
@@ -186,7 +190,9 @@ def run_case(root, binaries, direction, operation, delays, iterations):
                 )
                 verify_output(tool, operation, stdout, source[0], original[0])
                 if snapshot(dest) != expected or snapshot(src) != source:
-                    raise ValueError(f"{tool}/{operation}: tree or mtime mismatch")
+                    raise ValueError(
+                        f"{tool}/{operation}: tree, mode or mtime mismatch"
+                    )
                 if unchanged and benchmark.file_observations(str(dest)) != before:
                     raise ValueError(f"{tool}/{operation}: files changed")
                 samples.append(sample)
