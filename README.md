@@ -1,12 +1,15 @@
 # sy
 
-Fast one-way file synchronization in Rust with a small, opinionated rsync-style
-CLI and a private remote protocol.
+sy syncs files one way, locally or over SSH, on Linux and macOS. It uses
+rsync-style paths and flags, but speaks its own protocol. Remote copies can
+reuse unchanged blocks from the destination.
 
 > [!WARNING]
 > **Unreleased rewrite.** This checkout replaces the 0.6.x engine and is
 > not CLI or wire compatible with released builds. Use the same revision on
 > both ends of SSH and test on disposable copies before relying on it.
+
+[Quick start](#quick-start) · [Usage](#usage) · [Mirroring](#mirror-deletion-and-backups) · [SSH](#remote-sync) · [Migrating from 0.6.x](#moving-from-06x)
 
 ## Build from source
 
@@ -49,6 +52,10 @@ sy -a /local/ user@host:/remote
 sy -a user@host:/remote/ /local
 ```
 
+Use `-a` for repeat syncs. It preserves permissions and modification times,
+so files with matching size and mtime can be skipped. Use `-t` for times alone.
+Preview `--delete` with `-n` first: a sync is not a transaction.
+
 Each invocation runs once and prints a summary line to stdout:
 
 ```text
@@ -74,6 +81,9 @@ copies and both remote directions. A trailing slash on a single-file
 destination treats it as a directory, even when that directory does not exist
 yet. Multiple sources require a local destination and local sources. SSH
 takes one source and one destination, exactly one of them remote.
+
+<details>
+<summary>All command-line options</summary>
 
 | Flag | Behavior |
 |------|----------|
@@ -106,10 +116,10 @@ takes one source and one destination, exactly one of them remote.
 | `--exclude-from <FILE>` | Read exclude patterns from `FILE`, one per line (repeatable) |
 | `--include-from <FILE>` | Read include patterns from `FILE`, one per line (repeatable) |
 
-Use `-a` or `-t` to preserve mtimes so repeated runs can skip unchanged
-files. Without time preservation, sy copies a same-size file again if its
-mtime differs.
-sy applies a directory's scanned mtime after processing its children.
+</details>
+
+Without time preservation, sy copies a same-size file again if its mtime
+differs. sy applies a directory's scanned mtime after processing its children.
 If the source directory changes during the copy, run sy again.
 
 `SOURCE... DEST` also accepts single files and symlinks. A lone local file
@@ -129,6 +139,8 @@ backups evaluate the union, not each source separately. Local source,
 destination, and backup-directory overlaps are refused before writing.
 
 ### Filters and ignore files
+
+See [example ignore files](templates/README.md) for Rust, Node.js and Python.
 
 `--include` and `--exclude` are evaluated in command-line order, including
 patterns expanded by `--include-from` and `--exclude-from` at the position of
@@ -309,17 +321,15 @@ and cleanup of staged files. Abrupt termination (e.g. SIGKILL) can leave
 
 ## Benchmarks
 
-Desktop Linux evidence and reproduction notes live in
-[docs/clean-slate.md](docs/clean-slate.md). On desktop Linux, six interleaved
+On a Linux desktop, six interleaved
 release runs per tool gave median wall times of 81.8 ms for sy vs 128.6 ms
 for rsync on 2,800 nested edits, and 11.2 vs 56.8 ms on the unchanged tree.
 With 20,000 matching names and one deletion under `--max-delete=1`, sy took
 24.9 ms vs 79.2 ms for rsync.
-Remote pipe timings measure local processes, not live SSH.
-See [how to run the benchmarks](CONTRIBUTING.md#benchmarks).
 
-[scripts/benchmark.py](scripts/benchmark.py) and
-[docs/benchmarks.md](docs/benchmarks.md) record experiments with the old engine.
+See [results and trade-offs](docs/clean-slate.md#benchmarks) and
+[how to reproduce them](CONTRIBUTING.md#benchmarks). Remote pipe timings
+measure local processes, not live SSH.
 
 ## Documentation
 
@@ -331,4 +341,4 @@ See [how to run the benchmarks](CONTRIBUTING.md#benchmarks).
 
 ## License
 
-MIT
+[MIT](LICENSE)

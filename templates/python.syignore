@@ -1,9 +1,11 @@
 # Python ignore template for sy
-# Copy to ~/.config/sy/templates/python.syignore and use with --exclude-template python
+# Use with --exclude-from templates/python.syignore or as a source-root .syignore.
 
 # Byte-compiled / optimized
 __pycache__/
-*.py[cod]
+*.pyc
+*.pyo
+*.pyd
 *$py.class
 *.so
 
@@ -49,7 +51,6 @@ htmlcov/
 
 # Jupyter
 .ipynb_checkpoints/
-*.ipynb
 
 # OS files
 .DS_Store

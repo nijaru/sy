@@ -1,5 +1,5 @@
 # Node.js ignore template for sy
-# Copy to ~/.config/sy/templates/node.syignore and use with --exclude-template node
+# Use with --exclude-from templates/node.syignore or as a source-root .syignore.
 
 # Dependencies
 node_modules/

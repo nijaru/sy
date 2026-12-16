@@ -1,9 +1,8 @@
 # Rust ignore template for sy
-# Copy to ~/.config/sy/templates/rust.syignore and use with --exclude-template rust
+# Use with --exclude-from templates/rust.syignore or as a source-root .syignore.
 
 # Build artifacts
 target/
-Cargo.lock
 
 # Debug and profiling
 *.pdb
