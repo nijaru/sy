@@ -194,10 +194,14 @@ pub fn time_parts(time: SystemTime) -> (i64, u32) {
         Ok(duration) => (duration.as_secs() as i64, duration.subsec_nanos()),
         Err(error) => {
             let duration = error.duration();
-            (
-                -(duration.as_secs() as i64) - 1,
-                1_000_000_000u32.saturating_sub(duration.subsec_nanos()),
-            )
+            // Match stat's normalized timespec, including exact seconds
+            // before the epoch (tv_nsec must never be 1_000_000_000).
+            let nanos = duration.subsec_nanos();
+            if nanos == 0 {
+                (duration.as_secs().wrapping_neg() as i64, 0)
+            } else {
+                (-(duration.as_secs() as i64) - 1, 1_000_000_000 - nanos)
+            }
         }
     }
 }
@@ -2249,11 +2253,41 @@ fn single_file_dest_name(dest: &Path, sole_source: bool) -> Option<OsString> {
     }
 }
 
+// Removing children changes a directory's size and mtime by design.
+// For leaves, an edit in place must invalidate the observation too.
+#[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct DestinationStamp {
+    identity: FileIdentity,
+    kind: Kind,
+    version: Option<(u64, i64, u32)>,
+}
+
+impl DestinationStamp {
+    fn capture(entry: &Observed) -> Option<Self> {
+        Some(Self {
+            identity: entry.identity?,
+            kind: entry.kind,
+            version: (entry.kind != Kind::Directory).then_some((
+                entry.size,
+                entry.modified_seconds,
+                entry.modified_nanoseconds,
+            )),
+        })
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PendingDelete {
     rel: OsString,
-    identity: FileIdentity,
-    directory: bool,
+    expected: DestinationStamp,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingRemoval {
+    source: OsString,
+    dest: OsString,
+    source_stamp: SourceStamp,
+    published: DestinationStamp,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2280,7 +2314,7 @@ struct Engine<'a> {
     backed_up_targets: HashSet<PathBuf>,
     dest_dir_stack: Vec<(PathBuf, File)>,
     scratch: Vec<u8>,
-    removals: Deferred<(OsString, OsString, SourceStamp)>,
+    removals: Deferred<PendingRemoval>,
     deletes: Deferred<PendingDelete>,
     finalizers: Deferred<PendingDirectory>,
     source_listings: HashMap<PathBuf, Vec<Observed>>,
@@ -2331,7 +2365,17 @@ impl<'a> Engine<'a> {
         let Some(stamp) = SourceStamp::capture(source) else {
             return self.fail(rel, "missing source identity for removal");
         };
-        match self.removals.push((rel.into(), dest.into(), stamp)) {
+        let published = match self.current_destination_stamp(dest) {
+            Ok(Some(entry)) if entry.kind == source.kind => entry,
+            Ok(_) => return self.fail(dest, "destination changed after publication"),
+            Err(error) => return self.fail_error(error),
+        };
+        match self.removals.push(PendingRemoval {
+            source: rel.into(),
+            dest: dest.into(),
+            source_stamp: stamp,
+            published,
+        }) {
             Ok(()) => true,
             Err(error) => self.fail_error(error),
         }
@@ -2339,12 +2383,28 @@ impl<'a> Engine<'a> {
 
     fn finish_removals(&mut self) -> Result<(), SyncError> {
         for item in self.removals.drain() {
-            let (source, dest, stamp) = item?;
-            let (source, dest) = (PathBuf::from(source), PathBuf::from(dest));
-            let (parent, name) = self
-                .dest_parent_fd(&dest)
-                .ok_or_else(|| SyncError::at(&dest, "cannot open destination for removal check"))?;
+            let item = item?;
+            let source = PathBuf::from(item.source);
+            let dest = PathBuf::from(item.dest);
+            let stamp = item.source_stamp;
+            // Resolve from the operand again: a pinned directory can still
+            // contain the published file after its name has been replaced.
+            let check = || {
+                let root = open_root_fd(&self.dest_root)
+                    .map_err(|e| sync_io_error(&dest, "cannot reopen destination root", &e))?;
+                let (parent, name) = open_rel_parent_and_name(&root, &dest)?;
+                let entry = observed_from_stat(OsString::new(), &stat_at(&parent, &name, &dest)?);
+                if DestinationStamp::capture(&entry).as_ref() != Some(&item.published) {
+                    return Err(SyncError::at(
+                        &dest,
+                        "destination changed before source removal",
+                    ));
+                }
+                Ok((parent, name))
+            };
+            let (parent, name) = check()?;
             let digest = removal_digest(&parent, &name, &dest, stamp.symlink)?;
+            check()?;
             if self.options.cancelled.load(Ordering::Acquire) {
                 return Err(SyncError::at(&source, "cancelled"));
             }
@@ -3244,10 +3304,10 @@ impl<'a> Engine<'a> {
         Some(FileIdentity(stat_dev_key(&stat), stat.st_ino))
     }
 
-    fn current_destination_identity(
+    fn current_destination_stamp(
         &self,
         dest_rel: &Path,
-    ) -> Result<Option<FileIdentity>, SyncError> {
+    ) -> Result<Option<DestinationStamp>, SyncError> {
         let (parent, name) = match self.dest_parent_fd(dest_rel) {
             Some(pair) => pair,
             None => {
@@ -3279,7 +3339,10 @@ impl<'a> Engine<'a> {
                 &error,
             ));
         }
-        Ok(Some(FileIdentity(stat_dev_key(&stat), stat.st_ino)))
+        Ok(DestinationStamp::capture(&observed_from_stat(
+            OsString::new(),
+            &stat,
+        )))
     }
 
     fn verify_destination(
@@ -3288,7 +3351,7 @@ impl<'a> Engine<'a> {
         expected: Option<&Observed>,
         rel: &Path,
     ) -> Result<(), SyncError> {
-        let current = self.current_destination_identity(dest_rel)?;
+        let current = self.current_destination_stamp(dest_rel)?;
         match (expected, current) {
             (None, None) => Ok(()),
             (None, Some(_)) => Err(SyncError::at(rel, "destination entry appeared during sync")),
@@ -3296,11 +3359,12 @@ impl<'a> Engine<'a> {
                 rel,
                 "destination entry disappeared during sync",
             )),
-            (Some(expected), Some(current)) => match expected.identity {
-                Some(identity) if identity == current => Ok(()),
-                Some(_) => Err(SyncError::at(rel, "destination entry changed during sync")),
-                None => Ok(()),
-            },
+            (Some(expected), Some(current))
+                if DestinationStamp::capture(expected).as_ref() == Some(&current) =>
+            {
+                Ok(())
+            }
+            (Some(_), Some(_)) => Err(SyncError::at(rel, "destination entry changed during sync")),
         }
     }
 
@@ -3344,6 +3408,7 @@ impl<'a> Engine<'a> {
         let original_mode = dest.mode & 0o7777;
         let mut temp_changed = false;
         if (original_mode & 0o400) == 0 {
+            self.verify_destination(dest_rel, Some(dest), rel)?;
             fchmodat_fd(&parent_fd, &name, original_mode | 0o600, rel)?;
             temp_changed = true;
         }
@@ -3356,10 +3421,9 @@ impl<'a> Engine<'a> {
         let meta = file
             .metadata()
             .map_err(|error| sync_io_error(rel, "cannot inspect destination file", &error))?;
-        if let Some(expected) = dest.identity {
-            if metadata_identity(&meta) != expected {
-                return Err(SyncError::at(rel, "destination entry changed during sync"));
-            }
+        let opened = Observed::from_metadata(OsString::new(), &meta);
+        if DestinationStamp::capture(&opened) != DestinationStamp::capture(dest) {
+            return Err(SyncError::at(rel, "destination entry changed during sync"));
         }
         if meta.nlink() > 1 {
             return Err(SyncError::at(
@@ -3967,10 +4031,8 @@ impl<'a> Engine<'a> {
         }
         self.deletes.push(PendingDelete {
             rel: rel.into(),
-            identity: entry
-                .identity
+            expected: DestinationStamp::capture(entry)
                 .ok_or_else(|| SyncError::at(rel, "missing deletion identity"))?,
-            directory,
         })?;
         // A suffix backup leaves a new name in the same parent.
         Ok(directory || !self.options.backup || self.options.backup_dir.is_some())
@@ -3986,20 +4048,20 @@ impl<'a> Engine<'a> {
             if self.backed_up_targets.contains(rel) {
                 continue;
             }
-            if self.current_destination_identity(rel)? != Some(item.identity) {
+            if self.current_destination_stamp(rel)?.as_ref() != Some(&item.expected) {
                 return Err(SyncError::at(
                     rel,
                     "destination entry changed before deletion",
                 ));
             }
             if !self.options.dry_run {
-                if self.options.backup && !item.directory {
+                if self.options.backup && item.expected.kind != Kind::Directory {
                     self.move_to_backup(rel, &self.dest_root.join(rel))?;
                 } else {
                     let (parent, name) = self
                         .dest_parent_fd(rel)
                         .ok_or_else(|| SyncError::at(rel, "cannot open destination directory"))?;
-                    let flags = if item.directory {
+                    let flags = if item.expected.kind == Kind::Directory {
                         libc::AT_REMOVEDIR
                     } else {
                         0
@@ -4600,6 +4662,109 @@ mod tests {
                 validate_rel(Path::new(rel)).is_ok(),
                 "{rel} must be accepted"
             );
+        }
+    }
+
+    #[test]
+    fn pre_epoch_versions_match_stat_timespecs() {
+        for (age, parts) in [(1000, (-1, 0)), (1250, (-2, 750_000_000))] {
+            let time = UNIX_EPOCH - Duration::from_millis(age);
+            assert_eq!(time_parts(time), parts);
+            assert_eq!(time_from_parts(parts.0, parts.1), time);
+        }
+    }
+
+    #[test]
+    fn in_place_edits_survive_replacement_and_deferred_deletion() {
+        let tree = tempfile::tempdir().unwrap();
+        let src = tree.path().join("src");
+        let dst = tree.path().join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        let rel = Path::new("file");
+        let path = dst.join(rel);
+        fs::write(src.join(rel), b"replacement").unwrap();
+        let mut access = LocalAccess::new(&src, false);
+        let source = access.observe_entry(rel).unwrap().unwrap();
+        for delete in [false, true] {
+            fs::write(&path, b"old").unwrap();
+            let mut engine = Engine::new(
+                &mut access,
+                Options {
+                    delete,
+                    backup: true,
+                    ..Options::default()
+                },
+                &dst,
+                Path::new(""),
+            );
+            assert!(engine.hold_dest_root(&dst));
+            let initial = engine.observe_destination(rel).unwrap().unwrap();
+            if delete {
+                engine.plan_delete(rel, &path, &initial).unwrap();
+            }
+            // Same inode and length, reliably different mtime even on coarse filesystems.
+            fs::write(&path, b"new").unwrap();
+            File::open(&path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(123456))
+                .unwrap();
+            if !delete {
+                assert!(!engine.handle_file(rel, &path, &source, Some(&initial)));
+            }
+            let outcome = engine.finish();
+            assert!(outcome
+                .error
+                .unwrap()
+                .message
+                .contains("destination entry changed"));
+            assert_eq!(outcome.stats.entries_deleted, 0);
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn removal_requires_the_published_destination_at_the_original_path() {
+        for replace_root in [false, true] {
+            let tree = tempfile::tempdir().unwrap();
+            let src = tree.path().join("src");
+            let dst = tree.path().join("dst");
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dst).unwrap();
+            let rel = Path::new("file");
+            let path = dst.join(rel);
+            fs::write(src.join(rel), b"same").unwrap();
+            let mut access = LocalAccess::new(&src, false);
+            let source = access.observe_entry(rel).unwrap().unwrap();
+            let mut engine = Engine::new(
+                &mut access,
+                Options {
+                    remove_source_files: true,
+                    ..Options::default()
+                },
+                &dst,
+                Path::new(""),
+            );
+            assert!(engine.hold_dest_root(&dst));
+            assert!(engine.handle_file(rel, &path, &source, None));
+            let modified = path.metadata().unwrap().modified().unwrap();
+            if replace_root {
+                fs::rename(&dst, tree.path().join("published")).unwrap();
+                fs::create_dir(&dst).unwrap();
+            } else {
+                fs::rename(&path, dst.join("published")).unwrap();
+            }
+            fs::write(&path, b"same").unwrap();
+            File::open(&path).unwrap().set_modified(modified).unwrap();
+            let outcome = engine.finish();
+            assert!(outcome
+                .error
+                .unwrap()
+                .message
+                .contains("destination changed"));
+            assert_eq!(outcome.stats.sources_removed, 0);
+            assert_eq!(fs::read(src.join(rel)).unwrap(), b"same");
         }
     }
 

@@ -152,9 +152,10 @@ limit which entries are written.
 
 Files are written to a hidden staging name in the destination directory and
 published with one rename. Source identity, size, and mtime are rechecked at
-the end of the read; destination entry identity is rechecked before backup,
-metadata updates, deletion, and publication. A detected replacement stops
-the run. These checks do not lock out concurrent writers.
+the end of the read. Before backup, metadata updates, deletion or publication,
+sy rechecks the destination identity and type. For files and symlinks it
+also checks size and mtime. A detected change stops the run. These checks
+do not lock out concurrent writers or detect every edit.
 
 Without `-p`, new files and directories receive the source mode masked by the
 local umask, while existing destination file modes are retained on update.
@@ -177,9 +178,10 @@ the exact non-ACL xattr set (adding, updating, and removing extra attributes);
 `-A` syncs the Linux POSIX ACL xattrs and does nothing on other stores.
 
 `--remove-source-files` waits for destination work to succeed, then checks
-each transferred file or symlink before unlinking it. sy rechecks the source
-identity, type, size and mtime, and compares BLAKE3 digests of the two files
-or link targets. This rereads both copies. Skipped entries and directories
+each transferred file or symlink before unlinking it. sy rechecks identity,
+type, size and mtime against the source scan and the destination observed
+after publication. It rereads both files or link targets and compares
+their BLAKE3 digests. Skipped entries and directories
 stay. A failed check stops removal without undoing earlier unlinks. Keep both
 trees quiescent: these checks and the unlink are not one atomic operation.
 
