@@ -1,4 +1,4 @@
-//! sy clean-slate core. See `docs/clean-slate.md`.
+//! One-way file synchronization for local and SSH transfers.
 
 pub mod cli;
 pub mod engine;

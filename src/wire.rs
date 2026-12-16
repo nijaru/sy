@@ -1,4 +1,4 @@
-//! Remote transport for the clean-slate engine.
+//! Remote transport for the sync engine.
 //!
 //! One framed postcard channel over stdio/SSH carries directory
 //! listings, file streams, symlink targets, and the final outcome.

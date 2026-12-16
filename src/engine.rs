@@ -1,4 +1,4 @@
-//! Clean-slate destination-driven sync core.
+//! Destination-side file synchronization.
 //!
 //! The destination reconciles one directory at a time: list both
 //! sides, merge by name, publish ready files immediately (staged
@@ -6,8 +6,7 @@
 //! metadata postorder. The source side is a `SourceAccess` (local
 //! filesystem or remote wire); the destination is always local to
 //! the process running this engine. A late error stops admission
-//! but keeps already-published independent work. See
-//! `docs/clean-slate.md` for the milestone plan.
+//! but keeps already-published independent work.
 
 mod deferred;
 mod listing;

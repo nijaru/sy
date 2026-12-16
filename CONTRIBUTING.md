@@ -1,9 +1,8 @@
 # Contributing to sy
 
-[README.md](README.md) describes sy 0.7. Its CLI and wire
-protocol are incompatible with 0.6.x. [docs/clean-slate.md](docs/clean-slate.md)
-tracks status and benchmark evidence; [docs/architecture.md](docs/architecture.md)
-holds the behavioral contract and release gates.
+Start with the [usage examples](README.md). The destination runs the same
+sync engine (`src/engine.rs`) for local copies, pushes and pulls. Keep file
+selection and safety checks there; `src/wire.rs` handles the SSH transport.
 
 ## Build
 
@@ -76,8 +75,7 @@ tmpfs in a private mount namespace. Do not run it with sudo.
 
 ## Benchmarks
 
-Timed comparisons run on an idle desktop, never on a laptop, after checking
-for competing load. Use disposable `/var/tmp` fixtures, interleave sy and
+Use an idle host and record the filesystem, tool versions and flags. Use disposable `/var/tmp` fixtures, interleave sy and
 rsync runs, and verify destination contents outside timing. Keep reusable
 build caches and remove scratch trees after runs.
 
@@ -100,15 +98,14 @@ stand-in. Its delay applies only to peer output. Report these results
 separately from live SSH. Add `--bytes-per-second 8388608` for an 8 MiB/s cap
 in each direction and per-direction byte counts. The `push-holes` and
 `pull-holes` cases record allocated bytes for a file with holes;
-`flat-sparse` edits a subset of ordinary files. See
-[the benchmark notes](docs/clean-slate.md#benchmarks) for fixtures and checks.
+`flat-sparse` edits a subset of ordinary files.
 
 ## Changes
 
 Add black-box tests in `tests/clean_slate_sync.rs` for observable behavior,
 including partial-progress and failure cases when they define the contract.
-Keep destination behavior safe on errors: staged files stay out of the
-published namespace, published work is not rolled back, and destructive
-actions stay gated. Update `docs/clean-slate.md` and README options when
-delivered behavior changes. Use `type(scope): imperative description` for
-commit subjects.
+Check that failed copies prevent mirror deletion, failed destination work
+prevents source removal, and earlier publications survive later errors.
+Exercise transport changes through real `sy __serve` pipes in both directions,
+including peer loss. Update CLI help and user examples when behavior changes.
+Use `type(scope): imperative description` for commit subjects.
