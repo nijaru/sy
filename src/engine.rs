@@ -15,7 +15,7 @@ use deferred::Deferred;
 use listing::Sorter;
 pub(crate) use listing::{Listing, OrderedListing, WINDOW_ENTRIES};
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
@@ -459,12 +459,15 @@ pub(crate) fn open_root_relative_file(root: &Path, rel: &Path) -> Result<File, S
 }
 
 fn stat_at(dir: &File, name: &OsStr, rel: &Path) -> Result<libc::stat, SyncError> {
-    let c = c_string(name, rel)?;
+    stat_at_cstr(dir, &c_string(name, rel)?, rel)
+}
+
+fn stat_at_cstr(dir: &File, name: &CStr, rel: &Path) -> Result<libc::stat, SyncError> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe {
         libc::fstatat(
             dir.as_raw_fd(),
-            c.as_ptr(),
+            name.as_ptr(),
             &mut stat,
             libc::AT_SYMLINK_NOFOLLOW,
         )
@@ -725,21 +728,20 @@ fn read_dir_fd(
             }
             break;
         }
-        let name_bytes = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }
-            .to_bytes()
-            .to_vec();
-        if name_bytes == b"." || name_bytes == b".." {
+        // readdir owns the NUL-terminated name until the next call on this
+        // stream. Use it directly for fstatat; only the listing needs a copy.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        let name = OsString::from_vec(name_bytes);
-        let stat = stat_at(dir, &name, rel)?;
-        let mut observed = observed_from_stat(name.clone(), &stat);
+        let stat = stat_at_cstr(dir, name, rel)?;
+        let mut observed = observed_from_stat(OsStr::from_bytes(name.to_bytes()).to_owned(), &stat);
         if (preserve_xattrs || preserve_acls)
             && matches!(observed.kind, Kind::File | Kind::Directory)
         {
             match open_at(
                 dir,
-                &name,
+                &observed.name,
                 libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             ) {
                 Ok(child) => {
