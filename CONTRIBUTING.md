@@ -71,6 +71,11 @@ The check compares manifests and summaries and requires source traffic for
 eight edited files to stay below the size of one whole file. Cgroup peaks
 include file cache, not just process RSS.
 
+To test actual disk exhaustion during staging and deferred-plan writes, run
+`TMPDIR=/var/tmp python3 scripts/check_enospc.py --sy-binary target/release/sy`
+on Linux with unprivileged user namespaces enabled. It mounts a 768 KiB
+tmpfs in a private mount namespace. Do not run it with sudo.
+
 ## Benchmarks
 
 Timed comparisons run on an idle desktop, never on a laptop, after checking

@@ -1955,6 +1955,25 @@ pub fn run_push(
     let outcome = match serve_loop(&mut io, source_root, &options, single.is_none()) {
         Ok(Some(Message::Outcome { stats, error })) => outcome_from_wire(stats, error),
         Ok(_) => error_outcome("push agent ended without an outcome"),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+            // The destination may have reported a staging error while we
+            // were still writing the file. Close stdin without retrying the
+            // buffered frame, then prefer an explicit failure, never success.
+            drop(io.writer.into_parts());
+            let mut replies = FrameIo {
+                reader: io.reader,
+                writer: io::sink(),
+            };
+            let outcome = match replies.read_message() {
+                Ok(Message::Outcome {
+                    stats,
+                    error: Some(remote),
+                }) => outcome_from_wire(stats, Some(remote)),
+                _ => error_outcome(error.to_string()),
+            };
+            drop(replies);
+            return finish_child(child, outcome);
+        }
         Err(error) => error_outcome(error.to_string()),
     };
     // Release both pipes before waiting: the agent may be draining an
