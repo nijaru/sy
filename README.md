@@ -306,13 +306,8 @@ release runs per tool gave median wall times of 81.8 ms for sy vs 128.6 ms
 for rsync on 2,800 nested edits, and 11.2 vs 56.8 ms on the unchanged tree.
 With 20,000 matching names and one deletion under `--max-delete=1`, sy took
 24.9 ms vs 79.2 ms for rsync.
-Remote pipe timings are process-pipe measurements, not live SSH.
-
-```bash
-cargo build --locked --release
-python3 scripts/clean-slate-bench.py
-TMPDIR=/var/tmp python3 scripts/benchmark_pipe.py --iterations 4 --delay-ms 0 2 --output pipe.json
-```
+Remote pipe timings measure local processes, not live SSH.
+See [how to run the benchmarks](CONTRIBUTING.md#benchmarks).
 
 [scripts/benchmark.py](scripts/benchmark.py) and
 [docs/benchmarks.md](docs/benchmarks.md) record experiments with the old engine.

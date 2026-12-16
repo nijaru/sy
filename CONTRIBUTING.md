@@ -80,15 +80,22 @@ build caches and remove scratch trees after runs.
 
 ```sh
 cargo build --locked --release
-python3 scripts/clean-slate-bench.py
-TMPDIR=/var/tmp python3 scripts/benchmark_pipe.py --iterations 4 --delay-ms 0 2 --output pipe.json
+work=$(mktemp -d /var/tmp/sy-bench.XXXXXXXX) || exit 1
+findmnt -T "$work"
+BENCH_ROOT="$work/local" python3 scripts/clean-slate-bench.py
+TMPDIR="$work" python3 scripts/benchmark_pipe.py --iterations 4 --delay-ms 0 2 --output "$work/pipe.json"
 ```
 
-The local script uses `/var/tmp/sy-clean-bench` by default. The pipe runner
-uses a temporary SSH stand-in to launch `sy __serve` and `rsync --server`.
-Choose a new output path for each run. Report pipe timings separately from
-live SSH. See [the benchmark notes](docs/clean-slate.md#benchmarks) for
-fixtures and checks.
+Check the fixture filesystem before timing. The local script deletes and
+recreates `BENCH_ROOT`, so give it a disposable subdirectory. Save the
+results before removing the scratch tree. For a different release artifact,
+set `BENCH_BINARY` for the local script and pass the same path to the pipe
+runner with `--sy-binary`.
+
+The pipe runner launches `sy __serve` and `rsync --server` through an SSH
+stand-in. Its delay applies only to peer output. Report these results
+separately from live SSH and bandwidth-limited transfers. See
+[the benchmark notes](docs/clean-slate.md#benchmarks) for fixtures and checks.
 
 ## Changes
 

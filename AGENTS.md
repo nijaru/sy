@@ -13,7 +13,7 @@ Internal APIs, scheduling choices and the private wire protocol can change.
   generated help, manpage (`examples/man-gen.rs`) and completions.
 - The remote agent is the same binary's `__serve` entry point. Exercise real
   process pipes for transport changes. Run benchmarks on desktop; follow
-  `docs/benchmarks.md#reproduce` and verify the fixture filesystem.
+  `CONTRIBUTING.md#benchmarks` and verify the fixture filesystem.
 - `CONTRIBUTING.md#verification` lists local checks; `.github/workflows/ci.yml`
   owns CI coverage. Test semantics on Linux and macOS. Run relevant unsafe
   and path code under Miri where practical. Do not respond to issue #26 unless asked.

@@ -5,7 +5,7 @@ matters more than wire compatibility. [README](../README.md) describes delivered
 features and limitations, and [clean-slate status](clean-slate.md) lists what
 this branch currently implements. This document defines the target design;
 references to the "current engine", v5 paths, or shipped behavior describe the
-0.6.x baseline on `main`. The [execution design](bulk-execution.md) records
+0.6.x baseline. The [execution design](bulk-execution.md) records
 the migration rationale from that baseline.
 
 ## Performance goals
@@ -19,7 +19,8 @@ both endpoints. Keep explicit user limits and constrained machines working.
 Measure the whole command and isolate costs before optimizing a stage. Separate
 discovery and planning, directory work, file transfer, publication and shutdown.
 Compare interleaved release builds on the same host and verify results outside
-timing. Record variation, not just the fastest run. See [benchmarks](benchmarks.md).
+timing. Record variation, not just the fastest run. Report slower cases and
+their trade-offs alongside gains. See [benchmark procedure](../CONTRIBUTING.md#benchmarks).
 
 ## Decision: reconcile at the destination
 

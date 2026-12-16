@@ -102,19 +102,10 @@ released; there is no wire or CLI compatibility with 0.6.x.
 
 ## Verification
 
-Run locally from the checkout:
-
-```bash
-cargo fmt --check
-cargo clippy --offline --locked --all-targets -- -D warnings
-cargo test --offline --locked
-cargo run --locked --example man-gen
-git diff --exit-code man/sy.1
-```
-
-The latest local checks passed 12 unit tests and 86 integration tests on
-macOS, and 12 unit tests and 87 integration tests on desktop Linux. The extra
-Linux test covers ACL masks under a restrictive umask.
+Follow [the verification procedure](../CONTRIBUTING.md#verification) and
+[release gates](architecture.md#release-gates). The shared black-box suite in
+`tests/clean_slate_sync.rs` checks local, PUSH and PULL behavior. Linux also
+tests ACL masks under a restrictive umask.
 
 ## Benchmarks
 
@@ -251,11 +242,3 @@ verifies the destination outside timing.
   a 1 MiB page and spill
   to anonymous files. Oversized records use a separate page (64 MiB limit).
   Disk space grows with the plan; page checksums cover order and contents.
-
-## Parity gates
-
-Behavioral semantics are the contract in [architecture.md](architecture.md),
-including its "Changes to the user contract" table. The old test suite was
-removed with the old engine; its cases are rewritten as black-box tests per
-milestone (`tests/clean_slate_sync.rs`). A milestone is done when its tests
-pass and the desktop pipe benchmarks show no regression category versus rsync.
