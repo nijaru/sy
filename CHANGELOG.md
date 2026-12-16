@@ -9,7 +9,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.7.0] — Unreleased
+## [0.7.0] — 2026-12-16
 
 ### Changed
 
@@ -21,6 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks the limit before writing.
 - With `-t`, sy applies the directory timestamp observed during the scan
   after processing its children. Changes during a run may need another sync.
+
+### Performance and distribution
+
+- Local copies, SSH pushes and SSH pulls now share one destination-side
+  engine. Wide listings and deferred work can spill to temporary storage.
+- Remote copies batch small files and can reuse blocks from an existing file.
+  Full zero chunks take less space on disk and over the wire.
+- Release binaries cover Linux x86-64 (GNU and static musl), Linux ARM64
+  (static musl) and Apple silicon macOS.
 
 ## [0.6.1]
 

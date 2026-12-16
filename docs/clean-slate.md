@@ -1,6 +1,6 @@
 # Clean-slate rewrite
 
-Status: **unreleased rewrite**. The [architecture](architecture.md) describes
+**Engine rewrite for 0.7.0.** The [architecture](architecture.md) describes
 the destination-driven engine. The [original proposal](bulk-execution.md)
 explains why it replaced the old planner. The CLI and wire protocol are
 incompatible with 0.6.x.

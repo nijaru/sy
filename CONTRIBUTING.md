@@ -1,6 +1,6 @@
 # Contributing to sy
 
-[README.md](README.md) describes the unreleased rewrite. Its CLI and wire
+[README.md](README.md) describes sy 0.7. Its CLI and wire
 protocol are incompatible with 0.6.x. [docs/clean-slate.md](docs/clean-slate.md)
 tracks status and benchmark evidence; [docs/architecture.md](docs/architecture.md)
 holds the behavioral contract and release gates.

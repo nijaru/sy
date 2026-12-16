@@ -5,16 +5,15 @@ rsync-style paths and flags, but speaks its own protocol. Remote copies can
 reuse unchanged blocks from the destination.
 
 > [!WARNING]
-> **Unreleased rewrite.** This checkout replaces the 0.6.x engine and is
-> not CLI or wire compatible with released builds. Use the same revision on
-> both ends of SSH and test on disposable copies before relying on it.
+> **Upgrading from 0.6.x?** The CLI and SSH protocol changed in 0.7.0.
+> Update both endpoints together and review the [migration notes](#moving-from-06x)
+> before running a mirror.
 
 [Quick start](#quick-start) · [Usage](#usage) · [Mirroring](#mirror-deletion-and-backups) · [SSH](#remote-sync) · [Migrating from 0.6.x](#moving-from-06x)
 
 ## Build from source
 
 Use stable Rust on Linux or macOS. Build from this checkout:
-`cargo install sy --locked` still gets the old engine from crates.io.
 
 ```sh
 cargo build --locked --release
@@ -27,7 +26,7 @@ the initiating host needs `ssh`, and the remote shell must find `sy` on its
 platforms. Development builds can report the same version (`0.7.0`) even
 when built from different revisions.
 
-The release workflow targets Linux x86-64 (GNU and static musl), Linux
+The [release archives](https://github.com/nijaru/sy/releases) target Linux x86-64 (GNU and static musl), Linux
 ARM64 (static musl), and Apple silicon (macOS). On recent x86-64 glibc
 systems, prefer the GNU build for large directory scans. The static Linux
 builds need no system libc.
