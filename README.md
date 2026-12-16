@@ -227,21 +227,22 @@ Delta streams are not compressed.
 Remote operands use `[user@]host:path`. The client runs
 `ssh -T [-l user] -- host sy __serve`, so `~/.ssh/config` aliases and options
 work. `__serve` is an internal agent entry point; stdout carries a framed
-postcard wire protocol (private version 6) and stderr is inherited. Both
+postcard wire protocol (private version 7) and stderr is inherited. Both
 sides must run the same build. A nonzero SSH exit fails the run even if the
 files have already been published. There are no timeout, bandwidth limit, port,
 or extra-SSH-argument flags; use an SSH config alias for connection settings.
 
 PUSH runs the destination engine on the remote agent; PULL runs it locally
-against the remote source. On unfiltered walks without a deletion-count
-precheck, the source sends up to 512 directory listings per request. It
-stops after the listing that brings the reply to 1 MiB.
+against the remote source. For directory contents, the source sends root
+metadata and ignore rules immediately after negotiation. On unfiltered walks
+without a deletion-count precheck, it sends up to 1,024 directory listings
+per request, stopping after the listing that brings the reply to 1 MiB.
 
-Both directions request small files together (up to 1,024 files or 1 MiB per
-request). A request can span new or existing sibling directories that contain
-only regular files. Unchanged files and policy skips need no payload.
-Each requested file is verified and published separately. A later failure
-leaves earlier published files in place.
+Both directions batch files smaller than 1 MiB, up to 4,096 files and
+4 MiB of payload per request. A request can span new or existing sibling
+directories that contain only regular files. Unchanged files and policy
+skips need no payload. Each requested file is verified and published
+separately. A later failure leaves earlier published files in place.
 
 Both directions support filters and source
 `.syignore`, deletion, `--max-delete`, destination backups, `-H`, `-X`, `-A`,

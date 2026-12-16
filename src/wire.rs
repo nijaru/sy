@@ -27,8 +27,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const VERSION: u32 = 6;
-const DIRECTORY_PAGE: usize = 512;
+const VERSION: u32 = 7;
+const DIRECTORY_PAGE: usize = 1024;
 const DIRECTORY_BYTES: usize = 1024 * 1024;
 const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
@@ -239,9 +239,6 @@ enum Message {
         listing: Result<Vec<EntryWire>, String>,
     },
     DirectoryEnd,
-    ObserveDir {
-        rel: Vec<u8>,
-    },
     ObserveEntry {
         rel: Vec<u8>,
     },
@@ -663,12 +660,11 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
     }
 
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
-        self.send(
-            &Message::ObserveDir {
-                rel: path_bytes(rel),
-            },
-            rel,
-        )?;
+        // A tree source sends the root and ignore file immediately after
+        // negotiation. Named operands use the explicit entry lookup instead.
+        if !rel.as_os_str().is_empty() {
+            return self.observe_entry(rel);
+        }
         match self.recv(rel)? {
             Message::Observed { entry } => Ok(Some(observed_from_wire(entry, rel, false)?)),
             Message::FileError { message } => Err(SyncError::at(rel, message)),
@@ -702,12 +698,14 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
         }
     }
     fn root_ignore_rules(&mut self, source_rel: &Path) -> Result<Vec<FilterRule>, SyncError> {
-        self.send(
-            &Message::ReadIgnore {
-                rel: source_rel.as_os_str().as_bytes().to_vec(),
-            },
-            source_rel,
-        )?;
+        if !source_rel.as_os_str().is_empty() {
+            self.send(
+                &Message::ReadIgnore {
+                    rel: path_bytes(source_rel),
+                },
+                source_rel,
+            )?;
+        }
         match self.recv(source_rel)? {
             Message::IgnoreFile { data } => match data {
                 Some(bytes) => parse_ignore_rules(&bytes, &source_rel.join(".syignore")),
@@ -1226,14 +1224,41 @@ impl DirectoryWalk {
     }
 }
 
+fn send_ignore<R: Read, W: Write>(
+    io: &mut FrameIo<R, W>,
+    root: &Path,
+    rel: &Path,
+) -> io::Result<()> {
+    match read_root_ignore_bytes(root, rel) {
+        Ok(data) => io.write_message(&Message::IgnoreFile { data }),
+        Err(error) => io.write_message(&Message::FileError {
+            message: error.message,
+        }),
+    }
+}
+
 fn serve_loop<R: Read, W: Write>(
     io: &mut FrameIo<R, W>,
     root: &Path,
-    preserve_xattrs: bool,
-    preserve_acls: bool,
-    compress: bool,
-    allow_removal: bool,
+    options: &Options,
+    tree: bool,
 ) -> io::Result<Option<Message>> {
+    let preserve_xattrs = options.preserve_xattrs;
+    let preserve_acls = options.preserve_acls;
+    if tree {
+        let rel = Path::new("");
+        match crate::engine::observe_root_relative(root, rel, preserve_xattrs, preserve_acls) {
+            Ok(observed) => {
+                io.write_message(&Message::Observed {
+                    entry: entry_to_wire(&observed),
+                })?;
+                send_ignore(io, root, rel)?;
+            }
+            Err(error) => io.write_message(&Message::FileError {
+                message: error.message,
+            })?,
+        }
+    }
     let mut walk = DirectoryWalk::default();
     loop {
         match io.read_message()? {
@@ -1265,22 +1290,6 @@ fn serve_loop<R: Read, W: Write>(
                 }
                 io.write_message(&Message::DirectoryEnd)?;
             }
-            Message::ObserveDir { rel } => {
-                let rel_path = path_from_bytes(&rel);
-                match crate::engine::observe_root_relative(
-                    root,
-                    &rel_path,
-                    preserve_xattrs,
-                    preserve_acls,
-                ) {
-                    Ok(observed) => io.write_message(&Message::Observed {
-                        entry: entry_to_wire(&observed),
-                    })?,
-                    Err(error) => io.write_message(&Message::FileError {
-                        message: error.message,
-                    })?,
-                }
-            }
             Message::ObserveEntry { rel } => {
                 let rel_path = path_from_bytes(&rel);
                 match crate::engine::observe_entry_root_relative(
@@ -1303,16 +1312,8 @@ fn serve_loop<R: Read, W: Write>(
                     })?,
                 }
             }
-            Message::ReadIgnore { rel } => {
-                let rel_path = path_from_bytes(&rel);
-                match read_root_ignore_bytes(root, &rel_path) {
-                    Ok(data) => io.write_message(&Message::IgnoreFile { data })?,
-                    Err(error) => io.write_message(&Message::FileError {
-                        message: error.message,
-                    })?,
-                }
-            }
-            Message::GetFiles(files) => stream_files(io, root, files, compress)?,
+            Message::ReadIgnore { rel } => send_ignore(io, root, &path_from_bytes(&rel))?,
+            Message::GetFiles(files) => stream_files(io, root, files, options.compress)?,
             Message::SendSignature {
                 rel,
                 identity,
@@ -1332,7 +1333,7 @@ fn serve_loop<R: Read, W: Write>(
                 rel,
                 expected,
                 digest,
-            } if allow_removal => {
+            } if options.remove_source_files && !options.dry_run => {
                 let rel_path = path_from_bytes(&rel);
                 let reply = match remove_root_relative_entry(root, &rel_path, &expected, digest) {
                     Ok(()) => Message::RemoveOk,
@@ -1455,16 +1456,7 @@ pub fn run_stdio_blocking() -> Result<(), Box<dyn std::error::Error + Send + Syn
                 }
             }
             io.write_message(&Message::HelloOk)?;
-            if serve_loop(
-                &mut io,
-                &root_path,
-                options.preserve_xattrs,
-                options.preserve_acls,
-                options.compress,
-                options.remove_source_files && !options.dry_run,
-            )?
-            .is_some()
-            {
+            if serve_loop(&mut io, &root_path, &options, single_file.is_none())?.is_some() {
                 return Err(invalid_data("expected pull close").into());
             }
             io.write_message(&Message::Close)?;
@@ -1756,7 +1748,13 @@ pub fn run_pull_file(
         reader: io::BufReader::new(stdout),
         writer: io::BufWriter::new(stdin),
     };
-    if let Err(error) = hello_io(&mut io, DIRECTION_PULL, &parent, &options, None) {
+    if let Err(error) = hello_io(
+        &mut io,
+        DIRECTION_PULL,
+        &parent,
+        &options,
+        Some((&file_name, None)),
+    ) {
         drop(io);
         return finish_child(
             child,
@@ -1841,29 +1839,14 @@ pub fn run_push(
             },
         );
     }
-    let source = source_root.to_path_buf();
-    let preserve_xattrs = options.preserve_xattrs;
-    let preserve_acls = options.preserve_acls;
-    let compress = options.compress;
-    let allow_removal = options.remove_source_files && !options.dry_run;
-    let responder = std::thread::spawn(move || -> Result<Option<Message>, String> {
-        let mut io = io;
-        serve_loop(
-            &mut io,
-            &source,
-            preserve_xattrs,
-            preserve_acls,
-            compress,
-            allow_removal,
-        )
-        .map_err(|error| error.to_string())
-    });
-    let outcome = match responder.join() {
-        Ok(Ok(Some(Message::Outcome { stats, error }))) => outcome_from_wire(stats, error),
-        Ok(Ok(_)) => error_outcome("push agent ended without an outcome"),
-        Ok(Err(message)) => error_outcome(message),
-        Err(_) => error_outcome("wire responder panicked"),
+    let outcome = match serve_loop(&mut io, source_root, &options, single.is_none()) {
+        Ok(Some(Message::Outcome { stats, error })) => outcome_from_wire(stats, error),
+        Ok(_) => error_outcome("push agent ended without an outcome"),
+        Err(error) => error_outcome(error.to_string()),
     };
+    // Release both pipes before waiting: the agent may be draining an
+    // interrupted batch after reporting its outcome.
+    drop(io);
     finish_child(child, outcome)
 }
 
@@ -1986,7 +1969,7 @@ mod tests {
                 writer: io::sink(),
             };
             assert_eq!(
-                serve_loop(&mut source, Path::new(""), false, false, false, false).is_ok(),
+                serve_loop(&mut source, Path::new(""), &Options::default(), false).is_ok(),
                 reply == close
             );
         }
@@ -1997,14 +1980,14 @@ mod tests {
         let root = std::env::temp_dir().join(format!("sy-dir-pages-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         for i in 0..DIRECTORY_PAGE + 1 {
-            std::fs::create_dir(root.join(format!("d{i:03}"))).unwrap();
+            std::fs::create_dir(root.join(format!("d{i:04}"))).unwrap();
         }
         let mut requests = FrameIo {
             reader: io::empty(),
             writer: Vec::new(),
         };
         // The first page includes the root itself.
-        for rel in [String::new(), format!("d{:03}", DIRECTORY_PAGE - 1)] {
+        for rel in [String::new(), format!("d{:04}", DIRECTORY_PAGE - 1)] {
             requests
                 .write_message(&Message::ListDir {
                     rel: rel.into_bytes(),
@@ -2017,10 +2000,14 @@ mod tests {
             reader: requests.writer.as_slice(),
             writer: Vec::new(),
         };
-        serve_loop(&mut server, &root, false, false, false, false).unwrap();
+        serve_loop(&mut server, &root, &Options::default(), true).unwrap();
         std::fs::remove_dir_all(root).unwrap();
 
         let mut access = RemoteAccess::new(io::Cursor::new(server.writer), Vec::new());
+        let root = Path::new("");
+        assert_eq!(access.observe(root).unwrap().unwrap().kind, Kind::Directory);
+        assert!(access.root_ignore_rules(root).unwrap().is_empty());
+        assert!(access.io.borrow().writer.is_empty());
         access.enable_directory_readahead();
         let entries = access.list_dir(Path::new("")).unwrap();
         assert_eq!(entries.len(), DIRECTORY_PAGE + 1);
@@ -2158,10 +2145,6 @@ mod tests {
             reader: sent.writer.as_slice(),
             writer: io::sink(),
         };
-        assert!(matches!(
-            wire.read_message().unwrap(),
-            Message::ReadIgnore { .. }
-        ));
         assert!(matches!(
             wire.read_message().unwrap(),
             Message::ListDir { .. }

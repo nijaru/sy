@@ -1250,8 +1250,9 @@ fn new_entry_mode(source_mode: u32, preserve_permissions: bool, umask: u32) -> u
 }
 
 pub const DELTA_MIN_BYTES: u64 = 1024 * 1024;
-pub(crate) const BATCH_FILES: usize = 1024;
-pub(crate) const BATCH_BYTES: u64 = 1024 * 1024;
+pub(crate) const BATCH_FILES: usize = 4096;
+pub(crate) const BATCH_BYTES: u64 = 4 * 1024 * 1024;
+const BATCH_PATH_BYTES: usize = 1024 * 1024;
 
 #[derive(PartialEq, Eq)]
 enum FileAction {
@@ -1288,6 +1289,7 @@ impl FileRequest {
 struct FileBatch {
     files: Vec<FileRequest>,
     remaining: u64,
+    path_bytes: usize,
 }
 
 fn matching_entry<'a>(
@@ -2840,6 +2842,7 @@ impl<'a> Engine<'a> {
         let mut batch = FileBatch {
             files: Vec::new(),
             remaining: BATCH_BYTES,
+            path_bytes: BATCH_PATH_BYTES,
         };
         if !self.extend_batch(&mut batch, dir, sources, destinations) {
             return batch.files;
@@ -2924,9 +2927,13 @@ impl<'a> Engine<'a> {
                 FileAction::Copy
                     if source.size < DELTA_MIN_BYTES && source.size <= batch.remaining =>
                 {
-                    batch
-                        .files
-                        .push(FileRequest::new(dir.join(&source.name), source));
+                    let path = dir.join(&source.name);
+                    let len = path.as_os_str().len();
+                    if len > batch.path_bytes {
+                        return false;
+                    }
+                    batch.path_bytes -= len;
+                    batch.files.push(FileRequest::new(path, source));
                     batch.remaining -= source.size;
                     if batch.files.len() == BATCH_FILES {
                         return false;
@@ -4437,11 +4444,16 @@ mod tests {
             .collect();
         let batch = engine.file_batch(root, &sources, &[], None);
         assert_eq!(batch.len(), BATCH_FILES);
-        sources[0].size = BATCH_BYTES / 2;
-        sources[1].size = BATCH_BYTES / 2;
-        sources[3].size = 1;
+        let long_dir = PathBuf::from("x".repeat(1024));
+        let batch = engine.file_batch(&long_dir, &sources, &[], None);
+        assert_eq!(batch.len(), BATCH_PATH_BYTES / (1024 + 1 + 5));
+
+        for file in &mut sources[..8] {
+            file.size = BATCH_BYTES / 8;
+        }
+        sources[9].size = 1;
         let batch = engine.file_batch(root, &sources, &[], None);
-        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.len(), 9);
         assert_eq!(batch.iter().map(|file| file.size).sum::<u64>(), BATCH_BYTES);
     }
 
