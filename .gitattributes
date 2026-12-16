@@ -1,0 +1,3 @@
+# Keep project handoffs out of source archives.
+/handoff.md export-ignore
+/rex-migration-handoff.md export-ignore
