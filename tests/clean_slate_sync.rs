@@ -1831,6 +1831,53 @@ fn fresh_sibling_batches_stop_at_existing_files_links_and_byte_limits() {
 }
 
 #[test]
+fn sparse_sibling_updates_cross_directory_pages_in_both_directions() {
+    let base = tree("sparse-siblings");
+    let shim = ssh_shim(&base);
+    let src = base.join("src");
+    for i in 0..75 {
+        let dir = src.join(format!("d{i:02}"));
+        write(&dir.join("a"), "same");
+        write(&dir.join("b"), "new");
+    }
+    for push in [false, true] {
+        let dst = base.join(if push { "push" } else { "pull" });
+        for i in 0..75 {
+            let dir = dst.join(format!("d{i:02}"));
+            write(&dir.join("a"), "keep");
+            write(&dir.join("aa"), "extra");
+            write(&dir.join("b"), if i % 3 == 0 { "old!" } else { "new" });
+        }
+        let from = contents_arg(&src);
+        let to = dst.to_string_lossy().into_owned();
+        let (from, to) = if push {
+            (from, format!("fake:{to}"))
+        } else {
+            (format!("fake:{from}"), to)
+        };
+        let out = run_with_shim(&shim, &["--size-only", "--delete", &from, &to]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            summary.contains("25 updated, 125 skipped, 75 deleted"),
+            "{summary}"
+        );
+        assert!(summary.contains(", 75 bytes,"), "{summary}");
+        for i in 0..75 {
+            let dir = dst.join(format!("d{i:02}"));
+            assert_eq!(fs::read(dir.join("a")).unwrap(), b"keep");
+            assert_eq!(fs::read(dir.join("b")).unwrap(), b"new");
+            assert!(!dir.join("aa").exists());
+        }
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn remote_batches_cross_limits_and_respect_selection() {
     let base = tree("remote-batches");
     let shim = ssh_shim(&base);

@@ -669,15 +669,12 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
         listing.as_deref().ok()
     }
 
-    fn request_prefetched_files(&mut self, count: usize) -> Result<(), SyncError> {
-        let mut requests = Vec::new();
-        for (dir, listing) in self.directories.iter().take(count) {
-            let entries = listing.as_ref().map_err(Clone::clone)?;
-            requests.extend(
-                entries
-                    .iter()
-                    .map(|file| FileRequest::new(dir.join(&file.name), file)),
-            );
+    fn request_prefetched_files(&mut self, selected: &[(usize, usize)]) -> Result<(), SyncError> {
+        let mut requests = Vec::with_capacity(selected.len());
+        for &(directory, index) in selected {
+            let (dir, listing) = &self.directories[directory];
+            let file = &listing.as_ref().map_err(Clone::clone)?[index];
+            requests.push(FileRequest::new(dir.join(&file.name), file));
         }
         self.send_files(requests, Path::new(""))
     }
@@ -1680,8 +1677,8 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for SubdirAccess<'_, R,
         self.inner.prefetched_dir(index, &self.mapped(rel))
     }
 
-    fn request_prefetched_files(&mut self, count: usize) -> Result<(), SyncError> {
-        self.inner.request_prefetched_files(count)
+    fn request_prefetched_files(&mut self, selected: &[(usize, usize)]) -> Result<(), SyncError> {
+        self.inner.request_prefetched_files(selected)
     }
 
     fn enable_directory_readahead(&mut self) {
@@ -2053,11 +2050,12 @@ mod tests {
 
     #[test]
     fn batch_preserves_publication_order_on_source_change() {
-        check_batch_failure(["a", "b", "c"]);
-        check_batch_failure(["a/x", "b/y", "c/z"]);
+        check_batch_failure(["a", "b", "c"], false);
+        check_batch_failure(["a/x", "b/y", "c/z"], false);
+        check_batch_failure(["a/x", "b/y", "c/z"], true);
     }
 
-    fn check_batch_failure(names: [&str; 3]) {
+    fn check_batch_failure(names: [&str; 3], sparse: bool) {
         let root = std::env::temp_dir().join(format!("sy-batch-change-{}", std::process::id()));
         let dest = root.join("dest");
         std::fs::create_dir(&root).unwrap();
@@ -2065,6 +2063,11 @@ mod tests {
             let path = root.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, name).unwrap();
+        }
+        if sparse {
+            for dir in ["a", "b", "c"] {
+                std::fs::write(root.join(dir).join("keep"), b"same").unwrap();
+            }
         }
         let mut replies = FrameIo {
             reader: io::empty(),
@@ -2091,7 +2094,7 @@ mod tests {
             requests.extend(
                 entries
                     .iter()
-                    .filter(|e| e.kind == Kind::File)
+                    .filter(|e| e.kind == Kind::File && e.name != "keep")
                     .map(|entry| FileRequest::new(dir.join(&entry.name), entry)),
             );
         }
@@ -2104,7 +2107,17 @@ mod tests {
         let mut access = RemoteAccess::new(io::Cursor::new(replies.writer), Vec::new());
         let root_entry =
             crate::engine::observe_root_relative(&root, Path::new(""), false, false).unwrap();
-        let outcome = run_remote(&mut access, &dest, Some(root_entry), Options::default());
+        if sparse {
+            for dir in ["a", "b", "c"] {
+                std::fs::create_dir_all(dest.join(dir)).unwrap();
+                std::fs::write(dest.join(dir).join("keep"), b"same").unwrap();
+            }
+        }
+        let options = Options {
+            size_only: sparse,
+            ..Options::default()
+        };
+        let outcome = run_remote(&mut access, &dest, Some(root_entry), options);
         let error = outcome.error.unwrap();
         assert_eq!(error.path, Path::new(names[1]));
         assert!(error.message.contains("changed before read"));
@@ -2114,10 +2127,16 @@ mod tests {
             names[0].as_bytes()
         );
         assert!(!dest.join(names[1]).exists());
-        assert!(!dest.join("c").exists());
+        if sparse {
+            assert!(!dest.join(names[2]).exists());
+            assert_eq!(outcome.stats.files_skipped, 2);
+        } else {
+            assert!(!dest.join("c").exists());
+        }
         let failed_parent = dest.join(names[1]).parent().unwrap().to_owned();
         for entry in std::fs::read_dir(failed_parent).unwrap() {
-            assert_eq!(entry.unwrap().path(), dest.join(names[0]));
+            let expected = if sparse { "b/keep" } else { names[0] };
+            assert_eq!(entry.unwrap().path(), dest.join(expected));
         }
         let sent = access.io.borrow();
         let mut wire = FrameIo {

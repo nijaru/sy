@@ -1266,6 +1266,19 @@ pub trait SourceInput {
     fn finish(&mut self, observed: &Observed) -> Result<(), SyncError>;
 }
 
+fn matching_entry<'a>(
+    dest: &mut std::iter::Peekable<impl Iterator<Item = &'a Observed>>,
+    source: &Observed,
+) -> Option<&'a Observed> {
+    while dest
+        .peek()
+        .is_some_and(|entry| entry.name.as_bytes() < source.name.as_bytes())
+    {
+        dest.next();
+    }
+    dest.next_if(|entry| entry.name == source.name)
+}
+
 pub trait SourceAccess {
     /// Request these whole files together. The next opens consume them in
     /// order, with the normal per-file checks and publication boundaries.
@@ -1283,8 +1296,8 @@ pub trait SourceAccess {
     fn prefetched_dir(&self, _index: usize, _rel: &Path) -> Option<&[Observed]> {
         None
     }
-    /// Request every file in the next count listings, in traversal order.
-    fn request_prefetched_files(&mut self, _count: usize) -> Result<(), SyncError> {
+    /// Request (listing, entry) indices from the current page in walk order.
+    fn request_prefetched_files(&mut self, _selected: &[(usize, usize)]) -> Result<(), SyncError> {
         Ok(())
     }
     /// The normal unfiltered walk visits every source directory in raw-name
@@ -1739,6 +1752,7 @@ fn run_with_source_at(
         root_observed.as_ref(),
         dest_root_observed.as_ref(),
         dest_root_created,
+        None,
     );
     engine.finish()
 }
@@ -2187,6 +2201,12 @@ struct PendingDirectory {
     created: bool,
 }
 
+struct Siblings<'a> {
+    parent: &'a Path,
+    sources: &'a [Observed],
+    destinations: &'a [Observed],
+}
+
 struct Engine<'a> {
     access: &'a mut dyn SourceAccess,
     options: Options,
@@ -2560,6 +2580,7 @@ impl<'a> Engine<'a> {
         source_obs: Option<&Observed>,
         dest_obs: Option<&Observed>,
         dest_created: bool,
+        siblings: Option<Siblings<'_>>,
     ) -> bool {
         // Hold this directory's destination FD for the whole
         // subtree so per-entry parent opens, identity checks,
@@ -2577,8 +2598,14 @@ impl<'a> Engine<'a> {
         } else {
             false
         };
-        let result =
-            self.process_directory_inner(rel, dest_dir, source_obs, dest_obs, dest_created);
+        let result = self.process_directory_inner(
+            rel,
+            dest_dir,
+            source_obs,
+            dest_obs,
+            dest_created,
+            siblings,
+        );
         if pushed {
             self.dest_dir_stack.pop();
         }
@@ -2592,10 +2619,34 @@ impl<'a> Engine<'a> {
         source_obs: Option<&Observed>,
         dest_obs: Option<&Observed>,
         dest_created: bool,
+        siblings: Option<Siblings<'_>>,
     ) -> bool {
         if !self.check_cancelled(rel) {
             return false;
         }
+        let batch = !self.options.dry_run && self.access.batches_files();
+        // Plan before popping a successful listing from the page. Otherwise
+        // retain normal source-first discovery and error ordering.
+        let planned = match siblings {
+            Some(siblings)
+                if batch
+                    && !self.access.files_pending()
+                    && self.access.prefetched_dir(0, rel).is_some() =>
+            {
+                let entries = match self.take_dest_listing(rel, dest_dir) {
+                    Ok(entries) => entries,
+                    Err(error) => return self.fail_error(error),
+                };
+                let selected = self.directory_batch(siblings, &entries);
+                if selected.len() > 1 {
+                    if let Err(error) = self.access.request_prefetched_files(&selected) {
+                        return self.fail_error(error);
+                    }
+                }
+                Some(entries)
+            }
+            _ => None,
+        };
         let source_entries = match self
             .source_listings
             .remove(rel)
@@ -2604,16 +2655,18 @@ impl<'a> Engine<'a> {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
-        let dest_entries = match self.take_dest_listing(rel, dest_dir) {
-            Ok(entries) => entries,
-            Err(error) => return self.fail_error(error),
+        let dest_entries = match planned {
+            Some(entries) => entries,
+            None => match self.take_dest_listing(rel, dest_dir) {
+                Ok(entries) => entries,
+                Err(error) => return self.fail_error(error),
+            },
         };
         let previous_deletes = self.deletes.len();
         let mut dest_only = Vec::new();
-        let batch = !self.options.dry_run && self.access.batches_files();
-        // Cross-directory requests assume empty, newly created directories.
-        // Don't silently skip a queued reply if another writer arrived.
-        if batch && self.access.files_pending() && !dest_entries.is_empty() {
+        // Existing leaves reuse their planning listing. Newly created leaves
+        // must still be empty when reached, or queued replies may not match.
+        if batch && dest_created && self.access.files_pending() && !dest_entries.is_empty() {
             return self.fail(rel, "destination directory changed during sync");
         }
         let mut source_index = 0usize;
@@ -2657,27 +2710,28 @@ impl<'a> Engine<'a> {
                 }
                 continue;
             }
-            if batch && !self.access.files_pending() {
-                let siblings = &source_entries[source_index - 1..];
-                if source.kind == Kind::File {
-                    let (count, _) = self.file_batch(rel, siblings, remaining_dest, BATCH_BYTES);
-                    if count > 1 {
-                        if let Err(error) = self.access.request_files(rel, &siblings[..count]) {
-                            return self.fail_error(error);
-                        }
-                    }
-                } else if source.kind == Kind::Directory && dest.is_none() {
-                    let count = self.fresh_directory_batch(rel, siblings, remaining_dest);
-                    if count > 1 {
-                        if let Err(error) = self.access.request_prefetched_files(count) {
-                            return self.fail_error(error);
-                        }
+            let siblings = &source_entries[source_index - 1..];
+            if batch && source.kind == Kind::File && !self.access.files_pending() {
+                let count = self.file_batch(rel, siblings, remaining_dest);
+                if count > 1 {
+                    if let Err(error) = self.access.request_files(rel, &siblings[..count]) {
+                        return self.fail_error(error);
                     }
                 }
             }
             let dest_path = dest_dir.join(&source.name);
             let handled = match source.kind {
-                Kind::Directory => self.handle_directory(&child_rel, &dest_path, source, dest),
+                Kind::Directory => self.handle_directory(
+                    &child_rel,
+                    &dest_path,
+                    source,
+                    dest,
+                    Siblings {
+                        parent: rel,
+                        sources: siblings,
+                        destinations: remaining_dest,
+                    },
+                ),
                 Kind::File => self.handle_file(&child_rel, &dest_path, source, dest),
                 Kind::Symlink => self.handle_symlink(&child_rel, &dest_path, source, dest),
                 Kind::Special => self.fail(
@@ -2722,6 +2776,7 @@ impl<'a> Engine<'a> {
         dest_path: &Path,
         source: &Observed,
         dest: Option<&Observed>,
+        siblings: Siblings<'_>,
     ) -> bool {
         let mut created = false;
         match dest {
@@ -2772,53 +2827,99 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.process_directory(rel, dest_path, Some(source), dest, created)
+        self.process_directory(rel, dest_path, Some(source), dest, created, Some(siblings))
     }
 
     // Only combine complete leaf directories already in the current page.
     // This guarantees the walk won't need another RPC between file replies.
-    fn fresh_directory_batch(
-        &self,
-        dir: &Path,
-        sources: &[Observed],
-        destinations: &[Observed],
-    ) -> usize {
-        let mut remaining_files = BATCH_FILES;
-        let mut remaining_bytes = BATCH_BYTES;
-        let mut count = 0;
-        for source in sources {
-            if source.kind != Kind::Directory
-                || destinations
-                    .first()
-                    .is_some_and(|dest| dest.name.as_bytes() <= source.name.as_bytes())
-            {
+    fn directory_batch(
+        &mut self,
+        siblings: Siblings<'_>,
+        current: &[Observed],
+    ) -> Vec<(usize, usize)> {
+        let Siblings {
+            parent,
+            sources,
+            destinations,
+        } = siblings;
+        let mut selected = Vec::new();
+        let mut remaining = BATCH_BYTES;
+        let mut dest = destinations.iter().peekable();
+        // Bound retained destination listings independently of the source page.
+        let mut slots = 4096;
+        for (directory, source) in sources.iter().enumerate() {
+            if source.kind != Kind::Directory || self.options.cancelled.load(Ordering::Acquire) {
                 break;
             }
-            let rel = dir.join(&source.name);
-            let Some(files) = self.access.prefetched_dir(count, &rel) else {
+            let rel = parent.join(&source.name);
+            let Some(files) = self.access.prefetched_dir(directory, &rel) else {
                 break;
             };
-            if files.is_empty() || files.len() > remaining_files {
+            if files.iter().any(|file| file.kind != Kind::File) {
                 break;
             }
-            let (selected, left) = self.file_batch(&rel, files, &[], remaining_bytes);
-            if selected != files.len() {
+            let existing = matching_entry(&mut dest, source);
+            let listing = if directory == 0 {
+                None
+            } else if let Some(entry) = existing {
+                if entry.kind != Kind::Directory
+                    || self.dest_listings.contains_key(&rel)
+                    || self.options.preserve_xattrs
+                    || self.options.preserve_acls
+                {
+                    break;
+                }
+                // Leave access failures to the normal walk, which can widen
+                // permissions and must report errors in traversal order.
+                let Some(fd) = self.dest_fd_for(&rel) else {
+                    break;
+                };
+                let Ok(entries) = read_dir_fd(&fd, &rel, false, false) else {
+                    break;
+                };
+                if entries.capacity() > slots {
+                    break;
+                }
+                slots -= entries.capacity();
+                Some(entries)
+            } else {
+                None
+            };
+            let targets = if directory == 0 {
+                current
+            } else {
+                listing.as_deref().unwrap_or_default()
+            };
+            let mut entries = targets.iter().peekable();
+            let complete = files.iter().enumerate().all(|(index, file)| {
+                if self.options.preserve_hardlinks && file.nlink > 1 {
+                    return false;
+                }
+                match self.file_action(file, matching_entry(&mut entries, file)) {
+                    FileAction::QuickMatch | FileAction::Skip => true,
+                    FileAction::Copy if file.size < DELTA_MIN_BYTES && file.size <= remaining => {
+                        selected.push((directory, index));
+                        remaining -= file.size;
+                        selected.len() < BATCH_FILES
+                    }
+                    _ => false,
+                }
+            });
+            // Reuse this exact observation for execution, including skips.
+            // The normal walk still verifies each directory and publication.
+            if let Some(entries) = listing {
+                self.dest_listings.insert(rel, entries);
+            }
+            // An unchanged leaf should not trigger speculative sibling opens.
+            if !complete || selected.is_empty() {
                 break;
             }
-            remaining_bytes = left;
-            remaining_files -= files.len();
-            count += 1;
         }
-        count
+        selected
     }
 
-    fn file_batch(
-        &self,
-        dir: &Path,
-        sources: &[Observed],
-        destinations: &[Observed],
-        mut remaining: u64,
-    ) -> (usize, u64) {
+    fn file_batch(&self, dir: &Path, sources: &[Observed], destinations: &[Observed]) -> usize {
+        let mut remaining = BATCH_BYTES;
         let mut dest = destinations.iter().peekable();
         let mut count = 0;
         for source in sources.iter().take(BATCH_FILES) {
@@ -2830,20 +2931,14 @@ impl<'a> Engine<'a> {
             {
                 break;
             }
-            while dest
-                .peek()
-                .is_some_and(|entry| entry.name.as_bytes() < source.name.as_bytes())
-            {
-                dest.next();
-            }
-            let existing = dest.next_if(|entry| entry.name == source.name);
+            let existing = matching_entry(&mut dest, source);
             if self.file_action(source, existing) != FileAction::Copy {
                 break;
             }
             remaining -= source.size;
             count += 1;
         }
-        (count, remaining)
+        count
     }
 
     fn file_action(&self, source: &Observed, dest: Option<&Observed>) -> FileAction {

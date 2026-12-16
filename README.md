@@ -239,11 +239,11 @@ against the remote source. On unfiltered walks without a deletion-count
 precheck, the source sends up to 64 directory listings per request. It
 stops after the listing that brings the reply to 1 MiB.
 
-Both directions request adjacent small files together (up to 64 files or
-1 MiB per request). A request can span new sibling directories when all
-their entries are regular files selected for copying. Each file is verified
-and published separately. A later failure leaves earlier published files
-in place.
+Both directions request small files together (up to 64 files or 1 MiB per
+request). A request can span new or existing sibling directories that contain
+only regular files. Unchanged files and policy skips need no payload.
+Each requested file is verified and published separately. A later failure
+leaves earlier published files in place.
 
 Both directions support filters and source
 `.syignore`, deletion, `--max-delete`, destination backups, `-H`, `-X`, `-A`,
