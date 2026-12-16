@@ -50,6 +50,18 @@ class PipeTests(unittest.TestCase):
             self.assertEqual(output.buffer.getvalue(), data)
             timer.sleep.assert_called_once_with(0.03)
 
+    def test_rate_serializes_burst_without_repeating_latency(self):
+        output = io.BytesIO()
+        data = b"x" * 131072
+        with patch.object(pipe_peer, "time") as timer:
+            timer.monotonic.return_value = 0
+            total = pipe_peer.relay(io.BytesIO(data), 0.125, 65536, output)
+        self.assertEqual(total, len(data))
+        self.assertEqual(output.getvalue(), data)
+        self.assertEqual(
+            [call.args[0] for call in timer.sleep.call_args_list], [1.125, 2.125]
+        )
+
     def test_deletion_preview_requires_counts_and_itemized_names(self):
         manifest = {"keep": [1, "digest"]}
         basis = {**manifest, **{f"file{i}": [1024, "digest"] for i in range(128)}}
@@ -100,7 +112,7 @@ class PipeTests(unittest.TestCase):
             (src / "file").write_bytes(b"new")
             (basis / "file").write_bytes(b"old")
 
-        def measure(tool, binary, direction, operation, delay, src, dest, shim):
+        def measure(tool, binary, direction, operation, delay, src, dest, shim, rate):
             self.assertEqual((dest / "file").read_bytes(), b"old")
             if binary:
                 shutil.copy2(src / "file", dest)

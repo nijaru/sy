@@ -3,9 +3,9 @@
 
 import argparse
 import os
-from pathlib import Path
 import subprocess
 import tempfile
+from pathlib import Path
 
 
 def check(binary, root, mode, case):
@@ -43,7 +43,9 @@ def check(binary, root, mode, case):
         ("peer:" if mode == "pull" else "") + str(src) + "/",
         ("peer:" if mode == "push" else "") + str(dst),
     ]
-    result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
+    result = subprocess.run(
+        args, check=False, env=env, capture_output=True, text=True, timeout=30
+    )
     operation = {
         "spill": "deferred sync plan",
         "whole": "cannot write staging file",

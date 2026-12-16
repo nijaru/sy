@@ -26,6 +26,7 @@ CASES = [
         "edit",
         "flat-sparse",
         "large",
+        "holes",
         "delta",
     )
 ] + [("pull", op) for op in ("dense", "nested-edit", "flat-edit", "delete")]
@@ -40,6 +41,17 @@ def fixture(src, basis, operation):
         for i in range(128):
             path = basis / f"file{i}"
             path.write_bytes(bytes([i]) * 1024)
+        return
+    if operation == "holes":
+        path = src / "blob"
+        with path.open("wb") as f:
+            for offset in (0, 4 << 20):
+                f.seek(offset)
+                f.write(random.Random(offset).randbytes(4096))
+            f.truncate(8 << 20)
+            os.fsync(f.fileno())
+        if allocated(path) >= path.stat().st_size // 2:
+            raise ValueError("fixture filesystem did not preserve holes")
         return
     if operation in ("large", "delta"):
         path = src / "blob"
@@ -136,7 +148,11 @@ def verify_output(tool, operation, stdout, manifest, basis):
         raise ValueError(f"{tool}: {proof}")
 
 
-def measure(tool, binary, direction, operation, delay, src, dest, shim):
+def allocated(path):
+    return path.stat().st_blocks * 512
+
+
+def measure(tool, binary, direction, operation, delay, src, dest, shim, rate=0):
     args = [binary, "-a"]
     if tool == "rsync":
         args.extend(["-e", "ssh"])
@@ -156,6 +172,8 @@ def measure(tool, binary, direction, operation, delay, src, dest, shim):
         PATH=f"{shim}:{os.environ['PATH']}",
         BENCH_BINARY=binary,
         BENCH_DELAY_MS=str(delay),
+        BENCH_RATE=str(rate),
+        BENCH_COUNTS=str(shim / "counts.json"),
     )
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
@@ -167,10 +185,20 @@ def measure(tool, binary, direction, operation, delay, src, dest, shim):
     if result.returncode:
         raise RuntimeError(f"{args}: {result.stderr} {result.stdout[-500:]}")
     cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
-    return {"tool": tool, "ms": ms, "cpu_ms": cpu * 1000}, result.stdout
+    sample = {"tool": tool, "ms": ms, "cpu_ms": cpu * 1000}
+    if rate:
+        report = Path(env["BENCH_COUNTS"])
+        sample["wire_bytes"] = json.loads(report.read_text())
+        report.unlink()
+    if operation == "holes":
+        with (dest / "blob").open("rb") as f:
+            os.fsync(f.fileno())
+        sample["source_allocated"] = allocated(src / "blob")
+        sample["dest_allocated"] = allocated(dest / "blob")
+    return sample, result.stdout
 
 
-def run_case(root, binaries, direction, operation, delays, iterations):
+def run_case(root, binaries, direction, operation, delays, iterations, rate=0):
     src, basis, dest = (root / name for name in ("src", "basis", "dest"))
     fixture(src, basis, operation)
     source = snapshot(src)
@@ -186,7 +214,15 @@ def run_case(root, binaries, direction, operation, delays, iterations):
                 unchanged = expected == original
                 before = benchmark.file_observations(str(dest)) if unchanged else None
                 sample, stdout = measure(
-                    tool, binaries[tool], direction, operation, delay, src, dest, root
+                    tool,
+                    binaries[tool],
+                    direction,
+                    operation,
+                    delay,
+                    src,
+                    dest,
+                    root,
+                    rate,
                 )
                 verify_output(tool, operation, stdout, source[0], original[0])
                 if snapshot(dest) != expected or snapshot(src) != source:
@@ -217,12 +253,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sy-binary", type=Path, default=benchmark.DEFAULT_SY_BINARY)
     parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument(
+        "--bytes-per-second",
+        type=int,
+        default=0,
+        help="per-direction pipe cap; 0 disables pacing and byte counts",
+    )
     parser.add_argument("--delay-ms", type=int, nargs="+", default=[0, 30])
     parser.add_argument(
         "--case", choices=[f"{d}-{op}" for d, op in CASES], action="append"
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.bytes_per_second < 0:
+        parser.error("rate must be nonnegative")
     if args.iterations < 1 or min(args.delay_ms) < 0:
         parser.error("iterations must be positive and delays nonnegative")
     if args.output.exists() or not args.output.parent.is_dir():
@@ -243,7 +287,13 @@ def main():
                 raise ValueError(f"cannot launch local ssh stand-in: {shim}")
             rows.extend(
                 run_case(
-                    root, binaries, direction, operation, args.delay_ms, args.iterations
+                    root,
+                    binaries,
+                    direction,
+                    operation,
+                    args.delay_ms,
+                    args.iterations,
+                    args.bytes_per_second,
                 )
             )
     for tool, binary in binaries.items():
@@ -252,6 +302,7 @@ def main():
     report = {
         "timestamp": datetime.now(UTC).isoformat(),
         "transport": "pipe-reply-delay",
+        "bytes_per_second_per_direction": args.bytes_per_second,
         "system": benchmark.get_system_info(),
         "versions": versions,
         "results": rows,

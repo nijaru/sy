@@ -99,7 +99,10 @@ runner with `--sy-binary`.
 
 The pipe runner launches `sy __serve` and `rsync --server` through an SSH
 stand-in. Its delay applies only to peer output. Report these results
-separately from live SSH and bandwidth-limited transfers. See
+separately from live SSH. Add `--bytes-per-second 8388608` for an 8 MiB/s cap
+in each direction and per-direction byte counts. The `push-holes` and
+`pull-holes` cases record allocated bytes for a file with holes;
+`flat-sparse` edits a subset of ordinary files. See
 [the benchmark notes](docs/clean-slate.md#benchmarks) for fixtures and checks.
 
 ## Changes
