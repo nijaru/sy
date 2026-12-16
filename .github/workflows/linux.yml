@@ -1,0 +1,67 @@
+name: Linux binaries
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install native musl C toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Build and test on the target architecture
+        run: |
+          cargo build --locked --release --bin sy
+          cargo test --locked --release
+      - name: Verify static executable
+        run: |
+          bin=target/$CARGO_BUILD_TARGET/release/sy
+          file "$bin"
+          readelf -lW "$bin" > program-headers
+          readelf -dW "$bin" > dynamic-section
+          if grep INTERP program-headers || grep '(NEEDED)' dynamic-section; then
+            echo '::error::Linux binary requires a dynamic loader or shared library'
+            exit 1
+          fi
+      - name: Package tested binary
+        if: inputs.package
+        run: |
+          mkdir dist
+          tar czf "dist/sy-$CARGO_BUILD_TARGET.tar.gz" -C "target/$CARGO_BUILD_TARGET/release" sy
+          cd dist
+          sha256sum "sy-$CARGO_BUILD_TARGET.tar.gz" > "sy-$CARGO_BUILD_TARGET.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        if: inputs.package
+        with:
+          name: sy-${{ matrix.target }}
+          path: dist/sy-${{ matrix.target }}.tar.gz*
+          if-no-files-found: error

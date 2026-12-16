@@ -5,13 +5,18 @@ CLI and a private remote protocol.
 
 > [!WARNING]
 > **Unreleased rewrite.** This checkout replaces the 0.6.x engine and is
-> not CLI or wire compatible with released builds. Use the same build on
+> not CLI or wire compatible with released builds. Use the same revision on
 > both ends of SSH and test on disposable copies before relying on it.
 
 ## Build
 
 Linux and macOS only, with stable Rust (edition 2021). Remote sync also needs
 `ssh` and a matching `sy` on the remote host's `PATH`.
+
+The release workflow builds one static Linux binary per architecture
+(x86-64 and ARM64) and a native macOS binary for Apple silicon. The Linux
+downloads bundle musl and need no system libc. Building from source uses
+your native Rust target by default, including glibc on most Linux systems.
 
 ```bash
 cargo build --locked --release

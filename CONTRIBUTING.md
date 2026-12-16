@@ -34,8 +34,9 @@ cargo test --offline --locked
 ```
 
 [CI](.github/workflows/ci.yml) owns the Linux/macOS test matrix, static musl
-build check, `cargo deny`, and man-page drift. Test filesystem behavior on
-Linux and macOS; a macOS run does not prove Linux semantics. Use a native disk
+release tests on native x86-64 and ARM64 runners, `cargo deny`, and man-page
+drift. Test filesystem behavior on Linux and macOS; a macOS run does not
+prove Linux semantics. Use a native disk
 filesystem (for example `/var/tmp`) rather than a temp directory that hides
 rename or sync behavior.
 
@@ -50,11 +51,14 @@ git diff --exit-code man/sy.1
 ## Linux resource check
 
 Run the release binary on a native disk filesystem with cgroup v2, a systemd
-user manager, Bash and GNU coreutils. No sudo or network access is needed.
+user manager, Bash and GNU coreutils. Use the unpacked static release candidate
+or build it with the matching Rust musl target and `musl-gcc`. The check itself
+needs no sudo or network access.
 
 ```sh
-cargo build --release --locked --bin sy
-TMPDIR=/var/tmp python3 scripts/check_resources.py --sy-binary target/release/sy
+target="$(uname -m)-unknown-linux-musl"
+cargo build --release --locked --bin sy --target "$target"
+TMPDIR=/var/tmp python3 scripts/check_resources.py --sy-binary "target/$target/release/sy"
 ```
 
 The local case combines 70,000 matching files, 132 nested directories and
