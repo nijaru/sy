@@ -75,9 +75,11 @@ tmpfs in a private mount namespace. Do not run it with sudo.
 
 ## Benchmarks
 
-Use an idle host and record the filesystem, tool versions and flags. Use disposable `/var/tmp` fixtures, interleave sy and
-rsync runs, and verify destination contents outside timing. Keep reusable
-build caches and remove scratch trees after runs.
+Use an idle host and record the filesystem, tool versions and flags.
+The local script runs the four [README cases](README.md#local-performance)
+by default. It alternates sy and rsync and verifies each copy outside timing.
+To time an installed release instead of a local build, prefix the
+`BENCH_ROOT` command with `BENCH_BINARY="$(command -v sy)"`.
 
 ```sh
 cargo build --locked --release

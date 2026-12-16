@@ -102,6 +102,22 @@ removal: checking and unlinking aren't atomic.
 Exit status is `0` for success, `1` for a sync error and `2` for invalid usage.
 Run `sy --help` for all options.
 
+## Local performance
+
+Median time for 2,800 files of 1 KiB each, using `-a` on Linux (Btrfs,
+Core i9-13900KF). Each tool ran six times per case, alternating order.
+
+| Local copy | sy 0.7.0 (GNU) | rsync 3.5.2 |
+|---|---:|---:|
+| First copy into 700 subdirectories | 58.1 ms | 107.7 ms |
+| Update every file in those directories | 90.4 ms | 140.7 ms |
+| Repeat with no changes | 19.6 ms | 64.3 ms |
+| Update every file in one directory | 81.3 ms | 126.5 ms |
+
+These are warm-cache, small-file workloads, not SSH or large-file results.
+The [benchmark](CONTRIBUTING.md#benchmarks) checks the copied files outside
+the timed run.
+
 ## Moving from 0.6.x
 
 Upgrade both SSH endpoints together. The wire protocol and CLI changed.
