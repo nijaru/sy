@@ -1,7 +1,6 @@
 """Run with python3 -m unittest discover -s scripts -p 'test_benchmark*.py'."""
 
 import io
-import json
 import shutil
 import tempfile
 import threading
@@ -53,24 +52,36 @@ class PipeTests(unittest.TestCase):
 
     def test_deletion_preview_requires_counts_and_itemized_names(self):
         manifest = {"keep": [1, "digest"]}
-        summary = {
-            "type": "summary",
-            "files_deleted": 128,
-            "files_skipped": 1,
-            "bytes_transferred": 0,
-        }
-        pipe.verify_output("sy", "delete", json.dumps(summary), manifest)
-        for key in summary:
+        basis = {**manifest, **{f"file{i}": [1024, "digest"] for i in range(128)}}
+        summary = (
+            "0 created, 0 updated, 1 skipped, 128 deleted, "
+            "0 backups, 0 dirs, 0 bytes, 0 sources removed"
+        )
+        pipe.verify_output("sy", "delete", summary, manifest, basis)
+        for field in ("128 deleted", "1 skipped", "0 bytes", "0 updated"):
             with self.assertRaises(ValueError):
                 pipe.verify_output(
-                    "sy", "delete", json.dumps({**summary, key: 2}), manifest
+                    "sy", "delete", summary.replace(field, "2"), manifest, basis
                 )
         lines = ["SYBENCH|.d         |0|./", "SYBENCH|.f         |0|keep"]
         lines.extend(f"SYBENCH|*deleting  |0|file{i}" for i in range(128))
-        pipe.verify_output("rsync", "delete", "\n".join(lines), manifest)
+        pipe.verify_output("rsync", "delete", "\n".join(lines), manifest, basis)
         lines[-1] = lines[-2]
         with self.assertRaises(ValueError):
-            pipe.verify_output("rsync", "delete", "\n".join(lines), manifest)
+            pipe.verify_output("rsync", "delete", "\n".join(lines), manifest, basis)
+
+    def test_sparse_summary_counts_only_changed_files(self):
+        basis = {"dir": None, "dir/a": [1, "old"], "dir/b": [1, "same"]}
+        source = {**basis, "dir/a": [1, "new"]}
+        summary = (
+            "0 created, 1 updated, 1 skipped, 0 deleted, "
+            "0 backups, 0 dirs, 1 bytes, 0 sources removed\n"
+        )
+        pipe.verify_output("sy", "edit", summary, source, basis)
+        with self.assertRaises(ValueError):
+            pipe.verify_output(
+                "sy", "edit", summary.replace("1 bytes", "2 bytes"), source, basis
+            )
 
     def test_wide_fixture_separates_directory_times_from_creation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,7 +104,10 @@ class PipeTests(unittest.TestCase):
             self.assertEqual((dest / "file").read_bytes(), b"old")
             if binary:
                 shutil.copy2(src / "file", dest)
-            return {"tool": tool, "ms": 1}, ""
+            return {"tool": tool, "ms": 1}, (
+                "0 created, 1 updated, 0 skipped, 0 deleted, "
+                "0 backups, 0 dirs, 3 bytes, 0 sources removed"
+            )
 
         with (
             patch.object(pipe, "fixture", fixture),

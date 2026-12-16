@@ -11,7 +11,7 @@ import statistics
 import subprocess
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import benchmark
@@ -19,21 +19,27 @@ import benchmark
 CASES = [
     (direction, operation)
     for direction in ("push", "pull")
-    for operation in ("fresh", "flat", "unchanged", "edit", "large", "delta")
-] + [("pull", op) for op in ("dense", "nested-edit", "flat-edit", "delete", "checksum")]
+    for operation in (
+        "fresh",
+        "flat",
+        "unchanged",
+        "edit",
+        "flat-sparse",
+        "large",
+        "delta",
+    )
+] + [("pull", op) for op in ("dense", "nested-edit", "flat-edit", "delete")]
 
 
 def fixture(src, basis, operation):
     src.mkdir()
     basis.mkdir()
-    if operation in ("delete", "checksum"):
+    if operation == "delete":
         (src / "keep").write_bytes(b"k")
         shutil.copy2(src / "keep", basis)
         for i in range(128):
             path = basis / f"file{i}"
             path.write_bytes(bytes([i]) * 1024)
-            if operation == "checksum":
-                shutil.copy2(path, src)
         return
     if operation in ("large", "delta"):
         path = src / "blob"
@@ -45,12 +51,13 @@ def fixture(src, basis, operation):
                 f.write(b"z" * 65536)
             advance_time(path)
         return
-    if operation in ("flat", "flat-edit"):
+    if operation in ("flat", "flat-edit", "flat-sparse"):
         for i in range(2800):
             (src / f"file{i}").write_bytes(bytes([i % 4]) * 1024)
-        if operation == "flat-edit":
+        if operation != "flat":
             shutil.copytree(src, basis, dirs_exist_ok=True)
-            edit_files(src.iterdir())
+            stride = 40 if operation == "flat-sparse" else 1
+            edit_files(src / f"file{i}" for i in range(0, 2800, stride))
         return
     parent = src
     if operation == "nested-edit":
@@ -91,11 +98,28 @@ def snapshot(root):
     return manifest, {name: (root / name).stat().st_mtime_ns for name in manifest}
 
 
-def verify_output(tool, operation, stdout, manifest):
-    if operation not in ("unchanged", "checksum", "delete"):
-        return
+def verify_output(tool, operation, stdout, manifest, basis):
     deleting = operation == "delete"
-    if tool == "rsync" and deleting:
+    if tool == "sy":
+        files = {name: entry for name, entry in manifest.items() if entry is not None}
+        changed = [name for name in files if files[name] != basis.get(name)]
+        created = sum(name not in basis for name in changed)
+        dirs = sum(
+            name not in basis and entry is None for name, entry in manifest.items()
+        )
+        deleted = len(basis.keys() - manifest.keys()) if deleting else 0
+        size = sum(files[name][0] for name in changed)
+        expected = (
+            f"{created} created, {len(changed) - created} updated, "
+            f"{len(files) - len(changed)} skipped, {deleted} deleted, "
+            f"0 backups, {dirs} dirs, {size} bytes, 0 sources removed"
+        )
+        if stdout.strip() != expected:
+            raise ValueError(f"expected {expected!r}, got {stdout!r}")
+        return
+    if operation not in ("unchanged", "delete"):
+        return
+    if deleting:
         lines = stdout.splitlines()
         deleted = [line for line in lines if line.startswith("SYBENCH|*deleting")]
         if sorted(line.split("|", 3)[-1] for line in deleted) != sorted(
@@ -106,28 +130,16 @@ def verify_output(tool, operation, stdout, manifest):
     proof = benchmark.transfer_evidence(tool, stdout, manifest)
     if proof.status != "zero_file_payload":
         raise ValueError(f"{tool}: {proof}")
-    if tool == "sy":
-        summary = json.loads(stdout.splitlines()[-1])
-        if summary["files_deleted"] != (128 if deleting else 0) or summary[
-            "files_skipped"
-        ] != len(manifest):
-            raise ValueError(f"unexpected preview or skip counts: {summary}")
 
 
 def measure(tool, binary, direction, operation, delay, src, dest, shim):
-    args = [binary, "-a", "--no-perms"]
+    args = [binary, "-a"]
     if tool == "rsync":
         args.extend(["-e", "ssh"])
-    if operation in ("unchanged", "delete", "checksum"):
-        args.extend(
-            ["--json"]
-            if tool == "sy"
-            else ["-ii", f"--out-format={benchmark.RSYNC_FORMAT}"]
-        )
-    if operation in ("delete", "checksum"):
-        args.extend(["--dry-run", f"--{operation}"])
-        if tool == "sy" and operation == "delete":
-            args.append("--max-delete=unlimited")
+        if operation in ("unchanged", "delete"):
+            args.extend(["-ii", f"--out-format={benchmark.RSYNC_FORMAT}"])
+    if operation == "delete":
+        args.extend(["--dry-run", "--delete"])
     remote = "bench-peer:"
     args.extend(
         [
@@ -159,7 +171,7 @@ def run_case(root, binaries, direction, operation, delays, iterations):
     fixture(src, basis, operation)
     source = snapshot(src)
     original = snapshot(basis)
-    expected = original if operation in ("delete", "checksum") else source
+    expected = original if operation == "delete" else source
     for delay in delays:
         samples = []
         for i in range(iterations):
@@ -172,7 +184,7 @@ def run_case(root, binaries, direction, operation, delays, iterations):
                 sample, stdout = measure(
                     tool, binaries[tool], direction, operation, delay, src, dest, root
                 )
-                verify_output(tool, operation, stdout, source[0])
+                verify_output(tool, operation, stdout, source[0], original[0])
                 if snapshot(dest) != expected or snapshot(src) != source:
                     raise ValueError(f"{tool}/{operation}: tree or mtime mismatch")
                 if unchanged and benchmark.file_observations(str(dest)) != before:
@@ -232,7 +244,7 @@ def main():
         if benchmark.sha256_file(Path(binary)) != versions[f"{tool}_binary"]["sha256"]:
             raise RuntimeError(f"{tool} changed during run")
     report = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "transport": "pipe-reply-delay",
         "system": benchmark.get_system_info(),
         "versions": versions,

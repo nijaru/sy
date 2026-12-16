@@ -52,6 +52,9 @@ if __name__ == "__main__":
     # rsync can launch its remote shell with nonblocking stdout.
     os.set_blocking(sys.stdout.fileno(), True)
     command = peer_command(sys.argv[1:], os.environ["BENCH_BINARY"])
+    delay = int(os.environ["BENCH_DELAY_MS"]) / 1000
+    if not delay:
+        os.execv(command[0], command)
     with subprocess.Popen(command, stdout=subprocess.PIPE) as peer:
-        relay(peer.stdout, int(os.environ["BENCH_DELAY_MS"]) / 1000)
+        relay(peer.stdout, delay)
     sys.exit(peer.returncode)
