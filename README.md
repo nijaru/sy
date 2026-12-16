@@ -24,8 +24,8 @@ cargo build --locked --release
 The examples below assume the resulting `sy` is on your `PATH`. For SSH,
 the initiating host needs `ssh`, and the remote shell must find `sy` on its
 `PATH`. Build both from the same revision. The binaries can target different
-platforms. Until the release version changes, `sy --version` alone cannot
-distinguish this checkout from 0.6.1.
+platforms. Development builds can report the same version (`0.7.0`) even
+when built from different revisions.
 
 The release workflow targets Linux x86-64 (GNU and static musl), Linux
 ARM64 (static musl), and Apple silicon (macOS). On recent x86-64 glibc
