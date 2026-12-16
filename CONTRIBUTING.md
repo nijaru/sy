@@ -47,6 +47,23 @@ cargo run --locked --example man-gen
 git diff --exit-code man/sy.1
 ```
 
+## Linux resource check
+
+Run the release binary on a native disk filesystem with cgroup v2, a systemd
+user manager, Bash and GNU coreutils. No sudo or network access is needed.
+
+```sh
+cargo build --release --locked --bin sy
+TMPDIR=/var/tmp python3 scripts/check_resources.py --sy-binary target/release/sy
+```
+
+The local case combines 70,000 matching files with 132 nested directories
+under 64 MiB and 32 descriptors. PUSH and PULL each share 32 MiB across
+the client, agent and counting pipe, with 64 descriptors per process.
+The check compares manifests and summaries and requires source traffic for
+eight edited files to stay below the size of one whole file. Cgroup peaks
+include file cache, not just process RSS.
+
 ## Benchmarks
 
 Timed comparisons run on an idle desktop, never on a laptop, after checking

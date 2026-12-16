@@ -1733,6 +1733,42 @@ fn push_batch_reports_publication_failure_with_data_in_flight() {
 }
 
 #[test]
+fn deep_walk_reopens_evicted_parents_under_low_fd_limit() {
+    let base = tree("limited-fds");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let mut dir = src.clone();
+    for _ in 0..80 {
+        // Sorted after the child directory, so the copy needs the parent
+        // again after unwinding beyond the descriptor cache.
+        write(&dir.join("z"), "content");
+        dir.push("d");
+    }
+    for _ in 0..2 {
+        let out = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"ulimit -n 32 && exec "$@""#,
+                "limited-fds",
+                env!("CARGO_BIN_EXE_sy"),
+                "-a",
+            ])
+            .arg(format!("{}/", src.display()))
+            .arg(&dst)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    for depth in 0..80 {
+        assert_eq!(
+            fs::read(dst.join("d/".repeat(depth)).join("z")).unwrap(),
+            b"content"
+        );
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn remote_directory_pages_resume_after_files_and_deep_subtrees() {
     let base = tree("remote-directory-pages");
     let shim = ssh_shim(&base);

@@ -2604,22 +2604,16 @@ impl<'a> Engine<'a> {
         dest_created: bool,
         siblings: Option<Siblings<'_>>,
     ) -> bool {
-        // Hold this directory's destination FD for the whole
-        // subtree so per-entry parent opens, identity checks,
-        // listings, and finalization are fstatat/openat on the
-        // pinned FD instead of O(depth) re-walks from the root.
-        // Bounded: very deep trees fall back to walks past the cap.
-        let pushed = if self.dest_dir_stack.len() < 64 {
-            match self.dest_fd_for(rel) {
-                Some(fd) => {
-                    self.dest_dir_stack.push((rel.to_path_buf(), fd));
-                    true
-                }
-                None => false,
+        // Leave half the 32-FD release budget for roots, source handles,
+        // staging, listings and transport. Keep the active end of a deep
+        // walk hot; evicted ancestors can be reopened relative to the root.
+        const PINNED_DIRS: usize = 16;
+        if let Some(fd) = self.dest_fd_for(rel) {
+            if self.dest_dir_stack.len() == PINNED_DIRS {
+                self.dest_dir_stack.remove(0);
             }
-        } else {
-            false
-        };
+            self.dest_dir_stack.push((rel.to_path_buf(), fd));
+        }
         let result = self.process_directory_inner(
             rel,
             dest_dir,
@@ -2628,7 +2622,11 @@ impl<'a> Engine<'a> {
             dest_created,
             siblings,
         );
-        if pushed {
+        if self
+            .dest_dir_stack
+            .last()
+            .is_some_and(|(path, _)| path == rel)
+        {
             self.dest_dir_stack.pop();
         }
         result

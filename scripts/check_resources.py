@@ -3,14 +3,13 @@
 
 import argparse
 import hashlib
-import json
 import os
-from pathlib import Path
 import random
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 MIB = 1024 * 1024
 FILE_SIZE = 16 * MIB
@@ -47,11 +46,16 @@ status=0
 exit "$status"
 '''
 
-SSH = r'''#!/bin/sh
+SSH = r'''#!/bin/bash
+set -o pipefail
 # Only this fixture alias is allowed; never fall through to real ssh.
 [ "$#" = 5 ] && [ "$1" = -T ] && [ "$2" = -- ] && [ "$3" = resource-peer ] &&
     [ "$4" = sy ] && [ "$5" = __serve ] || exit 91
-exec "$SY_RESOURCE_BINARY" __serve
+if [ "$SY_DIRECTION" = push ]; then
+    /usr/bin/tee "$SY_WIRE" | "$SY_RESOURCE_BINARY" __serve
+else
+    "$SY_RESOURCE_BINARY" __serve | /usr/bin/tee "$SY_WIRE"
+fi
 '''
 
 
@@ -88,7 +92,7 @@ def stamp(path, when=MTIME):
 
 
 def local_fixture(source, destination):
-    # More than sixteen scan runs on each side; the two sorts may overlap.
+    # Exercise wide listings and deep traversal in the same process.
     for index in range(70_000):
         for root in (source, destination):
             path = root / f'file-{index:05d}'
@@ -127,15 +131,15 @@ def check_case(root, binary, case, memory, tasks, fds):
     launcher = bin_dir / 'ssh'
     launcher.write_text(SSH)
     launcher.chmod(0o700)
-    args = [str(binary), '-a', '--json']
+    args = [str(binary), '-a']
+    wire = root / 'wire'
     source_arg, dest_arg = f'{source}/', str(destination)
     if case == 'local':
         local_fixture(source, destination)
     else:
         delta_fixture(source, destination)
-        # Exercise changed-block delta with compressed transport, without a
-        # manual concurrency limit. The actual peer shares this cgroup.
-        args.extend(('--bwlimit=4194304', '--compress=always'))
+        # Count source-to-destination protocol bytes inside the same cgroup.
+        # The CLI summary reports reconstructed bytes, not wire traffic.
         if case == 'push':
             dest_arg = f'resource-peer:{dest_arg}'
         else:
@@ -153,12 +157,12 @@ def check_case(root, binary, case, memory, tasks, fds):
         # No real ssh on PATH, even if the fixture shim cannot be executed.
         '/usr/bin/env', '-i', 'LC_ALL=C', f'PATH={bin_dir}',
         f'HOME={root}', f'XDG_CONFIG_HOME={root / "config"}', f'TMPDIR={scratch}',
-        f'SY_RESOURCE_BINARY={binary}', '/bin/sh', '-c', RUNNER, 'resource-check',
+        f'SY_DIRECTION={case}', f'SY_WIRE={wire}', f'SY_RESOURCE_BINARY={binary}', '/bin/sh', '-c', RUNNER, 'resource-check',
         str(memory), str(tasks), str(fds), str(metrics), *args, source_arg, dest_arg,
     ]
     print(f'{case}: {memory // MIB} MiB, no swap, {tasks} tasks, {fds} FDs', flush=True)
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=65)
+        result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=65)
     except (subprocess.TimeoutExpired, KeyboardInterrupt):
         subprocess.run(['systemctl', '--user', 'stop', unit], check=False, timeout=10)
         raise
@@ -166,21 +170,26 @@ def check_case(root, binary, case, memory, tasks, fds):
     print(observed, end='\n' if not observed.endswith('\n') else '', flush=True)
     if result.returncode != 0:
         tail = '\n'.join(result.stdout.splitlines()[-4:])
-        raise RuntimeError(f'{case}: exit {result.returncode}\n{result.stderr.strip()}\nLast JSON events:\n{tail}')
+        raise RuntimeError(f'{case}: exit {result.returncode}\n{result.stderr.strip()}\nLast output:\n{tail}')
     counters = {key: int(value) for key, value in map(str.split, observed.splitlines())}
     require(counters['memory_oom_kill'] == 0, f'{case}: a process was OOM-killed')
     require(counters['pids_max'] == 0, f'{case}: process creation was refused')
     require(manifest(source) == expected, f'{case}: source was modified')
     require(manifest(destination) == expected, f'{case}: destination differs from source')
     require(not any(scratch.iterdir()), f'{case}: scratch was not cleaned up')
-    events = [json.loads(line) for line in result.stdout.splitlines()]
-    summaries = [event for event in events if event.get('type') == 'summary']
-    require(len(summaries) == 1, f'{case}: expected exactly one success summary')
-    if case != 'local':
-        require(sum(event.get('delta_used') is True for event in events) == DELTA_FILES,
-                f'{case}: not all files used delta')
-        require(summaries[0]['bytes_transferred'] == DELTA_FILES * EDIT_SIZE,
-                f'{case}: transferred bytes did not match the fixture edits')
+    if case == 'local':
+        counts = '132 created, 0 updated, 70000 skipped'
+        dirs, size = 132, 132 * len(b'nested')
+    else:
+        counts = f'0 created, {DELTA_FILES} updated, 0 skipped'
+        dirs, size = 0, DELTA_FILES * FILE_SIZE
+        sent = wire.stat().st_size
+        print(f'{case}: {sent} source wire bytes', flush=True)
+        require(DELTA_FILES * EDIT_SIZE <= sent < FILE_SIZE,
+                f'{case}: expected delta traffic smaller than one whole file')
+    summary = (f'{counts}, 0 deleted, 0 backups, {dirs} dirs, '
+               f'{size} bytes, 0 sources removed')
+    require(result.stdout.strip() == summary, f'{case}: unexpected summary: {result.stdout!r}')
 
 
 def main():
