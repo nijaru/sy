@@ -17,7 +17,7 @@ pub(crate) use listing::{Listing, OrderedListing, WINDOW_ENTRIES};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -1276,6 +1276,31 @@ enum FileAction {
     Conflict,
     QuickMatch,
     Copy,
+}
+
+pub(crate) const MAX_CHUNK_BYTES: usize = 64 * 1024;
+
+pub(crate) fn zero_chunk(data: &[u8]) -> bool {
+    data.len() == MAX_CHUNK_BYTES && data.iter().all(|&byte| byte == 0)
+}
+
+/// Only for newly created, sequential staging files. Seeking over the last
+/// chunk alone would leave a shorter file, so explicitly extend it instead.
+pub(crate) fn write_stage_chunk(
+    stage: &mut File,
+    data: &[u8],
+    offset: u64,
+    size: u64,
+) -> io::Result<()> {
+    if !zero_chunk(data) {
+        return stage.write_all(data);
+    }
+    let end = offset + data.len() as u64;
+    if end == size {
+        stage.set_len(size)
+    } else {
+        stage.seek(SeekFrom::Start(end)).map(|_| ())
+    }
 }
 
 pub trait SourceInput {
@@ -3830,7 +3855,7 @@ impl<'a> Engine<'a> {
         };
         let mut buffer = std::mem::take(&mut self.scratch);
         if buffer.is_empty() {
-            buffer = vec![0u8; 64 * 1024];
+            buffer = vec![0u8; MAX_CHUNK_BYTES];
         }
         let read_result = match prepared {
             Some(result) => result,
@@ -3845,13 +3870,14 @@ impl<'a> Engine<'a> {
                         if read == 0 {
                             break;
                         }
-                        stage.write_all(&buffer[..read]).map_err(|error| {
-                            SyncError::at(rel, format!("cannot write staging file: {error}"))
-                        })?;
-                        total = total.saturating_add(read as u64);
-                        if total > source.size {
+                        if read as u64 > source.size - total {
                             return Err(SyncError::at(rel, "source file grew during read"));
                         }
+                        write_stage_chunk(&mut stage, &buffer[..read], total, source.size)
+                            .map_err(|error| {
+                                SyncError::at(rel, format!("cannot write staging file: {error}"))
+                            })?;
+                        total += read as u64;
                     }
                     stage.flush().map_err(|error| {
                         SyncError::at(rel, format!("cannot flush staging file: {error}"))

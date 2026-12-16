@@ -65,10 +65,11 @@ released; there is no wire or CLI compatibility with 0.6.x.
 - Backups: `-b`, `--backup-dir`, `--suffix` via rename for regular-file,
   symlink, and hardlink replacements and non-directory deletions; failed
   backups clean their staged files.
-- Remote transfer: private framed protocol version 8 over external OpenSSH
+- Remote transfer: private framed protocol version 9 over external OpenSSH
   (`ssh -T [-l user] -- host sy __serve`), buffered I/O, BLAKE3 verification
   for whole files and remote delta reconstruction, bounded decompression, and
-  validation of wire names/paths. For a directory tree, the source sends
+  validation of wire names/paths. Whole-file and delta streams can represent
+  a 64 KiB block of zeros with one marker. For a directory tree, the source sends
   root metadata and ignore data without waiting for separate requests.
   PUSH and PULL skip unchanged files and batch files smaller than 1 MiB.
   A batch holds at most 4,096 files, 4 MiB of payload and 1 MiB of relative
@@ -129,6 +130,36 @@ ran each ordering of sy, the previous build and rsync once. At `6b3e1e8`,
 preflight searched the source list from the start for each destination name.
 That build took 379.1 ms (377.7–381.8); the sorted merge took 24.9 ms
 (24.0–28.7). rsync took 79.2 ms (77.8–86.6).
+
+### Rate-limited pipes and sparse allocation
+
+Protocol 9, x86-64 GNU release vs rsync 3.5.2, four alternating pairs on
+the desktop above. Each direction was capped independently at 8 MiB/s,
+with 30 ms delay on peer output only. These are process pipes, not SSH.
+Medians are wall milliseconds (sy / rsync), including relay startup.
+
+| Case | PUSH | PULL |
+|---|---:|---:|
+| 70 edits in a 2,800-file tree | 177 / 326 | 170 / 327 |
+| Fresh 8 MiB random file | 1,142 / 1,231 | 1,144 / 1,226 |
+| Fresh 8 MiB file with holes | 160 / 1,223 | 185 / 1,237 |
+| 64 KiB edit to 8 MiB | 181 / 245 | 200 / 268 |
+
+The sparse source had two 4 KiB writes and a trailing hole. Before the
+zero marker, both tools sent and allocated about 8 MiB. With the marker,
+sy transferred about 129 KiB including replies and allocated 128 KiB.
+This compares ordinary `-a`, not rsync's optional `--sparse` or compression.
+The elapsed-time advantage does not imply less traffic in general: PUSH
+edits used 181,424 bytes vs 128,839, and PUSH delta used 103,414 vs 95,760,
+counting both directions. The harness checks contents and metadata outside
+timing. To reproduce in a fresh [benchmark directory](../CONTRIBUTING.md#benchmarks):
+
+```sh
+TMPDIR="$work" python3 scripts/benchmark_pipe.py --iterations 4 --delay-ms 30 \
+  --bytes-per-second 8388608 --output "$work/rate.json" \
+  --case push-edit --case pull-edit --case push-large --case pull-large \
+  --case push-holes --case pull-holes --case push-delta --case pull-delta
+```
 
 ### Small-file comparison over process pipes
 

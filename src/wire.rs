@@ -10,9 +10,10 @@ use crate::engine::{
     build_signature, delta_block_size, metadata_identity, open_root_relative_file,
     parent_or_current, parse_ignore_rules, read_root_ignore_bytes, read_root_relative_link,
     remove_root_relative_entry, run_remote, run_single_file, run_single_file_with_obs,
-    scan_immediate, stream_delta, DeltaOp, DeltaSignature, FileIdentity, FileRequest, FilterRule,
-    Kind, Listing, Observed, Options, OrderedListing, Outcome, SignatureEntry, SourceAccess,
-    SourceInput, SourceStamp, Stats, SyncError, BATCH_BYTES, BATCH_FILES,
+    scan_immediate, stream_delta, write_stage_chunk, zero_chunk, DeltaOp, DeltaSignature,
+    FileIdentity, FileRequest, FilterRule, Kind, Listing, Observed, Options, OrderedListing,
+    Outcome, SignatureEntry, SourceAccess, SourceInput, SourceStamp, Stats, SyncError, BATCH_BYTES,
+    BATCH_FILES, MAX_CHUNK_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -27,11 +28,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 const DIRECTORY_PAGE: usize = 1024;
 const DIRECTORY_BYTES: usize = 1024 * 1024;
 const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
-const MAX_CHUNK_BYTES: usize = 64 * 1024;
 const DIRECTION_PULL: u8 = 0;
 const DIRECTION_PUSH: u8 = 1;
 
@@ -271,6 +271,8 @@ enum Message {
     Chunk {
         data: Vec<u8>,
     },
+    // Exactly MAX_CHUNK_BYTES logical zeros, including in compressed streams.
+    ZeroChunk,
     FileEnd {
         identity: FileIdentity,
         hash: [u8; 32],
@@ -363,6 +365,7 @@ impl<R: Read, W: Write> FrameIo<R, W> {
             | Message::FileStart { .. }
             | Message::FileEnd { .. }
             | Message::Chunk { .. }
+            | Message::ZeroChunk
             | Message::DeltaData { .. }
             | Message::DeltaCopy { .. } => Ok(()),
             _ => self.writer.flush(),
@@ -477,6 +480,12 @@ impl<R: Read, W: Write> SourceInput for RemoteInput<R, W> {
                 SyncError::at(&self.rel, format!("cannot read file chunk: {error}"))
             })?;
             match message {
+                Message::ZeroChunk => {
+                    self.pending.clear();
+                    self.pending.resize(MAX_CHUNK_BYTES, 0);
+                    self.hasher.update(&self.pending);
+                    self.position = 0;
+                }
                 Message::Chunk { data } => {
                     let raw = if self.compressed {
                         let mut decoder =
@@ -908,7 +917,13 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
             if self.cancelled.load(Ordering::Acquire) {
                 break Err(SyncError::at(rel, "cancelled"));
             }
-            match self.recv(rel) {
+            let message = match self.recv(rel) {
+                Ok(Message::ZeroChunk) => Ok(Message::DeltaData {
+                    data: vec![0; MAX_CHUNK_BYTES],
+                }),
+                message => message,
+            };
+            match message {
                 Ok(Message::DeltaData { data }) => {
                     if data.is_empty()
                         || data.len() > MAX_CHUNK_BYTES
@@ -916,7 +931,7 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
                     {
                         break Err(SyncError::at(rel, "invalid delta chunk length"));
                     }
-                    if let Err(error) = stage.write_all(&data) {
+                    if let Err(error) = write_stage_chunk(stage, &data, total, observed.size) {
                         break Err(SyncError::at(rel, format!("delta write failed: {error}")));
                     }
                     hasher.update(&data);
@@ -953,7 +968,9 @@ impl<R: Read + 'static, W: Write + 'static> SourceAccess for RemoteAccess<R, W> 
                                 break;
                             }
                         };
-                        if let Err(error) = stage.write_all(&buffer[..read]) {
+                        if let Err(error) =
+                            write_stage_chunk(stage, &buffer[..read], total, observed.size)
+                        {
                             copy_error =
                                 Some(SyncError::at(rel, format!("delta write failed: {error}")));
                             break;
@@ -1104,6 +1121,10 @@ fn stream_files<R: Read, W: Write>(
             }
             remaining -= count as u64;
             hasher.update(chunk);
+            if zero_chunk(chunk) {
+                io.write_message(&Message::ZeroChunk)?;
+                continue;
+            }
             let data = if compress {
                 match zstd::encode_all(&chunk[..], 3) {
                     Ok(encoded) => encoded,
@@ -1189,9 +1210,13 @@ fn serve_delta<R: Read, W: Write>(
     let mut write_op = |op: DeltaOp<'_>| match op {
         DeltaOp::Data(data) => {
             for chunk in data.chunks(MAX_CHUNK_BYTES) {
-                io.write_message(&Message::DeltaData {
-                    data: chunk.to_vec(),
-                })?;
+                if zero_chunk(chunk) {
+                    io.write_message(&Message::ZeroChunk)?;
+                } else {
+                    io.write_message(&Message::DeltaData {
+                        data: chunk.to_vec(),
+                    })?;
+                }
             }
             Ok(())
         }
@@ -2056,11 +2081,11 @@ mod tests {
         };
         assert!(matches!(
             receiver.read_message().unwrap(),
-            Message::DeltaData { .. }
+            Message::ZeroChunk | Message::DeltaData { .. }
         ));
         loop {
             match receiver.read_message().unwrap() {
-                Message::DeltaData { .. } => {}
+                Message::ZeroChunk | Message::DeltaData { .. } => {}
                 Message::FileError { message } => {
                     assert!(message.contains("changed during read"));
                     break;

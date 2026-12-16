@@ -234,10 +234,9 @@ staged file.
 
 ### Delta transfer and compression
 
-Local copies always write whole files; on local disk this beats delta
-processing. Changed remote files of at least 1 MiB (and at most 256 MiB) use
-delta transfer when the destination is a non-empty regular file no larger
-than 256 MiB. The receiver sends block signatures. The sender scans a
+Local copies skip delta processing. Changed remote files from 1 MiB through
+256 MiB use delta transfer when the destination is a non-empty regular file
+no larger than 256 MiB. The receiver sends block signatures. The sender scans a
 bounded window and streams copy instructions and literal bytes. The receiver
 checks the reconstructed size and BLAKE3 digest before publication.
 `--no-delta` forces whole-file remote copies and can be faster on fast links
@@ -245,16 +244,21 @@ when the files share little data. Whole-file remote
 streams are verified end to end with BLAKE3 and source identity/size/mtime
 checks.
 
+A full 64 KiB chunk of zeros can be sent as a marker and left unwritten in
+the new file. The logical size and contents are unchanged. This can save
+space on sparse files, but sy does not preserve the exact layout of holes
+and allocated blocks. It still reads the source bytes.
+
 `-z` applies zstd compression to streamed whole-file chunks on PUSH and PULL.
-Delta streams are not compressed.
+Delta streams do not use zstd.
 
 ### Remote sync
 
 Remote operands use `[user@]host:path`. The client runs
 `ssh -T [-l user] -- host sy __serve`, so `~/.ssh/config` aliases and options
 work. `__serve` is an internal agent entry point; stdout carries a framed
-postcard wire protocol (private version 8) and stderr is inherited. Both
-sides must run the same build. A nonzero SSH exit fails the run even if the
+postcard wire protocol (private version 9) and stderr is inherited. Both
+sides must run the same revision. A nonzero SSH exit fails the run even if the
 files have already been published. There are no timeout, bandwidth limit, port,
 or extra-SSH-argument flags; use an SSH config alias for connection settings.
 

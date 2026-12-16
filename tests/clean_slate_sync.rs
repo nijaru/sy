@@ -2019,6 +2019,55 @@ fn remote_batches_cross_limits_and_respect_selection() {
 }
 
 #[test]
+fn zero_chunks_preserve_offsets_and_trailing_size() {
+    let base = tree("zero-chunks");
+    let shim = ssh_shim(&base);
+    let src = base.join("src");
+    fs::create_dir(&src).unwrap();
+    let mut data = vec![0; 2 << 20];
+    data[65536] = 1;
+    data[9 * 65536 - 1] = 2;
+    fs::write(src.join("mixed"), &data).unwrap();
+    fs::write(src.join("zeros"), vec![0; 65536]).unwrap();
+    for mode in ["local", "push", "pull"] {
+        let dst = base.join(mode);
+        let source = format!(
+            "{}{}/",
+            if mode == "pull" { "peer:" } else { "" },
+            src.display()
+        );
+        let target = format!(
+            "{}{}",
+            if mode == "push" { "peer:" } else { "" },
+            dst.display()
+        );
+        for flags in ["-a", "-az", "-a"] {
+            if dst.exists() {
+                // First replace an unrelated basis via a compressed whole
+                // transfer, then reconstruct against a partially matching one.
+                let mut basis = if flags == "-az" {
+                    vec![9; data.len()]
+                } else {
+                    data.clone()
+                };
+                basis[0] = 7;
+                fs::write(dst.join("mixed"), basis).unwrap();
+            }
+            let mut args = vec![flags, "--ignore-times"];
+            if flags == "-az" {
+                args.push("--no-delta");
+            }
+            args.extend([source.as_str(), target.as_str()]);
+            let out = run_with_shim(&shim, &args);
+            assert!(out.status.success(), "{mode}: {out:?}");
+            assert!(fs::read(dst.join("mixed")).unwrap() == data);
+            assert!(fs::read(dst.join("zeros")).unwrap() == vec![0; 65536]);
+        }
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn remote_delta_pull_and_push() {
     let base = tree("remote-delta");
     let shim = ssh_shim(&base);
