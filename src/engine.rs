@@ -10,7 +10,9 @@
 //! `docs/clean-slate.md` for the milestone plan.
 
 mod deferred;
+mod listing;
 use deferred::Deferred;
+use listing::{Listing, Sorter};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
@@ -688,7 +690,8 @@ fn read_dir_fd(
     rel: &Path,
     preserve_xattrs: bool,
     preserve_acls: bool,
-) -> Result<Vec<Observed>, SyncError> {
+    cancelled: &AtomicBool,
+) -> Result<Listing, SyncError> {
     let owned = dir
         .try_clone()
         .map_err(|error| sync_io_error(rel, "cannot list directory", &error))?;
@@ -703,8 +706,11 @@ fn read_dir_fd(
         ));
     }
     let stream = DirStream(stream_ptr);
-    let mut entries = Vec::new();
+    let mut entries = Sorter::default();
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(SyncError::at(rel, "cancelled"));
+        }
         clear_errno();
         let entry = unsafe { libc::readdir(stream.0) };
         if entry.is_null() {
@@ -745,21 +751,22 @@ fn read_dir_fd(
                 }
             }
         }
-        entries.push(observed);
+        entries.push(observed, cancelled)?;
     }
-    entries.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
-    Ok(entries)
+    drop(stream);
+    entries.finish(cancelled)
 }
 
-pub(crate) fn list_immediate_fd(
+fn list_immediate_fd(
     root_fd: &File,
     rel: &Path,
     preserve_xattrs: bool,
     preserve_acls: bool,
-) -> Result<Vec<Observed>, SyncError> {
+    cancelled: &AtomicBool,
+) -> Result<Listing, SyncError> {
     validate_rel(rel)?;
     let dir = open_rel_dir(root_fd, rel)?;
-    read_dir_fd(&dir, rel, preserve_xattrs, preserve_acls)
+    read_dir_fd(&dir, rel, preserve_xattrs, preserve_acls, cancelled)
 }
 
 fn observe_dir_fd(
@@ -1328,6 +1335,9 @@ pub trait SourceAccess {
     /// depth-first order. Only then may a source read ahead across listings.
     fn enable_directory_readahead(&mut self) {}
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError>;
+    fn listing(&mut self, rel: &Path, _cancelled: &AtomicBool) -> Result<Listing, SyncError> {
+        self.list_dir(rel).map(Listing::memory)
+    }
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError>;
     /// Observe one named entry without listing its parent. The
     /// default falls back to listing; local and remote sources
@@ -1464,7 +1474,14 @@ pub fn list_immediate(
     validate_rel(rel)?;
     let root_fd =
         open_root_fd(root).map_err(|error| sync_io_error(rel, "cannot list directory", &error))?;
-    list_immediate_fd(&root_fd, rel, preserve_xattrs, preserve_acls)
+    list_immediate_fd(
+        &root_fd,
+        rel,
+        preserve_xattrs,
+        preserve_acls,
+        &AtomicBool::new(false),
+    )?
+    .collect()
 }
 
 fn list_local(dir: &Path, rel: &Path) -> Result<Vec<Observed>, SyncError> {
@@ -1585,12 +1602,21 @@ impl SourceInput for LocalInput {
 
 impl SourceAccess for LocalAccess {
     fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
+        self.listing(rel, &AtomicBool::new(false))?.collect()
+    }
+    fn listing(&mut self, rel: &Path, cancelled: &AtomicBool) -> Result<Listing, SyncError> {
         let root = self.root_fd(rel)?;
         let dir = open_rel_dir(root, rel)?;
         if let Ok(cloned) = dir.try_clone() {
             self.dir_cache = Some((rel.to_path_buf(), cloned));
         }
-        read_dir_fd(&dir, rel, self.preserve_xattrs, self.preserve_acls)
+        read_dir_fd(
+            &dir,
+            rel,
+            self.preserve_xattrs,
+            self.preserve_acls,
+            cancelled,
+        )
     }
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
         let dir = open_rel_dir(self.root_fd(rel)?, rel)?;
@@ -2547,18 +2573,14 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn take_dest_listing(
-        &mut self,
-        rel: &Path,
-        dest_dir: &Path,
-    ) -> Result<Vec<Observed>, SyncError> {
+    fn take_dest_listing(&mut self, rel: &Path, dest_dir: &Path) -> Result<Listing, SyncError> {
         match self.dest_listings.remove(rel) {
-            Some(entries) => Ok(entries),
+            Some(entries) => Ok(Listing::memory(entries)),
             None => self.list_dest(rel, dest_dir),
         }
     }
 
-    fn list_dest(&self, rel: &Path, dest_dir: &Path) -> Result<Vec<Observed>, SyncError> {
+    fn list_dest(&self, rel: &Path, dest_dir: &Path) -> Result<Listing, SyncError> {
         if let Some((_, fd)) = self
             .dest_dir_stack
             .iter()
@@ -2570,10 +2592,13 @@ impl<'a> Engine<'a> {
                 rel,
                 self.options.preserve_xattrs,
                 self.options.preserve_acls,
+                &self.options.cancelled,
             ) {
                 Ok(entries) => Ok(entries),
                 Err(error) => match fs::symlink_metadata(dest_dir) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        Ok(Listing::memory(Vec::new()))
+                    }
                     _ => Err(error),
                 },
             };
@@ -2584,15 +2609,18 @@ impl<'a> Engine<'a> {
                 rel,
                 self.options.preserve_xattrs,
                 self.options.preserve_acls,
+                &self.options.cancelled,
             ) {
                 Ok(entries) => Ok(entries),
                 Err(error) => match fs::symlink_metadata(dest_dir) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        Ok(Listing::memory(Vec::new()))
+                    }
                     _ => Err(error),
                 },
             };
         }
-        list_local(dest_dir, rel)
+        list_local(dest_dir, rel).map(Listing::memory)
     }
 
     fn excluded(&self, rel: &Path, is_dir: bool) -> bool {
@@ -2668,28 +2696,42 @@ impl<'a> Engine<'a> {
             return false;
         }
         let batch = !self.options.dry_run && self.access.batches_files();
-        let source_entries = match self
-            .source_listings
-            .remove(rel)
-            .map_or_else(|| self.access.list_dir(rel), Ok)
-        {
+        let mut sources = match self.source_listings.remove(rel).map_or_else(
+            || self.access.listing(rel, &self.options.cancelled),
+            |entries| Ok(Listing::memory(entries)),
+        ) {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
-        let dest_entries = match self.take_dest_listing(rel, dest_dir) {
+        let mut destinations = match self.take_dest_listing(rel, dest_dir) {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
         let previous_deletes = self.deletes.len();
-        let mut dest_only = Vec::new();
+        let mut dest_only = Deferred::new();
         // Existing leaves reuse their planning listing. Newly created leaves
         // must still be empty when reached, or queued replies may not match.
-        if batch && dest_created && self.access.files_pending() && !dest_entries.is_empty() {
+        if batch
+            && dest_created
+            && self.access.files_pending()
+            && (destinations.spilled() || !destinations.entries.is_empty())
+        {
             return self.fail(rel, "destination directory changed during sync");
         }
         let mut source_index = 0usize;
         let mut dest_index = 0usize;
-        while source_index < source_entries.len() || dest_index < dest_entries.len() {
+        loop {
+            if let Err(error) = sources
+                .refill(&mut source_index)
+                .and_then(|()| destinations.refill(&mut dest_index))
+            {
+                return self.fail_error(error);
+            }
+            let source_entries = &sources.entries;
+            let dest_entries = &destinations.entries;
+            if source_index == source_entries.len() && dest_index == dest_entries.len() {
+                break;
+            }
             if self.error.is_some() || !self.check_cancelled(rel) {
                 break;
             }
@@ -2714,7 +2756,9 @@ impl<'a> Engine<'a> {
             }
             let Some(source) = source_entry.filter(|_| take_source) else {
                 if let Some(dest) = dest_entry.filter(|_| self.options.delete) {
-                    dest_only.push(dest);
+                    if let Err(error) = dest_only.push(dest.clone()) {
+                        return self.fail_error(error);
+                    }
                 }
                 continue;
             };
@@ -2723,19 +2767,33 @@ impl<'a> Engine<'a> {
             if self.excluded(&child_rel, source.kind == Kind::Directory) {
                 if self.options.delete_excluded {
                     if let Some(dest) = dest {
-                        dest_only.push(dest);
+                        if let Err(error) = dest_only.push(dest.clone()) {
+                            return self.fail_error(error);
+                        }
                     }
                 }
                 continue;
             }
-            let remaining_sources = &source_entries[source_index - 1..];
+            let can_cross = !destinations.spilled() && !sources.spilled();
             if batch
                 && source.kind == Kind::File
                 && !self.access.files_pending()
                 && self.file_action(source, dest) == FileAction::Copy
             {
-                let files =
-                    self.file_batch(rel, remaining_sources, remaining_dest, siblings.as_ref());
+                let remaining_sources = &source_entries[source_index - 1..];
+                // Do not predict absence beyond the destination window.
+                let known = match remaining_dest.last() {
+                    Some(last) if destinations.spilled() => {
+                        remaining_sources.partition_point(|s| s.name <= last.name)
+                    }
+                    _ => remaining_sources.len(),
+                };
+                let files = self.file_batch(
+                    rel,
+                    &remaining_sources[..known],
+                    remaining_dest,
+                    siblings.as_ref().filter(|_| can_cross),
+                );
                 if files.len() > 1 {
                     if let Err(error) = self.access.request_files(rel, files) {
                         return self.fail_error(error);
@@ -2751,7 +2809,11 @@ impl<'a> Engine<'a> {
                     dest,
                     Siblings {
                         parent: rel,
-                        sources: &source_entries[source_index..],
+                        sources: if can_cross {
+                            &source_entries[source_index..]
+                        } else {
+                            &[]
+                        },
                         destinations: &dest_entries[dest_index..],
                     },
                 ),
@@ -2770,10 +2832,17 @@ impl<'a> Engine<'a> {
             return false;
         }
         if self.options.delete {
-            for entry in dest_only {
+            if let Err(error) = dest_only.prepare(&self.options.cancelled) {
+                return self.fail_error(error);
+            }
+            for entry in dest_only.drain() {
+                let entry: Observed = match entry {
+                    Ok(e) => e,
+                    Err(error) => return self.fail_error(error),
+                };
                 let child_rel = rel.join(&entry.name);
                 let dest_path = dest_dir.join(&entry.name);
-                if let Err(error) = self.plan_delete(&child_rel, &dest_path, entry) {
+                if let Err(error) = self.plan_delete(&child_rel, &dest_path, &entry) {
                     return self.fail_error(error);
                 }
             }
@@ -2900,9 +2969,14 @@ impl<'a> Engine<'a> {
                 let Some(fd) = self.dest_fd_for(&rel) else {
                     break;
                 };
-                let Ok(entries) = read_dir_fd(&fd, &rel, false, false) else {
+                let Ok(entries) = read_dir_fd(&fd, &rel, false, false, &self.options.cancelled)
+                else {
                     break;
                 };
+                if entries.spilled() {
+                    break;
+                }
+                let entries = entries.entries;
                 if entries.capacity() > slots {
                     break;
                 }
@@ -3855,9 +3929,16 @@ impl<'a> Engine<'a> {
         let directory = entry.kind == Kind::Directory;
         if directory {
             let mut all_removed = true;
-            for child in self.take_dest_listing(rel, path)? {
+            let mut listing = self.take_dest_listing(rel, path)?;
+            let mut index = 0;
+            loop {
+                listing.refill(&mut index)?;
+                let Some(child) = listing.entries.get(index) else {
+                    break;
+                };
+                index += 1;
                 all_removed &=
-                    self.plan_delete(&rel.join(&child.name), &path.join(&child.name), &child)?;
+                    self.plan_delete(&rel.join(&child.name), &path.join(&child.name), child)?;
             }
             if !all_removed {
                 return Ok(false);
@@ -3927,20 +4008,21 @@ impl<'a> Engine<'a> {
         dest_dir: &Path,
         source_present: bool,
     ) -> Result<(u64, bool), SyncError> {
-        let source_entries = if source_present {
-            Some(self.access.list_dir(rel)?)
+        let mut sources = if source_present {
+            self.access.listing(rel, &self.options.cancelled)?
         } else {
-            None
+            Listing::memory(Vec::new())
         };
-        let dest_entries = self.list_dest(rel, dest_dir)?;
-        let mut sources = source_entries
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .peekable();
+        let mut destinations = self.list_dest(rel, dest_dir)?;
+        let (mut si, mut di) = (0, 0);
         let mut total: u64 = 0;
         let mut all = true;
-        for dest in &dest_entries {
+        loop {
+            destinations.refill(&mut di)?;
+            let Some(dest) = destinations.entries.get(di) else {
+                break;
+            };
+            di += 1;
             if self.options.cancelled.load(Ordering::Acquire) {
                 return Err(SyncError::at(rel, "cancelled"));
             }
@@ -3950,13 +4032,16 @@ impl<'a> Engine<'a> {
                 continue;
             }
             // Both lists are sorted in raw name order, just as in the sync walk.
-            while sources
-                .peek()
-                .is_some_and(|s| s.name.as_bytes() < dest.name.as_bytes())
-            {
-                sources.next();
+            loop {
+                sources.refill(&mut si)?;
+                if sources.entries.get(si).is_some_and(|s| s.name < dest.name) {
+                    si += 1;
+                } else {
+                    break;
+                }
             }
-            if let Some(source) = sources.next_if(|s| s.name == dest.name) {
+            if let Some(source) = sources.entries.get(si).filter(|s| s.name == dest.name) {
+                si += 1;
                 let source_excluded = self.excluded(&child_rel, source.kind == Kind::Directory);
                 if source_excluded {
                     if !self.options.delete_excluded {
@@ -3996,7 +4081,13 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.cache_preflight(rel, source_entries, dest_entries);
+        if !sources.spilled() && !destinations.spilled() {
+            self.cache_preflight(
+                rel,
+                source_present.then_some(sources.entries),
+                destinations.entries,
+            );
+        }
         Ok((total, all))
     }
 

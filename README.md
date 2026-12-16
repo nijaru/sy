@@ -190,7 +190,11 @@ destination-only entries, children first. sy rechecks each entry's identity
 before removal and finalizes affected directories afterward. A failure during
 deletion or finalization does not roll back previous changes.
 
-Large plans need temporary space on the destination host. sy buffers up to
+Wide directories may need temporary space on either host. The local walker
+sorts large listings in runs and merges them in raw filename order. A remote
+source still sends each directory as one frame, limited to 64 MiB.
+
+Large plans also need temporary space on the destination host. sy buffers up to
 1 MiB each for deletions, directory finalization and source removal, then
 spills to anonymous files in the system temporary directory (`TMPDIR`).
 Individual metadata records can exceed that buffer. sy checks all spilled

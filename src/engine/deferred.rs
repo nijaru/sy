@@ -67,6 +67,14 @@ impl<T: Serialize + DeserializeOwned> Deferred<T> {
         Ok(())
     }
 
+    pub(super) fn spill(&mut self) -> Result<(), SyncError> {
+        if !self.data.is_empty() {
+            self.flush().map_err(error)?;
+        }
+        self.data = Vec::new();
+        Ok(())
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         if self.file.is_none() {
             self.file = Some(tempfile::tempfile()?);

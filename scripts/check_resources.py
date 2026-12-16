@@ -137,6 +137,10 @@ def check_case(root, binary, case, memory, tasks, fds):
     source_arg, dest_arg = f'{source}/', str(destination)
     if case == 'local':
         local_fixture(source, destination)
+        # Shift the ordered merge across run and window boundaries.
+        for name in ('file-00000-extra', 'file-32767-extra', 'z-extra'):
+            (destination / name).touch()
+        args.extend(('--delete', '--max-delete=3'))
     elif case == 'deferred':
         # Even the shortest queue holds over 1 MiB of path bytes.
         args.extend(('--delete', '--remove-source-files'))
@@ -206,7 +210,8 @@ def check_case(root, binary, case, memory, tasks, fds):
         print(f'{case}: {sent} source wire bytes', flush=True)
         require(DELTA_FILES * EDIT_SIZE <= sent < FILE_SIZE,
                 f'{case}: expected delta traffic smaller than one whole file')
-    summary = (f'{counts}, 0 deleted, 0 backups, {dirs} dirs, '
+    deleted = 3 if case == 'local' else 0
+    summary = (f'{counts}, {deleted} deleted, 0 backups, {dirs} dirs, '
                f'{size} bytes, 0 sources removed')
     require(result.stdout.strip() == summary, f'{case}: unexpected summary: {result.stdout!r}')
 
@@ -232,7 +237,7 @@ def main():
             ).strip()
             require(filesystem not in ('tmpfs', 'ramfs'), 'set TMPDIR to a disk-backed directory')
             print(f'{binary} (SHA-256 {digest(binary)}); fixture filesystem: {filesystem}', flush=True)
-            check_case(root / 'local', binary, 'local', 64 * MIB, 24, 32)
+            check_case(root / 'local', binary, 'local', 32 * MIB, 24, 32)
             check_case(root / 'deferred', binary, 'deferred', 32 * MIB, 24, 32)
             for direction in ('push', 'pull'):
                 check_case(root / direction, binary, direction, 32 * MIB, 24, 64)

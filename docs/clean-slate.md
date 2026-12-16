@@ -238,7 +238,11 @@ verifies the destination outside timing.
   so the final chmod does not clobber `ACL_MASK`.
 - `--max-delete` retains precheck listings up to an estimated 8 MiB and
   re-lists uncached directories. It skips caching with `-A` or `-X`.
-  Active directory listings can still grow with directory width. Deletions,
+  Ordinary local scans and destination listings sort runs at 32,768 entries
+  or an estimated 4 MiB, then merge using anonymous files. Replay windows
+  hold up to 1,024 entries. Nested wide directories retain resources per
+  active ancestor. Remote sources and composite operands can still materialize
+  a complete listing. Deletions,
   directory finalizers and source removals each use a 1 MiB page and spill
   to anonymous files. Oversized records use a separate page (64 MiB limit).
   Disk space grows with the plan; page checksums cover order and contents.
