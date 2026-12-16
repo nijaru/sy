@@ -1,13 +1,13 @@
 # Destination-driven execution
 
-**Design rationale from the 0.6.x engine.** The
-[architecture](architecture.md) defines the target contract, including
-changes to failure timing and directory timestamps, and
-[clean-slate status](clean-slate.md) tracks what `rewrite/clean-slate`
-currently implements in `src/engine.rs` and `src/wire.rs`. The
-[current-implementation](#current-implementation) notes below describe the old
-client-side planning and negotiated v5 pages on `main`. Those formats are not
-the design constraints for the replacement.
+**Historical proposal, not the current contract.** “Current implementation”
+below refers to the 0.6.x client-side planner and v5 wire protocol. The
+rewrite adopted destination-side reconciliation, not every proposed
+mechanism or migration criterion. For example, ordinary mirrors defer
+deletion but do not preflight the whole tree, and remote transfers verify
+the reconstructed stream rather than rereading the stage. Use the
+[architecture](architecture.md) for the contract and [implementation notes](clean-slate.md)
+for current limits and evidence.
 
 ## Why replace the core?
 
@@ -137,7 +137,7 @@ use native no-replace where available. For replacements compare the expected
 file immediately before rename. Report errors after the effect separately.
 Keep exchange, linked inodes, backups and uncertain network effects out of
 the ordinary single-link path. See [capture and publication](architecture.md#capture-and-publication)
-for the checks those operations require.
+for the checks the rewrite actually uses.
 
 ## Remote streams
 

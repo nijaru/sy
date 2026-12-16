@@ -1,25 +1,22 @@
 # Clean-slate rewrite
 
-Status: **unreleased rewrite**. This version rebuilds `sy` from the design in
-[architecture.md](architecture.md)
-("Decision: reconcile at the destination") and
-[bulk-execution.md](bulk-execution.md), without carrying the old planner,
-controller, namespace catalogue, or wire protocol forward. Nothing here is
-released; there is no wire or CLI compatibility with 0.6.x.
+Status: **unreleased rewrite**. The [architecture](architecture.md) describes
+the destination-driven engine. The [original proposal](bulk-execution.md)
+explains why it replaced the old planner. The CLI and wire protocol are
+incompatible with 0.6.x.
 
 ## Principles
 
 - The destination reconciles one directory at a time. The directory is the
   admission unit; there is no whole-tree discovery barrier or global namespace
   seal on the ordinary path.
-- Failures report exact partial progress: independent work already published
-  stays published; destructive phases (deletion, source removal) stay gated on
-  their checks.
-- Never follow symlinks implicitly, never mutate a destination entry whose
-  identity changed, never replace an entry whose type does not match, and
-  publish files by rename from a staging file in the destination directory.
-- Verify before publish: source identity/size/mtime stability across the read,
-  destination identity before mutation, and BLAKE3 completion on wire streams.
+- Earlier publications survive a later failure. A lost SSH reply can leave
+  progress uncertain. Deletion and source removal have separate prerequisites.
+- Copy links as links. Recheck observed destinations before mutation and
+  publish staged files by rename in the destination directory. See the
+  [type and metadata rules](../README.md#comparison-and-metadata).
+- Check source identity, size and mtime across reads. Verify remote transfer
+  and reconstruction with BLAKE3; see the [verification boundary](architecture.md#capture-and-publication).
 - Prefer eliminating work and choosing the fast default path over carrying
   tuning knobs: local copies are always whole-file, remote transfers use delta
   only when a basis exists, and concurrency is not exposed as a flag.
@@ -248,11 +245,6 @@ verifies the destination outside timing.
 
 ## Deferred and known gaps
 
-- **Release blocker:** remote whole-file and delta transfers hash incoming
-  or reconstructed bytes, not the staged file. This does not detect incorrect
-  bytes stored in the stage. The [verification contract](architecture.md#changes-to-the-user-contract)
-  requires a staged reread for deltas and keeps it for whole files pending
-  an explicit decision. Source removal checks the published file separately.
 
 - Profiles/config files, nested `.syignore`, `--filter`, ignore templates,
   `--gitignore`, `--exclude-vcs`, `-L` follow links, `-j` parallelism, COW

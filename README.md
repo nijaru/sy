@@ -323,12 +323,9 @@ See [how to run the benchmarks](CONTRIBUTING.md#benchmarks).
 
 ## Documentation
 
-- [docs/clean-slate.md](docs/clean-slate.md): branch status, milestones, and
-  benchmark evidence
-- [docs/architecture.md](docs/architecture.md): target design and user-contract
-  changes the rewrite is converging on
-- [docs/bulk-execution.md](docs/bulk-execution.md): design rationale from the
-  old engine's costs
+- [Architecture](docs/architecture.md): current contract and release gates
+- [Implementation notes](docs/clean-slate.md): scope, limits and measurements
+- [Original proposal](docs/bulk-execution.md): historical design rationale
 - [CONTRIBUTING.md](CONTRIBUTING.md): build and verification commands
 - [CHANGELOG.md](CHANGELOG.md): release history and unreleased changes
 

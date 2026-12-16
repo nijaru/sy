@@ -5,9 +5,10 @@ time within resource limits; verify equivalent work and report trade-offs.
 Keep synchronization policy shared across local copies, PUSH and PULL.
 Internal APIs, scheduling choices and the private wire protocol can change.
 
-- Read affected sections of `docs/architecture.md` for behavior and release
-  gates. `README.md` owns delivered usage and status. Historical experiments
-  are evidence, not requirements.
+- `README.md` owns delivered usage. Read the relevant contract and release
+  gates in `docs/architecture.md`. Before treating a discrepancy as a blocker,
+  check the decision against current intent, code and tests. Historical
+  proposals, experiments and notes do not override newer decisions.
 - Keep the declared edition and stable toolchain. Use `rust-reference` for
   Rust work and `rust-cli` for CLI changes. Preserve the usage-rs facade and
   generated help, manpage (`examples/man-gen.rs`) and completions.
