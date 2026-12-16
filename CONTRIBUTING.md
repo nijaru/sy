@@ -33,12 +33,11 @@ cargo clippy --offline --locked --all-targets --all-features -- -D warnings
 cargo test --offline --locked
 ```
 
-[CI](.github/workflows/ci.yml) owns the Linux/macOS test matrix, static musl
+[CI](.github/workflows/ci.yml) owns the Linux/macOS test matrix, Linux
 release tests on native x86-64 and ARM64 runners, `cargo deny`, and man-page
 drift. Test filesystem behavior on Linux and macOS; a macOS run does not
-prove Linux semantics. Use a native disk
-filesystem (for example `/var/tmp`) rather than a temp directory that hides
-rename or sync behavior.
+prove Linux semantics. Use a native disk filesystem (for example `/var/tmp`)
+rather than a temp directory that hides rename or sync behavior.
 
 For CLI/help changes, install the matching `usage-cli` version used by CI
 (6.12.0) and regenerate the man page:
@@ -51,9 +50,10 @@ git diff --exit-code man/sy.1
 ## Linux resource check
 
 Run the release binary on a native disk filesystem with cgroup v2, a systemd
-user manager, Bash and GNU coreutils. Use the unpacked static release candidate
-or build it with the matching Rust musl target and `musl-gcc`. The check itself
-needs no sudo or network access.
+user manager, Bash and GNU coreutils. Check each unpacked release
+candidate for the host architecture. To build locally, use the matching Rust
+target (`x86_64-unknown-linux-gnu` for the GNU build) and `musl-gcc` for the
+static builds. The check itself needs no sudo or network access.
 
 ```sh
 target="$(uname -m)-unknown-linux-musl"

@@ -19,6 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-musl
@@ -35,6 +37,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Install native musl C toolchain
+        if: endsWith(matrix.target, '-musl')
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
@@ -43,13 +46,14 @@ jobs:
           cargo build --locked --release --bin sy
           cargo test --locked --release
       - name: Verify static executable
+        if: endsWith(matrix.target, '-musl')
         run: |
           bin=target/$CARGO_BUILD_TARGET/release/sy
           file "$bin"
           readelf -lW "$bin" > program-headers
           readelf -dW "$bin" > dynamic-section
           if grep INTERP program-headers || grep '(NEEDED)' dynamic-section; then
-            echo '::error::Linux binary requires a dynamic loader or shared library'
+            echo '::error::Static Linux binary requires a dynamic loader or shared library'
             exit 1
           fi
       - name: Package tested binary

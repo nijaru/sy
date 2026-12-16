@@ -13,10 +13,16 @@ CLI and a private remote protocol.
 Linux and macOS only, with stable Rust (edition 2021). Remote sync also needs
 `ssh` and a matching `sy` on the remote host's `PATH`.
 
-The release workflow builds one static Linux binary per architecture
-(x86-64 and ARM64) and a native macOS binary for Apple silicon. The Linux
-downloads bundle musl and need no system libc. Building from source uses
-your native Rust target by default, including glibc on most Linux systems.
+The release workflow builds these binaries:
+
+- **Linux x86-64:** prefer `linux-gnu` on recent glibc systems, especially
+  for large directory scans.
+- **Linux x86-64 and ARM64:** choose `linux-musl` for a portable static
+  binary that needs no system libc. Use it on Alpine, older distributions
+  or remote hosts where you don't know the libc version.
+- **macOS Apple silicon:** use `aarch64-apple-darwin`.
+
+The two SSH endpoints can use different builds of the same revision.
 
 ```bash
 cargo build --locked --release
