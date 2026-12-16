@@ -161,8 +161,10 @@ Without `-p`, new files and directories receive the source mode masked by the
 local umask, while existing destination file modes are retained on update.
 With `-p`, source modes are applied exactly. Newly created directories stay
 writable while their children are populated and receive final modes postorder;
-existing read-only or mode-000 destination entries are temporarily made
-accessible for required metadata updates and restored or finalized afterward.
+archive sync can temporarily grant owner access to existing read-only or
+mode-000 directories. If a child fails, sy attempts to restore those working
+directories to their original modes, children first. It reports a cleanup
+failure alongside the transfer error. This does not roll back published files.
 Metadata failures fail the run.
 
 Symlinks are copied as symlinks without following them; a destination symlink

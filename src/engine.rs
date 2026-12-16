@@ -1815,8 +1815,11 @@ fn run_with_source_at(
         rel,
         dest_root,
         root_observed.as_ref(),
-        dest_root_observed.as_ref(),
-        dest_root_created,
+        DirectoryAccess {
+            identity: dest_root_observed.and_then(|entry| entry.identity),
+            created: dest_root_created,
+            restore_mode: None,
+        },
         None,
     );
     engine.finish()
@@ -2294,8 +2297,14 @@ struct PendingRemoval {
 struct PendingDirectory {
     rel: OsString,
     source: Option<Observed>,
+    access: DirectoryAccess,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct DirectoryAccess {
     identity: Option<FileIdentity>,
     created: bool,
+    restore_mode: Option<u32>,
 }
 
 struct Siblings<'a> {
@@ -2309,6 +2318,7 @@ struct Engine<'a> {
     options: Options,
     stats: Stats,
     error: Option<SyncError>,
+    cleanup_reported: bool,
     stage_counter: AtomicU64,
     hardlinks: HashMap<FileIdentity, PathBuf>,
     backed_up_targets: HashSet<PathBuf>,
@@ -2339,6 +2349,7 @@ impl<'a> Engine<'a> {
             options,
             stats: Stats::default(),
             error: None,
+            cleanup_reported: false,
             stage_counter: AtomicU64::new(0),
             hardlinks: HashMap::new(),
             backed_up_targets: HashSet::new(),
@@ -2414,35 +2425,74 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    fn restore_directory(&mut self, rel: &Path, identity: Option<FileIdentity>, mode: u32) {
+        let restore = || {
+            let dir = self
+                .dest_dir_fd(rel)
+                .ok_or_else(|| SyncError::at(rel, "cannot reopen directory"))?;
+            let meta = dir
+                .metadata()
+                .map_err(|e| sync_io_error(rel, "cannot inspect directory", &e))?;
+            if Some(metadata_identity(&meta)) != identity {
+                return Err(SyncError::at(rel, "directory changed during sync"));
+            }
+            fchmod_fd(&dir, mode, rel)
+        };
+        if let Err(error) = restore() {
+            self.cleanup_failure(error);
+        }
+    }
+
+    fn cleanup_failure(&mut self, error: SyncError) {
+        if let Some(primary) = &mut self.error {
+            if !self.cleanup_reported {
+                self.cleanup_reported = true;
+                primary
+                    .message
+                    .push_str(&format!("; directory cleanup failed: {error}"));
+            }
+        } else {
+            self.fail_error(error);
+        }
+    }
+
     fn finish(mut self) -> Outcome {
-        if self.error.is_none() {
+        // Even on cancellation, read the postorder list to undo temporary
+        // access. Never apply source metadata or start deletions on failure.
+        let prepared = self.finalizers.prepare(&AtomicBool::new(false));
+        if self.error.is_none() && prepared.is_ok() {
             let cancelled = &self.options.cancelled;
             self.error = self
                 .deletes
                 .prepare(cancelled)
-                .and_then(|()| self.finalizers.prepare(cancelled))
                 .and_then(|()| self.removals.prepare(cancelled))
                 .and_then(|()| self.finish_deletes())
                 .err();
         }
-        if self.error.is_none() {
+        if let Err(error) = prepared {
+            self.cleanup_failure(error);
+        } else {
             for item in self.finalizers.drain() {
                 let dir = match item {
                     Ok(dir) => dir,
                     Err(error) => {
-                        self.fail_error(error);
+                        self.cleanup_failure(error);
                         break;
                     }
                 };
-                if !self.check_cancelled(Path::new(&dir.rel))
-                    || !self.finalize_directory(
-                        Path::new(&dir.rel),
+                let rel = Path::new(&dir.rel);
+                if self.error.is_none() && self.check_cancelled(rel) {
+                    self.finalize_directory(
+                        rel,
                         dir.source.as_ref(),
-                        dir.identity,
-                        dir.created,
-                    )
-                {
-                    break;
+                        dir.access.identity,
+                        dir.access.created,
+                    );
+                }
+                if self.error.is_some() {
+                    if let Some(mode) = dir.access.restore_mode {
+                        self.restore_directory(rel, dir.access.identity, mode);
+                    }
                 }
             }
         }
@@ -2722,8 +2772,7 @@ impl<'a> Engine<'a> {
         rel: &Path,
         dest_dir: &Path,
         source_obs: Option<&Observed>,
-        dest_obs: Option<&Observed>,
-        dest_created: bool,
+        access: DirectoryAccess,
         siblings: Option<Siblings<'_>>,
     ) -> bool {
         // Leave half the 32-FD release budget for roots, source handles,
@@ -2736,14 +2785,36 @@ impl<'a> Engine<'a> {
             }
             self.dest_dir_stack.push((rel.to_path_buf(), fd));
         }
-        let result = self.process_directory_inner(
-            rel,
-            dest_dir,
-            source_obs,
-            dest_obs,
-            dest_created,
-            siblings,
-        );
+        let previous_deletes = self.deletes.len();
+        let DirectoryAccess {
+            identity,
+            created: dest_created,
+            restore_mode,
+        } = access;
+        let mut result = self.process_directory_inner(rel, dest_dir, dest_created, siblings);
+        if self.deletes.len() == previous_deletes {
+            if result {
+                result = self.finalize_directory(rel, source_obs, identity, dest_created);
+            }
+            if !result {
+                if let Some(mode) = restore_mode {
+                    self.restore_directory(rel, identity, mode);
+                }
+            }
+        } else if result || restore_mode.is_some() {
+            // A failed ancestor must still be restored after deferred children.
+            if let Err(error) = self.finalizers.push(PendingDirectory {
+                rel: rel.into(),
+                source: source_obs.cloned(),
+                access,
+            }) {
+                self.cleanup_failure(error);
+                result = false;
+                if let Some(mode) = restore_mode {
+                    self.restore_directory(rel, identity, mode);
+                }
+            }
+        }
         if self
             .dest_dir_stack
             .last()
@@ -2758,8 +2829,6 @@ impl<'a> Engine<'a> {
         &mut self,
         rel: &Path,
         dest_dir: &Path,
-        source_obs: Option<&Observed>,
-        dest_obs: Option<&Observed>,
         dest_created: bool,
         siblings: Option<Siblings<'_>>,
     ) -> bool {
@@ -2778,7 +2847,6 @@ impl<'a> Engine<'a> {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
-        let previous_deletes = self.deletes.len();
         let mut dest_only = Deferred::new();
         // Existing leaves reuse their planning listing. Newly created leaves
         // must still be empty when reached, or queued replies may not match.
@@ -2918,21 +2986,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        let identity = dest_obs.and_then(|obs| obs.identity);
-        if self.deletes.len() != previous_deletes {
-            // Keep ancestors accessible until postorder deletes are complete,
-            // and set directory mtimes only after the final namespace change.
-            if let Err(error) = self.finalizers.push(PendingDirectory {
-                rel: rel.into(),
-                source: source_obs.cloned(),
-                identity,
-                created: dest_created,
-            }) {
-                return self.fail_error(error);
-            }
-            return true;
-        }
-        self.finalize_directory(rel, source_obs, identity, dest_created)
+        true
     }
 
     fn handle_directory(
@@ -2944,6 +2998,7 @@ impl<'a> Engine<'a> {
         siblings: Siblings<'_>,
     ) -> bool {
         let mut created = false;
+        let mut restore_mode = None;
         match dest {
             Some(meta) if meta.kind == Kind::Directory => {
                 if !self.options.dry_run {
@@ -2963,6 +3018,7 @@ impl<'a> Engine<'a> {
                     {
                         return self.fail_error(error);
                     }
+                    restore_mode = Some(meta.mode & 0o7777);
                 }
             }
             Some(_) => {
@@ -2992,7 +3048,17 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.process_directory(rel, dest_path, Some(source), dest, created, Some(siblings))
+        self.process_directory(
+            rel,
+            dest_path,
+            Some(source),
+            DirectoryAccess {
+                identity: dest.and_then(|entry| entry.identity),
+                created,
+                restore_mode,
+            },
+            Some(siblings),
+        )
     }
 
     fn file_batch(

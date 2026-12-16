@@ -1425,6 +1425,47 @@ fn delete_protects_excluded_entries_unless_delete_excluded() {
 }
 
 #[test]
+fn late_failure_restores_temporary_directory_access_in_postorder() {
+    let base = tree("restore-working-modes");
+    let shim = ssh_shim(&base);
+    let src = base.join("src");
+    write(&src.join("outer/a/new"), "published");
+    write(&src.join("outer/z/file"), "conflict");
+    for direction in ["local", "push", "pull"] {
+        let dst = base.join(direction);
+        write(&dst.join("outer/a/extra"), "not deleted");
+        fs::create_dir_all(dst.join("outer/z/file")).unwrap();
+        // a awaits deletion, z fails while active, and outer must remain
+        // accessible until both children have been restored.
+        let modes = [("outer/a", 0o555), ("outer/z", 0o500), ("outer", 0)];
+        for (name, mode) in modes {
+            fs::set_permissions(dst.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let from = format!(
+            "{}{}",
+            if direction == "pull" { "peer:" } else { "" },
+            contents_arg(&src)
+        );
+        let to = format!(
+            "{}{}",
+            if direction == "push" { "peer:" } else { "" },
+            dst.display()
+        );
+        let out = run_with_shim(&shim, &["-a", "--delete", &from, &to]);
+        assert!(!out.status.success(), "{out:?}");
+        for (name, expected) in modes.into_iter().rev() {
+            let path = dst.join(name);
+            let actual = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(actual, expected, "{direction}: {name}");
+        }
+        assert!(dst.join("outer/a/new").exists());
+        assert!(dst.join("outer/a/extra").exists());
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn mirror_waits_for_late_siblings_and_restores_directory_times() {
     let base = tree("late-delete");
     let src = base.join("src");
