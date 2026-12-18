@@ -159,6 +159,10 @@ pub struct Observed {
 }
 
 impl Observed {
+    fn on_device(&self, device: Option<u64>) -> bool {
+        self.identity.is_some_and(|id| Some(id.0) == device)
+    }
+
     pub fn modified(&self) -> SystemTime {
         time_from_parts(self.modified_seconds, self.modified_nanoseconds)
     }
@@ -2358,6 +2362,7 @@ struct Engine<'a> {
     cached_bytes: usize,
     dest_root: PathBuf,
     dest_root_fd: Option<File>,
+    exfat_device: Option<u64>,
     dest_root_created: bool,
     umask: u32,
     root_rel: PathBuf,
@@ -2389,6 +2394,7 @@ impl<'a> Engine<'a> {
             cached_bytes: 0,
             dest_root: dest_root.to_path_buf(),
             dest_root_fd: None,
+            exfat_device: None,
             dest_root_created: false,
             umask: current_umask(),
             root_rel: rel.to_path_buf(),
@@ -2585,6 +2591,7 @@ impl<'a> Engine<'a> {
     fn hold_dest_root(&mut self, dest_root: &Path) -> bool {
         match open_root_fd(dest_root) {
             Ok(root) => {
+                self.exfat_device = exfat_device(&root);
                 self.dest_root_fd = Some(root);
                 true
             }
@@ -3222,6 +3229,15 @@ impl<'a> Engine<'a> {
         true
     }
 
+    fn times_match(&self, source: &Observed, dest: &Observed) -> bool {
+        times_within(
+            source,
+            dest,
+            self.options.modify_window_seconds,
+            self.exfat_device,
+        )
+    }
+
     fn file_action(&self, source: &Observed, dest: Option<&Observed>) -> FileAction {
         let Some(meta) = dest else {
             return if self.options.existing_only {
@@ -3241,8 +3257,7 @@ impl<'a> Engine<'a> {
         }
         if !self.options.ignore_times
             && meta.size == source.size
-            && (self.options.size_only
-                || times_within(source, meta, self.options.modify_window_seconds))
+            && (self.options.size_only || self.times_match(source, meta))
         {
             FileAction::QuickMatch
         } else {
@@ -3488,12 +3503,14 @@ impl<'a> Engine<'a> {
     }
 
     fn metadata_matches(&self, source: &Observed, dest: &Observed) -> bool {
-        if self.options.preserve_permissions && (source.mode & 0o7777) != (dest.mode & 0o7777) {
+        // macOS synthesizes POSIX modes on exFAT; chmod cannot make them match.
+        if self.options.preserve_permissions
+            && (source.mode & 0o7777) != (dest.mode & 0o7777)
+            && !(cfg!(target_os = "macos") && dest.on_device(self.exfat_device))
+        {
             return false;
         }
-        if self.options.preserve_times
-            && !times_within(source, dest, self.options.modify_window_seconds)
-        {
+        if self.options.preserve_times && !self.times_match(source, dest) {
             return false;
         }
         if (self.options.preserve_xattrs || self.options.preserve_acls)
@@ -3554,8 +3571,7 @@ impl<'a> Engine<'a> {
         }
         let xattrs_needed = (self.options.preserve_xattrs || self.options.preserve_acls)
             && !xattrs_match(&source.xattrs, &dest.xattrs);
-        let time_needed = self.options.preserve_times
-            && !times_within(source, dest, self.options.modify_window_seconds);
+        let time_needed = self.options.preserve_times && !self.times_match(source, dest);
         if xattrs_needed && (current_mode & 0o200) == 0 {
             fchmod_fd(&file, current_mode | 0o600, rel)?;
             temp_changed = true;
@@ -4356,7 +4372,48 @@ fn has_acl_access(xattrs: &[(OsString, Vec<u8>)]) -> bool {
         .any(|(name, _)| name.as_os_str() == ACL_XATTR_NAMES[0])
 }
 
-fn times_within(source: &Observed, dest: &Observed, window_seconds: u64) -> bool {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn exfat_device(root: &File) -> Option<u64> {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: root remains open and fstatfs initializes stat on success.
+    let stat = unsafe {
+        if libc::fstatfs(root.as_raw_fd(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    #[cfg(target_os = "macos")]
+    let exfat = stat
+        .f_fstypename
+        .starts_with(&(*b"exfat\0").map(|b| b as libc::c_char));
+    #[cfg(target_os = "linux")]
+    let exfat = stat.f_type as u32 == 0x2011_bab0; // EXFAT_SUPER_MAGIC
+    if exfat {
+        Some(root.metadata().ok()?.dev())
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn exfat_device(_: &File) -> Option<u64> {
+    None
+}
+
+fn times_within(
+    source: &Observed,
+    dest: &Observed,
+    window_seconds: u64,
+    exfat_device: Option<u64>,
+) -> bool {
+    // Only accept the exact timestamp exFAT would store. A symmetric
+    // tolerance would also hide edits across adjacent 10 ms ticks.
+    if dest.on_device(exfat_device)
+        && source.modified_seconds == dest.modified_seconds
+        && source.modified_nanoseconds / 10_000_000 * 10_000_000 == dest.modified_nanoseconds
+    {
+        return true;
+    }
     let source_time = source.modified();
     let dest_time = dest.modified();
     let diff = if source_time >= dest_time {
@@ -4647,6 +4704,24 @@ pub(crate) fn stream_delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exfat_matches_only_the_stored_tick_on_the_destination_device() {
+        let mut src = Observed::from_metadata("file".into(), &fs::metadata(".").unwrap());
+        src.modified_nanoseconds = 129_999_999;
+        let mut dst = src.clone();
+        dst.identity = Some(FileIdentity(7, 1));
+        dst.modified_nanoseconds = 120_000_000;
+        assert!(times_within(&src, &dst, 0, Some(7)));
+        assert!(!times_within(&src, &dst, 0, None));
+        assert!(!times_within(&src, &dst, 0, Some(8)));
+        dst.modified_nanoseconds = 130_000_000;
+        assert!(!times_within(&src, &dst, 0, Some(7)));
+        assert!(times_within(&src, &dst, 1, Some(7)));
+        dst.modified_nanoseconds = 120_000_000;
+        dst.modified_seconds -= 1;
+        assert!(!times_within(&src, &dst, 0, Some(7)));
+    }
 
     #[test]
     fn delta_carries_shifted_windows_and_coalesces_adjacent_matches() {

@@ -9,6 +9,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] — 2026-12-18
+
+### Fixed
+
+- Avoid copying unchanged files again when an exFAT destination on macOS
+  or Linux truncates modification times to 10 milliseconds. On macOS, `-a`
+  also skips repeated permission repairs on exFAT’s synthetic file modes.
+
 ## [0.7.0] — 2026-12-16
 
 ### Changed

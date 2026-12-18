@@ -30,7 +30,11 @@ sy -a notes.txt draft.txt   # Copy one file under a new name
 
 Use `-a` for repeat copies. It preserves permissions and modification times
 (`-p -t`), so the next run can skip files with matching sizes and timestamps.
-That's a quick check, not a content comparison. Use `-I` to force a copy.
+That's a quick check, not a content comparison. When the destination root is
+exFAT on macOS or Linux, same-size edits within one 10 ms timestamp tick can
+be missed. Use `-I` to force a copy. On macOS, exFAT does not preserve Unix
+permissions.
+
 Symlinks are copied as links. Hardlinks (`-H`), extended attributes (`-X`)
 and Linux POSIX ACLs (`-A`) are separate options.
 
