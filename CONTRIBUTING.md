@@ -48,9 +48,10 @@ git diff --exit-code man/sy.1
 
 After `cargo build --locked`, run
 `python3 scripts/check_macos_removable.py --sy-binary target/debug/sy`.
-It attaches disposable APFS, exFAT and FAT32 images with `hdiutil` and runs
+It attaches disposable APFS, HFS+, exFAT and FAT32 images with `hdiutil` and runs
 local, PUSH and PULL copies through the same binary. No external drive or
-SSH server is needed. FAT32 uses timestamps aligned to two seconds.
+SSH server is needed. The checks use unaligned timestamps and verify the
+next representable timestamp, xattrs, case-only renames and mirror backups.
 
 ## Linux resource check
 

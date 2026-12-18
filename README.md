@@ -33,13 +33,16 @@ sy -a notes.txt draft.txt   # Copy one file under a new name
 
 Use `-a` for repeat copies. It preserves permissions and modification times
 (`-p -t`), so the next run can skip files with matching sizes and timestamps.
-That's a quick check, not a content comparison. When the destination root is
-exFAT on macOS or Linux, same-size edits within one 10 ms timestamp tick can
-be missed. Use `-I` to force a copy. On macOS, exFAT does not preserve Unix
-permissions.
+That's a quick check, not a content comparison. Same-size edits within one
+timestamp tick can be missed: 10 ms on exFAT, one second on HFS+ and two
+seconds on FAT32. Use `-I` to force a copy. On macOS, FAT32 and exFAT don't
+preserve Unix permissions.
 
 Symlinks are copied as links. Hardlinks (`-H`), extended attributes (`-X`)
-and Linux POSIX ACLs (`-A`) are separate options.
+and Linux POSIX ACLs (`-A`) are separate options. With `-X`, both systems
+must support the attributes being copied. For example, Linux generally
+accepts `user.*` attributes on regular files but not on symlinks. On macOS,
+sy leaves `com.apple.provenance` and FAT AppleDouble sidecars to the OS.
 
 You can merge several local sources into one directory. Directories with the
 same name merge; conflicting file names stop the run.

@@ -53,13 +53,9 @@ def volume(scratch, filesystem, label, owners='off'):
 
 
 def check_volume(sy, env, mount, filesystem):
-    # FAT32 only represents even seconds. Use a fractional timestamp elsewhere
-    # so an accidental loss of APFS precision or exFAT convergence is visible.
-    tick = {'APFS': 1, 'ExFAT': 10_000_000, 'MS-DOS FAT32': 2_000_000_000}[filesystem]
-    stamp = 1_700_000_000_000_000_000
-    if filesystem != 'MS-DOS FAT32':
-        stamp += 129_999_999
-    flag = '-t' if filesystem == 'MS-DOS FAT32' else '-a'
+    tick = {'APFS': 1, 'ExFAT': 10_000_000, 'HFS+': 1_000_000_000,
+            'MS-DOS FAT32': 2_000_000_000}[filesystem]
+    stamp = 1_700_000_001_129_999_999
     for route in ('local', 'push', 'pull'):
         src = mount.parent / f'{mount.name}-{route}'
         src.write_bytes(b'first')
@@ -69,7 +65,7 @@ def check_volume(sy, env, mount, filesystem):
         target = f'removable-peer:{dst}' if route == 'push' else dst
 
         def sync(*flags):
-            result = run(sy, flag, *flags, source, target, env=env)
+            result = run(sy, '-a', *flags, source, target, env=env)
             require(result.returncode == 0,
                     f'{filesystem} {route}: {result.stdout!r} {result.stderr!r}')
             return result.stdout
@@ -94,6 +90,49 @@ def check_volume(sy, env, mount, filesystem):
                 f'{filesystem} reverse copy: {result.stderr!r}')
         print(f'{filesystem} {route}: copy, repeat, next tick and reverse passed')
 
+    # Exercise listing in both directions. macOS owns AppleDouble sidecars on FAT.
+    source = mount.parent / f'{mount.name}-attrs'
+    source.mkdir()
+    (source / 'data').write_bytes(b'payload')
+    target = mount / 'attrs'
+    for value in ('original', 'changed', 'changed'):
+        checked('xattr', '-w', 'user.sytest', value, source / 'data')
+        output = checked(sy, '-aX', '--delete', f'{source}/', f'{target}/')
+        require(checked('xattr', '-p', 'user.sytest', target / 'data').strip() == value.encode(),
+                f'{filesystem}: lost xattr')
+    require(b'1 skipped' in output and b'0 deleted' in output, f'{filesystem}: {output!r}')
+    reverse = source.with_suffix('.reverse')
+    checked(sy, '-aX', f'{target}/', f'{reverse}/')
+    require([p.name for p in reverse.iterdir()] == ['data']
+            and checked('xattr', '-p', 'user.sytest', reverse / 'data').strip() == b'changed',
+            f'{filesystem}: reverse xattrs or unexpected sidecars')
+
+    # The old spelling must not be counted as a deletion, or left queued
+    # for removal after a case-only rename.
+    (source / 'data').rename(source / 'Data')
+    for flags in [('-n',), ()]:
+        output = checked(sy, '-aX', '--delete', '--max-delete=0', *flags, f'{source}/', f'{target}/')
+        require(b'1 updated' in output and b'0 deleted' in output, f'{filesystem}: {output!r}')
+        expected = 'data' if flags else 'Data'
+        require(expected in os.listdir(target) and (target / expected).read_bytes() == b'payload'
+                and checked('xattr', '-p', 'user.sytest', target / expected).strip() == b'changed',
+                f'{filesystem}: case-only rename failed')
+
+    # A ._ prefix by itself is not a reason to drop an ordinary file.
+    (target / '._notes').write_bytes(b'literal user data')
+    checked(sy, '-aX', f'{target}/', f'{reverse}/')
+    require((reverse / '._notes').read_bytes() == b'literal user data',
+            f'{filesystem}: missing literal ._ file')
+
+    checked(sy, '-aX', target / '._notes', reverse / 'literal')
+    require((reverse / 'literal').read_bytes() == b'literal user data',
+            f'{filesystem}: direct ._ copy failed')
+    if filesystem in ('ExFAT', 'MS-DOS FAT32'):
+        checked('xattr', '-w', 'user.sytest', 'value', reverse / 'literal')
+        result = run(sy, '-aX', '--remove-source-files', reverse / 'literal', target / '._other')
+        require(result.returncode != 0 and (reverse / 'literal').exists()
+                and not (target / '._other').exists(), f'{filesystem}: lost reserved-name xattr')
+
     # Keep destructive operations inside a dedicated directory on the image.
     tree = mount.parent / f'{mount.name}-source'
     dest = mount / 'mirror'
@@ -104,7 +143,7 @@ def check_volume(sy, env, mount, filesystem):
     (dest / 'extra').write_bytes(b'extra')
     for preview in (True, False):
         flags = ['-n'] if preview else []
-        result = run(sy, *flags, '--delete', '--backup', '--exclude=._*',
+        result = run(sy, *flags, '--delete', '--backup',
                      f'{tree}/', f'{dest}/', env=env)
         require(result.returncode == 0, f'{filesystem} mirror: {result.stderr!r}')
         expected = ({'entry': b'old', 'extra': b'extra'} if preview else
@@ -127,7 +166,7 @@ def main():
         ssh.chmod(0o700)
         env = dict(os.environ, PATH=f'{scratch}{os.pathsep}{os.environ["PATH"]}',
                    SY_REMOVABLE_BINARY=str(sy))
-        for filesystem, label in [('APFS', 'SYAPFS'), ('ExFAT', 'SYEXFAT'),
+        for filesystem, label in [('APFS', 'SYAPFS'), ('HFS+', 'SYHFS'), ('ExFAT', 'SYEXFAT'),
                                   ('MS-DOS FAT32', 'SYFAT32')]:
             with volume(scratch, filesystem, label) as mount:
                 check_volume(sy, env, mount, filesystem)

@@ -82,6 +82,65 @@ fn contents_copy_creates_then_skips_unchanged() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_directory_operand_preserves_trailing_slash() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = tree("non-utf8");
+    let src = base.join(std::ffi::OsStr::from_bytes(b"src\xff"));
+    let dst = base.join("out");
+    write(&src.join("data"), "payload");
+    let mut contents = src.into_os_string();
+    contents.push("/");
+    let out = Command::new(env!("CARGO_BIN_EXE_sy"))
+        .arg(contents)
+        .arg(&dst)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read(dst.join("data")).unwrap(), b"payload");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn symlink_xattrs_round_trip_without_touching_target() {
+    let base = tree("link-xattr");
+    let shim = ssh_shim(&base);
+    let src = base.join("source");
+    let dst = base.join("dest");
+    let target = base.join("target");
+    write(&target, "untouched");
+    fs::create_dir(&src).unwrap();
+    let link = src.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let key = "user.sytest";
+    xattr::set(&target, key, b"target").unwrap();
+    for (i, value) in [Some("first"), Some("next"), None].into_iter().enumerate() {
+        if let Some(value) = value {
+            xattr::set(&link, key, value.as_bytes()).unwrap();
+        } else {
+            xattr::remove(&link, key).unwrap();
+        }
+        let mut from = contents_arg(&src);
+        let mut to = contents_arg(&dst);
+        match i {
+            1 => from = format!("peer:{from}"),
+            2 => to = format!("peer:{to}"),
+            _ => {}
+        }
+        let out = run_with_shim(&shim, &["-aX", &from, &to]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            xattr::get(dst.join("link"), key).unwrap().as_deref(),
+            value.map(str::as_bytes)
+        );
+        assert_eq!(fs::read_link(dst.join("link")).unwrap(), target);
+        assert_eq!(xattr::get(&target, key).unwrap().unwrap(), b"target");
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
 #[test]
 fn directory_itself_without_trailing_slash() {
     let base = tree("itself");

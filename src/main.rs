@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -114,7 +115,7 @@ fn run() -> Result<ExitCode, String> {
                 for (operand, raw) in source_operands.iter().zip(source_raws.iter()) {
                     if let Operand::Local(path) = operand {
                         sources.push(path.clone());
-                        contents_flags.push(raw.to_str().is_some_and(|text| text.ends_with('/')));
+                        contents_flags.push(raw.as_bytes().ends_with(b"/"));
                     }
                 }
                 sy::engine::sync_many(&sources, &contents_flags, &destination, &options)
@@ -126,11 +127,10 @@ fn run() -> Result<ExitCode, String> {
                 if source.path.ends_with('/') {
                     run_pull(source, &destination, options)
                 } else {
-                    let destination_is_dir =
-                        destination.to_str().is_some_and(|text| text.ends_with('/'))
-                            || std::fs::symlink_metadata(&destination)
-                                .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
-                                .unwrap_or(false);
+                    let destination_is_dir = destination.as_os_str().as_bytes().ends_with(b"/")
+                        || std::fs::symlink_metadata(&destination)
+                            .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+                            .unwrap_or(false);
                     if destination_is_dir {
                         run_pull_file(source, &destination, None, options)
                     } else {
@@ -158,9 +158,7 @@ fn run() -> Result<ExitCode, String> {
                     );
                 }
                 Operand::Local(source) => {
-                    let contents = source_raws[0]
-                        .to_str()
-                        .is_some_and(|text| text.ends_with('/'));
+                    let contents = source_raws[0].as_bytes().ends_with(b"/");
                     let is_dir = std::fs::symlink_metadata(source)
                         .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
                         .unwrap_or(false);

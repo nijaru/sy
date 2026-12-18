@@ -13,9 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Avoid copying unchanged files again when an exFAT destination on macOS
-  or Linux truncates modification times to 10 milliseconds. On macOS, `-a`
-  also skips repeated permission repairs on exFAT’s synthetic file modes.
+- Avoid repeated copies on exFAT, FAT32 and HFS+ when the destination
+  truncates timestamps. Skip ineffective permission repairs on macOS FAT volumes.
+- Preserve symlink xattrs on macOS and leave macOS-managed AppleDouble files
+  alone during FAT and exFAT mirrors.
+- Handle case-only renames in directory syncs on case-insensitive volumes.
+- Honor trailing slashes on local paths containing non-UTF-8 bytes.
 
 ## [0.7.0] — 2026-12-16
 

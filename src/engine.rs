@@ -9,8 +9,10 @@
 //! but keeps already-published independent work.
 
 mod deferred;
+mod filesystem;
 mod listing;
 use deferred::Deferred;
+use filesystem::Filesystem;
 use listing::Sorter;
 pub(crate) use listing::{Listing, OrderedListing, WINDOW_ENTRIES};
 use std::collections::{HashMap, HashSet};
@@ -594,7 +596,9 @@ fn list_xattrs_fd(file: &File, rel: &Path) -> Result<Vec<OsString>, SyncError> {
         buffer.truncate(written as usize);
         let mut names = Vec::new();
         for name in buffer.split(|byte| *byte == 0) {
-            if !name.is_empty() {
+            // macOS maintains this process-provenance marker itself. It isn't
+            // portable metadata and must not be overwritten on the receiver.
+            if !name.is_empty() && !(cfg!(target_os = "macos") && name == b"com.apple.provenance") {
                 names.push(OsString::from_vec(name.to_vec()));
             }
         }
@@ -672,6 +676,30 @@ fn read_xattrs_and_acls_fd(
     Ok(out)
 }
 
+#[cfg(target_os = "macos")]
+fn open_symlink(dir: &File, name: &OsStr, rel: &Path) -> Result<File, SyncError> {
+    // O_SYMLINK opens the link itself; adding O_NOFOLLOW would reject it.
+    let link = open_at(
+        dir,
+        name,
+        libc::O_SYMLINK | libc::O_CLOEXEC | libc::O_NONBLOCK,
+    )
+    .map_err(|e| sync_io_error(rel, "cannot open symlink", &e))?;
+    if !link.metadata().is_ok_and(|m| m.is_symlink()) {
+        return Err(SyncError::at(rel, "symlink changed during sync"));
+    }
+    Ok(link)
+}
+
+#[cfg(target_os = "macos")]
+fn read_link_attrs(dir: &File, entry: &mut Observed, rel: &Path) -> Result<(), SyncError> {
+    if entry.kind == Kind::Symlink {
+        let link = open_symlink(dir, &entry.name, rel)?;
+        entry.xattrs = read_xattrs_and_acls_fd(&link, true, false, rel)?;
+    }
+    Ok(())
+}
+
 fn clear_errno() {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -718,6 +746,8 @@ fn read_dir_fd(
     }
     let stream = DirStream(stream_ptr);
     let mut entries = Sorter::default();
+    #[cfg(target_os = "macos")]
+    let mut fat = None;
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Err(SyncError::at(rel, "cancelled"));
@@ -739,6 +769,17 @@ fn read_dir_fd(
         }
         let stat = stat_at_cstr(dir, name, rel)?;
         let mut observed = observed_from_stat(OsStr::from_bytes(name.to_bytes()).to_owned(), &stat);
+        #[cfg(target_os = "macos")]
+        if name.to_bytes().starts_with(b"._")
+            && *fat.get_or_insert_with(|| Filesystem::detect(dir).fat_family())
+        {
+            if !filesystem::apple_double(dir, &observed) {
+                // A literal ._ file is still user data, but macOS reserves
+                // these names and rejects even listing their xattrs.
+                entries.push(observed, cancelled)?;
+            }
+            continue;
+        }
         if (preserve_xattrs || preserve_acls)
             && matches!(observed.kind, Kind::File | Kind::Directory)
         {
@@ -760,6 +801,10 @@ fn read_dir_fd(
                     return Err(sync_io_error(rel, "cannot open source entry", &error));
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        if preserve_xattrs {
+            read_link_attrs(dir, &mut observed, rel)?;
         }
         entries.push(observed, cancelled)?;
     }
@@ -830,6 +875,19 @@ pub(crate) fn observe_entry_fd(
         return Err(sync_io_error(rel, "cannot inspect source entry", &error));
     }
     let mut observed = observed_from_stat(name, &stat);
+    #[cfg(target_os = "macos")]
+    if preserve_xattrs {
+        if observed.name.as_bytes().starts_with(b"._") && Filesystem::detect(&parent).fat_family() {
+            if filesystem::apple_double(&parent, &observed) {
+                return Err(SyncError::at(
+                    rel,
+                    "copy the associated file with -X, not its AppleDouble sidecar",
+                ));
+            }
+            return Ok(Some(observed));
+        }
+        read_link_attrs(&parent, &mut observed, rel)?;
+    }
     if (preserve_xattrs || preserve_acls) && matches!(observed.kind, Kind::File | Kind::Directory) {
         match open_at(
             &parent,
@@ -1136,7 +1194,7 @@ fn set_xattr_fd(file: &File, name: &OsStr, value: &[u8], rel: &Path) -> Result<(
     if rc != 0 {
         return Err(sync_io_error(
             rel,
-            "cannot set extended attribute",
+            &format!("cannot set extended attribute {name:?} on destination"),
             &io::Error::last_os_error(),
         ));
     }
@@ -1192,30 +1250,24 @@ fn sync_xattrs_fd(
             }
         }
     }
-    let mut present = HashSet::new();
-    for name in existing_names {
-        if !managed(&name) {
+    // Apply requested values before pruning stale ones. In particular, an
+    // unsupported foreign namespace must not erase existing attributes first.
+    let mut stale: HashSet<_> = existing_names
+        .into_iter()
+        .filter(|name| managed(name))
+        .collect();
+    for (name, value) in desired {
+        if !managed(name) {
             continue;
         }
-        present.insert(name.clone());
-        match desired
-            .iter()
-            .find(|(desired_name, _)| desired_name == &name)
+        if !stale.remove(name)
+            || get_xattr_fd(file, name, rel)?.as_deref() != Some(value.as_slice())
         {
-            Some((_, value)) => {
-                let current = get_xattr_fd(file, &name, rel)?;
-                if current.as_deref() != Some(value.as_slice()) {
-                    set_xattr_fd(file, &name, value, rel)?;
-                }
-            }
-            None => remove_xattr_fd(file, &name, rel)?,
+            set_xattr_fd(file, name, value, rel)?;
         }
     }
-    for (name, value) in desired {
-        if !managed(name) || present.contains(name) {
-            continue;
-        }
-        set_xattr_fd(file, name, value, rel)?;
+    for name in stale {
+        remove_xattr_fd(file, &name, rel)?;
     }
     Ok(())
 }
@@ -2362,7 +2414,9 @@ struct Engine<'a> {
     cached_bytes: usize,
     dest_root: PathBuf,
     dest_root_fd: Option<File>,
-    exfat_device: Option<u64>,
+    filesystem: Filesystem,
+    root_device: Option<u64>,
+    ignores_case: bool,
     dest_root_created: bool,
     umask: u32,
     root_rel: PathBuf,
@@ -2394,7 +2448,9 @@ impl<'a> Engine<'a> {
             cached_bytes: 0,
             dest_root: dest_root.to_path_buf(),
             dest_root_fd: None,
-            exfat_device: None,
+            filesystem: Filesystem::Other,
+            root_device: None,
+            ignores_case: false,
             dest_root_created: false,
             umask: current_umask(),
             root_rel: rel.to_path_buf(),
@@ -2591,7 +2647,9 @@ impl<'a> Engine<'a> {
     fn hold_dest_root(&mut self, dest_root: &Path) -> bool {
         match open_root_fd(dest_root) {
             Ok(root) => {
-                self.exfat_device = exfat_device(&root);
+                self.filesystem = Filesystem::detect(&root);
+                self.ignores_case = self.filesystem.ignores_case(&root);
+                self.root_device = root.metadata().ok().map(|m| m.dev());
                 self.dest_root_fd = Some(root);
                 true
             }
@@ -2682,6 +2740,19 @@ impl<'a> Engine<'a> {
             ));
         }
         let mut observed = observed_from_stat(name.clone(), &stat);
+        #[cfg(target_os = "macos")]
+        if self.options.preserve_xattrs {
+            if observed.name.as_bytes().starts_with(b"._") && self.filesystem.fat_family() {
+                if filesystem::apple_double(&parent, &observed) {
+                    return Err(SyncError::at(
+                        dest_rel,
+                        "destination is a managed AppleDouble sidecar",
+                    ));
+                }
+                return Ok(Some(observed));
+            }
+            read_link_attrs(&parent, &mut observed, dest_rel)?;
+        }
         if (self.options.preserve_xattrs || self.options.preserve_acls)
             && matches!(observed.kind, Kind::File | Kind::Directory)
         {
@@ -2874,6 +2945,67 @@ impl<'a> Engine<'a> {
         result
     }
 
+    // The merge walks raw names. Pair case variants before planning deletes,
+    // but only if the filesystem confirms both spellings name the same entry.
+    // Keep the bounded external merge for spilled directories: a conflicting
+    // publication there still fails closed rather than replacing an alias.
+    fn pair_case_variants(
+        &self,
+        rel: &Path,
+        sources: &[Observed],
+        destinations: &mut [Observed],
+    ) -> Result<HashMap<OsString, OsString>, SyncError> {
+        let mut renames = HashMap::new();
+        if !self.ignores_case
+            || destinations.is_empty()
+            || sources.is_empty()
+            || sources
+                .iter()
+                .map(|s| &s.name)
+                .eq(destinations.iter().map(|d| &d.name))
+        {
+            return Ok(renames);
+        }
+        let fold = |name: &OsStr| match name.to_str() {
+            Some(text) => text.to_lowercase().into_bytes(),
+            None => name.as_bytes().to_ascii_lowercase(),
+        };
+        let mut by_name = HashMap::new();
+        for (i, dest) in destinations.iter().enumerate() {
+            if dest.on_device(self.root_device) {
+                by_name.insert(fold(&dest.name), i);
+            }
+        }
+        let mut paired = HashSet::new();
+        for source in sources {
+            let Some(&index) = by_name.get(&fold(&source.name)) else {
+                continue;
+            };
+            let dest = &mut destinations[index];
+            let child = rel.join(&source.name);
+            if !paired.insert(index) {
+                return Err(SyncError::at(
+                    &child,
+                    "source names collide on a case-insensitive destination",
+                ));
+            }
+            if dest.name == source.name {
+                continue;
+            }
+            if self.current_destination_stamp(&child)? != DestinationStamp::capture(dest) {
+                continue;
+            }
+            renames.insert(
+                source.name.clone(),
+                std::mem::replace(&mut dest.name, source.name.clone()),
+            );
+        }
+        if !renames.is_empty() {
+            destinations.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        }
+        Ok(renames)
+    }
+
     fn process_directory_inner(
         &mut self,
         rel: &Path,
@@ -2897,6 +3029,11 @@ impl<'a> Engine<'a> {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
+        let renames =
+            match self.pair_case_variants(rel, &sources.entries, &mut destinations.entries) {
+                Ok(pairs) => pairs,
+                Err(error) => return self.fail_error(error),
+            };
         let mut dest_only = Deferred::new();
         // Existing leaves reuse their planning listing. Newly created leaves
         // must still be empty when reached, or queued replies may not match.
@@ -2963,6 +3100,38 @@ impl<'a> Engine<'a> {
                 }
                 continue;
             }
+            let mut renamed_leaf = false;
+            if let (Some(old), Some(meta)) = (renames.get(&source.name), dest) {
+                if source.kind == meta.kind
+                    && !self.options.ignore_existing
+                    && !(source.kind == Kind::File
+                        && self.file_action(source, dest) == FileAction::Skip)
+                {
+                    if !self.options.dry_run {
+                        let old_rel = rel.join(old);
+                        if let Err(error) = self
+                            .verify_destination(&old_rel, dest, &old_rel)
+                            .and_then(|()| self.verify_destination(&child_rel, dest, &child_rel))
+                        {
+                            return self.fail_error(error);
+                        }
+                        let Some(dir) = self.dest_dir_fd(rel) else {
+                            return self.fail(rel, "cannot open destination directory");
+                        };
+                        if let Err(error) = renameat_fd(&dir, old, &dir, &source.name) {
+                            return self.fail_io(&child_rel, "cannot update name casing", &error);
+                        }
+                    }
+                    renamed_leaf = source.kind != Kind::Directory;
+                    if self.options.verbose {
+                        println!(
+                            "rename {} -> {}",
+                            rel.join(old).display(),
+                            child_rel.display()
+                        );
+                    }
+                }
+            }
             let can_cross = !destinations.spilled() && !sources.spilled();
             if batch
                 && source.kind == Kind::File
@@ -2990,6 +3159,7 @@ impl<'a> Engine<'a> {
                 }
             }
             let dest_path = dest_dir.join(&source.name);
+            let skipped = self.stats.files_skipped;
             let handled = match source.kind {
                 Kind::Directory => self.handle_directory(
                     &child_rel,
@@ -3015,6 +3185,10 @@ impl<'a> Engine<'a> {
             };
             if !handled {
                 break;
+            }
+            if renamed_leaf && self.stats.files_skipped > skipped {
+                self.stats.files_skipped = skipped;
+                self.stats.files_updated = self.stats.files_updated.saturating_add(1);
             }
         }
         if self.error.is_some() {
@@ -3163,7 +3337,12 @@ impl<'a> Engine<'a> {
                 if entries.spilled() {
                     break;
                 }
-                let entries = entries.entries;
+                let mut entries = entries.entries;
+                if self.ignores_case
+                    && !matches!(self.pair_case_variants(&rel, files, &mut entries), Ok(pairs) if pairs.is_empty())
+                {
+                    break;
+                }
                 if entries.capacity() > slots {
                     break;
                 }
@@ -3234,7 +3413,8 @@ impl<'a> Engine<'a> {
             source,
             dest,
             self.options.modify_window_seconds,
-            self.exfat_device,
+            self.filesystem,
+            self.root_device,
         )
     }
 
@@ -3284,6 +3464,19 @@ impl<'a> Engine<'a> {
             return self.fail(
                 rel,
                 "destination entry is not a regular file; refusing to replace it",
+            );
+        }
+        #[cfg(target_os = "macos")]
+        if self.options.preserve_xattrs
+            && !source.xattrs.is_empty()
+            && self.filesystem.fat_family()
+            && dest_rel
+                .file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(b"._"))
+        {
+            return self.fail(
+                rel,
+                "macOS cannot preserve xattrs on reserved ._ names on FAT volumes",
             );
         }
         let existed = dest.is_some();
@@ -3503,10 +3696,12 @@ impl<'a> Engine<'a> {
     }
 
     fn metadata_matches(&self, source: &Observed, dest: &Observed) -> bool {
-        // macOS synthesizes POSIX modes on exFAT; chmod cannot make them match.
+        // macOS synthesizes POSIX modes on FAT and exFAT.
         if self.options.preserve_permissions
             && (source.mode & 0o7777) != (dest.mode & 0o7777)
-            && !(cfg!(target_os = "macos") && dest.on_device(self.exfat_device))
+            && !(cfg!(target_os = "macos")
+                && self.filesystem.fat_family()
+                && dest.on_device(self.root_device))
         {
             return false;
         }
@@ -3998,6 +4193,13 @@ impl<'a> Engine<'a> {
             self.stats.files_skipped = self.stats.files_skipped.saturating_add(1);
             return true;
         }
+        #[cfg(not(target_os = "macos"))]
+        if self.options.preserve_xattrs && !source.xattrs.is_empty() {
+            return self.fail(
+                rel,
+                "destination cannot preserve symlink extended attributes",
+            );
+        }
         let target = match self.access.read_link(rel) {
             Ok(target) => target,
             Err(error) => return self.fail_error(error),
@@ -4009,11 +4211,12 @@ impl<'a> Engine<'a> {
                     Some(root) => read_rel_link(root, &dest_rel).ok(),
                     None => fs::read_link(dest_path).ok(),
                 };
-                if existing_target.as_deref() == Some(target.as_path()) {
-                    if self.options.preserve_times
-                        && (source.modified_seconds != meta.modified_seconds
-                            || source.modified_nanoseconds != meta.modified_nanoseconds)
-                    {
+                if existing_target
+                    .as_ref()
+                    .is_some_and(|p| p.as_os_str() == target.as_os_str())
+                    && (!self.options.preserve_xattrs || xattrs_match(&source.xattrs, &meta.xattrs))
+                {
+                    if self.options.preserve_times && !self.times_match(source, meta) {
                         if self.options.dry_run {
                             self.stats.files_updated = self.stats.files_updated.saturating_add(1);
                             return true;
@@ -4069,6 +4272,15 @@ impl<'a> Engine<'a> {
                 Err(error) => return self.fail_io(rel, "cannot create staging symlink", &error),
             }
         };
+        #[cfg(target_os = "macos")]
+        if self.options.preserve_xattrs {
+            let applied = open_symlink(&parent_fd, &stage_name, rel)
+                .and_then(|link| sync_xattrs_fd(&link, &source.xattrs, true, false, rel));
+            if let Err(error) = applied {
+                let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
+                return self.fail_error(error);
+            }
+        }
         if self.options.preserve_times {
             if let Err(error) = utimensat_fd(&parent_fd, &stage_name, source.modified(), rel) {
                 let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
@@ -4213,6 +4425,7 @@ impl<'a> Engine<'a> {
             Listing::memory(Vec::new())
         };
         let mut destinations = self.list_dest(rel, dest_dir)?;
+        let renames = self.pair_case_variants(rel, &sources.entries, &mut destinations.entries)?;
         let (mut si, mut di) = (0, 0);
         let mut total: u64 = 0;
         let mut all = true;
@@ -4280,7 +4493,10 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.cache_preflight(rel, source_present.then_some(sources), destinations)?;
+        // Preserve the original spelling for the execution pass.
+        if renames.is_empty() {
+            self.cache_preflight(rel, source_present.then_some(sources), destinations)?;
+        }
         Ok((total, all))
     }
 
@@ -4373,45 +4589,14 @@ fn has_acl_access(xattrs: &[(OsString, Vec<u8>)]) -> bool {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn exfat_device(root: &File) -> Option<u64> {
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: root remains open and fstatfs initializes stat on success.
-    let stat = unsafe {
-        if libc::fstatfs(root.as_raw_fd(), stat.as_mut_ptr()) != 0 {
-            return None;
-        }
-        stat.assume_init()
-    };
-    #[cfg(target_os = "macos")]
-    let exfat = stat
-        .f_fstypename
-        .starts_with(&(*b"exfat\0").map(|b| b as libc::c_char));
-    #[cfg(target_os = "linux")]
-    let exfat = stat.f_type as u32 == 0x2011_bab0; // EXFAT_SUPER_MAGIC
-    if exfat {
-        Some(root.metadata().ok()?.dev())
-    } else {
-        None
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn exfat_device(_: &File) -> Option<u64> {
-    None
-}
-
 fn times_within(
     source: &Observed,
     dest: &Observed,
     window_seconds: u64,
-    exfat_device: Option<u64>,
+    filesystem: Filesystem,
+    root_device: Option<u64>,
 ) -> bool {
-    // Only accept the exact timestamp exFAT would store. A symmetric
-    // tolerance would also hide edits across adjacent 10 ms ticks.
-    if dest.on_device(exfat_device)
-        && source.modified_seconds == dest.modified_seconds
-        && source.modified_nanoseconds / 10_000_000 * 10_000_000 == dest.modified_nanoseconds
-    {
+    if dest.on_device(root_device) && filesystem.stores(source, dest) {
         return true;
     }
     let source_time = source.modified();
@@ -4712,15 +4897,15 @@ mod tests {
         let mut dst = src.clone();
         dst.identity = Some(FileIdentity(7, 1));
         dst.modified_nanoseconds = 120_000_000;
-        assert!(times_within(&src, &dst, 0, Some(7)));
-        assert!(!times_within(&src, &dst, 0, None));
-        assert!(!times_within(&src, &dst, 0, Some(8)));
+        assert!(times_within(&src, &dst, 0, Filesystem::Exfat, Some(7)));
+        assert!(!times_within(&src, &dst, 0, Filesystem::Exfat, None));
+        assert!(!times_within(&src, &dst, 0, Filesystem::Exfat, Some(8)));
         dst.modified_nanoseconds = 130_000_000;
-        assert!(!times_within(&src, &dst, 0, Some(7)));
-        assert!(times_within(&src, &dst, 1, Some(7)));
+        assert!(!times_within(&src, &dst, 0, Filesystem::Exfat, Some(7)));
+        assert!(times_within(&src, &dst, 1, Filesystem::Exfat, Some(7)));
         dst.modified_nanoseconds = 120_000_000;
         dst.modified_seconds -= 1;
-        assert!(!times_within(&src, &dst, 0, Some(7)));
+        assert!(!times_within(&src, &dst, 0, Filesystem::Exfat, Some(7)));
     }
 
     #[test]
