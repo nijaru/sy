@@ -5,7 +5,7 @@ rsync-style paths and flags. Over SSH it can reuse unchanged blocks from
 the destination. It doesn't speak the rsync protocol.
 
 > [!WARNING]
-> sy is still experimental.
+> sy is experimental. Use with caution.
 
 ## Install
 
