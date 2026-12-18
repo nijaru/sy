@@ -13,8 +13,8 @@ mod filesystem;
 mod listing;
 use deferred::Deferred;
 use filesystem::Filesystem;
-use listing::Sorter;
 pub(crate) use listing::{Listing, OrderedListing, WINDOW_ENTRIES};
+use listing::{NameOrder, Sorter};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
@@ -468,6 +468,13 @@ fn stat_at(dir: &File, name: &OsStr, rel: &Path) -> Result<libc::stat, SyncError
 }
 
 fn stat_at_cstr(dir: &File, name: &CStr, rel: &Path) -> Result<libc::stat, SyncError> {
+    stat_no_follow(dir, name)
+        .map_err(|error| sync_io_error(rel, "cannot inspect source entry", &error))
+}
+
+fn stat_no_follow(dir: &File, name: &CStr) -> io::Result<libc::stat> {
+    // SAFETY: the directory and NUL-terminated name stay live for fstatat.
+    // stat is only returned after the kernel has initialized it.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe {
         libc::fstatat(
@@ -478,11 +485,7 @@ fn stat_at_cstr(dir: &File, name: &CStr, rel: &Path) -> Result<libc::stat, SyncE
         )
     };
     if rc != 0 {
-        return Err(sync_io_error(
-            rel,
-            "cannot inspect source entry",
-            &io::Error::last_os_error(),
-        ));
+        return Err(io::Error::last_os_error());
     }
     Ok(stat)
 }
@@ -857,26 +860,14 @@ pub(crate) fn observe_entry_fd(
 ) -> Result<Option<Observed>, SyncError> {
     validate_rel(rel)?;
     let (parent, name) = open_rel_parent_and_name(root, rel)?;
-    let c = c_string(&name, rel)?;
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::fstatat(
-            parent.as_raw_fd(),
-            c.as_ptr(),
-            &mut stat,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
+    let stat = match stat_no_follow(&parent, &c_string(&name, rel)?) {
+        Ok(stat) => stat,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(sync_io_error(rel, "cannot inspect source entry", &e)),
     };
-    if rc != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(None);
-        }
-        return Err(sync_io_error(rel, "cannot inspect source entry", &error));
-    }
     let mut observed = observed_from_stat(name, &stat);
     #[cfg(target_os = "macos")]
-    if preserve_xattrs {
+    {
         if observed.name.as_bytes().starts_with(b"._") && Filesystem::detect(&parent).fat_family() {
             if filesystem::apple_double(&parent, &observed) {
                 return Err(SyncError::at(
@@ -886,7 +877,9 @@ pub(crate) fn observe_entry_fd(
             }
             return Ok(Some(observed));
         }
-        read_link_attrs(&parent, &mut observed, rel)?;
+        if preserve_xattrs {
+            read_link_attrs(&parent, &mut observed, rel)?;
+        }
     }
     if (preserve_xattrs || preserve_acls) && matches!(observed.kind, Kind::File | Kind::Directory) {
         match open_at(
@@ -1010,6 +1003,10 @@ fn remove_rel_entry(
         ));
     }
     check()?;
+    #[cfg(target_os = "macos")]
+    if Filesystem::detect(&parent).fat_family() {
+        filesystem::protect_sidecar(&parent, &name, rel)?;
+    }
     unlinkat_fd(&parent, &name, 0).map_err(|e| sync_io_error(rel, "cannot remove source file", &e))
 }
 
@@ -1391,14 +1388,15 @@ struct FileBatch {
 fn matching_entry<'a>(
     dest: &mut std::iter::Peekable<impl Iterator<Item = &'a Observed>>,
     source: &Observed,
+    order: NameOrder,
 ) -> Option<&'a Observed> {
     while dest
         .peek()
-        .is_some_and(|entry| entry.name.as_bytes() < source.name.as_bytes())
+        .is_some_and(|entry| order.compare(&entry.name, &source.name).is_lt())
     {
         dest.next();
     }
-    dest.next_if(|entry| entry.name == source.name)
+    dest.next_if(|entry| order.compare(&entry.name, &source.name).is_eq())
 }
 
 pub trait SourceAccess {
@@ -2416,7 +2414,7 @@ struct Engine<'a> {
     dest_root_fd: Option<File>,
     filesystem: Filesystem,
     root_device: Option<u64>,
-    ignores_case: bool,
+    name_order: NameOrder,
     dest_root_created: bool,
     umask: u32,
     root_rel: PathBuf,
@@ -2450,7 +2448,7 @@ impl<'a> Engine<'a> {
             dest_root_fd: None,
             filesystem: Filesystem::Other,
             root_device: None,
-            ignores_case: false,
+            name_order: NameOrder::Raw,
             dest_root_created: false,
             umask: current_umask(),
             root_rel: rel.to_path_buf(),
@@ -2648,7 +2646,7 @@ impl<'a> Engine<'a> {
         match open_root_fd(dest_root) {
             Ok(root) => {
                 self.filesystem = Filesystem::detect(&root);
-                self.ignores_case = self.filesystem.ignores_case(&root);
+                self.name_order = self.filesystem.name_order(&root);
                 self.root_device = root.metadata().ok().map(|m| m.dev());
                 self.dest_root_fd = Some(root);
                 true
@@ -2718,30 +2716,20 @@ impl<'a> Engine<'a> {
             return Ok(None);
         };
         let (parent, name) = open_rel_parent_and_name(root, dest_rel)?;
-        let c = c_string(&name, dest_rel)?;
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::fstatat(
-                parent.as_raw_fd(),
-                c.as_ptr(),
-                &mut stat,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc != 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ENOENT) {
-                return Ok(None);
+        let stat = match stat_no_follow(&parent, &c_string(&name, dest_rel)?) {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(sync_io_error(
+                    dest_rel,
+                    "cannot inspect destination entry",
+                    &e,
+                ))
             }
-            return Err(sync_io_error(
-                dest_rel,
-                "cannot inspect destination entry",
-                &error,
-            ));
-        }
+        };
         let mut observed = observed_from_stat(name.clone(), &stat);
         #[cfg(target_os = "macos")]
-        if self.options.preserve_xattrs {
+        {
             if observed.name.as_bytes().starts_with(b"._") && self.filesystem.fat_family() {
                 if filesystem::apple_double(&parent, &observed) {
                     return Err(SyncError::at(
@@ -2751,7 +2739,9 @@ impl<'a> Engine<'a> {
                 }
                 return Ok(Some(observed));
             }
-            read_link_attrs(&parent, &mut observed, dest_rel)?;
+            if self.options.preserve_xattrs {
+                read_link_attrs(&parent, &mut observed, dest_rel)?;
+            }
         }
         if (self.options.preserve_xattrs || self.options.preserve_acls)
             && matches!(observed.kind, Kind::File | Kind::Directory)
@@ -2945,65 +2935,72 @@ impl<'a> Engine<'a> {
         result
     }
 
-    // The merge walks raw names. Pair case variants before planning deletes,
-    // but only if the filesystem confirms both spellings name the same entry.
-    // Keep the bounded external merge for spilled directories: a conflicting
-    // publication there still fails closed rather than replacing an alias.
-    fn pair_case_variants(
+    // Keep raw order for batching unless a name actually needs pairing.
+    // Detect collisions even for an empty destination, before publishing files.
+    fn needs_pairing(
         &self,
-        rel: &Path,
         sources: &[Observed],
-        destinations: &mut [Observed],
-    ) -> Result<HashMap<OsString, OsString>, SyncError> {
-        let mut renames = HashMap::new();
-        if !self.ignores_case
-            || destinations.is_empty()
-            || sources.is_empty()
+        destinations: &[Observed],
+    ) -> Result<bool, SyncError> {
+        if self.name_order == NameOrder::Raw
             || sources
                 .iter()
                 .map(|s| &s.name)
                 .eq(destinations.iter().map(|d| &d.name))
         {
-            return Ok(renames);
+            return Ok(false);
         }
-        let fold = |name: &OsStr| match name.to_str() {
-            Some(text) => text.to_lowercase().into_bytes(),
-            None => name.as_bytes().to_ascii_lowercase(),
-        };
-        let mut by_name = HashMap::new();
-        for (i, dest) in destinations.iter().enumerate() {
-            if dest.on_device(self.root_device) {
-                by_name.insert(fold(&dest.name), i);
-            }
-        }
-        let mut paired = HashSet::new();
+        let mut names = HashMap::with_capacity(sources.len());
         for source in sources {
-            let Some(&index) = by_name.get(&fold(&source.name)) else {
-                continue;
-            };
-            let dest = &mut destinations[index];
-            let child = rel.join(&source.name);
-            if !paired.insert(index) {
+            if names
+                .insert(self.name_order.key(&source.name), &source.name)
+                .is_some()
+            {
                 return Err(SyncError::at(
-                    &child,
-                    "source names collide on a case-insensitive destination",
+                    Path::new(&source.name),
+                    "names collide on destination filesystem",
                 ));
             }
-            if dest.name == source.name {
-                continue;
-            }
-            if self.current_destination_stamp(&child)? != DestinationStamp::capture(dest) {
-                continue;
-            }
-            renames.insert(
-                source.name.clone(),
-                std::mem::replace(&mut dest.name, source.name.clone()),
-            );
         }
-        if !renames.is_empty() {
-            destinations.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Ok(destinations.iter().any(|d| {
+            names
+                .get(&self.name_order.key(&d.name))
+                .is_some_and(|name| **name != d.name)
+        }))
+    }
+
+    // The wire always uses raw names. Re-sort both streams locally when
+    // aliases can cross page boundaries; never retain a directory-sized map
+    // for a spilled listing.
+    fn prepare_merge(
+        &self,
+        sources: &mut Listing,
+        destinations: &mut Listing,
+    ) -> Result<NameOrder, SyncError> {
+        if self.name_order == NameOrder::Raw
+            || (!sources.spilled() && sources.entries.is_empty())
+            || (!sources.spilled()
+                && !destinations.spilled()
+                && !self.needs_pairing(&sources.entries, &destinations.entries)?)
+        {
+            return Ok(NameOrder::Raw);
         }
-        Ok(renames)
+        sources.sort_by_name(self.name_order, &self.options.cancelled)?;
+        destinations.sort_by_name(self.name_order, &self.options.cancelled)?;
+        Ok(self.name_order)
+    }
+
+    fn verify_alias(
+        &self,
+        rel: &Path,
+        source: &Observed,
+        dest: &Observed,
+    ) -> Result<(), SyncError> {
+        if source.name != dest.name {
+            let child = rel.join(&source.name);
+            self.verify_destination(&child, Some(dest), &child)?;
+        }
+        Ok(())
     }
 
     fn process_directory_inner(
@@ -3029,11 +3026,10 @@ impl<'a> Engine<'a> {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
-        let renames =
-            match self.pair_case_variants(rel, &sources.entries, &mut destinations.entries) {
-                Ok(pairs) => pairs,
-                Err(error) => return self.fail_error(error),
-            };
+        let order = match self.prepare_merge(&mut sources, &mut destinations) {
+            Ok(value) => value,
+            Err(error) => return self.fail_error(error),
+        };
         let mut dest_only = Deferred::new();
         // Existing leaves reuse their planning listing. Newly created leaves
         // must still be empty when reached, or queued replies may not match.
@@ -3064,16 +3060,13 @@ impl<'a> Engine<'a> {
             let source_entry = source_entries.get(source_index);
             let remaining_dest = &dest_entries[dest_index..];
             let dest_entry = remaining_dest.first();
-            let take_source = match (source_entry, dest_entry) {
-                (Some(source), Some(dest)) => source.name.as_bytes() <= dest.name.as_bytes(),
-                (Some(_), None) => true,
-                _ => false,
+            let cmp = match (source_entry, dest_entry) {
+                (Some(source), Some(dest)) => order.compare(&source.name, &dest.name),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                _ => std::cmp::Ordering::Greater,
             };
-            let take_dest = match (source_entry, dest_entry) {
-                (Some(source), Some(dest)) => dest.name.as_bytes() <= source.name.as_bytes(),
-                (None, Some(_)) => true,
-                _ => false,
-            };
+            let take_source = cmp.is_le();
+            let take_dest = cmp.is_ge();
             if take_source {
                 source_index += 1;
             }
@@ -3090,6 +3083,11 @@ impl<'a> Engine<'a> {
             };
             let dest = dest_entry.filter(|_| take_dest);
             let child_rel = rel.join(&source.name);
+            if let Some(meta) = dest {
+                if let Err(error) = self.verify_alias(rel, source, meta) {
+                    return self.fail_error(error);
+                }
+            }
             if self.excluded(&child_rel, source.kind == Kind::Directory) {
                 if self.options.delete_excluded {
                     if let Some(dest) = dest {
@@ -3101,7 +3099,9 @@ impl<'a> Engine<'a> {
                 continue;
             }
             let mut renamed_leaf = false;
-            if let (Some(old), Some(meta)) = (renames.get(&source.name), dest) {
+            if let Some(meta) = dest.filter(|d| self.filesystem.needs_rename(&source.name, &d.name))
+            {
+                let old = &meta.name;
                 if source.kind == meta.kind
                     && !self.options.ignore_existing
                     && !(source.kind == Kind::File
@@ -3119,7 +3119,7 @@ impl<'a> Engine<'a> {
                             return self.fail(rel, "cannot open destination directory");
                         };
                         if let Err(error) = renameat_fd(&dir, old, &dir, &source.name) {
-                            return self.fail_io(&child_rel, "cannot update name casing", &error);
+                            return self.fail_io(&child_rel, "cannot update name spelling", &error);
                         }
                     }
                     renamed_leaf = source.kind != Kind::Directory;
@@ -3132,7 +3132,8 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            let can_cross = !destinations.spilled() && !sources.spilled();
+            let can_cross =
+                order == NameOrder::Raw && !destinations.spilled() && !sources.spilled();
             if batch
                 && source.kind == Kind::File
                 && !self.access.files_pending()
@@ -3141,9 +3142,8 @@ impl<'a> Engine<'a> {
                 let remaining_sources = &source_entries[source_index - 1..];
                 // Do not predict absence beyond the destination window.
                 let known = match remaining_dest.last() {
-                    Some(last) if destinations.spilled() => {
-                        remaining_sources.partition_point(|s| s.name <= last.name)
-                    }
+                    Some(last) if destinations.spilled() => remaining_sources
+                        .partition_point(|s| order.compare(&s.name, &last.name).is_le()),
                     _ => remaining_sources.len(),
                 };
                 let files = self.file_batch(
@@ -3151,6 +3151,7 @@ impl<'a> Engine<'a> {
                     &remaining_sources[..known],
                     remaining_dest,
                     siblings.as_ref().filter(|_| can_cross),
+                    order,
                 );
                 if files.len() > 1 {
                     if let Err(error) = self.access.request_files(rel, files) {
@@ -3291,13 +3292,14 @@ impl<'a> Engine<'a> {
         sources: &[Observed],
         destinations: &[Observed],
         siblings: Option<&Siblings<'_>>,
+        order: NameOrder,
     ) -> Vec<FileRequest> {
         let mut batch = FileBatch {
             files: Vec::new(),
             remaining: BATCH_BYTES,
             path_bytes: BATCH_PATH_BYTES,
         };
-        if !self.extend_batch(&mut batch, dir, sources, destinations) {
+        if !self.extend_batch(&mut batch, dir, sources, destinations, order) {
             return batch.files;
         }
         let Some(siblings) = siblings else {
@@ -3317,7 +3319,7 @@ impl<'a> Engine<'a> {
             if files.iter().any(|file| file.kind != Kind::File) {
                 break;
             }
-            let listing = if let Some(entry) = matching_entry(&mut dest, source) {
+            let listing = if let Some(entry) = matching_entry(&mut dest, source, NameOrder::Raw) {
                 if entry.kind != Kind::Directory
                     || self.dest_listings.contains_key(&rel)
                     || self.options.preserve_xattrs
@@ -3337,10 +3339,8 @@ impl<'a> Engine<'a> {
                 if entries.spilled() {
                     break;
                 }
-                let mut entries = entries.entries;
-                if self.ignores_case
-                    && !matches!(self.pair_case_variants(&rel, files, &mut entries), Ok(pairs) if pairs.is_empty())
-                {
+                let entries = entries.entries;
+                if !matches!(self.needs_pairing(files, &entries), Ok(false)) {
                     break;
                 }
                 if entries.capacity() > slots {
@@ -3356,6 +3356,7 @@ impl<'a> Engine<'a> {
                 &rel,
                 files,
                 listing.as_deref().unwrap_or_default(),
+                NameOrder::Raw,
             );
             // Execute against the same observations used for selection. The
             // walk still verifies each directory and each publication.
@@ -3376,6 +3377,7 @@ impl<'a> Engine<'a> {
         dir: &Path,
         sources: &[Observed],
         destinations: &[Observed],
+        order: NameOrder,
     ) -> bool {
         let mut dest = destinations.iter().peekable();
         for source in sources {
@@ -3385,7 +3387,7 @@ impl<'a> Engine<'a> {
             if !self.options.rules.is_empty() && self.excluded(&dir.join(&source.name), false) {
                 continue;
             }
-            match self.file_action(source, matching_entry(&mut dest, source)) {
+            match self.file_action(source, matching_entry(&mut dest, source, order)) {
                 FileAction::QuickMatch | FileAction::Skip => continue,
                 FileAction::Copy
                     if source.size < DELTA_MIN_BYTES && source.size <= batch.remaining =>
@@ -3635,27 +3637,21 @@ impl<'a> Engine<'a> {
                 open_rel_parent_and_name(root, dest_rel)?
             }
         };
-        let c = c_string(&name, dest_rel)?;
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::fstatat(
-                parent.as_raw_fd(),
-                c.as_ptr(),
-                &mut stat,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc != 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ENOENT) {
-                return Ok(None);
-            }
-            return Err(sync_io_error(
-                dest_rel,
-                "cannot inspect destination entry",
-                &error,
-            ));
+        #[cfg(target_os = "macos")]
+        if self.filesystem.fat_family() {
+            filesystem::protect_sidecar(&parent, &name, dest_rel)?;
         }
+        let stat = match stat_no_follow(&parent, &c_string(&name, dest_rel)?) {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(sync_io_error(
+                    dest_rel,
+                    "cannot inspect destination entry",
+                    &e,
+                ))
+            }
+        };
         Ok(DestinationStamp::capture(&observed_from_stat(
             OsString::new(),
             &stat,
@@ -3726,6 +3722,10 @@ impl<'a> Engine<'a> {
         let Some((parent_fd, name)) = self.dest_parent_fd(dest_rel) else {
             return Err(SyncError::at(rel, "cannot open destination directory"));
         };
+        #[cfg(target_os = "macos")]
+        if self.filesystem.fat_family() {
+            filesystem::protect_sidecar(&parent_fd, &name, dest_rel)?;
+        }
         let original_mode = dest.mode & 0o7777;
         let mut temp_changed = false;
         if (original_mode & 0o400) == 0 {
@@ -3772,13 +3772,18 @@ impl<'a> Engine<'a> {
             temp_changed = true;
         }
         if xattrs_needed {
-            sync_xattrs_fd(
+            if let Err(error) = sync_xattrs_fd(
                 &file,
                 &source.xattrs,
                 self.options.preserve_xattrs,
                 self.options.preserve_acls,
                 rel,
-            )?;
+            ) {
+                if temp_changed {
+                    fchmod_fd(&file, original_mode, rel)?;
+                }
+                return Err(error);
+            }
         }
         if temp_changed
             || (self.options.preserve_permissions && (target_mode != current_mode || xattrs_needed))
@@ -3895,6 +3900,10 @@ impl<'a> Engine<'a> {
             return Err(SyncError::at(dest_rel, "cannot open destination directory"));
         };
         let (backup_parent_fd, final_name) = self.backup_parent_fd(dest_rel, &dest_parent_fd)?;
+        #[cfg(target_os = "macos")]
+        if Filesystem::detect(&backup_parent_fd).fat_family() {
+            filesystem::protect_sidecar(&backup_parent_fd, &final_name, dest_rel)?;
+        }
         renameat_fd(&dest_parent_fd, &dest_name, &backup_parent_fd, &final_name).map_err(
             |error| {
                 SyncError::at(
@@ -4425,7 +4434,7 @@ impl<'a> Engine<'a> {
             Listing::memory(Vec::new())
         };
         let mut destinations = self.list_dest(rel, dest_dir)?;
-        let renames = self.pair_case_variants(rel, &sources.entries, &mut destinations.entries)?;
+        let order = self.prepare_merge(&mut sources, &mut destinations)?;
         let (mut si, mut di) = (0, 0);
         let mut total: u64 = 0;
         let mut all = true;
@@ -4443,16 +4452,26 @@ impl<'a> Engine<'a> {
                 all = false;
                 continue;
             }
-            // Both lists are sorted in raw name order, just as in the sync walk.
+            // Use the same ordering as the execution pass.
             loop {
                 sources.refill(&mut si)?;
-                if sources.entries.get(si).is_some_and(|s| s.name < dest.name) {
+                if sources
+                    .entries
+                    .get(si)
+                    .is_some_and(|s| order.compare(&s.name, &dest.name).is_lt())
+                {
                     si += 1;
                 } else {
                     break;
                 }
             }
-            if let Some(source) = sources.entries.get(si).filter(|s| s.name == dest.name) {
+            if let Some(source) = sources
+                .entries
+                .get(si)
+                .filter(|s| order.compare(&s.name, &dest.name).is_eq())
+            {
+                self.verify_alias(rel, source, dest)?;
+                let child_rel = rel.join(&source.name);
                 si += 1;
                 let source_excluded = self.excluded(&child_rel, source.kind == Kind::Directory);
                 if source_excluded {
@@ -4493,8 +4512,8 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        // Preserve the original spelling for the execution pass.
-        if renames.is_empty() {
+        // Only raw listings can be reused for batch selection.
+        if order == NameOrder::Raw {
             self.cache_preflight(rel, source_present.then_some(sources), destinations)?;
         }
         Ok((total, all))
@@ -4554,6 +4573,11 @@ impl<'a> Engine<'a> {
                 self.options.preserve_acls,
                 rel,
             ) {
+                if temp_changed {
+                    if let Err(restore_error) = fchmod_fd(&dir_fd, original_mode, rel) {
+                        return self.fail_error(restore_error);
+                    }
+                }
                 return self.fail_error(error);
             }
         }
@@ -4981,6 +5005,41 @@ mod tests {
         }
     }
     #[test]
+    fn rejected_xattr_restores_read_only_destination_modes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut access = LocalAccess::new(root, false);
+        let options = Options {
+            preserve_xattrs: true,
+            ..Options::default()
+        };
+        let mut engine = Engine::new(&mut access, options, root, Path::new(""));
+        assert!(engine.hold_dest_root(root));
+        for (name, mode) in [("file", 0o444), ("dir", 0o555)] {
+            let path = root.join(name);
+            if name == "dir" {
+                fs::create_dir(&path).unwrap();
+            } else {
+                fs::write(&path, b"original").unwrap();
+            }
+            let file = File::open(&path).unwrap();
+            let rel = Path::new(name);
+            fchmod_fd(&file, mode, rel).unwrap();
+            let dest = engine.observe_destination(rel).unwrap().unwrap();
+            let mut source = dest.clone();
+            source.xattrs.push(("user.invalid\0name".into(), vec![1]));
+            if name == "dir" {
+                assert!(!engine.finalize_directory(rel, Some(&source), dest.identity, false));
+            } else {
+                assert!(engine
+                    .apply_metadata_only(rel, rel, &source, &dest)
+                    .is_err());
+            }
+            assert_eq!(file.metadata().unwrap().mode() & 0o777, mode);
+        }
+    }
+
+    #[test]
     fn file_batches_bound_empty_files_and_payload_separately() {
         let root = Path::new(".");
         let mut access = LocalAccess::new(root, false);
@@ -4998,17 +5057,17 @@ mod tests {
                 identity: None,
             })
             .collect();
-        let batch = engine.file_batch(root, &sources, &[], None);
+        let batch = engine.file_batch(root, &sources, &[], None, NameOrder::Raw);
         assert_eq!(batch.len(), BATCH_FILES);
         let long_dir = PathBuf::from("x".repeat(1024));
-        let batch = engine.file_batch(&long_dir, &sources, &[], None);
+        let batch = engine.file_batch(&long_dir, &sources, &[], None, NameOrder::Raw);
         assert_eq!(batch.len(), BATCH_PATH_BYTES / (1024 + 1 + 5));
 
         for file in &mut sources[..8] {
             file.size = BATCH_BYTES / 8;
         }
         sources[9].size = 1;
-        let batch = engine.file_batch(root, &sources, &[], None);
+        let batch = engine.file_batch(root, &sources, &[], None, NameOrder::Raw);
         assert_eq!(batch.len(), 9);
         assert_eq!(batch.iter().map(|file| file.size).sum::<u64>(), BATCH_BYTES);
     }

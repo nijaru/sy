@@ -49,6 +49,9 @@ zstd = "0.14.3"
 [target.'cfg(unix)'.dependencies]
 tempfile = { version = "3", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization = "0.1"
+
 [dev-dependencies]
 xattr = "1"
 usage = { package = "usage-rs", version = "6.12", features = ["completions"] }

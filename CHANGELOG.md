@@ -17,7 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   truncates timestamps. Skip ineffective permission repairs on macOS FAT volumes.
 - Preserve symlink xattrs on macOS and leave macOS-managed AppleDouble files
   alone during FAT and exFAT mirrors.
-- Handle case-only renames in directory syncs on case-insensitive volumes.
+- Handle case-only renames even in directories too large to sort in memory.
+  Match equivalent Unicode spellings on APFS and HFS+ without counting a deletion.
+- Refuse copies that would overwrite a literal `._` file or a managed AppleDouble
+  sidecar on macOS FAT volumes, even without `-X`.
+- Restore read-only modes when the destination rejects an extended attribute.
 - Honor trailing slashes on local paths containing non-UTF-8 bytes.
 
 ## [0.7.0] — 2026-12-16

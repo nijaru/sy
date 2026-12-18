@@ -1,9 +1,70 @@
 //! External merge sort for directory observations. Small directories never
 //! serialize. Binary carries keep one sorted run per occupied size class.
 use super::{Deferred, Observed, SyncError};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum NameOrder {
+    #[default]
+    Raw,
+    CaseInsensitive,
+    #[cfg(target_os = "macos")]
+    Canonical {
+        ignore_case: bool,
+    },
+}
+
+impl NameOrder {
+    pub(super) fn key(self, name: &OsStr) -> Vec<u8> {
+        #[cfg(target_os = "macos")]
+        if let Self::Canonical { ignore_case } = self {
+            use unicode_normalization::UnicodeNormalization;
+            if let Some(text) = name.to_str() {
+                if !text.is_ascii() {
+                    let normalized: String = text.nfd().collect();
+                    return if ignore_case {
+                        normalized.to_lowercase()
+                    } else {
+                        normalized
+                    }
+                    .into_bytes();
+                }
+            }
+            if !ignore_case {
+                return name.as_bytes().to_vec();
+            }
+        }
+        match name.to_str() {
+            Some(text) => text.to_lowercase().into_bytes(),
+            None => name.as_bytes().to_ascii_lowercase(),
+        }
+    }
+
+    pub(super) fn compare(self, a: &OsStr, b: &OsStr) -> std::cmp::Ordering {
+        if self == Self::Raw || a == b {
+            return a.cmp(b);
+        }
+        if a.as_bytes().is_ascii() && b.as_bytes().is_ascii() {
+            #[cfg(target_os = "macos")]
+            if self == (Self::Canonical { ignore_case: false }) {
+                return a.cmp(b);
+            }
+            return a
+                .as_bytes()
+                .iter()
+                .map(u8::to_ascii_lowercase)
+                .cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase));
+        }
+        self.key(a).cmp(&self.key(b))
+    }
+}
+
+fn collision(name: &OsStr) -> SyncError {
+    SyncError::at(Path::new(name), "names collide on destination filesystem")
+}
 
 const RUN_BYTES: usize = 4 * 1024 * 1024;
 const RUN_ENTRIES: usize = 32768;
@@ -31,6 +92,7 @@ pub(super) struct Sorter {
     entries: Vec<Observed>,
     bytes: usize,
     runs: Vec<Option<Run>>,
+    order: NameOrder,
 }
 
 impl Sorter {
@@ -45,7 +107,7 @@ impl Sorter {
             let mut run = self.sorted_run()?;
             for slot in &mut self.runs {
                 match slot.take() {
-                    Some(left) => run = merge(left, run, cancelled)?,
+                    Some(left) => run = merge(left, run, cancelled, self.order)?,
                     None => {
                         *slot = Some(run);
                         return Ok(());
@@ -57,8 +119,21 @@ impl Sorter {
         Ok(())
     }
 
+    fn sort(&mut self) -> Result<(), SyncError> {
+        self.entries
+            .sort_unstable_by(|a, b| self.order.compare(&a.name, &b.name));
+        if self.order != NameOrder::Raw {
+            for pair in self.entries.windows(2) {
+                if self.order.compare(&pair[0].name, &pair[1].name).is_eq() {
+                    return Err(collision(&pair[1].name));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sorted_run(&mut self) -> Result<Run, SyncError> {
-        self.entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        self.sort()?;
         let mut run = Run::new();
         for entry in self.entries.drain(..) {
             run.push(entry)?;
@@ -70,7 +145,7 @@ impl Sorter {
 
     pub(super) fn finish(mut self, cancelled: &AtomicBool) -> Result<Listing, SyncError> {
         if self.runs.is_empty() {
-            self.entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            self.sort()?;
             return Ok(Listing::memory(self.entries));
         }
         let mut tail = if self.entries.is_empty() {
@@ -81,7 +156,7 @@ impl Sorter {
         drop(self.entries);
         for run in self.runs.into_iter().flatten() {
             tail = Some(match tail {
-                Some(right) => merge(run, right, cancelled)?,
+                Some(right) => merge(run, right, cancelled, self.order)?,
                 None => run,
             });
         }
@@ -89,7 +164,12 @@ impl Sorter {
     }
 }
 
-fn merge(mut a: Run, mut b: Run, cancelled: &AtomicBool) -> Result<Run, SyncError> {
+fn merge(
+    mut a: Run,
+    mut b: Run,
+    cancelled: &AtomicBool,
+    order: NameOrder,
+) -> Result<Run, SyncError> {
     a.prepare(cancelled)?;
     b.prepare(cancelled)?;
     let mut left = a.drain().peekable();
@@ -99,8 +179,13 @@ fn merge(mut a: Run, mut b: Run, cancelled: &AtomicBool) -> Result<Run, SyncErro
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(SyncError::at(std::path::Path::new(""), "cancelled"));
         }
-        let first =
-            x.as_ref().map_err(Clone::clone)?.name <= y.as_ref().map_err(Clone::clone)?.name;
+        let a = &x.as_ref().map_err(Clone::clone)?.name;
+        let b = &y.as_ref().map_err(Clone::clone)?.name;
+        let cmp = order.compare(a, b);
+        if order != NameOrder::Raw && cmp.is_eq() {
+            return Err(collision(b));
+        }
+        let first = cmp.is_le();
         out.push(if first { left.next() } else { right.next() }.unwrap()?)?;
     }
     for entry in left.chain(right) {
@@ -171,6 +256,27 @@ impl Listing {
             None => Ok(self.entries),
         }
     }
+    pub(super) fn sort_by_name(
+        &mut self,
+        order: NameOrder,
+        cancelled: &AtomicBool,
+    ) -> Result<(), SyncError> {
+        let mut sorter = Sorter {
+            order,
+            ..Sorter::default()
+        };
+        for entry in self.entries.drain(..) {
+            sorter.push(entry, cancelled)?;
+        }
+        if let Some(stream) = self.stream.take() {
+            for entry in stream {
+                sorter.push(entry?, cancelled)?;
+            }
+        }
+        *self = sorter.finish(cancelled)?;
+        Ok(())
+    }
+
     pub(super) fn rewind(&mut self) -> Result<(), SyncError> {
         if let Some(reader) = &mut self.stream {
             reader.rewind()?;

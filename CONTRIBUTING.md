@@ -52,6 +52,8 @@ It attaches disposable APFS, HFS+, exFAT and FAT32 images with `hdiutil` and run
 local, PUSH and PULL copies through the same binary. No external drive or
 SSH server is needed. The checks use unaligned timestamps and verify the
 next representable timestamp, xattrs, case-only renames and mirror backups.
+A case-sensitive HFS+ image supplies colliding names. Large xattrs force
+listings to spill without creating tens of thousands of files.
 
 ## Linux resource check
 

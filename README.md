@@ -43,6 +43,8 @@ and Linux POSIX ACLs (`-A`) are separate options. With `-X`, both systems
 must support the attributes being copied. For example, Linux generally
 accepts `user.*` attributes on regular files but not on symlinks. On macOS,
 sy leaves `com.apple.provenance` and FAT AppleDouble sidecars to the OS.
+On FAT and exFAT, macOS can replace `._name` when writing `name`. If a
+regular file occupies that sidecar name, sy stops rather than overwrite it.
 
 You can merge several local sources into one directory. Directories with the
 same name merge; conflicting file names stop the run.

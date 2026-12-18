@@ -4,6 +4,8 @@ use super::*;
 pub(super) enum Filesystem {
     #[default]
     Other,
+    #[cfg(target_os = "macos")]
+    Apfs,
     Exfat,
     Fat,
     Hfs,
@@ -24,6 +26,7 @@ impl Filesystem {
             [b'e', b'x', b'f', b'a', b't', 0, ..] => Self::Exfat,
             [b'm', b's', b'd', b'o', b's', 0, ..] => Self::Fat,
             [b'h', b'f', b's', 0, ..] => Self::Hfs,
+            [b'a', b'p', b'f', b's', 0, ..] => Self::Apfs,
             _ => Self::Other,
         }
         #[cfg(target_os = "linux")]
@@ -35,17 +38,44 @@ impl Filesystem {
         }
     }
 
-    pub(super) fn ignores_case(self, dir: &File) -> bool {
+    pub(super) fn name_order(self, dir: &File) -> NameOrder {
         #[cfg(target_os = "macos")]
         {
             // SAFETY: fpathconf borrows the live directory descriptor.
-            unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) == 0 }
+            let ignore_case =
+                unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) == 0 };
+            if matches!(self, Self::Apfs | Self::Hfs) {
+                NameOrder::Canonical { ignore_case }
+            } else if ignore_case {
+                NameOrder::CaseInsensitive
+            } else {
+                NameOrder::Raw
+            }
         }
         #[cfg(target_os = "linux")]
         {
             let _ = dir;
-            self.fat_family()
+            if self.fat_family() {
+                NameOrder::CaseInsensitive
+            } else {
+                NameOrder::Raw
+            }
         }
+    }
+
+    pub(super) fn needs_rename(self, source: &OsStr, dest: &OsStr) -> bool {
+        if source == dest {
+            return false;
+        }
+        // HFS+ always decomposes the stored spelling. A normalization-only
+        // rename there would report an update forever.
+        #[cfg(target_os = "macos")]
+        if self == Self::Hfs {
+            return !NameOrder::Canonical { ignore_case: false }
+                .compare(source, dest)
+                .is_eq();
+        }
+        true
     }
 
     pub(super) fn fat_family(self) -> bool {
@@ -60,10 +90,37 @@ impl Filesystem {
             Self::Exfat => (sec, ns / 10_000_000 * 10_000_000),
             Self::Fat => (sec & !1, 0),
             Self::Hfs => (sec, 0),
-            Self::Other => (sec, ns),
+            _ => (sec, ns),
         };
         stored == (dest.modified_seconds, dest.modified_nanoseconds)
     }
+}
+
+// A rename or unlink on FAT can also replace or remove ._name, even
+// without -X. Never let the OS do that to an unrelated user file.
+#[cfg(target_os = "macos")]
+pub(super) fn protect_sidecar(dir: &File, name: &OsStr, rel: &Path) -> Result<(), SyncError> {
+    let check =
+        |candidate: &OsStr, managed: bool| match stat_no_follow(dir, &c_string(candidate, rel)?) {
+            Ok(stat) => {
+                let entry = observed_from_stat(candidate.to_owned(), &stat);
+                if apple_double(dir, &entry) != managed {
+                    return Err(SyncError::at(
+                        rel,
+                        format!("AppleDouble name conflict: {candidate:?}"),
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(sync_io_error(rel, "cannot check AppleDouble name", &e)),
+        };
+    if name.as_bytes().starts_with(b"._") {
+        check(name, false)?;
+    }
+    let mut sidecar = OsString::from("._");
+    sidecar.push(name);
+    check(&sidecar, true)
 }
 
 // macOS manages paired AppleDouble files itself on FAT volumes. Never
