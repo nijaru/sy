@@ -4,6 +4,11 @@ Sync files one way on Linux and macOS, locally or over SSH. `sy` uses
 rsync-style paths and flags. Over SSH it can reuse unchanged blocks from
 the destination. It doesn't speak the rsync protocol.
 
+> [!WARNING]
+> sy 0.7 uses a rewritten sync engine. Keep an independent backup of
+> important files. Preview changes with `-n`, especially before using
+> `--delete` or `--remove-source-files`. A preview does not verify file contents.
+
 ## Install
 
 ```sh

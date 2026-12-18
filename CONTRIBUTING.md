@@ -44,6 +44,14 @@ cargo run --locked --example man-gen
 git diff --exit-code man/sy.1
 ```
 
+## macOS filesystem check
+
+After `cargo build --locked`, run
+`python3 scripts/check_macos_removable.py --sy-binary target/debug/sy`.
+It attaches disposable APFS, exFAT and FAT32 images with `hdiutil` and runs
+local, PUSH and PULL copies through the same binary. No external drive or
+SSH server is needed. FAT32 uses timestamps aligned to two seconds.
+
 ## Linux resource check
 
 Run the release binary on a native disk filesystem with cgroup v2, a systemd

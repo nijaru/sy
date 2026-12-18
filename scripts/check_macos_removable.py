@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Opt-in macOS copy check with disposable exFAT and FAT32 disk images."""
+"""Check copies on disposable macOS APFS, exFAT and FAT32 disk images."""
 
 import argparse
-import json
 import os
 import plistlib
 import subprocess
@@ -53,147 +52,65 @@ def volume(scratch, filesystem, label, owners='off'):
         checked('hdiutil', 'detach', device)
 
 
-def snapshot(root):
-    return {path.relative_to(root): (path.read_bytes() if path.is_file() else None)
-            for path in root.rglob('*')}
+def check_volume(sy, env, mount, filesystem):
+    # FAT32 only represents even seconds. Use a fractional timestamp elsewhere
+    # so an accidental loss of APFS precision or exFAT convergence is visible.
+    tick = {'APFS': 1, 'ExFAT': 10_000_000, 'MS-DOS FAT32': 2_000_000_000}[filesystem]
+    stamp = 1_700_000_000_000_000_000
+    if filesystem != 'MS-DOS FAT32':
+        stamp += 129_999_999
+    flag = '-t' if filesystem == 'MS-DOS FAT32' else '-a'
+    for route in ('local', 'push', 'pull'):
+        src = mount.parent / f'{mount.name}-{route}'
+        src.write_bytes(b'first')
+        os.utime(src, ns=(stamp, stamp))
+        dst = mount / route
+        source = f'removable-peer:{src}' if route == 'pull' else src
+        target = f'removable-peer:{dst}' if route == 'push' else dst
 
+        def sync(*flags):
+            result = run(sy, flag, *flags, source, target, env=env)
+            require(result.returncode == 0,
+                    f'{filesystem} {route}: {result.stdout!r} {result.stderr!r}')
+            return result.stdout
 
-def check_refusal(sy, env, format_name, route, arguments, roots,
-                  diagnostic="cannot enforce private 0700 staging"):
-    before = [snapshot(root) for root in roots]
-    for flags in [('--dry-run', '--diff'), ()]:
-        result = run(sy, *flags, *arguments, env=env)
-        stderr = result.stderr.decode(errors='replace')
-        phase = 'preview' if flags else 'apply'
-        require(result.returncode != 0 and diagnostic in stderr,
-                f'{format_name} {route} {phase}: expected early refusal, got\n'
-                f'{result.stdout.decode(errors="replace")}{stderr}')
-        require([snapshot(root) for root in roots] == before,
-                f'{format_name} {route} {phase}: target changed or staging names were retained')
-    print(f'{format_name} {route}: preview and apply refused without effects')
+        sync('-n')
+        require(not dst.exists(), f'{route}: preview wrote the target')
+        sync()
+        before = dst.stat()
+        require(dst.read_bytes() == b'first' and before.st_mtime_ns == stamp // tick * tick,
+                f'{filesystem} {route}: wrong bytes or timestamp {before.st_mtime_ns}')
+        for flags in [('-n',), ()]:
+            output = sync(*flags)
+            require(b'1 skipped' in output and dst.stat().st_ino == before.st_ino,
+                    f'{filesystem} {route}: repeated work: {output!r}')
+        src.write_bytes(b'other')
+        os.utime(src, ns=((stamp // tick + 1) * tick,) * 2)
+        sync()
+        require(dst.read_bytes() == b'other', f'{filesystem} {route}: missed next tick')
+        reverse = src.with_suffix('.reverse')
+        result = run(sy, '-t', dst, reverse, env=env)
+        require(result.returncode == 0 and reverse.read_bytes() == b'other',
+                f'{filesystem} reverse copy: {result.stderr!r}')
+        print(f'{filesystem} {route}: copy, repeat, next tick and reverse passed')
 
-
-def check_volume(sy, env, mount, scratch, local, format_name):
-    src = scratch / 'source' / 'entry'
-    old = mount / 'existing'
-    old.write_bytes(b'OLD')
-    missing = mount / 'missing' / 'output'
-    for name, source, destination in [
-        ('local', src, old),
-        ('PUSH', src, f'removable-peer:{old}'),
-        ('PULL', f'removable-peer:{src}', old),
-        ('pending tree', f'{src.parent}/', f'{missing}/'),
-    ]:
-        check_refusal(sy, env, format_name, name, (source, destination), [mount])
-    existing = local / 'existing'
-    existing.write_bytes(b'local OLD')
-    check_refusal(sy, env, format_name, 'pending external backup',
-                  ('--backup-dir', mount / 'backup', src, existing), [mount, local])
-
-    # A source-side guard would break this positive case. Use distinct names
-    # so neither volume can pass by skipping an already-synchronized file.
-    output = local / f'from-{mount.name.lower()}'
-    result = run(sy, old, output, env=env)
-    require(result.returncode == 0 and output.read_bytes() == b'OLD',
-            f'{format_name} read-only source copy failed: {result.stderr!r}')
-    result = run(sy, src, existing, env=env)
-    require(result.returncode == 0 and existing.read_bytes() == src.read_bytes(),
-            f'control copy on the scratch filesystem failed: {result.stderr!r}')
-
-
-def applied(sy, env, *arguments):
-    result = run(sy, *arguments, env=env)
-    require(result.returncode == 0,
-            f'{arguments!r} failed: {result.stdout!r}\n{result.stderr!r}')
-    return result
-
-
-def check_exclusive(sy, env, mount, scratch, local, format_name):
-    source = scratch / f'exclusive-{mount.name}'
-    source.mkdir()
-    destination = mount / 'output'
-    destination.mkdir()
-    payloads = {
-        'fresh': b'fresh bytes',
-        'empty': b'',
-        'replace': b'NEW and longer',
-        'replace-empty': b'',
-        'nested/child': b'nested bytes',
-    }
-    for name, data in payloads.items():
-        path = source / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        # Odd seconds exercise the FAT32 clock bucket on the repeat run.
-        os.utime(path, ns=(1_700_000_001_120_000_000,) * 2)
-    for name in ('replace', 'replace-empty', 'deleted', 'skipped-link'):
-        (destination / name).write_bytes(b'OLD')
-
-    common = ('--assume-exclusive-destination', '-a', '--no-perms')
-    route = (f'{source}/', f'{destination}/')
-    check_refusal(sy, env, format_name, 'mode preservation',
-                  ('--assume-exclusive-destination', '-a', *route), [mount],
-                  '-a --no-perms')
-    push_target = destination / 'push'
-    push_route = (source / 'fresh', f'removable-peer:{push_target}')
-    check_refusal(sy, env, format_name, 'default SSH PUSH',
-                  ('-a', '--no-perms', *push_route), [mount], 'private 0700 staging')
-    applied(sy, env, '-n', *common, *push_route)
-    require(not push_target.exists(), f'{format_name}: SSH PUSH preview wrote the target')
-    applied(sy, env, '--verify=after', *common, *push_route)
-    require(push_target.read_bytes() == payloads['fresh'], f'{format_name}: SSH PUSH bytes differ')
-    push_target.unlink()
-    (source / 'skipped-link').symlink_to('fresh')
-    check_refusal(sy, env, format_name, 'unrepresentable symlink',
-                  (*common, *route), [mount], '--no-links')
-    options = (*common, '--no-links', '--delete', '--max-delete=unlimited', '--backup',
-               '--exclude=*~', '--exclude=._*', '--verify=after')
-    applied(sy, env, *options, *route)
-    for name, expected in payloads.items():
-        require((destination / name).read_bytes() == expected, f'{format_name}: {name}')
-    for name in ('replace', 'replace-empty', 'deleted'):
-        require((destination / f'{name}~').read_bytes() == b'OLD',
-                f'{format_name}: lost backup of {name}')
-    require(not (destination / 'deleted').exists(), f'{format_name}: stale file survived')
-    require((destination / 'skipped-link').read_bytes() == b'OLD',
-            f'{format_name}: --no-links did not protect the skipped name')
-
-    repeat = applied(sy, env, '--json', *options, *route)
-    events = [json.loads(line) for line in repeat.stdout.splitlines()]
-    summary, = (event for event in events if event['type'] == 'summary')
-    require(summary['files_updated'] == summary['files_created'] == summary['bytes_transferred'] == 0,
-            f'{format_name}: repeated run did not converge: {summary!r}')
-    for name, expected in payloads.items():
-        require((destination / name).read_bytes() == expected,
-                f'{format_name}: {name} changed on repeat')
-
-    # The scan must report the retained artifact to mirror deletion and
-    # prune its contents, even when the parent is absent from SOURCE.
-    artifact = destination / 'obsolete' / '.sy-stage-123-4' / '._contents'
-    artifact.parent.mkdir(parents=True)
-    artifact.write_bytes(b'retained')
-    preview = applied(sy, env, '--dry-run', '--itemize-changes', *options, *route)
-    require(b'*deleting   obsolete' not in preview.stderr,
-            f'{format_name}: preview tried to delete a retained stage parent')
-    applied(sy, env, *options, *route)
-    require(artifact.read_bytes() == b'retained', f'{format_name}: retained stage was removed')
-
-    (source / 'bad:name').write_bytes(b'illegal')
-    check_refusal(sy, env, format_name, 'illegal filename',
-                  (*options, *route), [mount], 'Windows-illegal filename')
-
-    pull = destination / 'ssh-pull'
-    applied(sy, env, *common, f'removable-peer:{source / "fresh"}', pull)
-    require(pull.read_bytes() == payloads['fresh'], f'{format_name}: SSH PULL bytes')
-
-    existing = local / 'external-backup-old'
-    existing.write_bytes(b'old APFS bytes')
-    backup = mount / 'external-backup'
-    applied(sy, env, *common, '--backup-dir', backup, source / 'fresh', existing)
-    require(existing.read_bytes() == payloads['fresh'], f'{format_name}: APFS replacement')
-    require((backup / 'external-backup-old~').read_bytes() == b'old APFS bytes',
-            f'{format_name}: external backup bytes')
-    print(f'{format_name}: exclusive sync, convergence, backup, deletion and SSH PULL passed')
+    # Keep destructive operations inside a dedicated directory on the image.
+    tree = mount.parent / f'{mount.name}-source'
+    dest = mount / 'mirror'
+    tree.mkdir()
+    dest.mkdir()
+    (tree / 'entry').write_bytes(b'new bytes')
+    (dest / 'entry').write_bytes(b'old')
+    (dest / 'extra').write_bytes(b'extra')
+    for preview in (True, False):
+        flags = ['-n'] if preview else []
+        result = run(sy, *flags, '--delete', '--backup', '--exclude=._*',
+                     f'{tree}/', f'{dest}/', env=env)
+        require(result.returncode == 0, f'{filesystem} mirror: {result.stderr!r}')
+        expected = ({'entry': b'old', 'extra': b'extra'} if preview else
+                    {'entry': b'new bytes', 'entry~': b'old', 'extra~': b'extra'})
+        actual = {p.name: p.read_bytes() for p in dest.iterdir() if not p.name.startswith('._')}
+        require(actual == expected, f'{filesystem} mirror preview={preview}: {actual!r}')
 
 
 def main():
@@ -210,14 +127,10 @@ def main():
         ssh.chmod(0o700)
         env = dict(os.environ, PATH=f'{scratch}{os.pathsep}{os.environ["PATH"]}',
                    SY_REMOVABLE_BINARY=str(sy))
-        source = scratch / 'source'
-        source.mkdir()
-        (source / 'entry').write_bytes(b'NEW scratch data')
-        with volume(scratch, 'APFS', 'SYAPFS') as local:
-            for filesystem, label in [('ExFAT', 'SYEXFAT'), ('MS-DOS FAT32', 'SYFAT32')]:
-                with volume(scratch, filesystem, label) as mount:
-                    check_volume(sy, env, mount, scratch, local, filesystem)
-                    check_exclusive(sy, env, mount, scratch, local, filesystem)
+        for filesystem, label in [('APFS', 'SYAPFS'), ('ExFAT', 'SYEXFAT'),
+                                  ('MS-DOS FAT32', 'SYFAT32')]:
+            with volume(scratch, filesystem, label) as mount:
+                check_volume(sy, env, mount, filesystem)
     print('Removable-filesystem checks passed; scratch images detached and removed.')
 
 

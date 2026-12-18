@@ -125,3 +125,5 @@ jobs:
       - name: Run tests
         run: cargo test --locked
         timeout-minutes: 15
+      - name: Check APFS, exFAT and FAT32 images
+        run: python3 scripts/check_macos_removable.py --sy-binary target/debug/sy
