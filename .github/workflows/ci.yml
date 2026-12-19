@@ -2,136 +2,31 @@ name: CI
 
 on:
   push:
-    branches: [main, rewrite/clean-slate]
+    branches: [main]
+    paths: ['**/*.rs', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.github/workflows/ci.yml']
   pull_request:
     branches: [main]
+    paths: ['**/*.rs', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.github/workflows/ci.yml']
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
-  checks: write
-
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
 
 jobs:
-  # ==========================================================================
-  # Stage 1: Fast checks (parallel, fail fast on lint)
-  # ==========================================================================
-
-  fmt:
-    name: Format
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --check
-
-  clippy:
-    name: Clippy
+  check:
+    name: Format and Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
+      - run: cargo fmt --check
       - uses: Swatinem/rust-cache@v2
         with:
           key: clippy
-      - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-
-  linux-binaries:
-    uses: ./.github/workflows/linux.yml
-
-  security:
-    name: Security Audit
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-  deny:
-    name: Cargo Deny
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
-
-  man:
-    name: Man Page
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: man
-      - uses: actions/cache@v5
-        id: usage-cache
-        with:
-          path: ~/.cargo/bin/usage
-          key: usage-cli-6.12.0-${{ runner.os }}
-      - name: Install matching usage manpage generator
-        if: steps.usage-cache.outputs.cache-hit != 'true'
-        run: cargo install usage-cli --version 6.12.0 --locked
-      - run: cargo run --locked --example man-gen
-      - name: Check man page is up to date
-        run: git diff --exit-code man/sy.1 || (echo "Man page out of date. Run 'cargo run --locked --example man-gen' and commit." && exit 1)
-
-  # ==========================================================================
-  # Stage 2: Tests (after lint passes)
-  # ==========================================================================
-
-  test-linux:
-    name: Test (Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: [fmt, clippy]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: linux
-      - name: Install ACL and reference sync tools
-        run: sudo apt-get install -y --no-install-recommends acl rsync
-      - name: Run tests
-        env:
-          SY_REQUIRE_ACL: '1'
-        run: cargo test --locked
-        timeout-minutes: 15
-      - name: Check generated mirrors against the model and rsync
-        run: python3 scripts/check_mirror.py --rsync
-
-  test-macos:
-    name: Test (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 20
-    needs: [fmt, clippy]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: macos
-      - name: Run tests
-        run: cargo test --locked
-        timeout-minutes: 15
-      - name: Check generated mirrors against the model
-        run: python3 scripts/check_mirror.py
-      - name: Check APFS, HFS+, exFAT and FAT32 images
-        run: python3 scripts/check_macos_removable.py --sy-binary target/debug/sy

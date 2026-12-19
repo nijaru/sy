@@ -30,9 +30,9 @@ cargo clippy --offline --locked --all-targets --all-features -- -D warnings
 cargo test --offline --locked
 ```
 
-[CI](.github/workflows/ci.yml) owns the Linux/macOS test matrix, Linux
-release tests on native x86-64 and ARM64 runners, `cargo deny`, and man-page
-drift. Test filesystem behavior on Linux and macOS; a macOS run does not
+[CI](.github/workflows/ci.yml) checks formatting and Clippy only. Run tests
+locally; the manual [release workflow](.github/workflows/release.yml) also
+checks Linux and macOS builds. Test filesystem behavior on both; a macOS run does not
 prove Linux semantics. Use a native disk filesystem (for example `/var/tmp`)
 rather than a temp directory that hides rename or sync behavior.
 
@@ -43,13 +43,17 @@ modern rsync against that model. The shared cases force transfers and avoid
 file-type conflicts because sy can refuse replacements that rsync accepts.
 Set `SY_REQUIRE_ACL=1` on Linux to fail rather than skip unavailable ACL tests.
 
-With nightly and `cargo-fuzz`, run `cargo +nightly fuzz run mirror --
--max_len=8 -max_total_time=180`. The target checks selected file contents and
-source removal across backup suffix collisions. Replay a saved input with
-`cargo +nightly fuzz run mirror <artifact>`. The weekly Reliability workflow
-also checks path and timestamp logic under Miri and rotates mirror seeds.
+Run deeper checks locally as needed with nightly, Miri and `cargo-fuzz`:
 
-For CLI/help changes, install the matching `usage-cli` version used by CI
+```sh
+cargo +nightly miri test --locked --lib -- validate_rel_rejects_escapes wire_entry_names wire_single_file_names pre_epoch_versions
+cargo +nightly fuzz run mirror -- -max_len=8 -max_total_time=180
+```
+
+The fuzz target checks selected file contents and source removal across
+backup suffix collisions. Replay with `cargo +nightly fuzz run mirror <artifact>`.
+
+For CLI/help changes, install the `usage-cli` version used for releases
 (6.12.0) and regenerate the man page:
 
 ```sh

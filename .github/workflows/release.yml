@@ -74,6 +74,8 @@ jobs:
           cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Test default and optional preservation
+        env:
+          SY_REQUIRE_ACL: '1'
         run: |
           cargo test --locked
           cargo test --locked --all-features
