@@ -2402,6 +2402,7 @@ struct Engine<'a> {
     stage_counter: AtomicU64,
     hardlinks: HashMap<FileIdentity, PathBuf>,
     backed_up_targets: HashSet<PathBuf>,
+    reserved_backups: HashSet<PathBuf>,
     dest_dir_stack: Vec<(PathBuf, File)>,
     scratch: Vec<u8>,
     removals: Deferred<PendingRemoval>,
@@ -2436,6 +2437,7 @@ impl<'a> Engine<'a> {
             stage_counter: AtomicU64::new(0),
             hardlinks: HashMap::new(),
             backed_up_targets: HashSet::new(),
+            reserved_backups: HashSet::new(),
             dest_dir_stack: Vec::new(),
             scratch: Vec::new(),
             removals: Deferred::new(),
@@ -2901,7 +2903,11 @@ impl<'a> Engine<'a> {
             created: dest_created,
             restore_mode,
         } = access;
+        // Backup conflicts are checked when planning a deletion, not when
+        // draining it. Retain only the active directories' reservations.
+        let parent_backups = std::mem::take(&mut self.reserved_backups);
         let mut result = self.process_directory_inner(rel, dest_dir, dest_created, siblings);
+        self.reserved_backups = parent_backups;
         if self.deletes.len() == previous_deletes {
             if result {
                 result = self.finalize_directory(rel, source_obs, identity, dest_created);
@@ -3031,6 +3037,11 @@ impl<'a> Engine<'a> {
             Err(error) => return self.fail_error(error),
         };
         let mut dest_only = Deferred::new();
+        if self.options.backup {
+            if let Err(error) = self.reserve_backup_names(rel, &mut sources) {
+                return self.fail_error(error);
+            }
+        }
         // Existing leaves reuse their planning listing. Newly created leaves
         // must still be empty when reached, or queued replies may not match.
         if batch
@@ -3447,6 +3458,18 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn preview_publication(&mut self, dest_rel: &Path, existed: bool) -> bool {
+        if existed {
+            if let Err(error) = self.check_backup_name(dest_rel) {
+                return self.fail_error(error);
+            }
+            self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+        } else {
+            self.stats.files_created = self.stats.files_created.saturating_add(1);
+        }
+        true
+    }
+
     fn handle_file(
         &mut self,
         rel: &Path,
@@ -3493,12 +3516,7 @@ impl<'a> Engine<'a> {
         if let Some(first) = &first_dest {
             if !self.same_destination_inode(first, &dest_rel) {
                 if self.options.dry_run {
-                    if existed {
-                        self.stats.files_updated = self.stats.files_updated.saturating_add(1);
-                    } else {
-                        self.stats.files_created = self.stats.files_created.saturating_add(1);
-                    }
-                    return true;
+                    return self.preview_publication(&dest_rel, existed);
                 }
                 return match self.link_from(first, &dest_rel, dest_path, rel, dest) {
                     Ok(()) => {
@@ -3559,13 +3577,8 @@ impl<'a> Engine<'a> {
             }
         }
         if self.options.dry_run {
-            if existed {
-                self.stats.files_updated = self.stats.files_updated.saturating_add(1);
-            } else {
-                self.stats.files_created = self.stats.files_created.saturating_add(1);
-            }
             self.note_hardlink(source, &dest_rel);
-            return true;
+            return self.preview_publication(&dest_rel, existed);
         }
         match self.copy_atomic(rel, &dest_rel, dest_path, source, dest, false) {
             Ok(bytes) => {
@@ -3797,6 +3810,59 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    fn backup_name_key(&self, name: &OsStr) -> Vec<u8> {
+        if self.name_order == NameOrder::Raw {
+            name.as_bytes().to_vec()
+        } else {
+            self.name_order.key(name)
+        }
+    }
+
+    // A backup may run before a later sibling is copied, or after all copies
+    // during deferred deletion. Reserve selected names before either phase.
+    fn reserve_backup_names(&mut self, rel: &Path, sources: &mut Listing) -> Result<(), SyncError> {
+        let suffix = self.backup_name_key(OsStr::new(&self.options.backup_suffix));
+        let mut index = 0;
+        loop {
+            sources.refill(&mut index)?;
+            let Some(source) = sources.entries.get(index) else {
+                break;
+            };
+            index += 1;
+            let child = rel.join(&source.name);
+            if self.excluded(&child, source.kind == Kind::Directory) {
+                continue;
+            }
+            if self.options.backup_dir.is_some() {
+                if self.is_protected_backup_dest(&child) {
+                    return Err(SyncError::at(
+                        &child,
+                        "source entry conflicts with backup directory",
+                    ));
+                }
+            } else {
+                let key = self.backup_name_key(&source.name);
+                if key.ends_with(&suffix) {
+                    self.reserved_backups
+                        .insert(rel.join(OsString::from_vec(key)));
+                }
+            }
+        }
+        sources.rewind()
+    }
+
+    fn check_backup_name(&self, rel: &Path) -> Result<(), SyncError> {
+        if !self.reserved_backups.is_empty() {
+            let mut name = rel.file_name().unwrap_or_default().to_owned();
+            name.push(&self.options.backup_suffix);
+            let key = rel.with_file_name(OsString::from_vec(self.backup_name_key(&name)));
+            if self.reserved_backups.contains(&key) {
+                return Err(SyncError::at(rel, "backup conflicts with source entry"));
+            }
+        }
+        Ok(())
+    }
+
     fn backup_parent_fd(
         &self,
         dest_rel: &Path,
@@ -3892,13 +3958,19 @@ impl<'a> Engine<'a> {
             return false;
         };
         let rel = dest_rel.strip_prefix(&self.root_rel).unwrap_or(dest_rel);
-        rel == prefix || rel.starts_with(&prefix)
+        let mut components = rel.iter();
+        prefix.iter().all(|name| {
+            components
+                .next()
+                .is_some_and(|part| self.name_order.compare(part, name).is_eq())
+        })
     }
 
     fn move_to_backup(&mut self, dest_rel: &Path, dest_path: &Path) -> Result<(), SyncError> {
         let Some((dest_parent_fd, dest_name)) = self.dest_parent_fd(dest_rel) else {
             return Err(SyncError::at(dest_rel, "cannot open destination directory"));
         };
+        self.check_backup_name(dest_rel)?;
         let (backup_parent_fd, final_name) = self.backup_parent_fd(dest_rel, &dest_parent_fd)?;
         #[cfg(target_os = "macos")]
         if Filesystem::detect(&backup_parent_fd).fat_family() {
@@ -3915,6 +3987,9 @@ impl<'a> Engine<'a> {
                 )
             },
         )?;
+        // rename succeeds without removing either name when both already
+        // refer to the same inode. Never count that as a backup or deletion.
+        self.verify_destination(dest_rel, None, dest_rel)?;
         self.stats.backups = self.stats.backups.saturating_add(1);
         let backup_target = if self.options.backup_dir.is_none() {
             let parent = dest_rel.parent().unwrap_or(Path::new(""));
@@ -3974,10 +4049,6 @@ impl<'a> Engine<'a> {
         }
         if self.options.backup && dest.is_some() {
             if let Err(error) = self.move_to_backup(dest_rel, dest_path) {
-                let _ = unlinkat_fd(&dest_parent_fd, &stage_name, 0);
-                return Err(error);
-            }
-            if let Err(error) = self.verify_destination(dest_rel, None, rel) {
                 let _ = unlinkat_fd(&dest_parent_fd, &stage_name, 0);
                 return Err(error);
             }
@@ -4171,10 +4242,6 @@ impl<'a> Engine<'a> {
                 cleanup(&stage_name);
                 return Err(error);
             }
-            if let Err(error) = self.verify_destination(dest_rel, None, rel) {
-                cleanup(&stage_name);
-                return Err(error);
-            }
         }
         if let Err(error) = renameat_fd(&parent_fd, &stage_name, &parent_fd, &dest_name) {
             cleanup(&stage_name);
@@ -4261,12 +4328,7 @@ impl<'a> Engine<'a> {
         }
         let existed = dest.is_some();
         if self.options.dry_run {
-            if existed {
-                self.stats.files_updated = self.stats.files_updated.saturating_add(1);
-            } else {
-                self.stats.files_created = self.stats.files_created.saturating_add(1);
-            }
-            return true;
+            return self.preview_publication(&dest_rel, existed);
         }
         let Some((parent_fd, dest_name)) = self.dest_parent_fd(&dest_rel) else {
             return self.fail(rel, "cannot open destination directory");
@@ -4302,10 +4364,6 @@ impl<'a> Engine<'a> {
         }
         if self.options.backup && dest.is_some() {
             if let Err(error) = self.move_to_backup(&dest_rel, dest_path) {
-                let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
-                return self.fail_error(error);
-            }
-            if let Err(error) = self.verify_destination(&dest_rel, None, rel) {
                 let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
                 return self.fail_error(error);
             }
@@ -4349,6 +4407,9 @@ impl<'a> Engine<'a> {
         }
         self.verify_destination(rel, Some(entry), rel)?;
         let directory = entry.kind == Kind::Directory;
+        if !directory {
+            self.check_backup_name(rel)?;
+        }
         if directory {
             let mut all_removed = true;
             let mut listing = self.take_dest_listing(rel, path)?;

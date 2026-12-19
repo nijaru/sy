@@ -3157,6 +3157,86 @@ fn backup_dir_inside_destination_survives_second_run() {
 }
 
 #[test]
+fn backups_never_overwrite_selected_source_names() {
+    let base = tree("backup-selected");
+    let shim = ssh_shim(&base);
+    for mode in ["local", "push", "pull"] {
+        for (case, option, selected) in [
+            ("delete", "-b", "foo~"),
+            ("update", "-b", "foo~"),
+            ("directory", "--backup-dir=previous", "previous/foo"),
+        ] {
+            let root = base.join(mode).join(case);
+            let src = root.join("src");
+            let dst = root.join("dst");
+            write(&src.join(selected), "wanted");
+            write(&dst.join("foo"), "old");
+            if case == "update" {
+                write(&src.join("foo"), "replacement");
+            }
+            let left = format!(
+                "{}{}",
+                if mode == "pull" { "host:" } else { "" },
+                contents_arg(&src)
+            );
+            let right = format!(
+                "{}{}",
+                if mode == "push" { "host:" } else { "" },
+                dst.display()
+            );
+            for flag in ["-an", "-a"] {
+                let out = run_with_shim(
+                    &shim,
+                    &[
+                        flag,
+                        "--delete",
+                        "--remove-source-files",
+                        option,
+                        &left,
+                        &right,
+                    ],
+                );
+                let error = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(1), "{mode} {case} {flag}: {error}");
+                assert!(
+                    error.contains("conflicts with"),
+                    "{mode} {case} {flag}: {error}"
+                );
+                if flag == "-an" {
+                    assert!(!dst.join(selected).exists());
+                }
+            }
+            assert_eq!(fs::read(src.join(selected)).unwrap(), b"wanted");
+            assert_eq!(fs::read(dst.join("foo")).unwrap(), b"old");
+            if dst.join(selected).exists() {
+                assert_eq!(fs::read(dst.join(selected)).unwrap(), b"wanted");
+            }
+            assert!(!tree_has_stage_files(&dst));
+        }
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn backup_rename_to_same_inode_does_not_report_deletion() {
+    let base = tree("backup-same-inode");
+    let src = base.join("src");
+    let dst = base.join("dst");
+    fs::create_dir(&src).unwrap();
+    write(&dst.join("foo"), "old");
+    fs::hard_link(dst.join("foo"), dst.join("foo~")).unwrap();
+    let out = run(&[
+        "-b",
+        "--delete",
+        &contents_arg(&src),
+        &dst.to_string_lossy(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(fs::read(dst.join("foo~")).unwrap(), b"old");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn suffix_backup_collision_does_not_fail() {
     let base = tree("suffix-collision");
     let src = base.join("src");

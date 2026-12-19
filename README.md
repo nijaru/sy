@@ -80,8 +80,10 @@ changes for local copies and pulls. Pushes print only a summary.
 
 To keep the previous version of replaced or deleted files, add `-b` for a
 `~` suffix or `--backup-dir .previous` for a directory under the destination.
-Backups must be on the same filesystem. A later backup can overwrite an
-earlier one. This isn't a version history.
+Backups must be on the same filesystem. Keep backup names separate from
+files you're syncing. For example, if the source includes `foo~`, sy refuses
+to back up `foo` to that name. A later backup can overwrite an earlier
+backup. This isn't a version history.
 
 ## Filters and ignore files
 
