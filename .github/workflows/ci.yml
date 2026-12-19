@@ -107,9 +107,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux
+      - name: Install ACL and reference sync tools
+        run: sudo apt-get install -y --no-install-recommends acl rsync
       - name: Run tests
+        env:
+          SY_REQUIRE_ACL: '1'
         run: cargo test --locked
         timeout-minutes: 15
+      - name: Check generated mirrors against the model and rsync
+        run: python3 scripts/check_mirror.py --rsync
 
   test-macos:
     name: Test (macOS)
@@ -125,5 +131,7 @@ jobs:
       - name: Run tests
         run: cargo test --locked
         timeout-minutes: 15
+      - name: Check generated mirrors against the model
+        run: python3 scripts/check_mirror.py
       - name: Check APFS, HFS+, exFAT and FAT32 images
         run: python3 scripts/check_macos_removable.py --sy-binary target/debug/sy

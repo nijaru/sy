@@ -2982,10 +2982,13 @@ fn acl_probe(path: &std::path::Path) -> bool {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
-    if !matches!(set, Ok(status) if status.success()) {
-        return false;
-    }
-    matches!(xattr::get(path, "system.posix_acl_access"), Ok(Some(_)))
+    let supported = matches!(set, Ok(status) if status.success())
+        && matches!(xattr::get(path, "system.posix_acl_access"), Ok(Some(_)));
+    assert!(
+        supported || std::env::var_os("SY_REQUIRE_ACL").is_none(),
+        "ACL tests require setfacl and a filesystem supporting POSIX ACLs"
+    );
+    supported
 }
 
 fn acl_has_nobody(path: &std::path::Path) -> bool {

@@ -36,6 +36,13 @@ drift. Test filesystem behavior on Linux and macOS; a macOS run does not
 prove Linux semantics. Use a native disk filesystem (for example `/var/tmp`)
 rather than a temp directory that hides rename or sync behavior.
 
+Run `python3 scripts/check_mirror.py --rsync --cases 32` after building the
+debug binary. Replay a failure with `--seed N --cases 1`. Each seed checks
+local, PUSH and PULL against a generated tree model. `--rsync` also checks
+modern rsync against that model. The shared cases force transfers and avoid
+file-type conflicts because sy can refuse replacements that rsync accepts.
+Set `SY_REQUIRE_ACL=1` on Linux to fail rather than skip unavailable ACL tests.
+
 For CLI/help changes, install the matching `usage-cli` version used by CI
 (6.12.0) and regenerate the man page:
 

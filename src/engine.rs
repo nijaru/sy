@@ -4968,6 +4968,56 @@ mod tests {
     }
 
     #[test]
+    fn generated_deltas_reconstruct_source_bytes() {
+        for seed in 0..128u64 {
+            let mut state = seed;
+            let mut pick = |limit: usize| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 32) as usize % limit
+            };
+            let block = 1024 << pick(3);
+            let mut basis = Vec::new();
+            let mut signature = DeltaSignature::new();
+            for _ in 0..12 {
+                // Repeated blocks give the encoder several valid copy offsets.
+                let bytes = vec![pick(6) as u8; block];
+                signature
+                    .entry(weak_of(&bytes))
+                    .or_default()
+                    .push((basis.len() as u64, strong_crypto(&bytes)));
+                basis.extend(bytes);
+            }
+            let mut source = basis.clone();
+            for _ in 0..8 {
+                let start = pick(source.len() + 1);
+                let end = (start + pick(block + 1)).min(source.len());
+                let replacement = vec![pick(256) as u8; pick(block + 1)];
+                source.splice(start..end, replacement);
+            }
+            let mut rebuilt = Vec::new();
+            let hash = stream_delta(
+                &mut source.as_slice(),
+                source.len() as u64,
+                block,
+                &signature,
+                |op| {
+                    match op {
+                        DeltaOp::Data(data) => rebuilt.extend_from_slice(data),
+                        DeltaOp::Copy { offset, len } => {
+                            let start = offset as usize;
+                            rebuilt.extend_from_slice(&basis[start..start + len as usize]);
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(rebuilt == source, "delta reconstruction seed {seed}");
+            assert_eq!(hash, blake3::hash(&source), "seed {seed}");
+        }
+    }
+
+    #[test]
     fn delta_stops_on_truncation_or_failed_output() {
         let sig = DeltaSignature::new();
         let mut input = &[0u8; 3][..];
