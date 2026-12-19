@@ -1,0 +1,20 @@
+[package]
+name = "sy-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sy = { path = ".." }
+tempfile = { version = "3", default-features = false }
+
+[[bin]]
+name = "mirror"
+path = "fuzz_targets/mirror.rs"
+test = false
+doc = false
+bench = false

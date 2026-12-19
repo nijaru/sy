@@ -108,15 +108,28 @@ def trial(base, seed, binary, rsync):
         populate(dest, old)
         left = ("host:" if mode == "pull" else "") + str(source) + "/"
         right = ("host:" if mode == "push" else "") + str(dest)
+        # Exercise both replacements and deleted subtrees, as in rsync's
+        # testsuite/tests/transfer/backup-deleted-directories.py.
+        backup = base / (mode + "-backup")
+        copy = [*forced, "-b", f"--backup-dir={backup}"] if seed % 4 < 2 else forced
         if mode == "rsync":
-            run("rsync", forced, left, right, env)
+            run("rsync", copy, left, right, env)
         else:
             original = snapshot(dest)
             for extra, status in [("-n", 0), ("--max-delete=0", 1)]:
                 run(binary, [*forced, extra], left, right, env, status)
                 if snapshot(dest) != original or snapshot(source) != before:
                     raise AssertionError(f"{mode} {extra} mutated a tree")
-            run(binary, forced, left, right, env)
+            run(binary, copy, left, right, env)
+        if copy != forced:
+            saved = snapshot(backup)[0]
+            for name, value in old.items():
+                if (
+                    value is not None
+                    and value != expected.get(name)
+                    and saved.get(name) != value
+                ):
+                    raise AssertionError(f"{mode} missing or incorrect backup: {name}")
         values, metadata = snapshot(dest)
         check(values, expected, mode)
         if mode != "rsync":

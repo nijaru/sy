@@ -43,6 +43,12 @@ modern rsync against that model. The shared cases force transfers and avoid
 file-type conflicts because sy can refuse replacements that rsync accepts.
 Set `SY_REQUIRE_ACL=1` on Linux to fail rather than skip unavailable ACL tests.
 
+With nightly and `cargo-fuzz`, run `cargo +nightly fuzz run mirror --
+-max_len=8 -max_total_time=180`. The target checks selected file contents and
+source removal across backup suffix collisions. Replay a saved input with
+`cargo +nightly fuzz run mirror <artifact>`. The weekly Reliability workflow
+also checks path and timestamp logic under Miri and rotates mirror seeds.
+
 For CLI/help changes, install the matching `usage-cli` version used by CI
 (6.12.0) and regenerate the man page:
 

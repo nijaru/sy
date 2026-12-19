@@ -1,0 +1,41 @@
+name: Reliability
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  generated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get install -y --no-install-recommends rsync
+      - run: cargo build --locked --release
+      - name: Check generated trees and backups
+        run: python3 scripts/check_mirror.py --sy-binary target/release/sy --rsync --seed "$((GITHUB_RUN_NUMBER * 128))" --cases 128
+
+  nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Interpret path and timestamp tests
+        run: cargo +nightly miri test --locked --lib -- validate_rel_rejects_escapes wire_entry_names wire_single_file_names pre_epoch_versions
+      - run: cargo +nightly install cargo-fuzz --locked
+      - name: Exercise mirror and source-removal invariants under ASan
+        run: cargo +nightly fuzz run mirror -- -max_len=8 -max_total_time=180
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: mirror-reproducers
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
