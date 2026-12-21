@@ -262,4 +262,4 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
         run: cargo publish --locked
 
-  # Homebrew updates run only after public release publication; see homebrew.yml.
+  # nijaru/homebrew-tap polls published GitHub releases.
