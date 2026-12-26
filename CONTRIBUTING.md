@@ -54,7 +54,7 @@ The fuzz target checks selected file contents and source removal across
 backup suffix collisions. Replay with `cargo +nightly fuzz run mirror <artifact>`.
 
 For CLI/help changes, install the `usage-cli` version used for releases
-(6.12.0) and regenerate the man page:
+(7.7.0) and regenerate the man page:
 
 ```sh
 cargo run --locked --example man-gen

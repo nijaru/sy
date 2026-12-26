@@ -3,7 +3,7 @@ use std::process::{Command, ExitCode, Stdio};
 use sy::cli::Arguments;
 
 /// Generate sy's manual, or print a native shell completion script.
-#[derive(usage::Cli)]
+#[derive(usage_rs::Cli)]
 #[usage(bin = "man-gen", unknown_flags = "error", args_override_self = false)]
 struct Args {
     /// Print completions instead of writing man/sy.1
@@ -14,7 +14,7 @@ struct Args {
 fn main() -> ExitCode {
     let args = Args::parse();
     if let Some(shell) = args.completion {
-        let Some(shell) = usage::complete::Shell::from_name(&shell) else {
+        let Some(shell) = usage_rs::complete::Shell::from_name(&shell) else {
             eprintln!("man-gen: unsupported completion shell: {shell}");
             return ExitCode::FAILURE;
         };
@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     {
         Ok(child) => child,
         Err(error) => {
-            eprintln!("man-gen: man generation requires the usage v6 CLI on PATH: {error}");
+            eprintln!("man-gen: man generation requires the usage v7 CLI on PATH: {error}");
             return ExitCode::FAILURE;
         }
     };

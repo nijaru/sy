@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 /// Fast one-way file synchronization with an rsync-like CLI.
-#[derive(usage::Cli, Debug)]
+#[derive(usage_rs::Cli, Debug)]
 #[usage(
     bin = "sy",
     version,
@@ -22,7 +22,7 @@ use std::path::PathBuf;
 pub struct Arguments {
     /// Source and destination operands: SOURCE... DEST. The last
     /// operand is the destination; all preceding ones are sources.
-    #[usage(value_hint = usage::ValueHint::FilePath)]
+    #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     pub operands: Vec<PathBuf>,
 
     /// Archive mode: preserve permissions and times (-pt)
@@ -159,7 +159,7 @@ mod tests {
         ] {
             assert!(kdl.contains(flag), "{flag} missing from generated spec");
         }
-        let script = super::Arguments::completion_script(usage::complete::Shell::Bash);
+        let script = super::Arguments::completion_script(usage_rs::complete::Shell::Bash);
         assert!(
             script.contains("sy"),
             "completion script should name the binary"

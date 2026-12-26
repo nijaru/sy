@@ -89,7 +89,7 @@ jobs:
 
       - name: Check generated manual
         run: |
-          cargo install usage-cli --version 6.12.0 --locked
+          cargo install usage-cli --version 7.7.0 --locked
           cargo run --locked --example man-gen
           git diff --exit-code man/sy.1
 
