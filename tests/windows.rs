@@ -92,6 +92,11 @@ fn locked_file_and_named_streams_survive() {
     assert_eq!(fs::read(&dst).unwrap(), b"new contents");
     run(&dst, &tmp.path().join("c"), &[], false);
     assert!(!tmp.path().join("c").exists());
+    let dir = tmp.path().join("folder");
+    fs::create_dir(&dir).unwrap();
+    fs::write(tmp.path().join("folder:extra"), b"private").unwrap();
+    run(&dir.join(""), &tmp.path().join("copy"), &[], false);
+    assert!(!tmp.path().join("copy").exists());
 }
 
 #[test]
@@ -120,6 +125,82 @@ fn filters_and_metadata_only_update() {
             .unwrap(),
         time
     );
+}
+
+#[test]
+fn cancellation_and_replacement_after_staging() {
+    use std::sync::atomic::Ordering;
+    use sy::engine::{self, LocalAccess, Observed, Options, SourceAccess, SourceInput, SyncError};
+
+    struct AtOpen<F>(LocalAccess, F);
+    impl<F: Fn()> SourceAccess for AtOpen<F> {
+        fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
+            self.0.list_dir(rel)
+        }
+        fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
+            self.0.observe(rel)
+        }
+        fn read_link(&mut self, rel: &Path) -> Result<std::path::PathBuf, SyncError> {
+            self.0.read_link(rel)
+        }
+        fn open_file(
+            &mut self,
+            rel: &Path,
+            observed: &Observed,
+        ) -> Result<Box<dyn SourceInput>, SyncError> {
+            (self.1)();
+            self.0.open_file(rel, observed)
+        }
+    }
+
+    for cancel in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("item"), b"longer source").unwrap();
+        let item = dst.join("item");
+        fs::write(&item, b"old").unwrap();
+        let opts = Options::default();
+        let flag = opts.cancelled.clone();
+        let mut access = AtOpen(LocalAccess::new(&src, false), || {
+            assert!(fs::read_dir(&dst).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".sy-stage-")));
+            if cancel {
+                flag.store(true, Ordering::Release);
+            } else {
+                let time = fs::metadata(&item).unwrap().modified().unwrap();
+                let replacement = tmp.path().join("other");
+                fs::write(&replacement, b"new").unwrap();
+                File::options()
+                    .write(true)
+                    .open(&replacement)
+                    .unwrap()
+                    .set_modified(time)
+                    .unwrap();
+                fs::rename(replacement, &item).unwrap();
+            }
+        });
+        let result = engine::run_remote(&mut access, &dst, None, opts);
+        let error = result.error.unwrap().to_string();
+        assert!(
+            error.contains(if cancel {
+                "cancelled"
+            } else {
+                "changed during sync"
+            }),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(&item).unwrap(),
+            if cancel { b"old" } else { b"new" }
+        );
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
+    }
 }
 
 #[test]

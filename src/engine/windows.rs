@@ -269,7 +269,7 @@ pub(super) fn open_read_at(dir: &File, name: &OsStr) -> io::Result<File> {
         nt::FILE_NON_DIRECTORY_FILE,
         ALL_SHARE,
     )?;
-    streams(&f)?;
+    streams(&f, false)?;
     Ok(f)
 }
 pub(super) use open_read_at as open_for_inspection;
@@ -332,11 +332,18 @@ fn wide(record: &[u8], offset: usize, len: usize) -> io::Result<OsString> {
     Ok(OsString::from_wide(&units))
 }
 
-fn streams(file: &File) -> io::Result<()> {
+fn streams(file: &File, directory: bool) -> io::Result<()> {
     let mut buf = [0u64; 128];
-    query(file, FileStreamInfo, &mut buf)?;
+    match query(file, FileStreamInfo, &mut buf) {
+        // Directories have no unnamed data stream (ERROR_HANDLE_EOF).
+        Err(e) if directory && e.raw_os_error() == Some(38) => return Ok(()),
+        result => result?,
+    }
     let record = bytes(&buf);
     let len = field(record, offset_of!(FILE_STREAM_INFO, StreamNameLength))?;
+    if directory && len == 0 && field(record, 0)? == 0 {
+        return Ok(());
+    }
     if field(record, 0)? != 0
         || wide(record, offset_of!(FILE_STREAM_INFO, StreamName), len)? != "::$DATA"
     {
@@ -369,9 +376,7 @@ impl Observed {
 
 pub(super) fn observe_file(f: &File) -> io::Result<Observed> {
     let m = f.metadata()?;
-    if m.is_file() {
-        streams(f)?;
-    }
+    streams(f, m.is_dir())?;
     let mut obs = Observed::from_metadata(OsString::new(), &m);
     obs.identity = Some(file_identity(f, &m)?);
     let mut info = BY_HANDLE_FILE_INFORMATION::default();

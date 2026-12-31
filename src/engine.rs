@@ -866,7 +866,7 @@ fn list_local(dir: &Path, rel: &Path) -> Result<Vec<Observed>, SyncError> {
 }
 
 pub struct LocalAccess {
-    root_fd: Option<File>,
+    root_fd: io::Result<File>,
     preserve_xattrs: bool,
     preserve_acls: bool,
     dir_cache: Option<(PathBuf, File)>,
@@ -879,7 +879,7 @@ impl LocalAccess {
 
     pub fn with_acls(root: &Path, preserve_xattrs: bool, preserve_acls: bool) -> Self {
         Self {
-            root_fd: open_root_fd(root).ok(),
+            root_fd: open_root_fd(root),
             preserve_xattrs,
             preserve_acls,
             dir_cache: None,
@@ -889,7 +889,7 @@ impl LocalAccess {
     fn root_fd(&self, rel: &Path) -> Result<&File, SyncError> {
         self.root_fd
             .as_ref()
-            .ok_or_else(|| SyncError::at(rel, "cannot open source root"))
+            .map_err(|e| sync_io_error(rel, "cannot open source root", e))
     }
 
     /// Parent directory FD for `rel`, reusing the most recently
