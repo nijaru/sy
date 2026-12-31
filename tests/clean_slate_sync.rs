@@ -3562,18 +3562,16 @@ fn sigint_cancels_without_leaving_stage_files() {
                 .map(|mut entries| entries.next().is_some())
                 .unwrap_or(false);
             if started {
-                let _ = Command::new("kill")
-                    .arg("-INT")
-                    .arg(child.id().to_string())
-                    .status();
+                // SAFETY: the child hasn't been reaped, so its PID can't be reused.
+                if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) } != 0 {
+                    panic!("cannot interrupt sy: {}", std::io::Error::last_os_error());
+                }
                 interrupted = true;
             }
         }
         if Instant::now() > deadline {
-            let _ = Command::new("kill")
-                .arg("-9")
-                .arg(child.id().to_string())
-                .status();
+            let _ = child.kill();
+            let _ = child.wait();
             panic!("child did not exit after SIGINT");
         }
         std::thread::sleep(Duration::from_millis(10));
