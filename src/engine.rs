@@ -11,21 +11,30 @@
 mod deferred;
 mod filesystem;
 mod listing;
+#[cfg(unix)]
+mod unix;
 use deferred::Deferred;
 use filesystem::Filesystem;
 pub(crate) use listing::{Listing, OrderedListing, WINDOW_ENTRIES};
 use listing::{NameOrder, Sorter};
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+pub use unix::metadata_identity;
+use unix::{
+    create_directory_at, current_umask, has_multiple_links, inspect_at, observe_dir_fd,
+    observe_entry_fd, open_directory_at, open_for_inspection, open_read_at, open_root_fd,
+    permission_bits, read_dir_fd, read_link_at, read_xattrs_and_acls_fd, remove_at, rename_at,
+    set_mode, set_mode_at, set_modified_at, sync_xattrs_fd, Stage,
+};
+#[cfg(target_os = "macos")]
+use unix::{open_symlink, read_link_attrs};
 
 #[derive(Clone)]
 pub struct Options {
@@ -167,30 +176,6 @@ impl Observed {
 
     pub fn modified(&self) -> SystemTime {
         time_from_parts(self.modified_seconds, self.modified_nanoseconds)
-    }
-    fn from_metadata(name: OsString, meta: &fs::Metadata) -> Self {
-        let file_type = meta.file_type();
-        let kind = if file_type.is_dir() {
-            Kind::Directory
-        } else if file_type.is_file() {
-            Kind::File
-        } else if file_type.is_symlink() {
-            Kind::Symlink
-        } else {
-            Kind::Special
-        };
-        let (seconds, nanos) = meta.modified().map(time_parts).unwrap_or((0, 0));
-        Self {
-            name,
-            kind,
-            size: meta.len(),
-            modified_seconds: seconds,
-            modified_nanoseconds: nanos,
-            mode: meta.mode(),
-            nlink: meta.nlink(),
-            xattrs: Vec::new(),
-            identity: Some(metadata_identity(meta)),
-        }
     }
 }
 
@@ -343,10 +328,6 @@ fn ensure_no_overlap(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FileIdentity(u64, u64);
 
-pub fn metadata_identity(meta: &fs::Metadata) -> FileIdentity {
-    FileIdentity(meta.dev(), meta.ino())
-}
-
 /// Reject relative paths that could escape a held root directory.
 /// `CurDir` components are harmless and accepted; every other
 /// component must be a plain name.
@@ -366,38 +347,6 @@ fn sync_io_error(rel: &Path, context: &str, error: &io::Error) -> SyncError {
     SyncError::at(rel, format!("{context}: {error}"))
 }
 
-fn c_string(name: &OsStr, rel: &Path) -> Result<CString, SyncError> {
-    CString::new(name.as_bytes())
-        .map_err(|_| SyncError::at(rel, "path component contains a NUL byte"))
-}
-
-pub(crate) fn open_root_fd(root: &Path) -> io::Result<File> {
-    let c = CString::new(root.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-    let fd = unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(unsafe { File::from_raw_fd(fd) })
-    }
-}
-
-fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
-    let c = CString::new(name.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))?;
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags) };
-    if fd < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(unsafe { File::from_raw_fd(fd) })
-    }
-}
-
 fn normal_components(rel: &Path) -> Vec<OsString> {
     rel.components()
         .filter_map(|component| match component {
@@ -409,19 +358,11 @@ fn normal_components(rel: &Path) -> Vec<OsString> {
 
 fn open_rel_dir(root: &File, rel: &Path) -> Result<File, SyncError> {
     validate_rel(rel)?;
-    let mut current = open_at(
-        root,
-        OsStr::new("."),
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    )
-    .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
-    for name in normal_components(rel) {
-        current = open_at(
-            &current,
-            &name,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
+    let mut current = open_directory_at(root, OsStr::new("."))
         .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
+    for name in normal_components(rel) {
+        current = open_directory_at(&current, &name)
+            .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
     }
     Ok(current)
 }
@@ -436,24 +377,16 @@ fn open_rel_parent_and_name(root: &File, rel: &Path) -> Result<(File, OsString),
         .try_clone()
         .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
     for parent in &names[..names.len() - 1] {
-        current = open_at(
-            &current,
-            parent,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-        .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
+        current = open_directory_at(&current, parent)
+            .map_err(|error| sync_io_error(rel, "cannot open source directory", &error))?;
     }
     Ok((current, name))
 }
 
 pub(crate) fn open_rel_file(root: &File, rel: &Path) -> Result<File, SyncError> {
     let (parent, name) = open_rel_parent_and_name(root, rel)?;
-    open_at(
-        &parent,
-        &name,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    )
-    .map_err(|error| sync_io_error(rel, "cannot open source file", &error))
+    open_read_at(&parent, &name)
+        .map_err(|error| sync_io_error(rel, "cannot open source file", &error))
 }
 
 pub(crate) fn open_root_relative_file(root: &Path, rel: &Path) -> Result<File, SyncError> {
@@ -461,358 +394,6 @@ pub(crate) fn open_root_relative_file(root: &Path, rel: &Path) -> Result<File, S
     let root_fd = open_root_fd(root)
         .map_err(|error| sync_io_error(rel, "cannot open source root", &error))?;
     open_rel_file(&root_fd, rel)
-}
-
-fn stat_at(dir: &File, name: &OsStr, rel: &Path) -> Result<libc::stat, SyncError> {
-    stat_at_cstr(dir, &c_string(name, rel)?, rel)
-}
-
-fn stat_at_cstr(dir: &File, name: &CStr, rel: &Path) -> Result<libc::stat, SyncError> {
-    stat_no_follow(dir, name)
-        .map_err(|error| sync_io_error(rel, "cannot inspect source entry", &error))
-}
-
-fn stat_no_follow(dir: &File, name: &CStr) -> io::Result<libc::stat> {
-    // SAFETY: the directory and NUL-terminated name stay live for fstatat.
-    // stat is only returned after the kernel has initialized it.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            &mut stat,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(stat)
-}
-
-/// `st_dev` is `i32` on macOS and `u64` on Linux; the cast is
-/// load-bearing on one platform and linted as unnecessary on the other.
-#[allow(clippy::unnecessary_cast)]
-fn stat_dev_key(stat: &libc::stat) -> u64 {
-    stat.st_dev as u64
-}
-
-// `st_mode`/`st_nlink` widths differ per platform; `From`
-// conversions are load-bearing on macOS and linted as useless
-// on Linux.
-#[allow(clippy::useless_conversion)]
-fn observed_from_stat(name: OsString, stat: &libc::stat) -> Observed {
-    let mode = u32::from(stat.st_mode);
-    let kind = match mode & u32::from(libc::S_IFMT) {
-        x if x == u32::from(libc::S_IFDIR) => Kind::Directory,
-        x if x == u32::from(libc::S_IFREG) => Kind::File,
-        x if x == u32::from(libc::S_IFLNK) => Kind::Symlink,
-        _ => Kind::Special,
-    };
-    let (seconds, nanos) = (stat.st_mtime, stat.st_mtime_nsec as u32);
-    let identity = FileIdentity(stat_dev_key(stat), stat.st_ino);
-    Observed {
-        name,
-        kind,
-        size: if stat.st_size < 0 {
-            0
-        } else {
-            stat.st_size as u64
-        },
-        modified_seconds: seconds,
-        modified_nanoseconds: nanos,
-        mode,
-        nlink: u64::from(stat.st_nlink),
-        xattrs: Vec::new(),
-        identity: Some(identity),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn raw_flistxattr(fd: libc::c_int, buf: *mut libc::c_char, size: libc::size_t) -> libc::ssize_t {
-    unsafe { libc::flistxattr(fd, buf, size, 0) }
-}
-#[cfg(not(target_os = "macos"))]
-fn raw_flistxattr(fd: libc::c_int, buf: *mut libc::c_char, size: libc::size_t) -> libc::ssize_t {
-    unsafe { libc::flistxattr(fd, buf, size) }
-}
-#[cfg(target_os = "macos")]
-fn raw_fgetxattr(
-    fd: libc::c_int,
-    name: *const libc::c_char,
-    buf: *mut libc::c_void,
-    size: libc::size_t,
-) -> libc::ssize_t {
-    unsafe { libc::fgetxattr(fd, name, buf, size, 0, 0) }
-}
-#[cfg(not(target_os = "macos"))]
-fn raw_fgetxattr(
-    fd: libc::c_int,
-    name: *const libc::c_char,
-    buf: *mut libc::c_void,
-    size: libc::size_t,
-) -> libc::ssize_t {
-    unsafe { libc::fgetxattr(fd, name, buf, size) }
-}
-
-#[cfg(target_os = "macos")]
-const XATTR_NO_ATTR: libc::c_int = libc::ENOATTR;
-#[cfg(not(target_os = "macos"))]
-const XATTR_NO_ATTR: libc::c_int = libc::ENODATA;
-
-fn is_acl_xattr(name: &OsStr) -> bool {
-    ACL_XATTR_NAMES
-        .iter()
-        .any(|acl| name.as_bytes() == acl.as_bytes())
-}
-
-fn list_xattrs_fd(file: &File, rel: &Path) -> Result<Vec<OsString>, SyncError> {
-    for _ in 0..4 {
-        let size = raw_flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0);
-        if size < 0 {
-            return Err(sync_io_error(
-                rel,
-                "cannot list extended attributes",
-                &io::Error::last_os_error(),
-            ));
-        }
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let mut buffer = vec![0u8; size as usize];
-        let written = raw_flistxattr(
-            file.as_raw_fd(),
-            buffer.as_mut_ptr() as *mut libc::c_char,
-            buffer.len(),
-        );
-        if written < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ERANGE) {
-                continue;
-            }
-            return Err(sync_io_error(
-                rel,
-                "cannot list extended attributes",
-                &error,
-            ));
-        }
-        buffer.truncate(written as usize);
-        let mut names = Vec::new();
-        for name in buffer.split(|byte| *byte == 0) {
-            // macOS maintains this process-provenance marker itself. It isn't
-            // portable metadata and must not be overwritten on the receiver.
-            if !name.is_empty() && !(cfg!(target_os = "macos") && name == b"com.apple.provenance") {
-                names.push(OsString::from_vec(name.to_vec()));
-            }
-        }
-        return Ok(names);
-    }
-    Err(SyncError::at(
-        rel,
-        "extended attribute list changed while reading",
-    ))
-}
-
-fn get_xattr_fd(file: &File, name: &OsStr, rel: &Path) -> Result<Option<Vec<u8>>, SyncError> {
-    let c = c_string(name, rel)?;
-    for _ in 0..4 {
-        let size = raw_fgetxattr(file.as_raw_fd(), c.as_ptr(), std::ptr::null_mut(), 0);
-        if size < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(XATTR_NO_ATTR) {
-                return Ok(None);
-            }
-            return Err(sync_io_error(rel, "cannot read extended attribute", &error));
-        }
-        let mut buffer = vec![0u8; size as usize];
-        let written = raw_fgetxattr(
-            file.as_raw_fd(),
-            c.as_ptr(),
-            buffer.as_mut_ptr() as *mut libc::c_void,
-            buffer.len(),
-        );
-        if written < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(XATTR_NO_ATTR) {
-                return Ok(None);
-            }
-            if error.raw_os_error() == Some(libc::ERANGE) {
-                continue;
-            }
-            return Err(sync_io_error(rel, "cannot read extended attribute", &error));
-        }
-        buffer.truncate(written as usize);
-        return Ok(Some(buffer));
-    }
-    Err(SyncError::at(
-        rel,
-        "extended attribute changed while reading",
-    ))
-}
-
-fn read_xattrs_and_acls_fd(
-    file: &File,
-    preserve_xattrs: bool,
-    preserve_acls: bool,
-    rel: &Path,
-) -> Result<Vec<(OsString, Vec<u8>)>, SyncError> {
-    let mut out = Vec::new();
-    if preserve_xattrs {
-        for name in list_xattrs_fd(file, rel)? {
-            if is_acl_xattr(&name) {
-                continue;
-            }
-            if let Some(value) = get_xattr_fd(file, &name, rel)? {
-                out.push((name, value));
-            }
-        }
-    }
-    if preserve_acls {
-        for name in ACL_XATTR_NAMES {
-            let name = OsString::from(name);
-            if let Some(value) = get_xattr_fd(file, &name, rel)? {
-                out.push((name, value));
-            }
-        }
-    }
-    out.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-    Ok(out)
-}
-
-#[cfg(target_os = "macos")]
-fn open_symlink(dir: &File, name: &OsStr, rel: &Path) -> Result<File, SyncError> {
-    // O_SYMLINK opens the link itself; adding O_NOFOLLOW would reject it.
-    let link = open_at(
-        dir,
-        name,
-        libc::O_SYMLINK | libc::O_CLOEXEC | libc::O_NONBLOCK,
-    )
-    .map_err(|e| sync_io_error(rel, "cannot open symlink", &e))?;
-    if !link.metadata().is_ok_and(|m| m.is_symlink()) {
-        return Err(SyncError::at(rel, "symlink changed during sync"));
-    }
-    Ok(link)
-}
-
-#[cfg(target_os = "macos")]
-fn read_link_attrs(dir: &File, entry: &mut Observed, rel: &Path) -> Result<(), SyncError> {
-    if entry.kind == Kind::Symlink {
-        let link = open_symlink(dir, &entry.name, rel)?;
-        entry.xattrs = read_xattrs_and_acls_fd(&link, true, false, rel)?;
-    }
-    Ok(())
-}
-
-fn clear_errno() {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        *libc::__error() = 0;
-    }
-    #[cfg(not(target_os = "macos"))]
-    unsafe {
-        *libc::__errno_location() = 0;
-    }
-}
-
-struct DirStream(*mut libc::DIR);
-
-impl Drop for DirStream {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                libc::closedir(self.0);
-            }
-            self.0 = std::ptr::null_mut();
-        }
-    }
-}
-
-fn read_dir_fd(
-    dir: &File,
-    rel: &Path,
-    preserve_xattrs: bool,
-    preserve_acls: bool,
-    cancelled: &AtomicBool,
-) -> Result<Listing, SyncError> {
-    let owned = dir
-        .try_clone()
-        .map_err(|error| sync_io_error(rel, "cannot list directory", &error))?;
-    let raw_fd = owned.into_raw_fd();
-    let stream_ptr = unsafe { libc::fdopendir(raw_fd) };
-    if stream_ptr.is_null() {
-        drop(unsafe { File::from_raw_fd(raw_fd) });
-        return Err(sync_io_error(
-            rel,
-            "cannot list directory",
-            &io::Error::last_os_error(),
-        ));
-    }
-    let stream = DirStream(stream_ptr);
-    let mut entries = Sorter::default();
-    #[cfg(target_os = "macos")]
-    let mut fat = None;
-    loop {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(SyncError::at(rel, "cancelled"));
-        }
-        clear_errno();
-        let entry = unsafe { libc::readdir(stream.0) };
-        if entry.is_null() {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error().unwrap_or(0) != 0 {
-                return Err(sync_io_error(rel, "cannot read directory entry", &error));
-            }
-            break;
-        }
-        // readdir owns the NUL-terminated name until the next call on this
-        // stream. Use it directly for fstatat; only the listing needs a copy.
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        if matches!(name.to_bytes(), b"." | b"..") {
-            continue;
-        }
-        let stat = stat_at_cstr(dir, name, rel)?;
-        let mut observed = observed_from_stat(OsStr::from_bytes(name.to_bytes()).to_owned(), &stat);
-        #[cfg(target_os = "macos")]
-        if name.to_bytes().starts_with(b"._")
-            && *fat.get_or_insert_with(|| Filesystem::detect(dir).fat_family())
-        {
-            if !filesystem::apple_double(dir, &observed) {
-                // A literal ._ file is still user data, but macOS reserves
-                // these names and rejects even listing their xattrs.
-                entries.push(observed, cancelled)?;
-            }
-            continue;
-        }
-        if (preserve_xattrs || preserve_acls)
-            && matches!(observed.kind, Kind::File | Kind::Directory)
-        {
-            match open_at(
-                dir,
-                &observed.name,
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            ) {
-                Ok(child) => {
-                    observed.xattrs =
-                        read_xattrs_and_acls_fd(&child, preserve_xattrs, preserve_acls, rel)?;
-                }
-                // An unreadable sibling (often excluded, or merely
-                // sharing a directory with a single-file operand)
-                // must not abort listing; a selected entry fails
-                // again at open/copy time where it belongs.
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
-                Err(error) => {
-                    return Err(sync_io_error(rel, "cannot open source entry", &error));
-                }
-            }
-        }
-        #[cfg(target_os = "macos")]
-        if preserve_xattrs {
-            read_link_attrs(dir, &mut observed, rel)?;
-        }
-        entries.push(observed, cancelled)?;
-    }
-    drop(stream);
-    entries.finish(cancelled)
 }
 
 fn list_immediate_fd(
@@ -825,79 +406,6 @@ fn list_immediate_fd(
     validate_rel(rel)?;
     let dir = open_rel_dir(root_fd, rel)?;
     read_dir_fd(&dir, rel, preserve_xattrs, preserve_acls, cancelled)
-}
-
-fn observe_dir_fd(
-    dir: &File,
-    rel: &Path,
-    preserve_xattrs: bool,
-    preserve_acls: bool,
-) -> Result<Observed, SyncError> {
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstat(dir.as_raw_fd(), &mut stat) };
-    if rc != 0 {
-        return Err(sync_io_error(
-            rel,
-            "cannot inspect source directory",
-            &io::Error::last_os_error(),
-        ));
-    }
-    let mut observed = observed_from_stat(OsString::new(), &stat);
-    if observed.kind != Kind::Directory {
-        return Err(SyncError::at(rel, "source entry is not a directory"));
-    }
-    if preserve_xattrs || preserve_acls {
-        observed.xattrs = read_xattrs_and_acls_fd(dir, preserve_xattrs, preserve_acls, rel)?;
-    }
-    Ok(observed)
-}
-
-pub(crate) fn observe_entry_fd(
-    root: &File,
-    rel: &Path,
-    preserve_xattrs: bool,
-    preserve_acls: bool,
-) -> Result<Option<Observed>, SyncError> {
-    validate_rel(rel)?;
-    let (parent, name) = open_rel_parent_and_name(root, rel)?;
-    let stat = match stat_no_follow(&parent, &c_string(&name, rel)?) {
-        Ok(stat) => stat,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(sync_io_error(rel, "cannot inspect source entry", &e)),
-    };
-    let mut observed = observed_from_stat(name, &stat);
-    #[cfg(target_os = "macos")]
-    {
-        if observed.name.as_bytes().starts_with(b"._") && Filesystem::detect(&parent).fat_family() {
-            if filesystem::apple_double(&parent, &observed) {
-                return Err(SyncError::at(
-                    rel,
-                    "copy the associated file with -X, not its AppleDouble sidecar",
-                ));
-            }
-            return Ok(Some(observed));
-        }
-        if preserve_xattrs {
-            read_link_attrs(&parent, &mut observed, rel)?;
-        }
-    }
-    if (preserve_xattrs || preserve_acls) && matches!(observed.kind, Kind::File | Kind::Directory) {
-        match open_at(
-            &parent,
-            &observed.name,
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        ) {
-            Ok(child) => {
-                observed.xattrs =
-                    read_xattrs_and_acls_fd(&child, preserve_xattrs, preserve_acls, rel)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
-            Err(error) => {
-                return Err(sync_io_error(rel, "cannot open source entry", &error));
-            }
-        }
-    }
-    Ok(Some(observed))
 }
 
 pub(crate) fn observe_entry_root_relative(
@@ -960,12 +468,8 @@ fn removal_digest(
         let target = read_link_at(parent, name, rel)?;
         return Ok(*blake3::hash(target.as_os_str().as_bytes()).as_bytes());
     }
-    let mut file = open_at(
-        parent,
-        name,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-    )
-    .map_err(|e| sync_io_error(rel, "cannot open file for removal check", &e))?;
+    let mut file = open_for_inspection(parent, name)
+        .map_err(|e| sync_io_error(rel, "cannot open file for removal check", &e))?;
     let meta = file
         .metadata()
         .map_err(|e| sync_io_error(rel, "cannot inspect file for removal check", &e))?;
@@ -989,7 +493,8 @@ fn remove_rel_entry(
 ) -> Result<(), SyncError> {
     let (parent, name) = open_rel_parent_and_name(root, rel)?;
     let check = || {
-        let entry = observed_from_stat(name.clone(), &stat_at(&parent, &name, rel)?);
+        let entry = inspect_at(&parent, &name)
+            .map_err(|e| sync_io_error(rel, "cannot inspect source entry", &e))?;
         if SourceStamp::capture(&entry).as_ref() != Some(expected) {
             return Err(SyncError::at(rel, "source changed before removal"));
         }
@@ -1007,7 +512,8 @@ fn remove_rel_entry(
     if Filesystem::detect(&parent).fat_family() {
         filesystem::protect_sidecar(&parent, &name, rel)?;
     }
-    unlinkat_fd(&parent, &name, 0).map_err(|e| sync_io_error(rel, "cannot remove source file", &e))
+    remove_at(&parent, &name, Kind::File)
+        .map_err(|e| sync_io_error(rel, "cannot remove source file", &e))
 }
 
 pub(crate) fn remove_root_relative_entry(
@@ -1027,192 +533,11 @@ pub(crate) fn read_rel_link(root: &File, rel: &Path) -> Result<PathBuf, SyncErro
     read_link_at(&parent, &name, rel)
 }
 
-fn read_link_at(parent: &File, name: &OsStr, rel: &Path) -> Result<PathBuf, SyncError> {
-    let c = c_string(name, rel)?;
-    let mut buffer = vec![0u8; 256];
-    loop {
-        let rc = unsafe {
-            libc::readlinkat(
-                parent.as_raw_fd(),
-                c.as_ptr(),
-                buffer.as_mut_ptr() as *mut libc::c_char,
-                buffer.len(),
-            )
-        };
-        if rc < 0 {
-            return Err(sync_io_error(
-                rel,
-                "cannot read symlink target",
-                &io::Error::last_os_error(),
-            ));
-        }
-        let len = rc as usize;
-        if len < buffer.len() {
-            buffer.truncate(len);
-            return Ok(PathBuf::from(OsString::from_vec(buffer)));
-        }
-        buffer.resize(buffer.len() * 2, 0);
-    }
-}
-
 pub(crate) fn read_root_relative_link(root: &Path, rel: &Path) -> Result<PathBuf, SyncError> {
     validate_rel(rel)?;
     let root_fd = open_root_fd(root)
         .map_err(|error| sync_io_error(rel, "cannot open source root", &error))?;
     read_rel_link(&root_fd, rel)
-}
-
-fn c_string_io(name: &OsStr) -> io::Result<CString> {
-    CString::new(name.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))
-}
-
-fn create_at(dir: &File, name: &OsStr, mode: u32) -> io::Result<File> {
-    let c = c_string_io(name)?;
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            mode as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(unsafe { File::from_raw_fd(fd) })
-    }
-}
-
-fn renameat_fd(dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
-    let from_c = c_string_io(from)?;
-    let to_c = c_string_io(to)?;
-    let rc = unsafe {
-        libc::renameat(
-            dir.as_raw_fd(),
-            from_c.as_ptr(),
-            to_dir.as_raw_fd(),
-            to_c.as_ptr(),
-        )
-    };
-    if rc != 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn unlinkat_fd(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
-    let c = c_string_io(name)?;
-    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), flags) };
-    if rc != 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn mkdirat_fd(dir: &File, name: &OsStr, mode: u32) -> io::Result<()> {
-    let c = c_string_io(name)?;
-    let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), mode as libc::mode_t) };
-    if rc != 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn symlinkat_fd(target: &Path, dir: &File, name: &OsStr) -> io::Result<()> {
-    let target_c = c_string_io(target.as_os_str())?;
-    let c = c_string_io(name)?;
-    let rc = unsafe { libc::symlinkat(target_c.as_ptr(), dir.as_raw_fd(), c.as_ptr()) };
-    if rc != 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn linkat_fd(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
-    let from_c = c_string_io(from)?;
-    let to_c = c_string_io(to)?;
-    let rc = unsafe {
-        libc::linkat(
-            from_dir.as_raw_fd(),
-            from_c.as_ptr(),
-            to_dir.as_raw_fd(),
-            to_c.as_ptr(),
-            0,
-        )
-    };
-    if rc != 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn raw_fsetxattr(
-    fd: libc::c_int,
-    name: *const libc::c_char,
-    value: *const libc::c_void,
-    size: libc::size_t,
-) -> libc::c_int {
-    unsafe { libc::fsetxattr(fd, name, value, size, 0, 0) }
-}
-#[cfg(not(target_os = "macos"))]
-fn raw_fsetxattr(
-    fd: libc::c_int,
-    name: *const libc::c_char,
-    value: *const libc::c_void,
-    size: libc::size_t,
-) -> libc::c_int {
-    unsafe { libc::fsetxattr(fd, name, value, size, 0) }
-}
-
-#[cfg(target_os = "macos")]
-fn raw_fremovexattr(fd: libc::c_int, name: *const libc::c_char) -> libc::c_int {
-    unsafe { libc::fremovexattr(fd, name, 0) }
-}
-#[cfg(not(target_os = "macos"))]
-fn raw_fremovexattr(fd: libc::c_int, name: *const libc::c_char) -> libc::c_int {
-    unsafe { libc::fremovexattr(fd, name) }
-}
-
-fn set_xattr_fd(file: &File, name: &OsStr, value: &[u8], rel: &Path) -> Result<(), SyncError> {
-    let c = c_string(name, rel)?;
-    let rc = raw_fsetxattr(
-        file.as_raw_fd(),
-        c.as_ptr(),
-        value.as_ptr() as *const libc::c_void,
-        value.len(),
-    );
-    if rc != 0 {
-        return Err(sync_io_error(
-            rel,
-            &format!("cannot set extended attribute {name:?} on destination"),
-            &io::Error::last_os_error(),
-        ));
-    }
-    Ok(())
-}
-
-fn remove_xattr_fd(file: &File, name: &OsStr, rel: &Path) -> Result<(), SyncError> {
-    let c = c_string(name, rel)?;
-    let rc = raw_fremovexattr(file.as_raw_fd(), c.as_ptr());
-    if rc != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(XATTR_NO_ATTR) {
-            return Ok(());
-        }
-        return Err(sync_io_error(
-            rel,
-            "cannot remove extended attribute",
-            &error,
-        ));
-    }
-    Ok(())
 }
 
 fn xattrs_match(left: &[(OsString, Vec<u8>)], right: &[(OsString, Vec<u8>)]) -> bool {
@@ -1222,91 +547,6 @@ fn xattrs_match(left: &[(OsString, Vec<u8>)], right: &[(OsString, Vec<u8>)]) -> 
                 .iter()
                 .any(|(other_name, other_value)| other_name == name && other_value == value)
         })
-}
-
-fn sync_xattrs_fd(
-    file: &File,
-    desired: &[(OsString, Vec<u8>)],
-    preserve_xattrs: bool,
-    preserve_acls: bool,
-    rel: &Path,
-) -> Result<(), SyncError> {
-    if !preserve_xattrs && !preserve_acls {
-        return Ok(());
-    }
-    let managed = |name: &OsStr| {
-        let acl = is_acl_xattr(name);
-        (acl && preserve_acls) || (!acl && preserve_xattrs)
-    };
-    let mut existing_names = list_xattrs_fd(file, rel)?;
-    if preserve_acls {
-        for acl in ACL_XATTR_NAMES {
-            let name = OsString::from(acl);
-            if !existing_names.contains(&name) && get_xattr_fd(file, &name, rel)?.is_some() {
-                existing_names.push(name);
-            }
-        }
-    }
-    // Apply requested values before pruning stale ones. In particular, an
-    // unsupported foreign namespace must not erase existing attributes first.
-    let mut stale: HashSet<_> = existing_names
-        .into_iter()
-        .filter(|name| managed(name))
-        .collect();
-    for (name, value) in desired {
-        if !managed(name) {
-            continue;
-        }
-        if !stale.remove(name)
-            || get_xattr_fd(file, name, rel)?.as_deref() != Some(value.as_slice())
-        {
-            set_xattr_fd(file, name, value, rel)?;
-        }
-    }
-    for name in stale {
-        remove_xattr_fd(file, &name, rel)?;
-    }
-    Ok(())
-}
-
-fn fchmod_fd(file: &File, mode: u32, rel: &Path) -> Result<(), SyncError> {
-    let rc = unsafe { libc::fchmod(file.as_raw_fd(), (mode & 0o7777) as libc::mode_t) };
-    if rc != 0 {
-        return Err(sync_io_error(
-            rel,
-            "cannot apply permissions",
-            &io::Error::last_os_error(),
-        ));
-    }
-    Ok(())
-}
-
-fn fchmodat_fd(dir: &File, name: &OsStr, mode: u32, rel: &Path) -> Result<(), SyncError> {
-    let c = c_string(name, rel)?;
-    let rc = unsafe {
-        libc::fchmodat(
-            dir.as_raw_fd(),
-            c.as_ptr(),
-            (mode & 0o7777) as libc::mode_t,
-            0,
-        )
-    };
-    if rc != 0 {
-        return Err(sync_io_error(
-            rel,
-            "cannot apply directory permissions",
-            &io::Error::last_os_error(),
-        ));
-    }
-    Ok(())
-}
-
-fn current_umask() -> u32 {
-    unsafe {
-        let mask = libc::umask(0);
-        libc::umask(mask);
-        mask as u32
-    }
 }
 
 fn new_entry_mode(source_mode: u32, preserve_permissions: bool, umask: u32) -> u32 {
@@ -1505,11 +745,7 @@ pub(crate) fn parse_ignore_rules(data: &[u8], path: &Path) -> Result<Vec<FilterR
 fn read_ignore_at(root: &File, rel: &Path) -> Result<Option<Vec<u8>>, SyncError> {
     let dir = open_rel_dir(root, rel)?;
     let ignore_rel = rel.join(".syignore");
-    let file = match open_at(
-        &dir,
-        OsStr::new(".syignore"),
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    ) {
+    let file = match open_read_at(&dir, OsStr::new(".syignore")) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -1659,8 +895,7 @@ impl LocalAccess {
 
 struct LocalInput {
     file: File,
-    dev: u64,
-    ino: u64,
+    identity: FileIdentity,
     size: u64,
     modified: Option<SystemTime>,
     rel: PathBuf,
@@ -1676,8 +911,7 @@ impl SourceInput for LocalInput {
         let current = self.file.metadata().map_err(|error| {
             SyncError::at(&self.rel, format!("cannot re-inspect source file: {error}"))
         })?;
-        if current.dev() != self.dev
-            || current.ino() != self.ino
+        if metadata_identity(&current) != self.identity
             || current.len() != self.size
             || current.modified().ok() != self.modified
         {
@@ -1738,19 +972,14 @@ impl SourceAccess for LocalAccess {
         _observed: &Observed,
     ) -> Result<Box<dyn SourceInput>, SyncError> {
         let (parent, name) = self.parent_fd(rel)?;
-        let file = open_at(
-            &parent,
-            &name,
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-        .map_err(|error| sync_io_error(rel, "cannot open source file", &error))?;
+        let file = open_read_at(&parent, &name)
+            .map_err(|error| sync_io_error(rel, "cannot open source file", &error))?;
         let meta = file
             .metadata()
             .map_err(|error| SyncError::at(rel, format!("cannot inspect source file: {error}")))?;
         Ok(Box::new(LocalInput {
             file,
-            dev: meta.dev(),
-            ino: meta.ino(),
+            identity: metadata_identity(&meta),
             size: meta.len(),
             modified: meta.modified().ok(),
             rel: rel.to_path_buf(),
@@ -2336,6 +1565,18 @@ fn single_file_dest_name(dest: &Path, sole_source: bool) -> Option<OsString> {
     }
 }
 
+fn inspect_destination(
+    parent: &File,
+    name: &OsStr,
+    rel: &Path,
+) -> Result<Option<Observed>, SyncError> {
+    match inspect_at(parent, name) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(sync_io_error(rel, "cannot inspect destination entry", &e)),
+    }
+}
+
 // Removing children changes a directory's size and mtime by design.
 // For leaves, an edit in place must invalidate the observation too.
 #[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2399,7 +1640,7 @@ struct Engine<'a> {
     stats: Stats,
     error: Option<SyncError>,
     cleanup_reported: bool,
-    stage_counter: AtomicU64,
+    stage_counter: u64,
     hardlinks: HashMap<FileIdentity, PathBuf>,
     backed_up_targets: HashSet<PathBuf>,
     reserved_backups: HashSet<PathBuf>,
@@ -2434,7 +1675,7 @@ impl<'a> Engine<'a> {
             stats: Stats::default(),
             error: None,
             cleanup_reported: false,
-            stage_counter: AtomicU64::new(0),
+            stage_counter: 0,
             hardlinks: HashMap::new(),
             backed_up_targets: HashSet::new(),
             reserved_backups: HashSet::new(),
@@ -2492,7 +1733,8 @@ impl<'a> Engine<'a> {
                 let root = open_root_fd(&self.dest_root)
                     .map_err(|e| sync_io_error(&dest, "cannot reopen destination root", &e))?;
                 let (parent, name) = open_rel_parent_and_name(&root, &dest)?;
-                let entry = observed_from_stat(OsString::new(), &stat_at(&parent, &name, &dest)?);
+                let entry = inspect_at(&parent, &name)
+                    .map_err(|e| sync_io_error(&dest, "cannot inspect source entry", &e))?;
                 if DestinationStamp::capture(&entry).as_ref() != Some(&item.published) {
                     return Err(SyncError::at(
                         &dest,
@@ -2524,7 +1766,7 @@ impl<'a> Engine<'a> {
             if Some(metadata_identity(&meta)) != identity {
                 return Err(SyncError::at(rel, "directory changed during sync"));
             }
-            fchmod_fd(&dir, mode, rel)
+            set_mode(&dir, mode, rel)
         };
         if let Err(error) = restore() {
             self.cleanup_failure(error);
@@ -2649,7 +1891,7 @@ impl<'a> Engine<'a> {
             Ok(root) => {
                 self.filesystem = Filesystem::detect(&root);
                 self.name_order = self.filesystem.name_order(&root);
-                self.root_device = root.metadata().ok().map(|m| m.dev());
+                self.root_device = root.metadata().ok().map(|m| metadata_identity(&m).0);
                 self.dest_root_fd = Some(root);
                 true
             }
@@ -2694,11 +1936,7 @@ impl<'a> Engine<'a> {
                 .find(|(path, _)| path == parent)
             {
                 if let Some(name) = rel.file_name() {
-                    if let Ok(fd) = open_at(
-                        parent_fd,
-                        name,
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    ) {
+                    if let Ok(fd) = open_directory_at(parent_fd, name) {
                         return Some(fd);
                     }
                 }
@@ -2718,18 +1956,10 @@ impl<'a> Engine<'a> {
             return Ok(None);
         };
         let (parent, name) = open_rel_parent_and_name(root, dest_rel)?;
-        let stat = match stat_no_follow(&parent, &c_string(&name, dest_rel)?) {
-            Ok(stat) => stat,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(sync_io_error(
-                    dest_rel,
-                    "cannot inspect destination entry",
-                    &e,
-                ))
-            }
+        let Some(mut observed) = inspect_destination(&parent, &name, dest_rel)? else {
+            return Ok(None);
         };
-        let mut observed = observed_from_stat(name.clone(), &stat);
+        observed.name = name.clone();
         #[cfg(target_os = "macos")]
         {
             if observed.name.as_bytes().starts_with(b"._") && self.filesystem.fat_family() {
@@ -2748,12 +1978,9 @@ impl<'a> Engine<'a> {
         if (self.options.preserve_xattrs || self.options.preserve_acls)
             && matches!(observed.kind, Kind::File | Kind::Directory)
         {
-            let file = open_at(
-                &parent,
-                &name,
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-            .map_err(|error| sync_io_error(dest_rel, "cannot open destination entry", &error))?;
+            let file = open_read_at(&parent, &name).map_err(|error| {
+                sync_io_error(dest_rel, "cannot open destination entry", &error)
+            })?;
             observed.xattrs = read_xattrs_and_acls_fd(
                 &file,
                 self.options.preserve_xattrs,
@@ -3129,7 +2356,7 @@ impl<'a> Engine<'a> {
                         let Some(dir) = self.dest_dir_fd(rel) else {
                             return self.fail(rel, "cannot open destination directory");
                         };
-                        if let Err(error) = renameat_fd(&dir, old, &dir, &source.name) {
+                        if let Err(error) = rename_at(&dir, old, &dir, &source.name) {
                             return self.fail_io(&child_rel, "cannot update name spelling", &error);
                         }
                     }
@@ -3250,7 +2477,7 @@ impl<'a> Engine<'a> {
                         return self.fail(rel, "cannot open destination directory");
                     };
                     if let Err(error) =
-                        fchmodat_fd(&parent_fd, &name, (meta.mode & 0o7777) | 0o700, rel)
+                        set_mode_at(&parent_fd, &name, (meta.mode & 0o7777) | 0o700, rel)
                     {
                         return self.fail_error(error);
                     }
@@ -3273,11 +2500,11 @@ impl<'a> Engine<'a> {
                     let Some((parent_fd, name)) = self.dest_parent_fd(rel) else {
                         return self.fail(rel, "cannot open destination directory");
                     };
-                    let result = mkdirat_fd(&parent_fd, &name, temp_mode)
+                    let result = create_directory_at(&parent_fd, &name, temp_mode)
                         .map_err(|error| {
                             sync_io_error(rel, "cannot create destination directory", &error)
                         })
-                        .and_then(|()| fchmodat_fd(&parent_fd, &name, temp_mode, rel));
+                        .and_then(|()| set_mode_at(&parent_fd, &name, temp_mode, rel));
                     if let Err(error) = result {
                         return self.fail_error(error);
                     }
@@ -3612,28 +2839,15 @@ impl<'a> Engine<'a> {
             .unwrap_or_else(|_| rel.to_path_buf())
     }
 
-    #[allow(clippy::useless_conversion)]
     fn destination_inode(&self, dest_rel: &Path) -> Option<FileIdentity> {
         let root = self.dest_root_fd.as_ref()?;
         let (parent, name) = open_rel_parent_and_name(root, dest_rel).ok()?;
-        let c = CString::new(name.as_bytes()).ok()?;
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::fstatat(
-                parent.as_raw_fd(),
-                c.as_ptr(),
-                &mut stat,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc != 0 {
-            return None;
+        let entry = inspect_at(&parent, &name).ok()?;
+        if entry.kind == Kind::File {
+            entry.identity
+        } else {
+            None
         }
-        let mode = u32::from(stat.st_mode);
-        if mode & u32::from(libc::S_IFMT) != u32::from(libc::S_IFREG) {
-            return None;
-        }
-        Some(FileIdentity(stat_dev_key(&stat), stat.st_ino))
     }
 
     fn current_destination_stamp(
@@ -3654,21 +2868,9 @@ impl<'a> Engine<'a> {
         if self.filesystem.fat_family() {
             filesystem::protect_sidecar(&parent, &name, dest_rel)?;
         }
-        let stat = match stat_no_follow(&parent, &c_string(&name, dest_rel)?) {
-            Ok(stat) => stat,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(sync_io_error(
-                    dest_rel,
-                    "cannot inspect destination entry",
-                    &e,
-                ))
-            }
-        };
-        Ok(DestinationStamp::capture(&observed_from_stat(
-            OsString::new(),
-            &stat,
-        )))
+        Ok(inspect_destination(&parent, &name, dest_rel)?
+            .as_ref()
+            .and_then(DestinationStamp::capture))
     }
 
     fn verify_destination(
@@ -3743,15 +2945,11 @@ impl<'a> Engine<'a> {
         let mut temp_changed = false;
         if (original_mode & 0o400) == 0 {
             self.verify_destination(dest_rel, Some(dest), rel)?;
-            fchmodat_fd(&parent_fd, &name, original_mode | 0o600, rel)?;
+            set_mode_at(&parent_fd, &name, original_mode | 0o600, rel)?;
             temp_changed = true;
         }
-        let file = open_at(
-            &parent_fd,
-            &name,
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-        .map_err(|error| sync_io_error(rel, "cannot open destination file", &error))?;
+        let file = open_read_at(&parent_fd, &name)
+            .map_err(|error| sync_io_error(rel, "cannot open destination file", &error))?;
         let meta = file
             .metadata()
             .map_err(|error| sync_io_error(rel, "cannot inspect destination file", &error))?;
@@ -3759,13 +2957,13 @@ impl<'a> Engine<'a> {
         if DestinationStamp::capture(&opened) != DestinationStamp::capture(dest) {
             return Err(SyncError::at(rel, "destination entry changed during sync"));
         }
-        if meta.nlink() > 1 {
+        if has_multiple_links(&meta) {
             return Err(SyncError::at(
                 rel,
                 "destination gained a hardlink during sync",
             ));
         }
-        let current_mode = meta.mode() & 0o7777;
+        let current_mode = permission_bits(&meta);
         let mut target_mode = if self.options.preserve_permissions {
             source.mode & 0o7777
         } else {
@@ -3781,7 +2979,7 @@ impl<'a> Engine<'a> {
             && !xattrs_match(&source.xattrs, &dest.xattrs);
         let time_needed = self.options.preserve_times && !self.times_match(source, dest);
         if xattrs_needed && (current_mode & 0o200) == 0 {
-            fchmod_fd(&file, current_mode | 0o600, rel)?;
+            set_mode(&file, current_mode | 0o600, rel)?;
             temp_changed = true;
         }
         if xattrs_needed {
@@ -3793,7 +2991,7 @@ impl<'a> Engine<'a> {
                 rel,
             ) {
                 if temp_changed {
-                    fchmod_fd(&file, original_mode, rel)?;
+                    set_mode(&file, original_mode, rel)?;
                 }
                 return Err(error);
             }
@@ -3801,10 +2999,10 @@ impl<'a> Engine<'a> {
         if temp_changed
             || (self.options.preserve_permissions && (target_mode != current_mode || xattrs_needed))
         {
-            fchmod_fd(&file, target_mode, rel)?;
+            set_mode(&file, target_mode, rel)?;
         }
         if time_needed {
-            futimens_fd(file.as_raw_fd(), source.modified())
+            file.set_modified(source.modified())
                 .map_err(|error| sync_io_error(rel, "cannot apply timestamp", &error))?;
         }
         Ok(())
@@ -3891,22 +3089,13 @@ impl<'a> Engine<'a> {
             .map_err(|error| sync_io_error(dest_rel, "cannot open backup directory", &error))?;
         let parent_rel = dest_rel.parent().unwrap_or(Path::new(""));
         for component in normal_components(parent_rel) {
-            current = match open_at(
-                &current,
-                &component,
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            ) {
+            current = match open_directory_at(&current, &component) {
                 Ok(fd) => fd,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    mkdirat_fd(&current, &component, 0o777).map_err(|error| {
+                    create_directory_at(&current, &component, 0o777).map_err(|error| {
                         sync_io_error(dest_rel, "cannot create backup directory", &error)
                     })?;
-                    open_at(
-                        &current,
-                        &component,
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                    .map_err(|error| {
+                    open_directory_at(&current, &component).map_err(|error| {
                         sync_io_error(dest_rel, "cannot open backup directory", &error)
                     })?
                 }
@@ -3976,7 +3165,7 @@ impl<'a> Engine<'a> {
         if Filesystem::detect(&backup_parent_fd).fat_family() {
             filesystem::protect_sidecar(&backup_parent_fd, &final_name, dest_rel)?;
         }
-        renameat_fd(&dest_parent_fd, &dest_name, &backup_parent_fd, &final_name).map_err(
+        rename_at(&dest_parent_fd, &dest_name, &backup_parent_fd, &final_name).map_err(
             |error| {
                 SyncError::at(
                     dest_rel,
@@ -4028,37 +3217,29 @@ impl<'a> Engine<'a> {
         let Some((first_parent_fd, first_name)) = self.dest_parent_fd(first_rel) else {
             return Err(SyncError::at(rel, "cannot open destination directory"));
         };
-        let pid = std::process::id();
-        let stage_name = loop {
-            let counter = self.stage_counter.fetch_add(1, Ordering::Relaxed);
-            let name = OsString::from(format!(".sy-stage-linkfile-{pid}-{counter}"));
-            match linkat_fd(&first_parent_fd, &first_name, &dest_parent_fd, &name) {
-                Ok(()) => break name,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(SyncError::at(
-                        rel,
-                        format!("cannot create staging hardlink: {error}"),
-                    ));
-                }
-            }
-        };
-        if let Err(error) = self.verify_destination(dest_rel, dest, rel) {
-            let _ = unlinkat_fd(&dest_parent_fd, &stage_name, 0);
-            return Err(error);
-        }
+        let stage = Stage::hardlink(
+            &dest_parent_fd,
+            &mut self.stage_counter,
+            &first_parent_fd,
+            &first_name,
+        )
+        .map_err(|e| sync_io_error(rel, "cannot create staging hardlink", &e))?;
+        self.prepare_publication(dest_rel, dest_path, dest, rel)?;
+        stage
+            .publish(&dest_name)
+            .map_err(|e| sync_io_error(rel, "cannot publish staged hardlink", &e))
+    }
+
+    fn prepare_publication(
+        &mut self,
+        dest_rel: &Path,
+        dest_path: &Path,
+        dest: Option<&Observed>,
+        rel: &Path,
+    ) -> Result<(), SyncError> {
+        self.verify_destination(dest_rel, dest, rel)?;
         if self.options.backup && dest.is_some() {
-            if let Err(error) = self.move_to_backup(dest_rel, dest_path) {
-                let _ = unlinkat_fd(&dest_parent_fd, &stage_name, 0);
-                return Err(error);
-            }
-        }
-        if let Err(error) = renameat_fd(&dest_parent_fd, &stage_name, &dest_parent_fd, &dest_name) {
-            let _ = unlinkat_fd(&dest_parent_fd, &stage_name, 0);
-            return Err(SyncError::at(
-                rel,
-                format!("cannot publish staged hardlink: {error}"),
-            ));
+            self.move_to_backup(dest_rel, dest_path)?;
         }
         Ok(())
     }
@@ -4075,34 +3256,14 @@ impl<'a> Engine<'a> {
         let Some((parent_fd, dest_name)) = self.dest_parent_fd(dest_rel) else {
             return Err(SyncError::at(rel, "cannot open destination directory"));
         };
-        let pid = std::process::id();
-        let (mut stage, stage_name) = loop {
-            let counter = self.stage_counter.fetch_add(1, Ordering::Relaxed);
-            let name = OsString::from(format!(".sy-stage-{pid}-{counter}"));
-            match create_at(&parent_fd, &name, 0o600) {
-                Ok(file) => break (file, name),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(SyncError::at(
-                        rel,
-                        format!("cannot create staging file: {error}"),
-                    ));
-                }
-            }
-        };
-        let cleanup = |name: &OsStr| {
-            let _ = unlinkat_fd(&parent_fd, name, 0);
-        };
+        let (stage, mut file) = Stage::file(&parent_fd, &mut self.stage_counter)
+            .map_err(|e| sync_io_error(rel, "cannot create staging file", &e))?;
         let prepared = if isolate_metadata {
             // Quick checks (notably --size-only) selected destination bytes.
             // Don't replace those bytes with a possibly different source.
             Some((|| {
-                let mut original = open_at(
-                    &parent_fd,
-                    &dest_name,
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-                )
-                .map_err(|e| sync_io_error(rel, "cannot isolate destination metadata", &e))?;
+                let mut original = open_for_inspection(&parent_fd, &dest_name)
+                    .map_err(|e| sync_io_error(rel, "cannot isolate destination metadata", &e))?;
                 let before = original
                     .metadata()
                     .map_err(|e| sync_io_error(rel, "cannot inspect destination", &e))?;
@@ -4111,7 +3272,7 @@ impl<'a> Engine<'a> {
                 {
                     return Err(SyncError::at(rel, "destination entry changed during sync"));
                 }
-                let bytes = io::copy(&mut original, &mut stage)
+                let bytes = io::copy(&mut original, &mut file)
                     .map_err(|e| sync_io_error(rel, "cannot isolate destination metadata", &e))?;
                 let after = original
                     .metadata()
@@ -4132,12 +3293,8 @@ impl<'a> Engine<'a> {
             && self.access.supports_delta()
             && dest.is_some()
         {
-            match open_at(
-                &parent_fd,
-                &dest_name,
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            ) {
-                Ok(mut basis) => self.access.try_delta(rel, source, &mut basis, &mut stage),
+            match open_read_at(&parent_fd, &dest_name) {
+                Ok(mut basis) => self.access.try_delta(rel, source, &mut basis, &mut file),
                 Err(_) => None,
             }
         } else {
@@ -4163,13 +3320,14 @@ impl<'a> Engine<'a> {
                         if read as u64 > source.size - total {
                             return Err(SyncError::at(rel, "source file grew during read"));
                         }
-                        write_stage_chunk(&mut stage, &buffer[..read], total, source.size)
-                            .map_err(|error| {
+                        write_stage_chunk(&mut file, &buffer[..read], total, source.size).map_err(
+                            |error| {
                                 SyncError::at(rel, format!("cannot write staging file: {error}"))
-                            })?;
+                            },
+                        )?;
                         total += read as u64;
                     }
-                    stage.flush().map_err(|error| {
+                    file.flush().map_err(|error| {
                         SyncError::at(rel, format!("cannot flush staging file: {error}"))
                     })?;
                     if total != source.size {
@@ -4182,14 +3340,7 @@ impl<'a> Engine<'a> {
             },
         };
         self.scratch = buffer;
-        let bytes = match read_result {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                drop(stage);
-                cleanup(&stage_name);
-                return Err(error);
-            }
-        };
+        let bytes = read_result?;
         let mut desired_mode = if self.options.preserve_permissions {
             source.mode & 0o7777
         } else if let Some(meta) = dest {
@@ -4203,53 +3354,31 @@ impl<'a> Engine<'a> {
             // umask-masked/retained triad.
             desired_mode = (desired_mode & !0o070) | (source.mode & 0o070);
         }
-        let metadata_result: Result<(), SyncError> = (|| {
-            sync_xattrs_fd(
-                &stage,
-                &source.xattrs,
-                self.options.preserve_xattrs,
-                self.options.preserve_acls,
-                rel,
-            )?;
-            fchmod_fd(&stage, desired_mode, rel)?;
-            if self.options.preserve_times || isolate_metadata {
-                let modified = if self.options.preserve_times {
-                    source.modified()
-                } else {
-                    dest.map_or_else(|| source.modified(), Observed::modified)
-                };
-                futimens_fd(stage.as_raw_fd(), modified)
-                    .map_err(|error| sync_io_error(rel, "cannot apply timestamp", &error))?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = metadata_result {
-            drop(stage);
-            cleanup(&stage_name);
-            return Err(error);
+        sync_xattrs_fd(
+            &file,
+            &source.xattrs,
+            self.options.preserve_xattrs,
+            self.options.preserve_acls,
+            rel,
+        )?;
+        set_mode(&file, desired_mode, rel)?;
+        if self.options.preserve_times || isolate_metadata {
+            let modified = if self.options.preserve_times {
+                source.modified()
+            } else {
+                dest.map_or_else(|| source.modified(), Observed::modified)
+            };
+            file.set_modified(modified)
+                .map_err(|error| sync_io_error(rel, "cannot apply timestamp", &error))?;
         }
-        drop(stage);
+        drop(file);
         if self.options.cancelled.load(Ordering::Acquire) {
-            cleanup(&stage_name);
             return Err(SyncError::at(rel, "cancelled"));
         }
-        if let Err(error) = self.verify_destination(dest_rel, dest, rel) {
-            cleanup(&stage_name);
-            return Err(error);
-        }
-        if self.options.backup && dest.is_some() {
-            if let Err(error) = self.move_to_backup(dest_rel, dest_path) {
-                cleanup(&stage_name);
-                return Err(error);
-            }
-        }
-        if let Err(error) = renameat_fd(&parent_fd, &stage_name, &parent_fd, &dest_name) {
-            cleanup(&stage_name);
-            return Err(SyncError::at(
-                rel,
-                format!("cannot publish staged file: {error}"),
-            ));
-        }
+        self.prepare_publication(dest_rel, dest_path, dest, rel)?;
+        stage
+            .publish(&dest_name)
+            .map_err(|e| sync_io_error(rel, "cannot publish staged file", &e))?;
         Ok(bytes)
     }
 
@@ -4304,7 +3433,7 @@ impl<'a> Engine<'a> {
                             return self.fail(rel, "cannot open destination directory");
                         };
                         if let Err(error) =
-                            utimensat_fd(&parent_fd, &dest_name, source.modified(), rel)
+                            set_modified_at(&parent_fd, &dest_name, source.modified(), rel)
                         {
                             return self.fail_error(error);
                         }
@@ -4333,43 +3462,27 @@ impl<'a> Engine<'a> {
         let Some((parent_fd, dest_name)) = self.dest_parent_fd(&dest_rel) else {
             return self.fail(rel, "cannot open destination directory");
         };
-        let pid = std::process::id();
-        let stage_name = loop {
-            let counter = self.stage_counter.fetch_add(1, Ordering::Relaxed);
-            let name = OsString::from(format!(".sy-stage-link-{pid}-{counter}"));
-            match symlinkat_fd(&target, &parent_fd, &name) {
-                Ok(()) => break name,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return self.fail_io(rel, "cannot create staging symlink", &error),
-            }
+        let stage = match Stage::symlink(&parent_fd, &mut self.stage_counter, &target) {
+            Ok(stage) => stage,
+            Err(error) => return self.fail_io(rel, "cannot create staging symlink", &error),
         };
         #[cfg(target_os = "macos")]
         if self.options.preserve_xattrs {
-            let applied = open_symlink(&parent_fd, &stage_name, rel)
+            let applied = open_symlink(&parent_fd, stage.name(), rel)
                 .and_then(|link| sync_xattrs_fd(&link, &source.xattrs, true, false, rel));
             if let Err(error) = applied {
-                let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
                 return self.fail_error(error);
             }
         }
         if self.options.preserve_times {
-            if let Err(error) = utimensat_fd(&parent_fd, &stage_name, source.modified(), rel) {
-                let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
+            if let Err(error) = set_modified_at(&parent_fd, stage.name(), source.modified(), rel) {
                 return self.fail_error(error);
             }
         }
-        if let Err(error) = self.verify_destination(&dest_rel, dest, rel) {
-            let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
+        if let Err(error) = self.prepare_publication(&dest_rel, dest_path, dest, rel) {
             return self.fail_error(error);
         }
-        if self.options.backup && dest.is_some() {
-            if let Err(error) = self.move_to_backup(&dest_rel, dest_path) {
-                let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
-                return self.fail_error(error);
-            }
-        }
-        if let Err(error) = renameat_fd(&parent_fd, &stage_name, &parent_fd, &dest_name) {
-            let _ = unlinkat_fd(&parent_fd, &stage_name, 0);
+        if let Err(error) = stage.publish(&dest_name) {
             return self.fail_io(rel, "cannot publish staged symlink", &error);
         }
         if existed {
@@ -4469,12 +3582,7 @@ impl<'a> Engine<'a> {
                     let (parent, name) = self
                         .dest_parent_fd(rel)
                         .ok_or_else(|| SyncError::at(rel, "cannot open destination directory"))?;
-                    let flags = if item.expected.kind == Kind::Directory {
-                        libc::AT_REMOVEDIR
-                    } else {
-                        0
-                    };
-                    unlinkat_fd(&parent, &name, flags)
+                    remove_at(&parent, &name, item.expected.kind)
                         .map_err(|e| sync_io_error(rel, "cannot remove destination entry", &e))?;
                 }
             }
@@ -4603,7 +3711,7 @@ impl<'a> Engine<'a> {
         if identity.is_some_and(|expected| metadata_identity(&meta) != expected) {
             return self.fail(rel, "destination directory changed during sync");
         }
-        let original_mode = meta.mode() & 0o7777;
+        let original_mode = permission_bits(&meta);
         let desired_mode = if self.options.preserve_permissions {
             Some(source.mode & 0o7777)
         } else if dest_created {
@@ -4622,7 +3730,7 @@ impl<'a> Engine<'a> {
         let mut temp_changed = false;
         if manage_xattrs {
             if (original_mode & 0o200) == 0 {
-                if let Err(error) = fchmod_fd(&dir_fd, original_mode | 0o600, rel) {
+                if let Err(error) = set_mode(&dir_fd, original_mode | 0o600, rel) {
                     return self.fail_error(error);
                 }
                 temp_changed = true;
@@ -4635,7 +3743,7 @@ impl<'a> Engine<'a> {
                 rel,
             ) {
                 if temp_changed {
-                    if let Err(restore_error) = fchmod_fd(&dir_fd, original_mode, rel) {
+                    if let Err(restore_error) = set_mode(&dir_fd, original_mode, rel) {
                         return self.fail_error(restore_error);
                     }
                 }
@@ -4643,7 +3751,7 @@ impl<'a> Engine<'a> {
             }
         }
         if let Some(mode) = desired_mode {
-            if let Err(error) = fchmod_fd(&dir_fd, mode, rel) {
+            if let Err(error) = set_mode(&dir_fd, mode, rel) {
                 return self.fail_error(error);
             }
         } else if temp_changed {
@@ -4652,12 +3760,13 @@ impl<'a> Engine<'a> {
             } else {
                 original_mode
             };
-            if let Err(error) = fchmod_fd(&dir_fd, restore_mode, rel) {
+            if let Err(error) = set_mode(&dir_fd, restore_mode, rel) {
                 return self.fail_error(error);
             }
         }
         if self.options.preserve_times {
-            if let Err(error) = futimens_fd(dir_fd.as_raw_fd(), source.modified())
+            if let Err(error) = dir_fd
+                .set_modified(source.modified())
                 .map_err(|error| sync_io_error(rel, "cannot apply directory timestamp", &error))
             {
                 return self.fail_error(error);
@@ -4754,52 +3863,6 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
         }
         b'?' => text[0] != b'/' && glob_match(&pattern[1..], &text[1..]),
         literal => literal == text[0] && glob_match(&pattern[1..], &text[1..]),
-    }
-}
-
-fn system_time_timespec(time: SystemTime) -> libc::timespec {
-    let (seconds, nanos) = time_parts(time);
-    libc::timespec {
-        tv_sec: seconds as _,
-        tv_nsec: nanos as libc::c_long,
-    }
-}
-
-fn omit_timespec() -> libc::timespec {
-    libc::timespec {
-        tv_sec: 0,
-        tv_nsec: libc::UTIME_OMIT,
-    }
-}
-
-fn futimens_fd(fd: std::os::fd::RawFd, time: SystemTime) -> io::Result<()> {
-    let times = [omit_timespec(), system_time_timespec(time)];
-    if unsafe { libc::futimens(fd, times.as_ptr()) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn utimensat_fd(dir: &File, name: &OsStr, time: SystemTime, rel: &Path) -> Result<(), SyncError> {
-    let c = c_string(name, rel)?;
-    let times = [omit_timespec(), system_time_timespec(time)];
-    let rc = unsafe {
-        libc::utimensat(
-            dir.as_raw_fd(),
-            c.as_ptr(),
-            times.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc != 0 {
-        Err(sync_io_error(
-            rel,
-            "cannot apply timestamp",
-            &io::Error::last_os_error(),
-        ))
-    } else {
-        Ok(())
     }
 }
 
@@ -5135,7 +4198,7 @@ mod tests {
             }
             let file = File::open(&path).unwrap();
             let rel = Path::new(name);
-            fchmod_fd(&file, mode, rel).unwrap();
+            set_mode(&file, mode, rel).unwrap();
             let dest = engine.observe_destination(rel).unwrap().unwrap();
             let mut source = dest.clone();
             source.xattrs.push(("user.invalid\0name".into(), vec![1]));
@@ -5146,7 +4209,7 @@ mod tests {
                     .apply_metadata_only(rel, rel, &source, &dest)
                     .is_err());
             }
-            assert_eq!(file.metadata().unwrap().mode() & 0o777, mode);
+            assert_eq!(permission_bits(&file.metadata().unwrap()) & 0o777, mode);
         }
     }
 
