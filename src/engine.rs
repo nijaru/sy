@@ -3016,7 +3016,7 @@ impl<'a> Engine<'a> {
             set_mode_at(&parent_fd, &name, original_mode | 0o600, rel)?;
             temp_changed = true;
         }
-        let file = open_read_at(&parent_fd, &name)
+        let file = platform::open_metadata_at(&parent_fd, &name)
             .map_err(|error| sync_io_error(rel, "cannot open destination file", &error))?;
         let meta = file
             .metadata()
@@ -3074,7 +3074,7 @@ impl<'a> Engine<'a> {
             set_mode(&file, target_mode, rel)?;
         }
         if time_needed {
-            platform::set_time(&file, source.modified())
+            file.set_modified(source.modified())
                 .map_err(|error| sync_io_error(rel, "cannot apply timestamp", &error))?;
         }
         Ok(())
@@ -3840,7 +3840,13 @@ impl<'a> Engine<'a> {
             }
         }
         if self.options.preserve_times {
-            if let Err(error) = platform::set_time(&dir_fd, source.modified())
+            #[cfg(windows)]
+            let dir_fd = match windows::timestamp_dir(&self.dest_root, rel, &dir_fd) {
+                Ok(dir) => dir,
+                Err(e) => return self.fail_io(rel, "cannot open directory for timestamp", &e),
+            };
+            if let Err(error) = dir_fd
+                .set_modified(source.modified())
                 .map_err(|error| sync_io_error(rel, "cannot apply directory timestamp", &error))
             {
                 return self.fail_error(error);

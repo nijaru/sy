@@ -93,9 +93,7 @@ pub(super) fn file_identity(_: &File, meta: &fs::Metadata) -> io::Result<FileIde
     Ok(metadata_identity(meta))
 }
 
-pub(super) fn set_time(file: &File, time: SystemTime) -> io::Result<()> {
-    file.set_modified(time)
-}
+pub(super) use open_read_at as open_metadata_at;
 
 pub fn metadata_identity(meta: &fs::Metadata) -> FileIdentity {
     FileIdentity(meta.dev(), meta.ino())

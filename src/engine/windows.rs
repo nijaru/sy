@@ -151,7 +151,7 @@ fn checked_dir(file: File) -> io::Result<File> {
     Ok(file)
 }
 
-fn root_dir(path: &Path, create: bool) -> io::Result<File> {
+fn root_dir(path: &Path, create: bool, extra: u32) -> io::Result<File> {
     let absolute = std::path::absolute(path)?;
     let mut parts = absolute.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
@@ -207,7 +207,7 @@ fn root_dir(path: &Path, create: bool) -> io::Result<File> {
     for (i, name) in names.iter().enumerate() {
         let access = FILE_TRAVERSE
             | if i + 1 == names.len() {
-                FILE_LIST_DIRECTORY
+                FILE_LIST_DIRECTORY | extra
             } else {
                 0
             };
@@ -231,10 +231,10 @@ fn root_dir(path: &Path, create: bool) -> io::Result<File> {
 }
 
 pub(super) fn open_root_fd(path: &Path) -> io::Result<File> {
-    root_dir(path, false)
+    root_dir(path, false, 0)
 }
 pub(super) fn create_root(path: &Path) -> io::Result<()> {
-    root_dir(path, true).map(drop)
+    root_dir(path, true, 0).map(drop)
 }
 pub(super) fn open_directory_at(dir: &File, name: &OsStr) -> io::Result<File> {
     if name == "." {
@@ -532,25 +532,30 @@ impl Drop for Stage<'_> {
     }
 }
 
-pub(super) fn set_time(file: &File, time: SystemTime) -> io::Result<()> {
-    // SAFETY: the existing handle pins the object. Reopen requests only the
-    // extra right required for timestamps, not file data write access.
-    let handle = unsafe {
-        ReOpenFile(
-            file.as_raw_handle(),
-            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-            ALL_SHARE,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    };
-    if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-        return Err(io::Error::other(format!(
-            "reopen for timestamp: {}",
-            io::Error::last_os_error()
-        )));
+pub(super) fn open_metadata_at(parent: &File, name: &OsStr) -> io::Result<File> {
+    open(
+        parent,
+        name,
+        FILE_WRITE_ATTRIBUTES,
+        nt::FILE_OPEN,
+        nt::FILE_NON_DIRECTORY_FILE,
+        ALL_SHARE,
+    )
+}
+
+pub(super) fn timestamp_dir(root: &Path, rel: &Path, pinned: &File) -> io::Result<File> {
+    // ReOpenFile cannot upgrade these directory handles on NTFS. Walk the
+    // components again and check the resulting identity against the pinned
+    // directory before changing its timestamp.
+    let writable = root_dir(&root.join(rel), false, FILE_WRITE_ATTRIBUTES)?;
+    if file_identity(&writable, &writable.metadata()?)?
+        != file_identity(pinned, &pinned.metadata()?)?
+    {
+        return Err(io::Error::other(
+            "destination directory changed before timestamp update",
+        ));
     }
-    // SAFETY: ReOpenFile returned an owned handle.
-    unsafe { File::from_raw_handle(handle) }.set_modified(time)
+    Ok(writable)
 }
 
 impl Filesystem {
