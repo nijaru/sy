@@ -63,6 +63,9 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 unicode-normalization = "0.1"
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
 [target.'cfg(unix)'.dev-dependencies]
 xattr = "1"
 
