@@ -26,3 +26,11 @@ jobs:
           rustc -V
           ./tests/ntfs/standard-user.ps1
       - run: cargo run --locked --manifest-path tests/ntfs/Cargo.toml --target x86_64-pc-windows-msvc
+      - name: Measure verified local NTFS copies
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[bench]')
+        run: |
+          $env:BENCH_ROOT = $env:RUNNER_TEMP
+          $env:BENCH_BINARY = (Resolve-Path target/release/sy.exe).Path
+          $volume = Get-Volume -DriveLetter $env:BENCH_ROOT[0]
+          if ($volume.FileSystem -ne 'NTFS') { throw 'Benchmark requires NTFS' }
+          python -u scripts/clean-slate-bench.py
