@@ -21,5 +21,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: cargo test --locked --test windows
+      - run: |
+          Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter, FileSystem, DriveType
+          rustc -V
+          ./tests/ntfs/standard-user.ps1
+        env:
+          SY_REQUIRE_SHORT_NAME: '1'
       - run: cargo run --locked --manifest-path tests/ntfs/Cargo.toml --target x86_64-pc-windows-msvc

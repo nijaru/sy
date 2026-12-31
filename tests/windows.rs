@@ -321,6 +321,104 @@ fn excluded_entries_need_not_be_copyable() {
 }
 
 #[test]
+fn dos_alias_cannot_replace_the_long_name() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let tmp = tempfile::tempdir().unwrap();
+    let dst = tmp.path().join("dst");
+    let src = tmp.path().join("src");
+    fs::create_dir(&dst).unwrap();
+    fs::create_dir(&src).unwrap();
+    let long = dst.join("long destination filename.txt");
+    fs::write(&long, b"original").unwrap();
+    let name: Vec<_> = long.as_os_str().encode_wide().chain([0]).collect();
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: input is NUL-terminated, output holds the stated number of units.
+    let len = unsafe { GetShortPathNameW(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+        as usize;
+    assert!(
+        len > 0 && len < buffer.len(),
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let short = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]));
+    let alias = short.file_name().unwrap();
+    if Some(alias) == long.file_name() {
+        assert!(
+            std::env::var_os("SY_REQUIRE_SHORT_NAME").is_none(),
+            "fixture has no 8.3 alias"
+        );
+        eprintln!("no 8.3 aliases on fixture volume");
+        return;
+    }
+    println!("NTFS short name: {alias:?}");
+    assert_eq!(fs::read(dst.join(alias)).unwrap(), b"original");
+    fs::write(src.join(alias), b"must not replace").unwrap();
+    for flags in [&["--dry-run"][..], &[][..]] {
+        run(&src.join(""), &dst, flags, false);
+        run(&src.join(alias), &dst.join(alias), flags, false);
+    }
+    assert_eq!(fs::read(&long).unwrap(), b"original");
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
+}
+
+#[test]
+fn foreign_sibling_aliases_fail_before_publication() {
+    use sy::engine::{self, LocalAccess, Observed, Options, SourceAccess, SourceInput, SyncError};
+    // Model a foreign namespace where both spellings are real entries.
+    struct Foreign(LocalAccess);
+    impl SourceAccess for Foreign {
+        fn list_dir(&mut self, rel: &Path) -> Result<Vec<Observed>, SyncError> {
+            let mut files = self.0.list_dir(rel)?;
+            let mut alias = files.last().unwrap().clone();
+            alias.name = "report".into();
+            files.push(alias);
+            Ok(files)
+        }
+        fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
+            let mut obs = self.0.observe(rel)?.unwrap();
+            obs.identity = None;
+            Ok(Some(obs))
+        }
+        fn read_link(&mut self, rel: &Path) -> Result<std::path::PathBuf, SyncError> {
+            self.0.read_link(rel)
+        }
+        fn open_file(
+            &mut self,
+            rel: &Path,
+            observed: &Observed,
+        ) -> Result<Box<dyn SourceInput>, SyncError> {
+            self.0.open_file(rel, observed)
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::write(src.join("AAA"), b"earlier sibling").unwrap();
+    fs::write(src.join("Report"), b"original").unwrap();
+    for dry_run in [true, false] {
+        let result = engine::run_remote(
+            &mut Foreign(LocalAccess::new(&src, false)),
+            &dst,
+            None,
+            Options {
+                dry_run,
+                ..Options::default()
+            },
+        );
+        assert!(
+            result
+                .error
+                .is_some_and(|e| e.to_string().contains("collide")),
+            "accepted colliding siblings"
+        );
+        assert!(fs::read_dir(&dst).unwrap().next().is_none());
+    }
+}
+
+#[test]
 fn refuses_junctions_and_unsupported_options() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
