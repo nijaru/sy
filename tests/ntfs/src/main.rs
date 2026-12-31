@@ -140,7 +140,7 @@ fn discard(stage: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn publish(parent: &File, stage: &File, expected: &Stamp) -> io::Result<()> {
+fn publish(parent: &File, stage: &File, expected: &Stamp, posix: bool) -> io::Result<()> {
     if observe(parent)? != *expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -149,7 +149,13 @@ fn publish(parent: &File, stage: &File, expected: &Stamp) -> io::Result<()> {
     }
     // One UTF-16 unit fits the inline array. Revalidation and rename aren't atomic.
     let mut info = nt::FILE_RENAME_INFORMATION::default();
-    info.Anonymous.ReplaceIfExists = true;
+    let class = if posix {
+        info.Anonymous.Flags = nt::FILE_RENAME_REPLACE_IF_EXISTS | nt::FILE_RENAME_POSIX_SEMANTICS;
+        nt::FileRenameInformationEx
+    } else {
+        info.Anonymous.ReplaceIfExists = true;
+        nt::FileRenameInformation
+    };
     info.RootDirectory = parent.as_raw_handle();
     info.FileNameLength = 2;
     info.FileName = [b'd' as u16];
@@ -160,7 +166,7 @@ fn publish(parent: &File, stage: &File, expected: &Stamp) -> io::Result<()> {
             &mut Default::default(),
             (&info as *const nt::FILE_RENAME_INFORMATION).cast(),
             size_of::<nt::FILE_RENAME_INFORMATION>() as u32,
-            nt::FileRenameInformation,
+            class,
         ))
     }
 }
@@ -188,16 +194,19 @@ fn helper(mode: &str) -> io::Result<()> {
             println!("parent swap refused: {err}");
             assert!(matches!(err.raw_os_error(), Some(5 | 32)));
         }
-        "deny" | "share" => {
-            let share = if mode == "share" {
+        "deny" | "share" | "posix-deny" | "posix-share" => {
+            let share = if mode.ends_with("share") {
                 SHARE | FILE_SHARE_DELETE
             } else {
                 SHARE
             };
-            let _held = OpenOptions::new().read(true).share_mode(share).open(path)?;
+            let mut held = OpenOptions::new().read(true).share_mode(share).open(path)?;
             println!("ready");
             io::stdout().flush()?;
             io::stdin().read_exact(&mut [0])?;
+            let mut original = String::new();
+            held.read_to_string(&mut original)?;
+            assert_eq!(original, "old");
         }
         _ => panic!("unknown helper"),
     }
@@ -214,7 +223,7 @@ fn run(root: &File, mode: &str) -> io::Result<()> {
     cmd.env("SY_NTFS_PROBE_HELPER", mode);
     let mut holder = None;
     match mode {
-        "share" | "deny" => {
+        "share" | "deny" | "posix-share" | "posix-deny" => {
             let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
             let mut line = String::new();
             io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)?;
@@ -239,13 +248,16 @@ fn run(root: &File, mode: &str) -> io::Result<()> {
     let result = if mode == "cancel" {
         Err(io::ErrorKind::Interrupted.into())
     } else {
-        publish(&parent, &stage, &expected)
+        publish(&parent, &stage, &expected, mode.starts_with("posix-"))
     };
+    println!("{mode}: {result:?}");
     if let Some(mut child) = holder {
+        if result.is_ok() {
+            assert_eq!(fs::read_to_string("parent/d")?, "complete");
+        }
         child.stdin.take().unwrap().write_all(&[1])?;
         assert!(child.wait()?.success());
     }
-    println!("{mode}: {result:?}");
     if result.is_err() {
         discard(&stage)?;
     }
@@ -256,11 +268,11 @@ fn run(root: &File, mode: &str) -> io::Result<()> {
         ("swap" | "edit", Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
             assert_eq!(bytes, "alt")
         }
-        ("deny" | "share", Err(e)) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+        ("deny" | "share" | "posix-deny", Err(e)) if matches!(e.raw_os_error(), Some(5 | 32)) => {
             assert_eq!(bytes, "old")
         }
         ("cancel", Err(_)) => assert_eq!(bytes, "old"),
-        ("normal" | "share" | "pin", Ok(())) => assert_eq!(bytes, "complete"),
+        ("normal" | "share" | "posix-share" | "pin", Ok(())) => assert_eq!(bytes, "complete"),
         (_, other) => panic!("{mode}: unexpected {other:?}"),
     }
     Ok(())
@@ -302,7 +314,17 @@ fn probe() -> io::Result<()> {
     );
     fs::remove_dir("parent")?;
     fs::create_dir("parent")?;
-    for mode in ["normal", "cancel", "swap", "edit", "deny", "share", "pin"] {
+    for mode in [
+        "normal",
+        "cancel",
+        "swap",
+        "edit",
+        "deny",
+        "share",
+        "pin",
+        "posix-share",
+        "posix-deny",
+    ] {
         run(&root, mode)?;
     }
     assert_eq!(fs::read_to_string("outside/d")?, "untouched");
