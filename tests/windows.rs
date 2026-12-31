@@ -203,6 +203,78 @@ fn cancellation_and_replacement_after_staging() {
     }
 }
 
+fn spelling_change(source: &str, old: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir_all(src.join("Folder")).unwrap();
+    fs::create_dir_all(dst.join("Folder")).unwrap();
+    fs::write(src.join("Folder").join(source), b"same").unwrap();
+    fs::write(dst.join("Folder").join(old), b"same").unwrap();
+    let names = |dir: &Path| {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>()
+    };
+    // Verify the fixture volume itself considers these names aliases.
+    assert!(dst.join("Folder").join(source).exists());
+    run(&src.join(""), &dst, &["--dry-run", "--size-only"], true);
+    assert_eq!(names(&dst.join("Folder")), [old]);
+    let out = run(&src.join(""), &dst, &["--size-only"], true);
+    assert!(out.contains("0 bytes"), "{out}");
+    assert_eq!(names(&dst.join("Folder")), [source]);
+    fs::rename(dst.join("Folder"), dst.join("folder")).unwrap();
+    assert_eq!(names(&dst), ["folder"]);
+    run(&src.join(""), &dst, &["--size-only"], true);
+    assert_eq!(names(&dst), ["Folder"]);
+    assert!(run(&src.join(""), &dst, &["--size-only"], true).contains("1 skipped"));
+}
+
+#[test]
+fn case_only_rename() {
+    spelling_change("Report.txt", "report.txt");
+}
+
+#[test]
+fn unicode_alias_uses_ntfs_case_mapping() {
+    // Greek sigma has two lowercase spellings but one uppercase spelling.
+    spelling_change("σ.txt", "ς.txt");
+}
+
+#[test]
+fn excluded_entries_need_not_be_copyable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    for dir in [&src, &dst] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("download"), b"data").unwrap();
+        fs::write(dir.join("download:extra"), b"private").unwrap();
+        assert!(Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(dir.join("linked"))
+            .arg(&outside)
+            .status()
+            .unwrap()
+            .success());
+    }
+    fs::write(src.join("keep"), b"wanted").unwrap();
+    run(
+        &src.join(""),
+        &dst,
+        &["--exclude", "linked/", "--exclude", "download"],
+        true,
+    );
+    assert_eq!(fs::read(dst.join("keep")).unwrap(), b"wanted");
+    assert_eq!(fs::read(dst.join("download:extra")).unwrap(), b"private");
+    assert!(fs::read_dir(outside).unwrap().next().is_none());
+    run(&src.join(""), &dst, &["--exclude", "download"], false);
+    run(&src.join(""), &dst, &["--exclude", "linked/"], false);
+}
+
 #[test]
 fn refuses_junctions_and_unsupported_options() {
     let tmp = tempfile::tempdir().unwrap();
@@ -219,6 +291,7 @@ fn refuses_junctions_and_unsupported_options() {
         .status()
         .unwrap()
         .success());
+    run(&src.join(""), &link.join("child"), &["--dry-run"], false);
     run(&src.join(""), &link.join("child"), &[], false);
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     let dst = tmp.path().join("dst");
