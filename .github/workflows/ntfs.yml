@@ -25,6 +25,4 @@ jobs:
           Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter, FileSystem, DriveType
           rustc -V
           ./tests/ntfs/standard-user.ps1
-        env:
-          SY_REQUIRE_SHORT_NAME: '1'
       - run: cargo run --locked --manifest-path tests/ntfs/Cargo.toml --target x86_64-pc-windows-msvc

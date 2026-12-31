@@ -1183,6 +1183,16 @@ fn run_with_source_at(
     let dest_root_observed = fs::symlink_metadata(dest_root)
         .map(|meta| Observed::from_metadata(OsString::new(), &meta))
         .ok();
+    // A local directory on this volume already enforces its own name
+    // uniqueness. Elsewhere (or in a preview with no root), check before
+    // any sibling can be mistaken for an earlier publication.
+    #[cfg(windows)]
+    if !root_observed
+        .as_ref()
+        .is_some_and(|src| src.on_device(engine.root_device))
+    {
+        engine.name_order = NameOrder::WindowsOrdinal;
+    }
     let dest_root_created = engine.dest_root_created;
     engine.process_directory(
         rel,
@@ -2337,6 +2347,13 @@ impl<'a> Engine<'a> {
         sources: &mut Listing,
         destinations: &mut Listing,
     ) -> Result<NameOrder, SyncError> {
+        #[cfg(windows)]
+        if self.name_order == NameOrder::WindowsOrdinal {
+            // Destination lookups are per name. Only the source needs sorting;
+            // the external merge also checks aliases split across spill runs.
+            sources.sort_by_name(self.name_order, &self.options.cancelled)?;
+            return Ok(self.name_order);
+        }
         if self.name_order == NameOrder::Raw
             || (!sources.spilled() && sources.entries.is_empty())
             || (!sources.spilled()

@@ -363,6 +363,36 @@ fn dos_alias_cannot_replace_the_long_name() {
 }
 
 #[test]
+fn copy_between_ntfs_volumes() {
+    let Some(other) = std::env::var_os("SY_SECOND_VOLUME_DIR") else {
+        eprintln!("set SY_SECOND_VOLUME_DIR to a directory on a second NTFS drive");
+        return;
+    };
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir_in(other).unwrap();
+    assert_ne!(
+        src.path().components().next(),
+        dst.path().components().next()
+    );
+    println!("NTFS cross-volume: {:?} -> {:?}", src.path(), dst.path());
+    let names = ["z.txt", "A.txt", "Ω.txt", "B.txt", "a2.txt"];
+    for name in names {
+        fs::write(src.path().join(name), name).unwrap();
+    }
+    for flags in [&["-t", "--dry-run"][..], &["-t"][..]] {
+        let out = run(&src.path().join(""), dst.path(), flags, true);
+        assert!(out.contains("5 created"), "{out}");
+        if flags.len() == 2 {
+            assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
+        }
+    }
+    for name in names {
+        assert_eq!(fs::read(dst.path().join(name)).unwrap(), name.as_bytes());
+    }
+    assert!(run(&src.path().join(""), dst.path(), &["-t"], true).contains("5 skipped"));
+}
+
+#[test]
 fn foreign_sibling_aliases_fail_before_publication() {
     use sy::engine::{self, LocalAccess, Observed, Options, SourceAccess, SourceInput, SyncError};
     // Model a foreign namespace where both spellings are real entries.

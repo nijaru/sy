@@ -11,6 +11,8 @@ use std::sync::atomic::AtomicBool;
 pub(super) enum NameOrder {
     #[default]
     Raw,
+    #[cfg(windows)]
+    WindowsOrdinal,
     #[cfg(unix)]
     CaseInsensitive,
     #[cfg(target_os = "macos")]
@@ -46,6 +48,10 @@ impl NameOrder {
     pub(super) fn compare(self, a: &OsStr, b: &OsStr) -> std::cmp::Ordering {
         if self == Self::Raw || a == b {
             return a.cmp(b);
+        }
+        #[cfg(windows)]
+        if self == Self::WindowsOrdinal {
+            return super::windows::ordinal(a, b);
         }
         if a.as_encoded_bytes().is_ascii() && b.as_encoded_bytes().is_ascii() {
             #[cfg(target_os = "macos")]

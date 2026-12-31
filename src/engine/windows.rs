@@ -387,6 +387,30 @@ pub(super) fn observe_file(f: &File) -> io::Result<Observed> {
     obs.nlink = info.nNumberOfLinks.into();
     Ok(obs)
 }
+// Use the same equivalence for sibling preflight and spelling changes.
+// This is conservative: actual lookup still belongs to the volume.
+pub(super) fn ordinal(a: &OsStr, b: &OsStr) -> std::cmp::Ordering {
+    let a: Vec<_> = a.encode_wide().collect();
+    let b: Vec<_> = b.encode_wide().collect();
+    // SAFETY: lengths describe the live UTF-16 slices, in code units.
+    let result = unsafe {
+        windows_sys::Win32::Globalization::CompareStringOrdinal(
+            a.as_ptr(),
+            a.len() as i32,
+            b.as_ptr(),
+            b.len() as i32,
+            1,
+        )
+    };
+    assert_ne!(
+        result,
+        0,
+        "CompareStringOrdinal: {}",
+        io::Error::last_os_error()
+    );
+    result.cmp(&windows_sys::Win32::Globalization::CSTR_EQUAL)
+}
+
 // NTFS case mappings vary with the volume. Resolve selected names against
 // the actual parent, then ask the handle for the stored long spelling.
 pub(super) fn lookup(dir: &File, name: &OsStr) -> io::Result<Option<Observed>> {
@@ -418,23 +442,9 @@ pub(super) fn lookup(dir: &File, name: &OsStr) -> io::Result<Option<Observed>> {
         .map_or(0, |i| (i + 1) * 2);
     entry.name = wide(path, start, len - start)?;
     component(&entry.name)?;
-    if entry.name != name {
-        let old: Vec<_> = entry.name.encode_wide().collect();
-        let new = component(name)?;
-        // Never treat a DOS short name as a request to rename its long name.
-        // SAFETY: the lengths describe both borrowed UTF-16 slices.
-        if unsafe {
-            windows_sys::Win32::Globalization::CompareStringOrdinal(
-                old.as_ptr(),
-                old.len() as i32,
-                new.as_ptr(),
-                new.len() as i32,
-                1,
-            )
-        } != 2
-        {
-            return Err(unsupported("destination aliases a different long name"));
-        }
+    // A DOS short name isn't permission to rename the long name.
+    if entry.name != name && !ordinal(&entry.name, name).is_eq() {
+        return Err(unsupported("destination aliases a different long name"));
     }
     Ok(Some(entry))
 }
