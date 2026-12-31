@@ -1,7 +1,9 @@
 //! External merge sort for directory observations. Small directories never
 //! serialize. Binary carries keep one sorted run per occupied size class.
 use super::{Deferred, Observed, SyncError};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -196,11 +198,13 @@ fn merge(
 
 /// Already sorted by the sending endpoint. Check order across frame
 /// boundaries instead of sorting again or retaining a set of names.
+#[cfg(unix)]
 pub(crate) struct OrderedListing {
     run: Run,
     last: Option<OsString>,
 }
 
+#[cfg(unix)]
 impl OrderedListing {
     pub(crate) fn new() -> Self {
         Self {

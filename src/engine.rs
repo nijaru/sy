@@ -398,12 +398,14 @@ fn open_rel_parent_and_name(root: &File, rel: &Path) -> Result<(File, OsString),
     Ok((current, name))
 }
 
+#[cfg(unix)]
 pub(crate) fn open_rel_file(root: &File, rel: &Path) -> Result<File, SyncError> {
     let (parent, name) = open_rel_parent_and_name(root, rel)?;
     open_read_at(&parent, &name)
         .map_err(|error| sync_io_error(rel, "cannot open source file", &error))
 }
 
+#[cfg(unix)]
 pub(crate) fn open_root_relative_file(root: &Path, rel: &Path) -> Result<File, SyncError> {
     validate_rel(rel)?;
     let root_fd = open_root_fd(root)
@@ -423,6 +425,7 @@ fn list_immediate_fd(
     read_dir_fd(&dir, rel, preserve_xattrs, preserve_acls, cancelled)
 }
 
+#[cfg(unix)]
 pub(crate) fn observe_entry_root_relative(
     root: &Path,
     rel: &Path,
@@ -435,6 +438,7 @@ pub(crate) fn observe_entry_root_relative(
     observe_entry_fd(&root_fd, rel, preserve_xattrs, preserve_acls)
 }
 
+#[cfg(unix)]
 pub(crate) fn observe_root_relative(
     root: &Path,
     rel: &Path,
@@ -531,6 +535,7 @@ fn remove_rel_entry(
         .map_err(|e| sync_io_error(rel, "cannot remove source file", &e))
 }
 
+#[cfg(unix)]
 pub(crate) fn remove_root_relative_entry(
     root: &Path,
     rel: &Path,
@@ -548,6 +553,7 @@ pub(crate) fn read_rel_link(root: &File, rel: &Path) -> Result<PathBuf, SyncErro
     read_link_at(&parent, &name, rel)
 }
 
+#[cfg(unix)]
 pub(crate) fn read_root_relative_link(root: &Path, rel: &Path) -> Result<PathBuf, SyncError> {
     validate_rel(rel)?;
     let root_fd = open_root_fd(root)
@@ -794,6 +800,7 @@ fn read_ignore_at(root: &File, rel: &Path) -> Result<Option<Vec<u8>>, SyncError>
     Ok(Some(buffer))
 }
 
+#[cfg(unix)]
 pub(crate) fn read_root_ignore_bytes(
     root: &Path,
     rel: &Path,
@@ -3893,6 +3900,8 @@ fn pattern_matches(pattern: &str, rel: &Path, is_dir: bool) -> bool {
     let anchored = pattern.starts_with('/') || pattern.contains('/');
     let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
     let rel_text = rel.to_string_lossy();
+    #[cfg(windows)]
+    let rel_text = rel_text.replace('\\', "/");
     if anchored {
         glob_match(pattern.as_bytes(), rel_text.as_bytes())
     } else {
@@ -3945,20 +3954,24 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     }
 }
 
+#[cfg(unix)]
 pub(crate) type DeltaSignature = HashMap<u32, Vec<(u64, u64)>>;
 
+#[cfg(unix)]
 pub(crate) enum DeltaOp<'a> {
     Copy { offset: u64, len: u64 },
     Data(&'a [u8]),
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[cfg(unix)]
 pub(crate) struct SignatureEntry {
     pub weak: u32,
     pub offset: u64,
     pub strong: u64,
 }
 
+#[cfg(unix)]
 fn weak_of(window: &[u8]) -> u32 {
     // Same polynomial as the byte-wise form (257-byte rolling,
     // wrapping u32), evaluated four bytes per multiply so the
@@ -3980,6 +3993,7 @@ fn weak_of(window: &[u8]) -> u32 {
     hash
 }
 
+#[cfg(unix)]
 pub(crate) fn delta_block_size(dest_len: u64) -> usize {
     let mut block = 1024usize;
     while (block as u64) * (block as u64) < dest_len && block < 64 * 1024 {
@@ -3988,11 +4002,13 @@ pub(crate) fn delta_block_size(dest_len: u64) -> usize {
     block
 }
 
+#[cfg(unix)]
 pub(crate) fn strong_crypto(window: &[u8]) -> u64 {
     let digest = blake3::hash(window);
     u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
+#[cfg(unix)]
 pub(crate) fn build_signature(
     dest: &mut File,
     size: u64,
@@ -4018,8 +4034,10 @@ pub(crate) fn build_signature(
     Ok(entries)
 }
 
+#[cfg(unix)]
 const SCAN_BYTES: usize = 256 * 1024;
 
+#[cfg(unix)]
 pub(crate) fn stream_delta(
     source: &mut impl Read,
     size: u64,

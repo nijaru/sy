@@ -68,7 +68,7 @@ fn copy_repeat_and_replace() {
 fn locked_file_and_named_streams_survive() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("a");
-    let dst = tmp.path().join("b");
+    let dst = tmp.path().join("destination");
     fs::write(&src, b"new contents").unwrap();
     fs::write(&dst, b"old").unwrap();
     let reader = OpenOptions::new()
@@ -82,13 +82,44 @@ fn locked_file_and_named_streams_survive() {
     drop(reader);
     run(&src, &dst, &["-t"], true);
     assert_eq!(fs::read(&dst).unwrap(), b"new contents");
-    fs::write(tmp.path().join("b:extra"), b"private").unwrap();
+    fs::write(tmp.path().join("destination:extra"), b"private").unwrap();
     fs::write(&src, b"changed").unwrap();
     run(&src, &dst, &["-t"], false);
-    assert_eq!(fs::read(tmp.path().join("b:extra")).unwrap(), b"private");
+    assert_eq!(
+        fs::read(tmp.path().join("destination:extra")).unwrap(),
+        b"private"
+    );
     assert_eq!(fs::read(&dst).unwrap(), b"new contents");
     run(&dst, &tmp.path().join("c"), &[], false);
     assert!(!tmp.path().join("c").exists());
+}
+
+#[test]
+fn filters_and_metadata_only_update() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("tree");
+    let dst = tmp.path().join("copy");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("sub/skip"), b"excluded").unwrap();
+    fs::write(src.join("sub/keep"), b"contents").unwrap();
+    let args = ["-t", "--exclude", "sub/skip", "--size-only"];
+    run(&src, &dst, &args, true);
+    assert!(!dst.join("tree/sub/skip").exists());
+    let time = UNIX_EPOCH + Duration::from_secs(1610000000);
+    File::options()
+        .write(true)
+        .open(src.join("sub/keep"))
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    assert!(run(&src, &dst, &args, true).contains("0 bytes"));
+    assert_eq!(
+        fs::metadata(dst.join("tree/sub/keep"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        time
+    );
 }
 
 #[test]

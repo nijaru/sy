@@ -6,8 +6,11 @@ pub(super) enum Filesystem {
     Other,
     #[cfg(target_os = "macos")]
     Apfs,
+    #[cfg(unix)]
     Exfat,
+    #[cfg(unix)]
     Fat,
+    #[cfg(unix)]
     Hfs,
 }
 
@@ -28,7 +31,14 @@ impl Filesystem {
     }
 
     pub(super) fn fat_family(self) -> bool {
-        matches!(self, Self::Fat | Self::Exfat)
+        #[cfg(unix)]
+        {
+            matches!(self, Self::Fat | Self::Exfat)
+        }
+        #[cfg(windows)]
+        {
+            false
+        }
     }
 
     // Compare against the exact stored tick, not a symmetric tolerance:
@@ -36,8 +46,11 @@ impl Filesystem {
     pub(super) fn stores(self, source: &Observed, dest: &Observed) -> bool {
         let (sec, ns) = (source.modified_seconds, source.modified_nanoseconds);
         let stored = match self {
+            #[cfg(unix)]
             Self::Exfat => (sec, ns / 10_000_000 * 10_000_000),
+            #[cfg(unix)]
             Self::Fat => (sec & !1, 0),
+            #[cfg(unix)]
             Self::Hfs => (sec, 0),
             _ => (sec, ns),
         };

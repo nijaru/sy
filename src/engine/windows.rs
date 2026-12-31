@@ -191,7 +191,7 @@ fn root_dir(path: &Path, create: bool) -> io::Result<File> {
     {
         return Err(io::Error::last_os_error());
     }
-    if &fs_name[..5] != [78, 84, 70, 83, 0] {
+    if fs_name[..5] != [78, 84, 70, 83, 0] {
         return Err(unsupported("expected NTFS"));
     }
     let mut dir = root;
@@ -323,8 +323,11 @@ fn wide(record: &[u8], offset: usize, len: usize) -> io::Result<OsString> {
         .filter(|_| len % 2 == 0 && len <= 510)
         .ok_or_else(|| unsupported("invalid information record"))?;
     let units: Vec<_> = b
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect();
     Ok(OsString::from_wide(&units))
 }
@@ -535,13 +538,16 @@ pub(super) fn set_time(file: &File, time: SystemTime) -> io::Result<()> {
     let handle = unsafe {
         ReOpenFile(
             file.as_raw_handle(),
-            FILE_WRITE_ATTRIBUTES,
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
             ALL_SHARE,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
         )
     };
     if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::other(format!(
+            "reopen for timestamp: {}",
+            io::Error::last_os_error()
+        )));
     }
     // SAFETY: ReOpenFile returned an owned handle.
     unsafe { File::from_raw_handle(handle) }.set_modified(time)
