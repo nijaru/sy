@@ -387,6 +387,58 @@ pub(super) fn observe_file(f: &File) -> io::Result<Observed> {
     obs.nlink = info.nNumberOfLinks.into();
     Ok(obs)
 }
+// NTFS case mappings vary with the volume. Resolve selected names against
+// the actual parent, then ask the handle for the stored long spelling.
+pub(super) fn lookup(dir: &File, name: &OsStr) -> io::Result<Option<Observed>> {
+    let file = match open(dir, name, 0, nt::FILE_OPEN, 0, ALL_SHARE) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let mut entry = observe_file(&file)?;
+    let mut buf = [0u64; 512];
+    let mut long;
+    let record = match query(&file, FileNormalizedNameInfo, &mut buf) {
+        Ok(()) => bytes(&buf),
+        Err(e) if matches!(e.raw_os_error(), Some(234 | 122)) => {
+            long = vec![0u64; 8193];
+            query(&file, FileNormalizedNameInfo, &mut long)?;
+            bytes(&long)
+        }
+        Err(e) => return Err(e),
+    };
+    let len = field(record, 0)?;
+    let path = record
+        .get(4..4 + len)
+        .ok_or_else(|| unsupported("invalid normalized path"))?;
+    let start = path
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .rposition(|b| *b == [b'\\', 0])
+        .map_or(0, |i| (i + 1) * 2);
+    entry.name = wide(path, start, len - start)?;
+    component(&entry.name)?;
+    if entry.name != name {
+        let old: Vec<_> = entry.name.encode_wide().collect();
+        let new = component(name)?;
+        // Never treat a DOS short name as a request to rename its long name.
+        // SAFETY: the lengths describe both borrowed UTF-16 slices.
+        if unsafe {
+            windows_sys::Win32::Globalization::CompareStringOrdinal(
+                old.as_ptr(),
+                old.len() as i32,
+                new.as_ptr(),
+                new.len() as i32,
+                1,
+            )
+        } != 2
+        {
+            return Err(unsupported("destination aliases a different long name"));
+        }
+    }
+    Ok(Some(entry))
+}
+
 pub(super) fn inspect_at(dir: &File, name: &OsStr) -> io::Result<Observed> {
     let f = open(dir, name, 0, nt::FILE_OPEN, 0, ALL_SHARE)?;
     observe_file(&f)
@@ -422,6 +474,15 @@ pub(super) fn read_dir_fd(
     _: bool,
     cancelled: &AtomicBool,
 ) -> Result<Listing, SyncError> {
+    selected_listing(dir, rel, cancelled, &|_, _| false)
+}
+
+pub(super) fn selected_listing(
+    dir: &File,
+    rel: &Path,
+    cancelled: &AtomicBool,
+    exclude: &dyn Fn(&Path, bool) -> bool,
+) -> Result<Listing, SyncError> {
     let mut entries = Sorter::default();
     let mut buf = vec![0u64; 8192];
     let mut class = FileIdBothDirectoryRestartInfo;
@@ -441,7 +502,12 @@ pub(super) fn read_dir_fd(
                 field(record, offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength)).map_err(err)?;
             let name =
                 wide(record, offset_of!(FILE_ID_BOTH_DIR_INFO, FileName), len).map_err(err)?;
-            if name != "." && name != ".." {
+            let attrs = field(record, offset_of!(FILE_ID_BOTH_DIR_INFO, FileAttributes))
+                .map_err(err)? as u32;
+            if name != "."
+                && name != ".."
+                && !exclude(&rel.join(&name), attrs & FILE_ATTRIBUTE_DIRECTORY != 0)
+            {
                 let mut obs = inspect_at(dir, &name).map_err(|e| {
                     sync_io_error(&rel.join(&name), "cannot inspect NTFS entry", &e)
                 })?;
@@ -493,29 +559,12 @@ impl<'a> Stage<'a> {
         }
     }
     pub(super) fn publish(mut self, destination: &OsStr) -> io::Result<()> {
-        let name = component(destination)?;
-        // A variable-length FILE_RENAME_INFORMATION, aligned like the header.
-        let mut buf = [0u64; 68];
-        let len = name.len() * 2;
-        let offset = offset_of!(nt::FILE_RENAME_INFORMATION, FileName);
-        assert!(offset + len <= std::mem::size_of_val(&buf));
-        let ptr = buf.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
-        // SAFETY: buf holds an aligned, zeroed header plus all UTF-16 units.
-        // The parent and stage remain open through this synchronous rename.
-        unsafe {
-            (*ptr).Anonymous.Flags =
-                nt::FILE_RENAME_REPLACE_IF_EXISTS | nt::FILE_RENAME_POSIX_SEMANTICS;
-            (*ptr).RootDirectory = self.parent.as_raw_handle();
-            (*ptr).FileNameLength = len as u32;
-            std::ptr::copy_nonoverlapping(name.as_ptr(), ptr.byte_add(offset).cast(), name.len());
-            check(nt::NtSetInformationFile(
-                self.file.as_raw_handle(),
-                &mut Default::default(),
-                ptr.cast(),
-                (offset + len).max(size_of::<nt::FILE_RENAME_INFORMATION>()) as u32,
-                nt::FileRenameInformationEx,
-            ))?;
-        }
+        rename_handle(
+            &self.file,
+            self.parent,
+            destination,
+            nt::FILE_RENAME_REPLACE_IF_EXISTS | nt::FILE_RENAME_POSIX_SEMANTICS,
+        )?;
         self.published = true;
         Ok(())
     }
@@ -568,7 +617,7 @@ impl Filesystem {
         Self::Other
     }
     pub(super) fn name_order(self, _: &File) -> NameOrder {
-        NameOrder::CaseInsensitive
+        NameOrder::Raw
     }
 }
 pub(super) fn current_umask() -> u32 {
@@ -607,8 +656,48 @@ pub(super) fn sync_xattrs_fd(
     }
     Ok(())
 }
+fn rename_handle(file: &File, parent: &File, destination: &OsStr, flags: u32) -> io::Result<()> {
+    let name = component(destination)?;
+    // A variable-length FILE_RENAME_INFORMATION, aligned like the header.
+    let mut buf = [0u64; 68];
+    let len = name.len() * 2;
+    let offset = offset_of!(nt::FILE_RENAME_INFORMATION, FileName);
+    assert!(offset + len <= std::mem::size_of_val(&buf));
+    let ptr = buf.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
+    // SAFETY: buf holds an aligned, zeroed header plus all UTF-16 units.
+    // The parent and file remain open through this synchronous rename.
+    unsafe {
+        (*ptr).Anonymous.Flags = flags;
+        (*ptr).RootDirectory = parent.as_raw_handle();
+        (*ptr).FileNameLength = len as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), ptr.byte_add(offset).cast(), name.len());
+        check(nt::NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut Default::default(),
+            ptr.cast(),
+            (offset + len).max(size_of::<nt::FILE_RENAME_INFORMATION>()) as u32,
+            nt::FileRenameInformationEx,
+        ))?;
+    }
+    Ok(())
+}
+
+// An existing entry may only change spelling, never replace another object.
+pub(super) fn rename_spelling(
+    parent: &File,
+    old: &OsStr,
+    new: &OsStr,
+    expected: &Observed,
+) -> io::Result<()> {
+    let file = open(parent, old, DELETE, nt::FILE_OPEN, 0, SHARE)?;
+    let current = observe_file(&file)?;
+    if DestinationStamp::capture(&current) != DestinationStamp::capture(expected) {
+        return Err(io::Error::other("destination changed before rename"));
+    }
+    rename_handle(&file, parent, new, 0)
+}
 pub(super) fn rename_at(_: &File, _: &OsStr, _: &File, _: &OsStr) -> io::Result<()> {
-    Err(unsupported("entry rename not supported"))
+    Err(unsupported("backup rename not supported"))
 }
 pub(super) fn remove_at(_: &File, _: &OsStr, _: Kind) -> io::Result<()> {
     Err(unsupported("deletion not supported"))

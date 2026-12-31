@@ -238,8 +238,27 @@ fn case_only_rename() {
 
 #[test]
 fn unicode_alias_uses_ntfs_case_mapping() {
-    // Greek sigma has two lowercase spellings but one uppercase spelling.
-    spelling_change("σ.txt", "ς.txt");
+    spelling_change("É.txt", "é.txt");
+}
+
+#[test]
+fn unicode_lowercase_is_not_a_volume_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    // Kelvin sign and ASCII K have the same Unicode lowercase. Let the
+    // volume determine whether the two spellings name distinct files.
+    fs::write(src.join("K.txt"), b"kelvin").unwrap();
+    fs::write(dst.join("K.txt"), b"ascii").unwrap();
+    let aliases = dst.join("K.txt").exists();
+    run(&src.join(""), &dst, &["-t"], true);
+    assert_eq!(fs::read(dst.join("K.txt")).unwrap(), b"kelvin");
+    if !aliases {
+        assert_eq!(fs::read(dst.join("K.txt")).unwrap(), b"ascii");
+    }
+    assert!(run(&src.join(""), &dst, &["-t"], true).contains("1 skipped"));
 }
 
 #[test]

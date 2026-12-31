@@ -636,6 +636,15 @@ fn create_at(dir: &File, name: &OsStr, mode: u32) -> io::Result<File> {
     }
 }
 
+pub(super) fn rename_spelling(
+    dir: &File,
+    old: &OsStr,
+    new: &OsStr,
+    _: &Observed,
+) -> io::Result<()> {
+    rename_at(dir, old, dir, new)
+}
+
 pub(super) fn rename_at(dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
     let from_c = c_string_io(from)?;
     let to_c = c_string_io(to)?;

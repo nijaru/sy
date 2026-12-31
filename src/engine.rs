@@ -687,6 +687,15 @@ pub trait SourceAccess {
     fn listing(&mut self, rel: &Path, _cancelled: &AtomicBool) -> Result<Listing, SyncError> {
         self.list_dir(rel).map(Listing::memory)
     }
+    #[cfg(windows)]
+    fn selected_listing(
+        &mut self,
+        rel: &Path,
+        cancelled: &AtomicBool,
+        _exclude: &dyn Fn(&Path, bool) -> bool,
+    ) -> Result<Listing, SyncError> {
+        self.listing(rel, cancelled)
+    }
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError>;
     /// Observe one named entry without listing its parent. The
     /// default falls back to listing; local and remote sources
@@ -973,6 +982,18 @@ impl SourceAccess for LocalAccess {
             self.preserve_acls,
             cancelled,
         )
+    }
+    #[cfg(windows)]
+    fn selected_listing(
+        &mut self,
+        rel: &Path,
+        cancelled: &AtomicBool,
+        exclude: &dyn Fn(&Path, bool) -> bool,
+    ) -> Result<Listing, SyncError> {
+        let dir = open_rel_dir(self.root_fd(rel)?, rel)?;
+        let listing = windows::selected_listing(&dir, rel, cancelled, exclude)?;
+        self.dir_cache = Some((rel.to_owned(), dir));
+        Ok(listing)
     }
     fn observe(&mut self, rel: &Path) -> Result<Option<Observed>, SyncError> {
         let dir = open_rel_dir(self.root_fd(rel)?, rel)?;
@@ -1964,7 +1985,10 @@ impl<'a> Engine<'a> {
                 true
             }
             Err(error) => {
-                if self.options.dry_run && self.dest_root_created {
+                if self.options.dry_run
+                    && self.dest_root_created
+                    && error.kind() == io::ErrorKind::NotFound
+                {
                     self.dest_root_fd = None;
                     true
                 } else {
@@ -2102,6 +2126,11 @@ impl<'a> Engine<'a> {
     }
 
     fn take_dest_listing(&mut self, rel: &Path, dest_dir: &Path) -> Result<Listing, SyncError> {
+        // Windows looks up each selected name in the destination directory.
+        // It doesn't support deletion, so no destination-only scan is needed.
+        if cfg!(windows) && !self.options.delete {
+            return Ok(Listing::memory(Vec::new()));
+        }
         match self.dest_listings.remove(rel) {
             Some(entries) => Ok(entries),
             None => self.list_dest(rel, dest_dir),
@@ -2152,25 +2181,29 @@ impl<'a> Engine<'a> {
     }
 
     fn excluded(&self, rel: &Path, is_dir: bool) -> bool {
-        let relative = rel.strip_prefix(&self.root_rel).unwrap_or(rel);
-        for rule in &self.options.rules {
-            let candidate = if rule.scope.as_os_str().is_empty() {
-                relative
-            } else {
-                let Ok(rest) = relative.strip_prefix(&rule.scope) else {
-                    continue;
-                };
-                if rest.as_os_str().is_empty() {
-                    continue;
-                }
-                rest
-            };
-            if pattern_matches(&rule.pattern, candidate, is_dir) {
-                return !rule.include;
-            }
-        }
-        false
+        excluded(&self.options.rules, &self.root_rel, rel, is_dir)
     }
+}
+
+fn excluded(rules: &[FilterRule], root: &Path, rel: &Path, is_dir: bool) -> bool {
+    let relative = rel.strip_prefix(root).unwrap_or(rel);
+    for rule in rules {
+        let candidate = if rule.scope.as_os_str().is_empty() {
+            relative
+        } else {
+            let Ok(rest) = relative.strip_prefix(&rule.scope) else {
+                continue;
+            };
+            if rest.as_os_str().is_empty() {
+                continue;
+            }
+            rest
+        };
+        if pattern_matches(&rule.pattern, candidate, is_dir) {
+            return !rule.include;
+        }
+    }
+    false
 }
 
 impl<'a> Engine<'a> {
@@ -2315,11 +2348,22 @@ impl<'a> Engine<'a> {
             return false;
         }
         let batch = !self.options.dry_run && self.access.batches_files();
-        let mut sources = match self
-            .source_listings
-            .remove(rel)
-            .map_or_else(|| self.access.listing(rel, &self.options.cancelled), Ok)
-        {
+        let mut sources = match self.source_listings.remove(rel).map_or_else(
+            || {
+                #[cfg(windows)]
+                {
+                    self.access
+                        .selected_listing(rel, &self.options.cancelled, &|path, dir| {
+                            excluded(&self.options.rules, &self.root_rel, path, dir)
+                        })
+                }
+                #[cfg(unix)]
+                {
+                    self.access.listing(rel, &self.options.cancelled)
+                }
+            },
+            Ok,
+        ) {
             Ok(entries) => entries,
             Err(error) => return self.fail_error(error),
         };
@@ -2387,8 +2431,25 @@ impl<'a> Engine<'a> {
                 }
                 continue;
             };
-            let dest = dest_entry.filter(|_| take_dest);
             let child_rel = rel.join(&source.name);
+            #[cfg(unix)]
+            let dest = dest_entry.filter(|_| take_dest);
+            #[cfg(windows)]
+            let looked_up = if self.options.dry_run && dest_created {
+                None
+            } else {
+                let Some((parent, name)) = self.dest_parent_fd(&child_rel) else {
+                    return self.fail(&child_rel, "cannot open destination directory");
+                };
+                match windows::lookup(&parent, &name) {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        return self.fail_io(&child_rel, "cannot inspect destination entry", &e)
+                    }
+                }
+            };
+            #[cfg(windows)]
+            let dest = looked_up.as_ref();
             if let Some(meta) = dest {
                 if let Err(error) = self.verify_alias(rel, source, meta) {
                     return self.fail_error(error);
@@ -2424,7 +2485,8 @@ impl<'a> Engine<'a> {
                         let Some(dir) = self.dest_dir_fd(rel) else {
                             return self.fail(rel, "cannot open destination directory");
                         };
-                        if let Err(error) = rename_at(&dir, old, &dir, &source.name) {
+                        if let Err(error) = platform::rename_spelling(&dir, old, &source.name, meta)
+                        {
                             return self.fail_io(&child_rel, "cannot update name spelling", &error);
                         }
                     }

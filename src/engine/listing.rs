@@ -11,11 +11,10 @@ use std::sync::atomic::AtomicBool;
 pub(super) enum NameOrder {
     #[default]
     Raw,
+    #[cfg(unix)]
     CaseInsensitive,
     #[cfg(target_os = "macos")]
-    Canonical {
-        ignore_case: bool,
-    },
+    Canonical { ignore_case: bool },
 }
 
 impl NameOrder {
