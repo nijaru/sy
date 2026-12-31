@@ -89,8 +89,12 @@ pub(super) fn permission_bits(meta: &fs::Metadata) -> u32 {
     meta.mode() & 0o7777
 }
 
-pub(super) fn has_multiple_links(meta: &fs::Metadata) -> bool {
-    meta.nlink() > 1
+pub(super) fn file_identity(_: &File, meta: &fs::Metadata) -> io::Result<FileIdentity> {
+    Ok(metadata_identity(meta))
+}
+
+pub(super) fn set_time(file: &File, time: SystemTime) -> io::Result<()> {
+    file.set_modified(time)
 }
 
 pub fn metadata_identity(meta: &fs::Metadata) -> FileIdentity {

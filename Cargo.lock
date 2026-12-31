@@ -244,6 +244,7 @@ dependencies = [
  "tempfile",
  "unicode-normalization",
  "usage-rs",
+ "windows-sys",
  "xattr",
  "zstd",
 ]

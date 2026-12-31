@@ -2,7 +2,6 @@
 //! serialize. Binary carries keep one sorted run per occupied size class.
 use super::{Deferred, Observed, SyncError};
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -34,12 +33,12 @@ impl NameOrder {
                 }
             }
             if !ignore_case {
-                return name.as_bytes().to_vec();
+                return name.as_encoded_bytes().to_vec();
             }
         }
         match name.to_str() {
             Some(text) => text.to_lowercase().into_bytes(),
-            None => name.as_bytes().to_ascii_lowercase(),
+            None => name.as_encoded_bytes().to_ascii_lowercase(),
         }
     }
 
@@ -47,16 +46,16 @@ impl NameOrder {
         if self == Self::Raw || a == b {
             return a.cmp(b);
         }
-        if a.as_bytes().is_ascii() && b.as_bytes().is_ascii() {
+        if a.as_encoded_bytes().is_ascii() && b.as_encoded_bytes().is_ascii() {
             #[cfg(target_os = "macos")]
             if self == (Self::Canonical { ignore_case: false }) {
                 return a.cmp(b);
             }
             return a
-                .as_bytes()
+                .as_encoded_bytes()
                 .iter()
                 .map(u8::to_ascii_lowercase)
-                .cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase));
+                .cmp(b.as_encoded_bytes().iter().map(u8::to_ascii_lowercase));
         }
         self.key(a).cmp(&self.key(b))
     }
@@ -310,7 +309,7 @@ impl Listing {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::engine::Kind;

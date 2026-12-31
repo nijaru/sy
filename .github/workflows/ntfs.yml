@@ -2,9 +2,9 @@ name: NTFS
 on:
   push:
     branches: [feat/windows]
-    paths: ['tests/ntfs/**', '.github/workflows/ntfs.yml']
+    paths: ['tests/ntfs/**', 'src/**', 'tests/windows.rs', 'Cargo.*', '.github/workflows/ntfs.yml']
   pull_request:
-    paths: ['tests/ntfs/**', '.github/workflows/ntfs.yml']
+    paths: ['tests/ntfs/**', 'src/**', 'tests/windows.rs', 'Cargo.*', '.github/workflows/ntfs.yml']
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,4 +21,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - run: cargo test --locked --test windows
       - run: cargo run --locked --manifest-path tests/ntfs/Cargo.toml --target x86_64-pc-windows-msvc

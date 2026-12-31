@@ -190,7 +190,7 @@ fn read_page(file: &mut File, index: u64, data: &mut Vec<u8>) -> Result<(), Sync
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::ffi::OsString;

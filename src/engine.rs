@@ -13,28 +13,38 @@ mod filesystem;
 mod listing;
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+mod windows;
 use deferred::Deferred;
 use filesystem::Filesystem;
-pub(crate) use listing::{Listing, OrderedListing, WINDOW_ENTRIES};
+pub(crate) use listing::Listing;
 use listing::{NameOrder, Sorter};
+#[cfg(unix)]
+pub(crate) use listing::{OrderedListing, WINDOW_ENTRIES};
+use platform::{
+    create_directory_at, current_umask, file_identity, inspect_at, observe_dir_fd,
+    observe_entry_fd, open_directory_at, open_for_inspection, open_read_at, open_root_fd,
+    permission_bits, read_dir_fd, read_link_at, read_xattrs_and_acls_fd, remove_at, rename_at,
+    set_mode, set_mode_at, set_modified_at, sync_xattrs_fd, Stage,
+};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 pub use unix::metadata_identity;
-use unix::{
-    create_directory_at, current_umask, has_multiple_links, inspect_at, observe_dir_fd,
-    observe_entry_fd, open_directory_at, open_for_inspection, open_read_at, open_root_fd,
-    permission_bits, read_dir_fd, read_link_at, read_xattrs_and_acls_fd, remove_at, rename_at,
-    set_mode, set_mode_at, set_modified_at, sync_xattrs_fd, Stage,
-};
 #[cfg(target_os = "macos")]
 use unix::{open_symlink, read_link_attrs};
+#[cfg(windows)]
+use windows as platform;
 
 #[derive(Clone)]
 pub struct Options {
@@ -324,9 +334,14 @@ fn ensure_no_overlap(
     Ok(())
 }
 
-/// Device and inode on one filesystem host. File contents are hashed separately.
+#[cfg(unix)]
+type ObjectId = u64;
+#[cfg(windows)]
+type ObjectId = [u8; 16];
+
+/// Volume and object identifier on one host. File contents are hashed separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct FileIdentity(u64, u64);
+pub struct FileIdentity(u64, ObjectId);
 
 /// Reject relative paths that could escape a held root directory.
 /// `CurDir` components are harmless and accepted; every other
@@ -466,7 +481,7 @@ fn removal_digest(
 ) -> Result<[u8; 32], SyncError> {
     if symlink {
         let target = read_link_at(parent, name, rel)?;
-        return Ok(*blake3::hash(target.as_os_str().as_bytes()).as_bytes());
+        return Ok(*blake3::hash(target.as_os_str().as_encoded_bytes()).as_bytes());
     }
     let mut file = open_for_inspection(parent, name)
         .map_err(|e| sync_io_error(rel, "cannot open file for removal check", &e))?;
@@ -611,7 +626,10 @@ pub struct FileRequest {
 impl FileRequest {
     pub(crate) fn new(rel: PathBuf, observed: &Observed) -> Self {
         Self {
+            #[cfg(unix)]
             rel: rel.into_os_string().into_vec(),
+            #[cfg(windows)]
+            rel: rel.as_os_str().as_encoded_bytes().to_vec(),
             identity: observed.identity,
             size: observed.size,
             modified: (observed.modified_seconds, observed.modified_nanoseconds),
@@ -836,7 +854,7 @@ fn list_local(dir: &Path, rel: &Path) -> Result<Vec<Observed>, SyncError> {
         })?;
         entries.push(Observed::from_metadata(entry.file_name(), &meta));
     }
-    entries.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(entries)
 }
 
@@ -911,14 +929,16 @@ impl SourceInput for LocalInput {
         let current = self.file.metadata().map_err(|error| {
             SyncError::at(&self.rel, format!("cannot re-inspect source file: {error}"))
         })?;
-        if metadata_identity(&current) != self.identity
+        let identity = file_identity(&self.file, &current)
+            .map_err(|e| sync_io_error(&self.rel, "cannot identify source", &e))?;
+        if identity != self.identity
             || current.len() != self.size
             || current.modified().ok() != self.modified
         {
             return Err(SyncError::at(&self.rel, "source file changed during read"));
         }
         if let Some(expected) = observed.identity {
-            if metadata_identity(&current) != expected {
+            if identity != expected {
                 return Err(SyncError::at(
                     &self.rel,
                     "source file identity changed during read",
@@ -978,8 +998,9 @@ impl SourceAccess for LocalAccess {
             .metadata()
             .map_err(|error| SyncError::at(rel, format!("cannot inspect source file: {error}")))?;
         Ok(Box::new(LocalInput {
+            identity: file_identity(&file, &meta)
+                .map_err(|e| sync_io_error(rel, "cannot identify source", &e))?,
             file,
-            identity: metadata_identity(&meta),
             size: meta.len(),
             modified: meta.modified().ok(),
             rel: rel.to_path_buf(),
@@ -1073,6 +1094,10 @@ fn run_with_source_at(
     if options.rules.is_empty() && !(options.delete && options.max_delete.is_some()) {
         access.enable_directory_readahead();
     }
+    #[cfg(windows)]
+    if let Err(e) = windows::validate_options(&options, dest_root) {
+        return error_outcome(e);
+    }
     let mut engine = Engine::new(access, options, dest_root, rel);
     if engine.options.delete {
         if let Some(max) = engine.options.max_delete {
@@ -1116,6 +1141,17 @@ fn run_with_source_at(
     if !engine.hold_dest_root(dest_root) {
         return engine.outcome();
     }
+    #[cfg(windows)]
+    let dest_root_observed = match engine
+        .dest_root_fd
+        .as_ref()
+        .map(|dir| observe_dir_fd(dir, rel, false, false))
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(e) => return error_outcome(e),
+    };
+    #[cfg(unix)]
     let dest_root_observed = fs::symlink_metadata(dest_root)
         .map(|meta| Observed::from_metadata(OsString::new(), &meta))
         .ok();
@@ -1161,6 +1197,10 @@ pub(crate) fn run_single_file_with_obs(
     source_obs: Observed,
     options: Options,
 ) -> Outcome {
+    #[cfg(windows)]
+    if let Err(e) = windows::validate_options(&options, dest_root) {
+        return error_outcome(e);
+    }
     let mut engine = Engine::new(access, options, dest_root, Path::new(""));
     if !engine.ensure_dest_root(dest_root) {
         return engine.outcome();
@@ -1239,6 +1279,10 @@ pub fn sync_many(
     dest: &Path,
     options: &Options,
 ) -> Outcome {
+    #[cfg(windows)]
+    if sources.len() != 1 {
+        return error_outcome(SyncError::at(dest, "Windows requires one local source"));
+    }
     if sources.len() == 1 {
         let source = &sources[0];
         let contents = contents.first().copied().unwrap_or(false);
@@ -1475,7 +1519,7 @@ impl SourceAccess for CompositeAccess {
             }
         }
         let mut entries: Vec<Observed> = merged.into_values().collect();
-        entries.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(entries)
     }
 
@@ -1556,7 +1600,12 @@ fn single_file_dest_name(dest: &Path, sole_source: bool) -> Option<OsString> {
     if !sole_source {
         return None;
     }
-    if dest.as_os_str().as_bytes().ends_with(b"/") {
+    if dest
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&c| std::path::is_separator(c as char))
+    {
         return None;
     }
     match fs::symlink_metadata(dest) {
@@ -1763,7 +1812,11 @@ impl<'a> Engine<'a> {
             let meta = dir
                 .metadata()
                 .map_err(|e| sync_io_error(rel, "cannot inspect directory", &e))?;
-            if Some(metadata_identity(&meta)) != identity {
+            if Some(
+                file_identity(&dir, &meta)
+                    .map_err(|e| sync_io_error(rel, "cannot identify directory", &e))?,
+            ) != identity
+            {
                 return Err(SyncError::at(rel, "directory changed during sync"));
             }
             set_mode(&dir, mode, rel)
@@ -1875,7 +1928,11 @@ impl<'a> Engine<'a> {
             Ok(_) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if !self.options.dry_run {
-                    if let Err(error) = fs::create_dir_all(dest_root) {
+                    #[cfg(unix)]
+                    let created = fs::create_dir_all(dest_root);
+                    #[cfg(windows)]
+                    let created = windows::create_root(dest_root);
+                    if let Err(error) = created {
                         return self.fail_io(dest_root, "cannot create destination root", &error);
                     }
                 }
@@ -1891,7 +1948,11 @@ impl<'a> Engine<'a> {
             Ok(root) => {
                 self.filesystem = Filesystem::detect(&root);
                 self.name_order = self.filesystem.name_order(&root);
-                self.root_device = root.metadata().ok().map(|m| metadata_identity(&m).0);
+                self.root_device = root
+                    .metadata()
+                    .and_then(|m| file_identity(&root, &m))
+                    .ok()
+                    .map(|id| id.0);
                 self.dest_root_fd = Some(root);
                 true
             }
@@ -2953,11 +3014,15 @@ impl<'a> Engine<'a> {
         let meta = file
             .metadata()
             .map_err(|error| sync_io_error(rel, "cannot inspect destination file", &error))?;
+        #[cfg(unix)]
         let opened = Observed::from_metadata(OsString::new(), &meta);
+        #[cfg(windows)]
+        let opened = windows::observe_file(&file)
+            .map_err(|e| sync_io_error(rel, "cannot observe file", &e))?;
         if DestinationStamp::capture(&opened) != DestinationStamp::capture(dest) {
             return Err(SyncError::at(rel, "destination entry changed during sync"));
         }
-        if has_multiple_links(&meta) {
+        if opened.nlink > 1 {
             return Err(SyncError::at(
                 rel,
                 "destination gained a hardlink during sync",
@@ -3002,7 +3067,7 @@ impl<'a> Engine<'a> {
             set_mode(&file, target_mode, rel)?;
         }
         if time_needed {
-            file.set_modified(source.modified())
+            platform::set_time(&file, source.modified())
                 .map_err(|error| sync_io_error(rel, "cannot apply timestamp", &error))?;
         }
         Ok(())
@@ -3010,7 +3075,7 @@ impl<'a> Engine<'a> {
 
     fn backup_name_key(&self, name: &OsStr) -> Vec<u8> {
         if self.name_order == NameOrder::Raw {
-            name.as_bytes().to_vec()
+            name.as_encoded_bytes().to_vec()
         } else {
             self.name_order.key(name)
         }
@@ -3042,7 +3107,7 @@ impl<'a> Engine<'a> {
                 let key = self.backup_name_key(&source.name);
                 if key.ends_with(&suffix) {
                     self.reserved_backups
-                        .insert(rel.join(OsString::from_vec(key)));
+                        .insert(rel.join(backup_component(key)));
                 }
             }
         }
@@ -3053,7 +3118,7 @@ impl<'a> Engine<'a> {
         if !self.reserved_backups.is_empty() {
             let mut name = rel.file_name().unwrap_or_default().to_owned();
             name.push(&self.options.backup_suffix);
-            let key = rel.with_file_name(OsString::from_vec(self.backup_name_key(&name)));
+            let key = rel.with_file_name(backup_component(self.backup_name_key(&name)));
             if self.reserved_backups.contains(&key) {
                 return Err(SyncError::at(rel, "backup conflicts with source entry"));
             }
@@ -3268,7 +3333,10 @@ impl<'a> Engine<'a> {
                     .metadata()
                     .map_err(|e| sync_io_error(rel, "cannot inspect destination", &e))?;
                 if !before.is_file()
-                    || Some(metadata_identity(&before)) != dest.and_then(|d| d.identity)
+                    || Some(
+                        file_identity(&original, &before)
+                            .map_err(|e| sync_io_error(rel, "cannot identify destination", &e))?,
+                    ) != dest.and_then(|d| d.identity)
                 {
                     return Err(SyncError::at(rel, "destination entry changed during sync"));
                 }
@@ -3708,7 +3776,7 @@ impl<'a> Engine<'a> {
             Ok(meta) => meta,
             Err(error) => return self.fail_io(rel, "cannot inspect destination directory", &error),
         };
-        if identity.is_some_and(|expected| metadata_identity(&meta) != expected) {
+        if identity.is_some_and(|expected| file_identity(&dir_fd, &meta).ok() != Some(expected)) {
             return self.fail(rel, "destination directory changed during sync");
         }
         let original_mode = permission_bits(&meta);
@@ -3765,8 +3833,7 @@ impl<'a> Engine<'a> {
             }
         }
         if self.options.preserve_times {
-            if let Err(error) = dir_fd
-                .set_modified(source.modified())
+            if let Err(error) = platform::set_time(&dir_fd, source.modified())
                 .map_err(|error| sync_io_error(rel, "cannot apply directory timestamp", &error))
             {
                 return self.fail_error(error);
@@ -3782,7 +3849,19 @@ fn has_acl_access(xattrs: &[(OsString, Vec<u8>)]) -> bool {
         .any(|(name, _)| name.as_os_str() == ACL_XATTR_NAMES[0])
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn backup_component(key: Vec<u8>) -> OsString {
+    #[cfg(unix)]
+    {
+        OsString::from_vec(key)
+    }
+    #[cfg(windows)]
+    {
+        String::from_utf8(key)
+            .expect("validated Windows name")
+            .into()
+    }
+}
+
 fn times_within(
     source: &Observed,
     dest: &Observed,
@@ -4034,7 +4113,7 @@ pub(crate) fn stream_delta(
     Ok(hasher.finalize())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

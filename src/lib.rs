@@ -2,4 +2,5 @@
 
 pub mod cli;
 pub mod engine;
+#[cfg(unix)]
 pub mod wire;
