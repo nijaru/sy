@@ -26,8 +26,8 @@ pub(crate) use listing::{OrderedListing, WINDOW_ENTRIES};
 use platform::{
     create_directory_at, current_umask, file_identity, inspect_at, observe_dir_fd,
     observe_entry_fd, open_directory_at, open_for_inspection, open_read_at, open_root_fd,
-    permission_bits, read_dir_fd, read_link_at, read_xattrs_and_acls_fd, remove_at, rename_at,
-    set_mode, set_mode_at, set_modified_at, sync_xattrs_fd, Stage,
+    permission_bits, read_dir_fd, read_link_at, remove_at, rename_at, set_mode, set_mode_at,
+    set_modified_at, sync_xattrs_fd, Stage,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -1241,7 +1241,8 @@ pub(crate) fn run_single_file_with_obs(
         engine.stats.files_skipped = engine.stats.files_skipped.saturating_add(1);
         return engine.outcome();
     }
-    let dest_rel = PathBuf::from(dest_name.unwrap_or(file_name));
+    let target_name = dest_name.unwrap_or(file_name);
+    let dest_rel = PathBuf::from(target_name);
     let dest_path = dest_root.join(&dest_rel);
     let dest_obs = match engine.observe_destination(&dest_rel) {
         Ok(observed) => observed,
@@ -1249,7 +1250,19 @@ pub(crate) fn run_single_file_with_obs(
     };
     match source_obs.kind {
         Kind::File => {
-            engine.handle_file(rel, &dest_path, &source_obs, dest_obs.as_ref());
+            let renamed = match engine.reconcile_spelling(
+                Path::new(""),
+                target_name,
+                &source_obs,
+                dest_obs.as_ref(),
+            ) {
+                Ok(renamed) => renamed,
+                Err(e) => return error_outcome(e),
+            };
+            let skipped = engine.stats.files_skipped;
+            if engine.handle_file(rel, &dest_path, &source_obs, dest_obs.as_ref()) {
+                engine.count_renamed_leaf(renamed, skipped);
+            }
         }
         Kind::Symlink => {
             engine.handle_symlink(rel, &dest_path, &source_obs, dest_obs.as_ref());
@@ -2043,6 +2056,19 @@ impl<'a> Engine<'a> {
         Some((self.dest_dir_fd(parent)?, name))
     }
 
+    #[cfg(windows)]
+    fn observe_destination(&self, dest_rel: &Path) -> Result<Option<Observed>, SyncError> {
+        if self.dest_root_fd.is_none() {
+            return Ok(None);
+        }
+        let (parent, name) = self
+            .dest_parent_fd(dest_rel)
+            .ok_or_else(|| SyncError::at(dest_rel, "cannot open destination directory"))?;
+        windows::lookup(&parent, &name)
+            .map_err(|e| sync_io_error(dest_rel, "cannot inspect destination entry", &e))
+    }
+
+    #[cfg(unix)]
     fn observe_destination(&self, dest_rel: &Path) -> Result<Option<Observed>, SyncError> {
         let Some(root) = self.dest_root_fd.as_ref() else {
             return Ok(None);
@@ -2073,7 +2099,7 @@ impl<'a> Engine<'a> {
             let file = open_read_at(&parent, &name).map_err(|error| {
                 sync_io_error(dest_rel, "cannot open destination entry", &error)
             })?;
-            observed.xattrs = read_xattrs_and_acls_fd(
+            observed.xattrs = unix::read_xattrs_and_acls_fd(
                 &file,
                 self.options.preserve_xattrs,
                 self.options.preserve_acls,
@@ -2337,6 +2363,48 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    fn reconcile_spelling(
+        &self,
+        parent: &Path,
+        name: &OsStr,
+        source: &Observed,
+        dest: Option<&Observed>,
+    ) -> Result<bool, SyncError> {
+        let Some(meta) = dest else {
+            return Ok(false);
+        };
+        let old = &meta.name;
+        if !self.filesystem.needs_rename(name, old)
+            || source.kind != meta.kind
+            || self.options.ignore_existing
+            || (source.kind == Kind::File && self.file_action(source, dest) == FileAction::Skip)
+        {
+            return Ok(false);
+        }
+        let old_rel = parent.join(old);
+        let new_rel = parent.join(name);
+        if !self.options.dry_run {
+            self.verify_destination(&old_rel, dest, &old_rel)?;
+            self.verify_destination(&new_rel, dest, &new_rel)?;
+            let dir = self
+                .dest_dir_fd(parent)
+                .ok_or_else(|| SyncError::at(parent, "cannot open destination directory"))?;
+            platform::rename_spelling(&dir, old, name, meta)
+                .map_err(|e| sync_io_error(&new_rel, "cannot update name spelling", &e))?;
+        }
+        if self.options.verbose {
+            println!("rename {} -> {}", old_rel.display(), new_rel.display());
+        }
+        Ok(source.kind != Kind::Directory)
+    }
+
+    fn count_renamed_leaf(&mut self, renamed: bool, skipped: u64) {
+        if renamed && self.stats.files_skipped > skipped {
+            self.stats.files_skipped = skipped;
+            self.stats.files_updated = self.stats.files_updated.saturating_add(1);
+        }
+    }
+
     fn process_directory_inner(
         &mut self,
         rel: &Path,
@@ -2438,14 +2506,9 @@ impl<'a> Engine<'a> {
             let looked_up = if self.options.dry_run && dest_created {
                 None
             } else {
-                let Some((parent, name)) = self.dest_parent_fd(&child_rel) else {
-                    return self.fail(&child_rel, "cannot open destination directory");
-                };
-                match windows::lookup(&parent, &name) {
+                match self.observe_destination(&child_rel) {
                     Ok(entry) => entry,
-                    Err(e) => {
-                        return self.fail_io(&child_rel, "cannot inspect destination entry", &e)
-                    }
+                    Err(e) => return self.fail_error(e),
                 }
             };
             #[cfg(windows)]
@@ -2465,41 +2528,10 @@ impl<'a> Engine<'a> {
                 }
                 continue;
             }
-            let mut renamed_leaf = false;
-            if let Some(meta) = dest.filter(|d| self.filesystem.needs_rename(&source.name, &d.name))
-            {
-                let old = &meta.name;
-                if source.kind == meta.kind
-                    && !self.options.ignore_existing
-                    && !(source.kind == Kind::File
-                        && self.file_action(source, dest) == FileAction::Skip)
-                {
-                    if !self.options.dry_run {
-                        let old_rel = rel.join(old);
-                        if let Err(error) = self
-                            .verify_destination(&old_rel, dest, &old_rel)
-                            .and_then(|()| self.verify_destination(&child_rel, dest, &child_rel))
-                        {
-                            return self.fail_error(error);
-                        }
-                        let Some(dir) = self.dest_dir_fd(rel) else {
-                            return self.fail(rel, "cannot open destination directory");
-                        };
-                        if let Err(error) = platform::rename_spelling(&dir, old, &source.name, meta)
-                        {
-                            return self.fail_io(&child_rel, "cannot update name spelling", &error);
-                        }
-                    }
-                    renamed_leaf = source.kind != Kind::Directory;
-                    if self.options.verbose {
-                        println!(
-                            "rename {} -> {}",
-                            rel.join(old).display(),
-                            child_rel.display()
-                        );
-                    }
-                }
-            }
+            let renamed_leaf = match self.reconcile_spelling(rel, &source.name, source, dest) {
+                Ok(renamed) => renamed,
+                Err(e) => return self.fail_error(e),
+            };
             let can_cross =
                 order == NameOrder::Raw && !destinations.spilled() && !sources.spilled();
             if batch
@@ -2555,10 +2587,7 @@ impl<'a> Engine<'a> {
             if !handled {
                 break;
             }
-            if renamed_leaf && self.stats.files_skipped > skipped {
-                self.stats.files_skipped = skipped;
-                self.stats.files_updated = self.stats.files_updated.saturating_add(1);
-            }
+            self.count_renamed_leaf(renamed_leaf, skipped);
         }
         if self.error.is_some() {
             return false;

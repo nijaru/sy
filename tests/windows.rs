@@ -232,6 +232,32 @@ fn spelling_change(source: &str, old: &str) {
 }
 
 #[test]
+fn explicit_file_name_respects_skip_policy_and_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("original");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&dst).unwrap();
+    fs::write(&src, b"same").unwrap();
+    fs::write(dst.join("old"), b"same").unwrap();
+    let spelling = || {
+        fs::read_dir(&dst)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name()
+    };
+    run(&src, &dst.join("OLD"), &["--ignore-existing"], true);
+    assert_eq!(spelling(), "old");
+    let output = run(&src, &dst.join("OLD"), &["--size-only"], true);
+    assert!(
+        output.contains("1 updated") && output.contains("0 bytes"),
+        "{output}"
+    );
+    assert_eq!(spelling(), "OLD");
+}
+
+#[test]
 fn case_only_rename() {
     spelling_change("Report.txt", "report.txt");
 }

@@ -636,14 +636,6 @@ pub(super) fn set_mode(_: &File, _: u32, _: &Path) -> Result<(), SyncError> {
 pub(super) fn set_mode_at(_: &File, _: &OsStr, _: u32, _: &Path) -> Result<(), SyncError> {
     Ok(())
 }
-pub(super) fn read_xattrs_and_acls_fd(
-    _: &File,
-    _: bool,
-    _: bool,
-    rel: &Path,
-) -> Result<Vec<(OsString, Vec<u8>)>, SyncError> {
-    Err(SyncError::at(rel, "Unix metadata unsupported"))
-}
 pub(super) fn sync_xattrs_fd(
     _: &File,
     _: &[(OsString, Vec<u8>)],
